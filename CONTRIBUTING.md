@@ -1,0 +1,51 @@
+# 贡献指南
+
+## 开始之前
+
+- 缺陷修复、文档改进和小范围变更可直接创建 Issue 或 Pull Request。
+- 新增资源类型、重大重构、新依赖或破坏性变化，请先通过 Issue 讨论目标、方案和兼容性影响。
+- 安全漏洞请勿通过公开 Issue 或 Pull Request 披露，先查看 [SECURITY.md](SECURITY.md)。
+
+## 本地开发
+
+环境要求为 Python `>=3.11,<3.14` 和 uv。在项目根目录执行：
+
+```bash
+uv sync --locked
+uv run uvicorn agent_resources_service.main:app --reload
+```
+
+提交前按变更范围执行并如实记录验证结果：
+
+```bash
+uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+uv run ty check
+uv build
+```
+
+## 提交变更
+
+1. 从最新的 `main` 创建短生命周期分支，使用 `feat/...`、`fix/...`、`docs/...` 等可读名称。
+2. 保持变更聚焦，只包含解决当前问题所需的修改，并补充必要的测试和文档。
+3. 用户可见的变化应更新 [CHANGELOG.md](CHANGELOG.md) 的 `Unreleased` 部分。
+4. 提交前自审完整 diff，不包含敏感信息、无关文件或无法解释的生成物。
+
+## Pull Request
+
+1. 按模板说明背景、主要变更、实际验证结果及影响与风险，并关联相关 Issue。
+2. PR 标题和 squash merge 后的最终提交标题必须遵循 Conventional Commits，例如 `feat: 添加资源查询接口`、`fix: 修正健康检查响应`。分支内的临时提交无需为匹配最终标题反复改写历史。
+3. 个人维护阶段由维护者自审后合并，不伪造他人批准；多人协作后，至少由一名非作者评审通过再合并。
+4. 合并前须通过当时已启用的必需检查。本文不表示 GitHub 分支保护或必需检查已经配置。
+5. 使用 squash merge 保持主分支历史清晰，合并后删除来源短分支，并更新或关闭关联 Issue。
+
+## 自动 PR 审查
+
+- 现有 CI 对 PR 执行 Ruff 静态检查、格式检查和 `ty` 类型检查，并运行测试与构建；AI Review 不重复替代这些检查。
+- AI Review 使用 PR-Agent `v0.50.0`，Action 固定为提交 `e673a02076ce09a4726c3d0c3cc85780e59ca52b`。自动触发只执行 `/review` 并更新持久评论，不自动生成描述、修改建议或批准合并。
+- 同一仓库的非草稿 PR 在打开、更新和转为就绪时自动审查；`OWNER`、`MEMBER`、`COLLABORATOR` 可在任意 PR（包括 fork）评论 `/review`、`/describe`、`/improve`、`/ask "问题"` 手动触发。fork PR 不自动审查。
+- 配置仓库 Actions secrets：`OPENAI_API_KEY` 为必需项且无默认值，`AI_REVIEW_BASE_URL` 默认为 `https://api.openai.com/v1`，`AI_REVIEW_MODEL` 默认为 `gpt-6-astra`。未配置 API Key 时，工作流记录 notice 并跳过 PR-Agent，不会失败。
+- 启用前须确认模型调用费用，以及将 PR diff 发送至所配置模型服务的数据合规要求，尤其是私有仓库和 fork PR。
+- 工作流使用 `pull_request_target`，但不检出或执行 PR 代码；PR-Agent 通过 GitHub API 读取差异。不要为支持 fork 自动审查而引入 checkout、构建或测试步骤。
+- AI Review 可能漏报或误报，维护者必须核实意见；它是非阻塞辅助信号，不应设为必需合并门禁。

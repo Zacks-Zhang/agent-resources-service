@@ -1,0 +1,66 @@
+name: AI PR Review
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: ai-pr-review-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      github.event.sender.type != 'Bot' &&
+      (
+        (
+          github.event_name == 'pull_request_target' &&
+          github.event.pull_request.draft == false &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        ) ||
+        (
+          github.event_name == 'issue_comment' &&
+          github.event.issue.pull_request &&
+          (
+            github.event.comment.author_association == 'OWNER' ||
+            github.event.comment.author_association == 'MEMBER' ||
+            github.event.comment.author_association == 'COLLABORATOR'
+          )
+        )
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check AI Review configuration
+        id: check_config
+        env:
+          HAS_OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+        run: |
+          echo "has_openai_api_key=$HAS_OPENAI_API_KEY" >> "$GITHUB_OUTPUT"
+          if [ "$HAS_OPENAI_API_KEY" != "true" ]; then
+            echo "::notice::OPENAI_API_KEY is not configured; skipping AI Review."
+          fi
+      - name: Run PR Agent
+        if: steps.check_config.outputs.has_openai_api_key == 'true'
+        uses: the-pr-agent/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b # v0.50.0
+        env:
+          OPENAI_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI__API_BASE: ${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          config.model: ${{ secrets.AI_REVIEW_MODEL || 'gpt-6-astra' }}
+          config.fallback_models: '[]'
+          config.enable_auto_approval: 'false'
+          github_action_config.pr_actions: '["opened","reopened","synchronize","ready_for_review"]'
+          github_action_config.auto_review: 'true'
+          github_action_config.auto_describe: 'false'
+          github_action_config.auto_improve: 'false'
+          pr_reviewer.persistent_comment: 'true'
+          pr_reviewer.require_tests_review: 'true'
+          pr_reviewer.require_security_review: 'true'
