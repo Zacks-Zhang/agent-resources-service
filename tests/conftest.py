@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from http import HTTPStatus
 
 from fastapi.testclient import TestClient
 from httpx import Response
@@ -20,5 +21,5 @@ def request_health(client: TestClient) -> Response:
 
 @then("the response reports a healthy service")
 def check_health_response(response: Response) -> None:
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert response.json() == {"status": "ok"}

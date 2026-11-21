@@ -25,4 +25,5 @@ jobs:
           enable-cache: true
       - run: uv sync --locked
       - run: uv run mutmut run
-      - run: uv run mutmut results
+      - if: always()
+        run: uv run mutmut results

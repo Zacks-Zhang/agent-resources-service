@@ -45,7 +45,7 @@ exclude_also = [
     "raise NotImplementedError",
     "@overload",
     "def __repr__",
-    "\\.\\.\\.",
+    "^\\s*\\.\\.\\.\\s*$",
 ]
 
 [tool.ruff]
@@ -55,9 +55,6 @@ src = ["src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "C4", "SIM", "C901", "PL"]
-
-[tool.ruff.lint.per-file-ignores]
-"tests/**" = ["PLR2004"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
@@ -81,4 +78,5 @@ containers = ["ars"]
 source_paths = ["src/ars"]
 pytest_add_cli_args_test_selection = ["tests/"]
 pytest_add_cli_args = ["--no-cov"]
-also_copy = ["features/"]
+also_copy = ["features/", "scripts/"]
+on_dependency_change = "rerun"

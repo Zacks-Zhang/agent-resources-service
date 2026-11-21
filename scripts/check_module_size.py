@@ -16,8 +16,17 @@ def main() -> int:
     parser.add_argument("--max-lines", type=int, default=400, help="单文件行数上限")
     args = parser.parse_args()
 
+    if not args.directory.is_dir():
+        print(f"目录不存在或不是目录: {args.directory}", file=sys.stderr)
+        return 1
+
+    paths = sorted(args.directory.rglob("*.py"))
+    if not paths:
+        print(f"目录中没有 Python 文件: {args.directory}", file=sys.stderr)
+        return 1
+
     oversized = []
-    for path in sorted(args.directory.rglob("*.py")):
+    for path in paths:
         lines = len(path.read_text(encoding="utf-8").splitlines())
         if lines > args.max_lines:
             oversized.append((path, lines))
