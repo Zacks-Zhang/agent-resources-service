@@ -1,0 +1,25 @@
+-- Local integration-test identities only. These credentials are not for deployment.
+CREATE ROLE alpha_migrator
+    LOGIN PASSWORD 'local-only-password'
+    NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
+CREATE ROLE alpha_app
+    LOGIN PASSWORD 'local-only-password'
+    NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
+CREATE ROLE beta_migrator
+    LOGIN PASSWORD 'local-only-password'
+    NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
+CREATE ROLE beta_app
+    LOGIN PASSWORD 'local-only-password'
+    NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
+
+REVOKE ALL ON DATABASE ars_persistence FROM PUBLIC;
+GRANT CONNECT ON DATABASE ars_persistence TO
+    alpha_migrator, alpha_app, beta_migrator, beta_app;
+
+CREATE SCHEMA alpha AUTHORIZATION alpha_migrator;
+CREATE SCHEMA beta AUTHORIZATION beta_migrator;
+
+REVOKE ALL ON SCHEMA alpha FROM PUBLIC;
+REVOKE ALL ON SCHEMA beta FROM PUBLIC;
+GRANT USAGE ON SCHEMA alpha TO alpha_app;
+GRANT USAGE ON SCHEMA beta TO beta_app;
