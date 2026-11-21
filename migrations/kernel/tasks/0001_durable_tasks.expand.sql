@@ -365,39 +365,52 @@ DECLARE
     v_attempt kernel_tasks.task_attempts%ROWTYPE;
 BEGIN
     PERFORM kernel_tasks.assert_scope(p_tenant_id, p_caller_id);
+    SELECT * INTO v_task FROM kernel_tasks.tasks
+        WHERE tenant_id = p_tenant_id AND caller_id = p_caller_id AND task_id = p_task_id
+        FOR UPDATE;
+    IF NOT FOUND THEN RETURN; END IF;
+    IF v_task.lease_owner IS DISTINCT FROM p_owner OR v_task.attempt <> p_attempt
+        OR v_task.lease_epoch <> p_lease_epoch OR v_task.fencing_epoch <> p_fencing_epoch
+        OR v_task.expires_at IS NULL OR v_task.expires_at <= clock_timestamp()
+        OR v_task.status NOT IN ('running', 'cancel_requested', 'outcome_unknown') THEN
+        RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001';
+    END IF;
+
     SELECT * INTO v_attempt FROM kernel_tasks.task_attempts WHERE tenant_id = p_tenant_id
         AND caller_id = p_caller_id AND task_id = p_task_id AND attempt = p_attempt - 1;
     IF NOT FOUND THEN RETURN; END IF;
     IF v_attempt.state IN ('CANCELLED', 'OUTCOME_UNKNOWN') THEN
-        SELECT * INTO v_task FROM kernel_tasks.tasks
-            WHERE tenant_id = p_tenant_id AND caller_id = p_caller_id AND task_id = p_task_id
-            AND lease_owner = p_owner AND attempt = p_attempt AND lease_epoch = p_lease_epoch
-            AND fencing_epoch = p_fencing_epoch AND expires_at > clock_timestamp()
-            AND (v_attempt.state = 'OUTCOME_UNKNOWN' AND status = 'outcome_unknown'
-                OR v_attempt.state = 'CANCELLED' AND status IN ('running', 'cancel_requested'));
-        IF NOT FOUND THEN RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001'; END IF;
+        IF (v_attempt.state = 'OUTCOME_UNKNOWN' AND v_task.status <> 'outcome_unknown')
+            OR (v_attempt.state = 'CANCELLED'
+                AND v_task.status NOT IN ('running', 'cancel_requested')) THEN
+            RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001';
+        END IF;
         RETURN NEXT v_attempt;
         RETURN;
     END IF;
     IF v_attempt.state NOT IN ('PREPARED', 'SEND_AUTHORIZED') THEN
         RAISE EXCEPTION 'attempt cannot be recovered' USING ERRCODE = 'T0005';
     END IF;
+    IF v_task.status NOT IN ('running', 'cancel_requested') THEN
+        RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001';
+    END IF;
     UPDATE kernel_tasks.tasks SET revision = revision + 1, updated_at = clock_timestamp(),
-        status = CASE WHEN v_attempt.state IN ('SEND_AUTHORIZED', 'OUTCOME_UNKNOWN')
-            THEN 'outcome_unknown' ELSE status END,
-        completed_at = CASE WHEN v_attempt.state IN ('SEND_AUTHORIZED', 'OUTCOME_UNKNOWN')
+        status = CASE WHEN v_attempt.state = 'SEND_AUTHORIZED' THEN 'outcome_unknown' ELSE status END,
+        completed_at = CASE WHEN v_attempt.state = 'SEND_AUTHORIZED'
             THEN clock_timestamp() ELSE completed_at END
         WHERE tenant_id = p_tenant_id AND caller_id = p_caller_id AND task_id = p_task_id
         AND lease_owner = p_owner AND attempt = p_attempt AND lease_epoch = p_lease_epoch
         AND fencing_epoch = p_fencing_epoch AND expires_at > clock_timestamp()
+        AND revision = v_task.revision
         AND status IN ('running', 'cancel_requested') RETURNING * INTO v_task;
     IF NOT FOUND THEN RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001'; END IF;
-    IF v_attempt.state IN ('PREPARED', 'SEND_AUTHORIZED') THEN
-        UPDATE kernel_tasks.task_attempts SET
-            state = CASE WHEN state = 'SEND_AUTHORIZED' THEN 'OUTCOME_UNKNOWN' ELSE 'CANCELLED' END,
-            recovered_at = clock_timestamp(), completed_at = clock_timestamp()
-            WHERE tenant_id = p_tenant_id AND caller_id = p_caller_id AND task_id = p_task_id
-            AND attempt = p_attempt - 1 RETURNING * INTO v_attempt;
+    UPDATE kernel_tasks.task_attempts SET
+        state = CASE WHEN state = 'SEND_AUTHORIZED' THEN 'OUTCOME_UNKNOWN' ELSE 'CANCELLED' END,
+        recovered_at = clock_timestamp(), completed_at = clock_timestamp()
+        WHERE tenant_id = p_tenant_id AND caller_id = p_caller_id AND task_id = p_task_id
+        AND attempt = p_attempt - 1 AND state = v_attempt.state RETURNING * INTO v_attempt;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'attempt changed during recovery' USING ERRCODE = 'T0005';
     END IF;
     RETURN NEXT v_attempt;
 END
@@ -444,6 +457,17 @@ CREATE FUNCTION kernel_tasks.complete_task(
 DECLARE v_task kernel_tasks.tasks%ROWTYPE;
 BEGIN
     PERFORM kernel_tasks.assert_scope(p_tenant_id, p_caller_id);
+    IF p_status IS NULL OR p_status NOT IN ('succeeded', 'failed', 'cancelled') THEN
+        RAISE EXCEPTION 'task outcome must be terminal' USING ERRCODE = 'T0003';
+    END IF;
+    IF (p_status = 'succeeded' AND (p_result_ref IS NULL OR p_result_digest IS NULL
+            OR p_error_code IS NOT NULL OR p_error_digest IS NOT NULL))
+        OR (p_status = 'failed' AND (p_error_code IS NULL OR p_error_digest IS NULL
+            OR p_result_ref IS NOT NULL OR p_result_digest IS NOT NULL))
+        OR (p_status = 'cancelled' AND (p_result_ref IS NOT NULL OR p_result_digest IS NOT NULL
+            OR p_error_code IS NOT NULL OR p_error_digest IS NOT NULL)) THEN
+        RAISE EXCEPTION 'task outcome fields are inconsistent' USING ERRCODE = 'T0003';
+    END IF;
     UPDATE kernel_tasks.tasks SET status = p_status, revision = revision + 1,
         result_ref = p_result_ref, result_digest = p_result_digest, error_code = p_error_code,
         error_digest = p_error_digest, provider_request_id = p_provider_request_id,

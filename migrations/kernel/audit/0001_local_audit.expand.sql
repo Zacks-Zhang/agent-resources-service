@@ -10,14 +10,14 @@ CREATE TABLE kernel_audit.audit_records (
     request_id text NOT NULL,
     trace_id text NOT NULL,
     request_hash text NOT NULL,
-    resource_ref text NOT NULL,
+    resource_digest text NOT NULL,
     reason_code text NOT NULL,
     evidence_hash text NOT NULL,
-    actor_ref text,
-    user_ref text,
-    client_id text,
-    agent_id text,
-    session_id text,
+    actor_digest text,
+    user_digest text,
+    client_digest text,
+    agent_digest text,
+    session_digest text,
     task_id text,
     task_revision bigint,
     fencing_epoch bigint,
@@ -43,6 +43,22 @@ CREATE TABLE kernel_audit.audit_records (
     ),
     CONSTRAINT audit_request_hash_valid CHECK (request_hash ~ '^sha256:[0-9a-f]{64}$'),
     CONSTRAINT audit_evidence_hash_valid CHECK (evidence_hash ~ '^sha256:[0-9a-f]{64}$'),
+    CONSTRAINT audit_resource_digest_valid CHECK (resource_digest ~ '^sha256:[0-9a-f]{64}$'),
+    CONSTRAINT audit_actor_digest_valid CHECK (
+        actor_digest IS NULL OR actor_digest ~ '^sha256:[0-9a-f]{64}$'
+    ),
+    CONSTRAINT audit_user_digest_valid CHECK (
+        user_digest IS NULL OR user_digest ~ '^sha256:[0-9a-f]{64}$'
+    ),
+    CONSTRAINT audit_client_digest_valid CHECK (
+        client_digest IS NULL OR client_digest ~ '^sha256:[0-9a-f]{64}$'
+    ),
+    CONSTRAINT audit_agent_digest_valid CHECK (
+        agent_digest IS NULL OR agent_digest ~ '^sha256:[0-9a-f]{64}$'
+    ),
+    CONSTRAINT audit_session_digest_valid CHECK (
+        session_digest IS NULL OR session_digest ~ '^sha256:[0-9a-f]{64}$'
+    ),
     CONSTRAINT audit_task_link_complete CHECK (
         num_nonnulls(task_id, task_revision, fencing_epoch) IN (0, 3)
     ),
@@ -61,7 +77,7 @@ CREATE TABLE kernel_audit.audit_records (
         AND (plugin_revision IS NULL OR plugin_revision >= 0)
         AND (manifest_revision IS NULL OR manifest_revision >= 0)
         AND (policy_revision IS NULL OR policy_revision >= 0)
-        AND (source_revision IS NULL OR source_revision >= 0)
+        AND (source_revision IS NULL OR source_revision >= 1)
     ),
     CONSTRAINT audit_trace_valid CHECK (
         trace_id ~ '^[0-9a-f]{32}$' AND trace_id <> repeat('0', 32)
@@ -85,5 +101,61 @@ CREATE POLICY caller_isolation ON kernel_audit.audit_records USING (
     AND caller_id = NULLIF(current_setting('app.caller_id', true), '')
 );
 
+CREATE FUNCTION kernel_audit.verify_audit_correlation()
+RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $function$
+DECLARE
+    v_task_revision bigint;
+    v_fencing_epoch bigint;
+    v_event_seq bigint;
+    v_expected_source bigint;
+BEGIN
+    -- SELECT-only validation cannot use FOR SHARE: PostgreSQL also requires UPDATE
+    -- on a source column. The INSERT snapshot validates an immutable historical fact
+    -- without granting the audit writer any source-table mutation privilege.
+    IF num_nonnulls(NEW.task_id, NEW.task_revision, NEW.fencing_epoch) NOT IN (0, 3)
+        OR num_nonnulls(
+            NEW.event_id, NEW.event_domain, NEW.event_aggregate_id, NEW.event_aggregate_seq
+        ) NOT IN (0, 4) THEN
+        RAISE EXCEPTION 'incomplete audit correlation' USING ERRCODE = 'A0002';
+    END IF;
+
+    IF NEW.task_id IS NOT NULL THEN
+        IF NEW.task_id !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+            RAISE EXCEPTION 'invalid audit task identity' USING ERRCODE = 'A0002';
+        END IF;
+        SELECT t.revision, t.fencing_epoch INTO v_task_revision, v_fencing_epoch
+            FROM kernel_tasks.tasks AS t
+            WHERE t.tenant_id = NEW.tenant_id AND t.caller_id = NEW.caller_id
+            AND t.task_id = CAST(NEW.task_id AS uuid) AND t.domain = NEW.domain;
+        IF NOT FOUND OR v_task_revision IS DISTINCT FROM NEW.task_revision
+            OR v_fencing_epoch IS DISTINCT FROM NEW.fencing_epoch THEN
+            RAISE EXCEPTION 'task facts do not match audit correlation' USING ERRCODE = 'A0002';
+        END IF;
+        v_expected_source := NEW.task_revision;
+    END IF;
+
+    IF NEW.event_id IS NOT NULL THEN
+        SELECT e.aggregate_seq INTO v_event_seq FROM kernel_events.domain_events AS e
+            WHERE e.tenant_id = NEW.tenant_id AND e.caller_id = NEW.caller_id
+            AND e.event_id = NEW.event_id AND e.domain = NEW.domain
+            AND e.domain = NEW.event_domain AND e.aggregate_id = NEW.event_aggregate_id;
+        IF NOT FOUND OR v_event_seq IS DISTINCT FROM NEW.event_aggregate_seq THEN
+            RAISE EXCEPTION 'event facts do not match audit correlation' USING ERRCODE = 'A0002';
+        END IF;
+        v_expected_source := NEW.event_aggregate_seq;
+    END IF;
+
+    IF NEW.source_revision IS DISTINCT FROM v_expected_source THEN
+        RAISE EXCEPTION 'source revision is not derived from audit facts' USING ERRCODE = 'A0002';
+    END IF;
+    RETURN NEW;
+END
+$function$;
+
+CREATE TRIGGER audit_correlation_verified BEFORE INSERT ON kernel_audit.audit_records
+    FOR EACH ROW EXECUTE FUNCTION kernel_audit.verify_audit_correlation();
+
 GRANT USAGE ON SCHEMA kernel_audit TO kernel_app;
 GRANT SELECT, INSERT ON kernel_audit.audit_records TO kernel_app;
+REVOKE ALL ON FUNCTION kernel_audit.verify_audit_correlation() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION kernel_audit.verify_audit_correlation() TO kernel_app;

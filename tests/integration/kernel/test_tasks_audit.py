@@ -199,7 +199,9 @@ async def test_task_event_outbox_audit_atomicity_correlation_and_secret_scan(
                 {"sensitive_input": "do-not-store-this-secret"},
             )
         )
-        await AuditRepository(session).append(audit_for(caller_scope, task, event))
+        await AuditRepository(session).append(
+            audit_for(caller_scope, task, event), task=task, event=event
+        )
 
     failed_command = task_command(caller_scope, key="failing-command")
     failed_aggregate = aggregate_for(caller_scope, "failed-aggregate")
@@ -212,7 +214,7 @@ async def test_task_event_outbox_audit_atomicity_correlation_and_secret_scan(
             duplicate = replace(
                 audit_for(caller_scope, failed_task, failed_event), audit_id="audit-1"
             )
-            await AuditRepository(session).append(duplicate)
+            await AuditRepository(session).append(duplicate, task=failed_task, event=failed_event)
 
     async with caller_transaction(session_factory, caller_scope) as session:
         assert await TaskRepository(session).get(failed_task.key) is None

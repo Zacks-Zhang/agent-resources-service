@@ -9,7 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from ars.kernel.audit import AuditRecord
+from ars.kernel.audit import AuditDigest, AuditEntry
 from ars.kernel.events import Aggregate, EventDraft, StoredEvent
 from ars.kernel.tasks import CreateTask, Task
 
@@ -60,8 +60,8 @@ def audit_for(
     task: Task,
     event: StoredEvent,
     audit_id: str = "audit-1",
-) -> AuditRecord:
-    return AuditRecord(
+) -> AuditEntry:
+    return AuditEntry(
         audit_id=audit_id,
         occurred_at=datetime.now(UTC),
         tenant_id=scope.tenant_id,
@@ -73,26 +73,18 @@ def audit_for(
         request_id="request-test",
         trace_id=event.trace_id,
         request_hash=HASH,
-        resource_ref=f"task://{task.task_id}",
+        resource_digest=AuditDigest.from_text(f"task://{task.task_id}"),
         reason_code="completed",
         evidence_hash=HASH,
-        actor_ref="actor:test",
-        user_ref="user:test",
-        client_id="client-test",
-        agent_id="agent-test",
-        session_id="session-test",
-        task_id=str(task.task_id),
-        task_revision=task.revision,
-        fencing_epoch=task.fencing_epoch,
-        event_id=event.event_id,
-        event_domain=event.aggregate.domain,
-        event_aggregate_id=event.aggregate.aggregate_id,
-        event_aggregate_seq=event.aggregate_seq,
+        actor_digest=AuditDigest.from_text("actor:test"),
+        user_digest=AuditDigest.from_text("user:test"),
+        client_digest=AuditDigest.from_text("client-test"),
+        agent_digest=AuditDigest.from_text("agent-test"),
+        session_digest=AuditDigest.from_text("session-test"),
         provider_revision=3,
         plugin_revision=4,
         manifest_revision=5,
         policy_revision=6,
-        source_revision=event.aggregate_seq,
     )
 
 

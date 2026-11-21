@@ -313,7 +313,9 @@ def retained_atomic_record(kernel_postgres, caller_scope, bdd_state) -> None:
                     {"sensitive_input": "do-not-store-this-secret"},
                 )
             )
-            await AuditRepository(session).append(audit_for(caller_scope, task, event))
+            await AuditRepository(session).append(
+                audit_for(caller_scope, task, event), task=task, event=event
+            )
             return task, event
 
     bdd_state["task"], bdd_state["event"] = asyncio.run(create())
@@ -331,7 +333,9 @@ def fail_combined_transaction(kernel_postgres, caller_scope, bdd_state) -> None:
             bdd_state["failed_task"] = task
             bdd_state["failed_aggregate"] = aggregate
             await AuditRepository(session).append(
-                replace(audit_for(caller_scope, task, event), audit_id="audit-1")
+                replace(audit_for(caller_scope, task, event), audit_id="audit-1"),
+                task=task,
+                event=event,
             )
 
     with pytest.raises(DBAPIError):

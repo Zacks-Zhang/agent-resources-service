@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+
+import pytest
+from integration.kernel.runtime import (
+    CallerScope,
+    KernelPostgres,
+    caller_transaction,
+)
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from ars.kernel.tasks import (
+    AttemptState,
+    CreateTask,
+    Lease,
+    StaleLeaseError,
+    Task,
+    TaskAttempt,
+    TaskRepository,
+    TaskStatus,
+)
+
+DIGEST = "a" * 64
+RECOVERY_WORKERS = 2
+RESULT_REF = "result://task/adversarial"
+
+
+def _task_command(scope: CallerScope) -> CreateTask:
+    return CreateTask(
+        tenant_id=scope.tenant_id,
+        caller_id=scope.caller_id,
+        credential_id="credential-adversarial",
+        authz_context_hash=DIGEST,
+        owner_digest=DIGEST,
+        domain="model",
+        operation="invoke",
+        idempotency_key="adversarial",
+        request_hash=DIGEST,
+    )
+
+
+async def _recover_twice(
+    kernel_postgres: KernelPostgres,
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    task: Task,
+    successor: Lease,
+) -> list[TaskAttempt | None]:
+    admin = create_async_engine(kernel_postgres.administrator_url, poolclass=NullPool)
+    lock_connection = await admin.connect()
+    await lock_connection.begin()
+    pending: list[asyncio.Task[TaskAttempt | None]] = []
+    try:
+        await lock_connection.execute(
+            text("SELECT task_id FROM kernel_tasks.tasks WHERE task_id = :task_id FOR UPDATE"),
+            {"task_id": task.task_id},
+        )
+
+        async def recover() -> TaskAttempt | None:
+            async with caller_transaction(session_factory, caller_scope) as session:
+                return await TaskRepository(session).recover_attempt(successor)
+
+        pending = [asyncio.create_task(recover()) for _ in range(RECOVERY_WORKERS)]
+        blocked = 0
+        for _ in range(100):
+            async with admin.connect() as activity:
+                result = await activity.execute(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname = current_database() "
+                        "AND query LIKE '%kernel_tasks.recover_attempt%' "
+                        "AND wait_event_type = 'Lock'"
+                    )
+                )
+                blocked = result.scalar_one()
+            if blocked == RECOVERY_WORKERS:
+                break
+            await asyncio.sleep(0.05)
+        assert blocked == RECOVERY_WORKERS, (
+            f"failed to synchronize both recover calls; blocked={blocked}"
+        )
+
+        await lock_connection.rollback()
+        return await asyncio.wait_for(asyncio.gather(*pending), timeout=15)
+    finally:
+        for operation in pending:
+            if not operation.done():
+                operation.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await lock_connection.close()
+        await admin.dispose()
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param({"status": "running"}, id="nonterminal-running"),
+        pytest.param({"status": "outcome_unknown"}, id="nonterminal-outcome-unknown"),
+        pytest.param(
+            {"status": "succeeded", "result_digest": DIGEST}, id="success-missing-result-ref"
+        ),
+        pytest.param(
+            {"status": "succeeded", "result_ref": RESULT_REF}, id="success-missing-result-digest"
+        ),
+        pytest.param(
+            {
+                "status": "succeeded",
+                "result_ref": RESULT_REF,
+                "result_digest": DIGEST,
+                "error_code": "unexpected_error",
+                "error_digest": DIGEST,
+            },
+            id="success-with-error",
+        ),
+        pytest.param({"status": "failed", "error_digest": DIGEST}, id="failure-missing-error-code"),
+        pytest.param(
+            {"status": "failed", "error_code": "upstream_failed"},
+            id="failure-missing-error-digest",
+        ),
+        pytest.param(
+            {
+                "status": "failed",
+                "error_code": "upstream_failed",
+                "error_digest": DIGEST,
+                "result_ref": RESULT_REF,
+                "result_digest": DIGEST,
+            },
+            id="failure-with-result",
+        ),
+        pytest.param(
+            {"status": "cancelled", "result_ref": RESULT_REF, "result_digest": DIGEST},
+            id="cancel-with-result",
+        ),
+        pytest.param(
+            {"status": "cancelled", "error_code": "unexpected_error", "error_digest": DIGEST},
+            id="cancel-with-error",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_sql_complete_task_rejects_invalid_status_and_outcome_without_writes(
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    outcome: dict[str, str],
+) -> None:
+    async with caller_transaction(session_factory, caller_scope) as session:
+        repository = TaskRepository(session)
+        task = await repository.create(_task_command(caller_scope))
+        acquired = await repository.acquire(task.key, "raw-sql-owner", 30)
+        assert acquired is not None
+        before = acquired
+        lease = acquired.current_lease()
+
+    params = {
+        "tenant_id": caller_scope.tenant_id,
+        "caller_id": caller_scope.caller_id,
+        "task_id": task.task_id,
+        "owner": lease.owner,
+        "attempt": lease.attempt,
+        "lease_epoch": lease.lease_epoch,
+        "fencing_epoch": lease.fencing_epoch,
+        "result_ref": None,
+        "result_digest": None,
+        "error_code": None,
+        "error_digest": None,
+        "provider_request_id": None,
+    } | outcome
+    with pytest.raises(DBAPIError) as error_info:
+        async with caller_transaction(session_factory, caller_scope) as session:
+            await session.execute(
+                text(
+                    "SELECT * FROM kernel_tasks.complete_task("
+                    ":tenant_id, :caller_id, :task_id, :owner, :attempt, :lease_epoch, "
+                    ":fencing_epoch, :status, :result_ref, :result_digest, :error_code, "
+                    ":error_digest, :provider_request_id)"
+                ),
+                params,
+            )
+    assert getattr(error_info.value.orig, "sqlstate", None) == "T0003"
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        after = await TaskRepository(session).get(task.key)
+    assert after == before
+    assert after is not None
+    assert (after.status, after.revision, after.completed_at) == (
+        TaskStatus.RUNNING,
+        before.revision,
+        None,
+    )
+
+
+@pytest.mark.parametrize("authorize", [False, True], ids=["prepared", "send-authorized"])
+@pytest.mark.asyncio
+async def test_concurrent_recover_is_single_effect_and_retry_is_stable(
+    kernel_postgres: KernelPostgres,
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    authorize: bool,
+) -> None:
+    async with caller_transaction(session_factory, caller_scope) as session:
+        repository = TaskRepository(session)
+        task = await repository.create(_task_command(caller_scope))
+        first = await repository.acquire(task.key, "first-owner", 1)
+        assert first is not None
+        first_lease = first.current_lease()
+        await repository.prepare_attempt(first_lease)
+        if authorize:
+            await repository.authorize_send(first_lease)
+
+    await asyncio.sleep(1.1)
+    async with caller_transaction(session_factory, caller_scope) as session:
+        successor_task = await TaskRepository(session).acquire(task.key, "successor", 30)
+        assert successor_task is not None
+        successor = successor_task.current_lease()
+        before_revision = successor_task.revision
+
+    recovered = await _recover_twice(
+        kernel_postgres, session_factory, caller_scope, task, successor
+    )
+    expected_state = AttemptState.OUTCOME_UNKNOWN if authorize else AttemptState.CANCELLED
+    assert recovered[0] is not None and recovered[0].state is expected_state
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        repository = TaskRepository(session)
+        repeated = await repository.recover_attempt(successor)
+        stored = await repository.get(task.key)
+    assert stored is not None and stored.revision == before_revision + 1
+    expected_status = TaskStatus.OUTCOME_UNKNOWN if authorize else TaskStatus.RUNNING
+    assert stored.status is expected_status
+    assert recovered[0] == recovered[1]
+    assert repeated == recovered[0]
+
+    with pytest.raises(StaleLeaseError):
+        async with caller_transaction(session_factory, caller_scope) as session:
+            await TaskRepository(session).recover_attempt(replace(successor, owner="old-owner"))
+    async with caller_transaction(session_factory, caller_scope) as session:
+        fenced = await TaskRepository(session).get(task.key)
+    assert fenced == stored

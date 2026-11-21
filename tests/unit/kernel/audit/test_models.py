@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import fields
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -7,14 +8,15 @@ from typing import Any, cast
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ars.kernel.audit import AuditRecord, AuditRepository
+from ars.kernel.audit import AuditDigest, AuditEntry, AuditRecord, AuditRepository
 from ars.kernel.audit.repository import FIELDS
 
 NOW = datetime(2026, 1, 2, tzinfo=UTC)
 HASH = "sha256:" + "a" * 64
+DIGEST = AuditDigest(HASH)
 
 
-def record(**changes: Any) -> AuditRecord:
+def entry(**changes: Any) -> AuditEntry:
     values: dict[str, Any] = {
         "audit_id": "audit-1",
         "occurred_at": NOW,
@@ -27,39 +29,95 @@ def record(**changes: Any) -> AuditRecord:
         "request_id": "request-1",
         "trace_id": "1" * 32,
         "request_hash": HASH,
-        "resource_ref": "urn:ars:task:task-1",
+        "resource_digest": DIGEST,
         "reason_code": "completed",
         "evidence_hash": HASH,
-        "actor_ref": "actor:agent-1",
-        "user_ref": "user:user-1",
-        "client_id": "client-1",
-        "agent_id": "agent-1",
-        "session_id": "session-1",
-        "task_id": "task-1",
-        "task_revision": 2,
-        "fencing_epoch": 1,
-        "event_id": "event-1",
-        "event_domain": "skill",
-        "event_aggregate_id": "task-1",
-        "event_aggregate_seq": 1,
+        "actor_digest": DIGEST,
+        "user_digest": DIGEST,
+        "client_digest": DIGEST,
+        "agent_digest": DIGEST,
+        "session_digest": DIGEST,
         "provider_revision": 3,
         "plugin_revision": 4,
         "manifest_revision": 5,
         "policy_revision": 6,
-        "source_revision": 7,
     }
+    return AuditEntry(**(values | changes))
+
+
+def record(**changes: Any) -> AuditRecord:
+    values: dict[str, Any] = {
+        field.name: getattr(entry(), field.name) for field in fields(AuditEntry)
+    }
+    values.update(
+        task_id="task-1",
+        task_revision=2,
+        fencing_epoch=1,
+        event_id="event-1",
+        event_domain="skill",
+        event_aggregate_id="task-1",
+        event_aggregate_seq=1,
+        source_revision=1,
+    )
     return AuditRecord(**(values | changes))
 
 
-def test_controlled_record_supports_task_and_event_correlation() -> None:
-    value = record()
-    assert value.task_id == "task-1"
-    assert value.event_id == "event-1"
+def test_digest_is_one_way_and_validated() -> None:
+    secret = "bearer:secret"
+    derived = AuditDigest.from_text(secret)
+    assert derived.value == "sha256:" + hashlib.sha256(secret.encode()).hexdigest()
+    assert secret not in repr(derived)
+    with pytest.raises(ValueError):
+        AuditDigest("not-a-digest")
+    with pytest.raises(ValueError):
+        AuditDigest.from_text("")
+    with pytest.raises(ValueError):
+        AuditDigest.from_text(cast(str, 123))
+
+
+def test_entry_has_no_unverified_correlation_or_free_text_references() -> None:
+    value = entry()
     assert not hasattr(value, "details")
+    names = {field.name for field in fields(value)}
+    assert not names & {
+        "task_id",
+        "task_revision",
+        "fencing_epoch",
+        "event_id",
+        "event_domain",
+        "event_aggregate_id",
+        "event_aggregate_seq",
+        "source_revision",
+    }
     values: dict[str, Any] = {field.name: getattr(value, field.name) for field in fields(value)}
     values["details"] = {"secret": "must-not-be-accepted"}
     with pytest.raises(TypeError):
-        AuditRecord(**values)
+        AuditEntry(**values)
+    with pytest.raises(TypeError):
+        entry(resource_ref="bearer:secret")
+    with pytest.raises(TypeError):
+        entry(source_revision=1)
+
+
+@pytest.mark.parametrize(
+    "field",
+    (
+        "resource_digest",
+        "actor_digest",
+        "user_digest",
+        "client_digest",
+        "agent_digest",
+        "session_digest",
+    ),
+)
+def test_entry_rejects_plain_text_digest_fields(field: str) -> None:
+    with pytest.raises(TypeError, match="AuditDigest"):
+        entry(**{field: "bearer:secret"})
+
+
+def test_entry_requires_resource_digest() -> None:
+    with pytest.raises(TypeError, match="resource_digest"):
+        entry(resource_digest=None)
 
 
 @pytest.mark.parametrize(
@@ -75,16 +133,43 @@ def test_controlled_record_supports_task_and_event_correlation() -> None:
         {"outcome": "unknown"},
         {"action": "Bad Action"},
         {"reason_code": "Bad Reason"},
-        {"resource_ref": "contains spaces"},
         {"request_hash": "not-a-hash"},
         {"evidence_hash": "not-a-hash"},
         {"trace_id": "0" * 32},
         {"trace_id": "g" * 32},
-        {"actor_ref": "bad actor"},
-        {"user_ref": "bad user"},
-        {"client_id": "bad client"},
-        {"agent_id": "bad agent"},
-        {"session_id": "bad session"},
+        {"provider_revision": -1},
+        {"plugin_revision": True},
+        {"manifest_revision": -1},
+        {"policy_revision": -1},
+    ],
+)
+def test_entry_rejects_invalid_controlled_fields(changes: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        entry(**changes)
+
+
+def test_entry_allows_absent_optional_digests_and_zero_revisions() -> None:
+    value = entry(
+        actor_digest=None,
+        user_digest=None,
+        client_digest=None,
+        agent_digest=None,
+        session_digest=None,
+        provider_revision=0,
+        plugin_revision=0,
+        manifest_revision=0,
+        policy_revision=0,
+    )
+    assert value.actor_digest is None
+    assert value.user_digest is None
+    assert value.client_digest is None
+    assert value.agent_digest is None
+    assert value.session_digest is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
         {"fencing_epoch": None},
         {"task_id": "bad/task", "task_revision": 1, "fencing_epoch": 0},
         {"task_revision": 0},
@@ -93,19 +178,15 @@ def test_controlled_record_supports_task_and_event_correlation() -> None:
         {"event_id": "bad/event", "event_domain": "skill"},
         {"event_aggregate_seq": 0},
         {"event_domain": "other"},
-        {"provider_revision": -1},
-        {"plugin_revision": True},
-        {"manifest_revision": -1},
-        {"policy_revision": -1},
-        {"source_revision": -1},
+        {"source_revision": 0},
     ],
 )
-def test_record_rejects_unsafe_or_incomplete_fields(changes: dict[str, Any]) -> None:
+def test_record_rejects_false_or_incomplete_links(changes: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
         record(**changes)
 
 
-def test_record_allows_unlinked_and_zero_revision_facts() -> None:
+def test_record_allows_unlinked_facts() -> None:
     value = record(
         task_id=None,
         task_revision=None,
@@ -114,39 +195,52 @@ def test_record_allows_unlinked_and_zero_revision_facts() -> None:
         event_domain=None,
         event_aggregate_id=None,
         event_aggregate_seq=None,
-        provider_revision=0,
-        plugin_revision=0,
-        manifest_revision=0,
-        policy_revision=0,
-        source_revision=0,
+        source_revision=None,
     )
     assert value.task_id is None
     assert value.event_id is None
 
 
-def test_record_allows_absent_optional_actor_references() -> None:
-    value = record(
-        actor_ref=None,
-        user_ref=None,
-        client_id=None,
-        agent_id=None,
-        session_id=None,
-    )
-    assert value.actor_ref is None
-    assert value.user_ref is None
-    assert value.client_id is None
-    assert value.agent_id is None
-    assert value.session_id is None
-
-
 def test_repository_round_trips_controlled_row() -> None:
     expected = record()
-    row = {field: getattr(expected, field) for field in FIELDS}
+    row = {
+        field: (
+            value.value
+            if isinstance((value := getattr(expected, field)), AuditDigest)
+            else getattr(expected, field)
+        )
+        for field in FIELDS
+    }
     assert AuditRepository._from_row(row) == expected
 
 
 @pytest.mark.asyncio
-async def test_repository_rejects_uncontrolled_record_type() -> None:
+async def test_repository_rejects_record_and_uncontrolled_entry_types() -> None:
     repository = AuditRepository(cast(AsyncSession, None))
-    with pytest.raises(TypeError, match="AuditRecord"):
-        await repository.append(cast(AuditRecord, object()))
+    with pytest.raises(TypeError, match="AuditEntry"):
+        await repository.append(record())
+    with pytest.raises(TypeError, match="AuditEntry"):
+        await repository.append(cast(AuditEntry, object()))
+    with pytest.raises(TypeError, match="Task"):
+        await repository.append(entry(), task=cast(Any, object()))
+    with pytest.raises(TypeError, match="StoredEvent"):
+        await repository.append(entry(), event=cast(Any, object()))
+
+
+def test_repository_round_trips_absent_digests() -> None:
+    expected = record(
+        actor_digest=None,
+        user_digest=None,
+        client_digest=None,
+        agent_digest=None,
+        session_digest=None,
+    )
+    row = {
+        field: (
+            value.value
+            if isinstance((value := getattr(expected, field)), AuditDigest)
+            else getattr(expected, field)
+        )
+        for field in FIELDS
+    }
+    assert AuditRepository._from_row(row) == expected
