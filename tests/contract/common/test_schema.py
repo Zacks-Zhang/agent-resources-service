@@ -310,6 +310,25 @@ def test_invalid_pointer_escape_array_reference_and_boolean_root_reference():
     assert_schema_error({"$ref": "#/$defs/anything", "$defs": {"anything": True}})
 
 
+@pytest.mark.parametrize("index", ["00", "01", "-1", "+0", " 0", "0 ", "０", "٠"])
+def test_array_reference_rejects_noncanonical_indices(index):
+    schema = {"allOf": [{"type": "string"}, {"type": "string"}], "$ref": f"#/allOf/{index}"}
+    with pytest.raises(ContractSchemaError, match="unresolvable"):
+        validate_schema_definition(schema)
+    with pytest.raises(ContractSchemaError, match="unresolvable"):
+        validate_contract("x", schema)
+
+
+def test_array_reference_accepts_zero_and_object_double_zero_key():
+    array_schema = {"allOf": [{"type": "string"}, {"type": "string"}], "$ref": "#/allOf/0"}
+    assert validate_schema_definition(array_schema) is None
+    assert validate_contract("x", array_schema) is None
+
+    object_schema = {"$defs": {"00": {"const": "object-key"}}, "$ref": "#/$defs/00"}
+    assert validate_schema_definition(object_schema) is None
+    assert validate_contract("object-key", object_schema) is None
+
+
 def test_property_names_and_non_string_object_keys():
     schema = {"type": "object", "propertyNames": {"pattern": r"^com\.example\."}}
     assert_valid({"com.example.safe": {"free": "value"}}, schema)

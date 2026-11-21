@@ -2,7 +2,7 @@
   "format_version": 1,
   "artifacts": {
     "common/golden/cursor.json": "sha256:bda4ee8313346c942aeb55c8f36a86df6eeaf4692c50b510f3a56646f69a9401",
-    "common/list-cursor.schema.json": "sha256:33bedd5681d976ccc892bd44ba3e28d201551706da6ea1b189dc4121b733c210",
+    "common/list-cursor.schema.json": "sha256:56e0a9afc8dbd1b055fdf5b5db6e2ffd208176622151392aeafb9f5339d10166",
     "common/problem-details.schema.json": "sha256:c2b32c34af939289bc776cdf5986722470bb56d4ce29f665fe3b7b11905bba42",
     "common/task.schema.json": "sha256:b1e5bb901538c471bf2d6899b36d0d9e5305bf7fc663253c5e663751cc432d5a",
     "events/consumer-cursor.schema.json": "sha256:220cb3331b1e4da25005c6b666cddea36c3ff276435e3730314c76d14d8973ff",

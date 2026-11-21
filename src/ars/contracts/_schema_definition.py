@@ -55,6 +55,7 @@ _INTEGER_KEYWORDS = {"minItems", "maxItems", "minLength", "maxLength"}
 _TYPES = {"null", "boolean", "object", "array", "number", "string", "integer"}
 _FORMATS = {"date-time", "uri", "uri-reference"}
 _POINTER_PART = re.compile(r"^(?:[^~]|~[01])*$")
+_ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
 
 
 class ContractSchemaError(ValueError):
@@ -242,7 +243,11 @@ def resolve_schema_reference(root: dict[str, Any], ref: Any, path: str) -> Any:
 def _pointer_child(target: Any, part: str, ref: str, path: str) -> Any:
     if isinstance(target, dict) and part in target:
         return target[part]
-    if isinstance(target, list) and part.isdecimal() and int(part) < len(target):
+    if (
+        isinstance(target, list)
+        and _ARRAY_INDEX.fullmatch(part) is not None
+        and int(part) < len(target)
+    ):
         return target[int(part)]
     raise ContractSchemaError(path, f"unresolvable $ref: {ref}")
 

@@ -16,11 +16,23 @@ from typing import Any
 from ars.contracts.canonicalization import canonical_bytes
 from ars.contracts.schema import ContractValidationError, validate_contract
 
-__all__ = ["CursorContext", "CursorError", "decode_cursor", "encode_cursor"]
+__all__ = [
+    "MAX_CURSOR_CANONICAL_BYTES",
+    "MAX_CURSOR_TOKEN_LENGTH",
+    "CursorContext",
+    "CursorError",
+    "decode_cursor",
+    "encode_cursor",
+]
 
 _DOMAIN = b"ars-list-cursor/v1\0"
 _SEGMENT = re.compile(r"^[A-Za-z0-9_-]+$")
-_MAX_TOKEN_LENGTH = 16_384
+MAX_CURSOR_TOKEN_LENGTH = 16_384
+_SIGNATURE_SEGMENT_LENGTH = (4 * hashlib.sha256().digest_size + 2) // 3
+_PAYLOAD_SEGMENT_BUDGET = MAX_CURSOR_TOKEN_LENGTH - _SIGNATURE_SEGMENT_LENGTH - 1
+MAX_CURSOR_CANONICAL_BYTES = 3 * (_PAYLOAD_SEGMENT_BUDGET // 4) + max(
+    0, _PAYLOAD_SEGMENT_BUDGET % 4 - 1
+)
 _MIN_KEY_BYTES = 32
 _TOKEN_SEGMENTS = 2
 _CONTEXT_FIELDS = (
@@ -71,8 +83,12 @@ def encode_cursor(payload: dict[str, Any], key: bytes) -> str:
         raise CursorError(f"invalid cursor payload: {error}") from error
     _validate_keyset(payload)
     canonical = canonical_bytes(payload)
+    if len(canonical) > MAX_CURSOR_CANONICAL_BYTES:
+        raise CursorError("cursor canonical payload exceeds the byte budget")
     signature = hmac.new(key, _DOMAIN + canonical, hashlib.sha256).digest()
-    return f"{_b64encode(canonical)}.{_b64encode(signature)}"
+    token = f"{_b64encode(canonical)}.{_b64encode(signature)}"
+    _validate_token_length(token)
+    return token
 
 
 def decode_cursor(
@@ -110,9 +126,13 @@ def _validate_key(key: bytes) -> None:
         raise CursorError("HMAC key must contain at least 32 bytes")
 
 
-def _split_token(token: str) -> tuple[bytes, bytes]:
-    if not isinstance(token, str) or not 1 <= len(token) <= _MAX_TOKEN_LENGTH:
+def _validate_token_length(token: Any) -> None:
+    if not isinstance(token, str) or not 1 <= len(token) <= MAX_CURSOR_TOKEN_LENGTH:
         raise CursorError("cursor token has an invalid length")
+
+
+def _split_token(token: str) -> tuple[bytes, bytes]:
+    _validate_token_length(token)
     parts = token.split(".")
     if len(parts) != _TOKEN_SEGMENTS or not all(_SEGMENT.fullmatch(part) for part in parts):
         raise CursorError("cursor token must contain two unpadded base64url segments")

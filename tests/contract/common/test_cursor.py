@@ -17,7 +17,9 @@ from typing import Any, cast
 import pytest
 
 import ars.contracts.cursor as cursor_module
+from ars.contracts.canonicalization import canonical_bytes
 from ars.contracts.cursor import CursorContext, CursorError, decode_cursor, encode_cursor
+from ars.contracts.schema import validate_contract
 
 ROOT = Path(__file__).resolve().parents[3]
 GOLDEN = json.loads((ROOT / "contracts/common/golden/cursor.json").read_text())
@@ -25,6 +27,12 @@ KEY = bytes.fromhex(GOLDEN["key_hex"])
 OTHER_KEY = bytes(reversed(range(32)))
 DIGEST = "sha256:" + "0123456789abcdef" * 4
 GOLDEN_TOKEN = GOLDEN["token"]
+MAX_EXTENSION_NAME = "a" * 92 + ".0"
+MAX_SORT_FIELDS = 8
+LAST_SORT_INDEX = MAX_SORT_FIELDS - 1
+EXPECTED_MAX_CANONICAL_BYTES = 12_255
+EXPECTED_MAX_TOKEN_LENGTH = 16_384
+EXPECTED_MAX_EXTENSION_NAME_LENGTH = 94
 
 
 def payload():
@@ -33,6 +41,36 @@ def payload():
 
 def context():
     return CursorContext(**GOLDEN["expected_context"])
+
+
+def maximum_payload():
+    sort = [
+        {
+            "name": f"{chr(ord('a') + index)}{'n' * 63}",
+            "direction": "desc",
+            "nulls": "last",
+            "value_type": "string",
+            "unique_immutable": index == LAST_SORT_INDEX,
+        }
+        for index in range(MAX_SORT_FIELDS)
+    ]
+    return {
+        "schema_version": "ars-list-cursor/v1",
+        "operation": "o" * 128,
+        "sort_version": "s" * 64,
+        "filter_digest": DIGEST,
+        "tenant_id": "t" * 256,
+        "caller_id": "c" * 256,
+        "authz_context_hash": DIGEST,
+        "snapshot_or_view_digest": DIGEST,
+        "expires_at": "2029-12-31T23:59:59.123456789Z",
+        "sort": sort,
+        "keyset": ["\0" * 192 for _ in range(MAX_SORT_FIELDS)],
+        "extensions": [
+            [MAX_EXTENSION_NAME, "\0" * 32],
+            [MAX_EXTENSION_NAME, "\0" * 32],
+        ],
+    }
 
 
 def decode(token, **kwargs):
@@ -75,17 +113,104 @@ def test_packaged_schema_is_identical_to_the_public_contract():
     assert json.loads(packaged_bytes) == json.loads(public_bytes)
 
 
-def test_cursor_extensions_are_open_values_with_closed_reverse_domain_names():
+def test_cursor_extensions_are_ordered_bounded_pairs():
     value = payload()
-    value["extensions"] = {"com.example.retry": {"safe": True}}
+    value["extensions"] = [["com.example.retry", "first"], ["com.example.retry", True]]
     token = encode_cursor(value, KEY)
-    assert decode(token)["extensions"] == {"com.example.retry": {"safe": True}}
-    value["extensions"] = {"stack": "denied"}
+    assert decode(token)["extensions"] == value["extensions"]
+    value["extensions"] = [["stack", "denied"]]
     with pytest.raises(CursorError, match="pattern"):
         encode_cursor(value, KEY)
-    value["extensions"] = {"com.example.safe": True}
+    value["extensions"] = [["com.example.safe", True]]
     value["filter_digest"] += "\n"
     with pytest.raises(CursorError, match="pattern"):
+        encode_cursor(value, KEY)
+
+
+def test_maximum_legal_payload_exactly_fills_the_unified_budget():
+    value = maximum_payload()
+    schema = json.loads((ROOT / "contracts/common/list-cursor.schema.json").read_text())
+    validate_contract(value, schema)
+    canonical = canonical_bytes(value)
+    assert len(canonical) == EXPECTED_MAX_CANONICAL_BYTES
+    assert len(canonical) == cursor_module.MAX_CURSOR_CANONICAL_BYTES
+    assert len(MAX_EXTENSION_NAME) == EXPECTED_MAX_EXTENSION_NAME_LENGTH
+    token = encode_cursor(value, KEY)
+    assert len(token) == EXPECTED_MAX_TOKEN_LENGTH
+    assert len(token) == cursor_module.MAX_CURSOR_TOKEN_LENGTH
+    expected = replace(
+        context(),
+        operation=value["operation"],
+        sort_version=value["sort_version"],
+        tenant_id=value["tenant_id"],
+        caller_id=value["caller_id"],
+    )
+    assert decode(token, expected=expected) == value
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message", "path"),
+    [
+        (
+            lambda value: value.__setitem__("extensions", [[MAX_EXTENSION_NAME, "x" * 20_000]]),
+            "invalid cursor payload",
+            "$.extensions[0][1]",
+        ),
+        (
+            lambda value: value["extensions"].append([MAX_EXTENSION_NAME, True]),
+            "maxItems",
+            "$.extensions",
+        ),
+        (
+            lambda value: value["extensions"][0].__setitem__(0, MAX_EXTENSION_NAME + "0"),
+            "maxLength",
+            "$.extensions[0][0]",
+        ),
+        (
+            lambda value: value["extensions"][0].__setitem__(1, "\0" * 33),
+            "invalid cursor payload",
+            "$.extensions[0][1]",
+        ),
+        (
+            lambda value: value["extensions"][0].__setitem__(1, {"nested": True}),
+            "anyOf",
+            "$.extensions[0][1]",
+        ),
+        (
+            lambda value: value["keyset"].__setitem__(0, "\0" * 193),
+            "invalid cursor payload",
+            "$.keyset[0]",
+        ),
+        (
+            lambda value: value.__setitem__("expires_at", "2029-12-31T23:59:59.1234567890Z"),
+            "maxLength",
+            "$.expires_at",
+        ),
+    ],
+)
+def test_schema_rejects_every_payload_larger_than_the_bounded_representation(
+    mutation, message, path
+):
+    value = maximum_payload()
+    mutation(value)
+    with pytest.raises(CursorError, match=message) as caught:
+        encode_cursor(value, KEY)
+    assert path in str(caught.value)
+
+
+def test_nulls_first_is_outside_the_bounded_v1_sort_contract():
+    value = maximum_payload()
+    value["sort"][0]["nulls"] = "first"
+    with pytest.raises(CursorError, match="enum") as caught:
+        encode_cursor(value, KEY)
+    assert "$.sort[0].nulls" in str(caught.value)
+
+
+def test_encode_enforces_its_own_canonical_byte_budget(monkeypatch):
+    value = maximum_payload()
+    value["extensions"][0][1] += "\0"
+    monkeypatch.setattr(cursor_module, "_cursor_schema", lambda: {"type": "object"})
+    with pytest.raises(CursorError, match="byte budget"):
         encode_cursor(value, KEY)
 
 
