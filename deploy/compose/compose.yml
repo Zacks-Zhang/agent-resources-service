@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: postgres:16.15
+    environment:
+      POSTGRES_DB: ars_persistence
+      POSTGRES_USER: ars_admin
+      POSTGRES_PASSWORD: local-only-password
+    ports:
+      - "127.0.0.1::5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/10-persistence.sql:ro
+
+  minio:
+    image: bitnamilegacy/minio:2025.7.23-debian-12-r5@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20
+    command: ["server", "/bitnami/minio/data"]
+    environment:
+      MINIO_ROOT_USER: ars_minio
+      MINIO_ROOT_PASSWORD: local-only-password
+    ports:
+      - "127.0.0.1::9000"
+    volumes:
+      - minio-data:/bitnami/minio/data
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:9000/minio/health/ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 5s
+
+volumes:
+  postgres-data:
+  minio-data:
