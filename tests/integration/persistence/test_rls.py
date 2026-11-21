@@ -1,5 +1,5 @@
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import pytest
 
@@ -16,18 +16,19 @@ def rls_table(psql: Psql) -> None:
             caller_id text NOT NULL,
             resource_id text NOT NULL,
             payload text NOT NULL,
-            PRIMARY KEY (tenant_id, caller_id, resource_id)
+            PRIMARY KEY (tenant_id, caller_id, resource_id),
+            CONSTRAINT nonempty_caller_identity CHECK (tenant_id <> '' AND caller_id <> '')
         );
         ALTER TABLE alpha.resources ENABLE ROW LEVEL SECURITY;
         ALTER TABLE alpha.resources FORCE ROW LEVEL SECURITY;
         CREATE POLICY caller_isolation ON alpha.resources
             USING (
-                tenant_id = current_setting('app.tenant_id', true)
-                AND caller_id = current_setting('app.caller_id', true)
+                tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
+                AND caller_id = NULLIF(current_setting('app.caller_id', true), '')
             )
             WITH CHECK (
-                tenant_id = current_setting('app.tenant_id', true)
-                AND caller_id = current_setting('app.caller_id', true)
+                tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
+                AND caller_id = NULLIF(current_setting('app.caller_id', true), '')
             );
         GRANT SELECT, INSERT, UPDATE, DELETE ON alpha.resources TO alpha_app;
         """,
@@ -44,6 +45,49 @@ def rls_table(psql: Psql) -> None:
         """
     )
     assert seeded.returncode == 0, seeded.stderr
+
+
+@pytest.fixture
+def legacy_empty_identity_table(psql: Psql) -> Iterator[None]:
+    created = psql(
+        """
+        DROP TABLE IF EXISTS alpha.legacy_empty_identity_resources;
+        -- No non-empty CHECK here: this legacy table isolates the RLS policy with real rows.
+        CREATE TABLE alpha.legacy_empty_identity_resources (
+            tenant_id text NOT NULL,
+            caller_id text NOT NULL,
+            resource_id text NOT NULL,
+            payload text NOT NULL,
+            PRIMARY KEY (tenant_id, caller_id, resource_id)
+        );
+        ALTER TABLE alpha.legacy_empty_identity_resources ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE alpha.legacy_empty_identity_resources FORCE ROW LEVEL SECURITY;
+        CREATE POLICY caller_isolation ON alpha.legacy_empty_identity_resources
+            USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
+                AND caller_id = NULLIF(current_setting('app.caller_id', true), '')
+            )
+            WITH CHECK (
+                tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
+                AND caller_id = NULLIF(current_setting('app.caller_id', true), '')
+            );
+        GRANT SELECT, UPDATE ON alpha.legacy_empty_identity_resources TO alpha_app;
+        """,
+        user="alpha_migrator",
+    )
+    assert created.returncode == 0, created.stderr
+    seeded = psql(
+        """
+        INSERT INTO alpha.legacy_empty_identity_resources
+        VALUES ('', '', 'legacy-empty', 'legacy-empty-secret');
+        """
+    )
+    assert seeded.returncode == 0, seeded.stderr
+    try:
+        yield
+    finally:
+        dropped = psql("DROP TABLE IF EXISTS alpha.legacy_empty_identity_resources;")
+        assert dropped.returncode == 0, dropped.stderr
 
 
 def _context_sql(
@@ -258,6 +302,123 @@ def test_incomplete_context_is_fail_closed(
     )
     assert unchanged.returncode == 0, unchanged.stderr
     assert unchanged.stdout.strip() == "0"
+
+
+def test_empty_identity_insert_and_independent_check_fail_closed(
+    psql: Psql, rls_table: None
+) -> None:
+    inserted = _run_with_context(
+        psql,
+        "",
+        "",
+        """
+        INSERT INTO alpha.resources (tenant_id, caller_id, resource_id, payload)
+        VALUES ('', '', 'empty-identity', 'empty-identity-secret');
+        COMMIT;
+        """,
+    )
+    remaining = psql(
+        """
+        SELECT count(*) FROM alpha.resources
+        WHERE tenant_id = '' AND caller_id = '' AND resource_id = 'empty-identity';
+        """
+    )
+    admin_insert = psql(
+        """
+        INSERT INTO alpha.resources (tenant_id, caller_id, resource_id, payload)
+        VALUES ('', '', 'empty-identity-admin-check', 'admin-empty-secret');
+        """
+    )
+    remaining_after_admin = psql(
+        """
+        SELECT count(*) FROM alpha.resources
+        WHERE tenant_id = '' AND caller_id = '' AND resource_id IN (
+            'empty-identity', 'empty-identity-admin-check'
+        );
+        """
+    )
+    cleanup = psql("DELETE FROM alpha.resources WHERE tenant_id = '' AND caller_id = '';")
+    observed = (
+        f"INSERT rc={inserted.returncode}, stdout={inserted.stdout!r}, stderr={inserted.stderr!r}\n"
+        f"remaining={remaining.stdout!r}\n"
+        f"admin INSERT rc={admin_insert.returncode}, stderr={admin_insert.stderr!r}\n"
+        f"remaining after admin={remaining_after_admin.stdout!r}, cleanup={cleanup.stdout!r}"
+    )
+
+    assert inserted.returncode != 0, observed
+    assert "42501" in inserted.stderr, observed
+    assert remaining.stdout.strip() == "0", observed
+    assert admin_insert.returncode != 0, observed
+    assert "23514" in admin_insert.stderr, observed
+    assert remaining_after_admin.stdout.strip() == "0", observed
+
+
+def test_empty_identity_policy_hides_and_blocks_update_of_existing_row(
+    psql: Psql, legacy_empty_identity_table: None
+) -> None:
+    selected = _run_with_context(
+        psql,
+        "",
+        "",
+        "SELECT count(*) FROM alpha.legacy_empty_identity_resources;",
+    )
+    updated = _run_with_context(
+        psql,
+        "",
+        "",
+        """
+        UPDATE alpha.legacy_empty_identity_resources SET payload = 'legacy-empty-updated'
+        WHERE tenant_id = '' AND caller_id = '' AND resource_id = 'legacy-empty'
+        RETURNING resource_id;
+        """,
+    )
+    stored = psql(
+        """
+        SELECT payload FROM alpha.legacy_empty_identity_resources
+        WHERE tenant_id = '' AND caller_id = '' AND resource_id = 'legacy-empty';
+        """
+    )
+    observed = (
+        f"SELECT rc={selected.returncode}, stdout={selected.stdout!r}, stderr={selected.stderr!r}\n"
+        f"UPDATE rc={updated.returncode}, stdout={updated.stdout!r}, stderr={updated.stderr!r}\n"
+        f"stored={stored.stdout!r}"
+    )
+
+    assert selected.returncode == 0, observed
+    assert selected.stdout.strip().splitlines()[-1] == "0", observed
+    assert updated.returncode == 0, observed
+    assert "UPDATE 0" in updated.stdout, observed
+    assert stored.returncode == 0, observed
+    assert stored.stdout.strip() == "legacy-empty-secret", observed
+
+
+def test_update_cannot_move_visible_row_to_another_identity(psql: Psql, rls_table: None) -> None:
+    result = _run_with_context(
+        psql,
+        "tenant-1",
+        "caller-a",
+        """
+        UPDATE alpha.resources
+        SET tenant_id = 'tenant-2', caller_id = 'caller-b', payload = 'identity-takeover'
+        WHERE tenant_id = 'tenant-1'
+          AND caller_id = 'caller-a'
+          AND resource_id = 'resource-shared'
+        RETURNING resource_id;
+        """,
+    )
+
+    assert result.returncode != 0
+    assert "42501" in result.stderr
+    unchanged = psql(
+        """
+        SELECT tenant_id, caller_id, payload FROM alpha.resources
+        WHERE tenant_id = 'tenant-1'
+          AND caller_id = 'caller-a'
+          AND resource_id = 'resource-shared';
+        """
+    )
+    assert unchanged.returncode == 0, unchanged.stderr
+    assert unchanged.stdout.strip() == "tenant-1|caller-a|caller-a-secret"
 
 
 def test_transaction_local_context_does_not_survive_commit(psql: Psql, rls_table: None) -> None:

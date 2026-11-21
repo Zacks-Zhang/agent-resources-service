@@ -71,6 +71,7 @@ def composite_fk_tables(psql: Psql) -> None:
             'binding-digest-1',
             'owner-digest-1'
         );
+        GRANT INSERT ON alpha.fk_children TO alpha_app;
         """,
         user="alpha_migrator",
     )
@@ -84,7 +85,7 @@ def _insert_child(values: dict[str, str]) -> str:
 
 
 def test_composite_foreign_key_accepts_exact_context(psql: Psql, composite_fk_tables: None) -> None:
-    result = psql(_insert_child(PARENT_VALUES), user="alpha_migrator")
+    result = psql(_insert_child(PARENT_VALUES), user="alpha_app")
 
     assert result.returncode == 0, result.stderr
     assert "INSERT 0 1" in result.stdout
@@ -109,7 +110,7 @@ def test_composite_foreign_key_rejects_every_context_mismatch(
 ) -> None:
     values = PARENT_VALUES | {column: tampered_value}
 
-    result = psql(_insert_child(values), user="alpha_migrator")
+    result = psql(_insert_child(values), user="alpha_app")
 
     assert result.returncode != 0
     assert "23503" in result.stderr

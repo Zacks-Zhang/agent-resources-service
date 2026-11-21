@@ -29,6 +29,9 @@ RLS 是认证和 CallerScope 之后的第二道防线，不能替代认证。应
 
 revision 只含 ASCII 数字，推荐使用 `0001`、`0002` 等定长形式。runner 按数值排序，
 前导零不改变 revision 身份；同一域、同一 phase 的重复 revision 会直接失败。
+凡扩展名按大小写不敏感判断为 `.sql` 的文件都必须完整匹配上述小写命名；误拼
+phase、遗漏 label 或其他可疑命名会在任何 SQL 执行前失败。合法的其他 phase 文件
+仍由对应 phase 单独发现，非 `.sql` 文件忽略。
 文件必须为 UTF-8。runner 在任何 SQL 执行前扫描全部同 phase 文件，拒绝普通 SQL
 区域中的任何未引用反斜杠，包括与 SQL 同行的 `\\echo`、`\\quit` 和其他 psql meta
 command；字符串、dollar body 和注释内的反斜杠不属于这一规则。runner 还拒绝语句
@@ -52,8 +55,13 @@ contract 永远不会被 expand 命令自动执行，必须显式指定 phase �
 --phase contract --revision 0003
 ```
 
-对应 expand 尚未应用时，contract 失败。expand 与 contract 使用相同 revision 的
-不同 history 行。
+对应 expand 尚未应用时，contract 失败。contract 还要求当前目录存在同 revision 的
+expand 文件，并在 advisory lock 和 history 读取后分别检查 expand 已应用且其 history
+checksum 与当前文件 SHA-256 精确一致；只追加注释造成的漂移也会拒绝 contract。
+expand 与 contract 使用相同 revision 的不同 history 行。
+
+共存期的双向兼容 trigger 必须覆盖 INSERT 和 UPDATE：单边 UPDATE 同步另一列，
+双边同值更新允许，双边不同值明确拒绝；contract 不得改写已提交的同步结果。
 
 ## CLI
 

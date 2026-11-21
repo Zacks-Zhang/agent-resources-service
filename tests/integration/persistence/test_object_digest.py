@@ -71,6 +71,49 @@ def test_s3_rejects_mismatched_payload_digest(
     assert _error_code(missing) == "NoSuchKey"
 
 
+def test_s3_client_ignores_local_proxy_environment(
+    s3_endpoint: str,
+    s3_access_key: str,
+    s3_secret_key: str,
+    s3_bucket: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = S3Client(s3_endpoint, s3_bucket, s3_access_key, s3_secret_key)
+    _ensure_bucket(client)
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    body = b"F04 object bytes must bypass the ambient proxy"
+    key = content_key(sha256_hex(body))
+
+    try:
+        uploaded = client.put_object(key, body)
+        put_error = None
+    except httpx.HTTPError as exc:
+        uploaded = None
+        put_error = exc
+    try:
+        downloaded = client.get_object(key)
+        get_error = None
+    except httpx.HTTPError as exc:
+        downloaded = None
+        get_error = exc
+
+    assert put_error is None, f"PUT proxy failure: {put_error}; GET proxy failure: {get_error}"
+    assert get_error is None, f"PUT response: {uploaded}; GET proxy failure: {get_error}"
+    assert uploaded is not None and uploaded.status_code == HTTPStatus.OK, uploaded
+    assert downloaded is not None and downloaded.status_code == HTTPStatus.OK, downloaded
+    assert downloaded.content == body
+
+
 def _error_code(response: httpx.Response) -> str | None:
     return ElementTree.fromstring(response.content).findtext("Code")
 

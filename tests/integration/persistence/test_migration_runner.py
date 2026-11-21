@@ -104,16 +104,29 @@ def test_expand_backfill_and_explicit_contract(
         CREATE FUNCTION alpha.sync_rollout_notes() RETURNS trigger
         LANGUAGE plpgsql AS $function$
         BEGIN
-            IF NEW.old_value IS NULL THEN
-                NEW.old_value := NEW.new_value;
-            ELSIF NEW.new_value IS NULL THEN
+            IF TG_OP = 'INSERT' THEN
+                IF NEW.old_value IS NULL THEN
+                    NEW.old_value := NEW.new_value;
+                ELSIF NEW.new_value IS NULL THEN
+                    NEW.new_value := NEW.old_value;
+                ELSIF NEW.old_value IS DISTINCT FROM NEW.new_value THEN
+                    RAISE EXCEPTION 'old_value and new_value must match when both are set';
+                END IF;
+            ELSIF NEW.old_value IS DISTINCT FROM OLD.old_value
+                AND NEW.new_value IS DISTINCT FROM OLD.new_value THEN
+                IF NEW.old_value IS DISTINCT FROM NEW.new_value THEN
+                    RAISE EXCEPTION 'old_value and new_value must match when both change';
+                END IF;
+            ELSIF NEW.old_value IS DISTINCT FROM OLD.old_value THEN
                 NEW.new_value := NEW.old_value;
+            ELSIF NEW.new_value IS DISTINCT FROM OLD.new_value THEN
+                NEW.old_value := NEW.new_value;
             END IF;
             RETURN NEW;
         END;
         $function$;
         CREATE TRIGGER sync_rollout_notes
-        BEFORE INSERT ON alpha.rollout_notes
+        BEFORE INSERT OR UPDATE ON alpha.rollout_notes
         FOR EACH ROW EXECUTE FUNCTION alpha.sync_rollout_notes();
         """,
     )
@@ -133,23 +146,45 @@ def test_expand_backfill_and_explicit_contract(
     old_application = psql(
         """
         INSERT INTO alpha.rollout_notes (id, old_value) VALUES (2, 'old-2');
+        UPDATE alpha.rollout_notes SET old_value = 'old-2-updated' WHERE id = 2;
+        INSERT INTO alpha.rollout_notes (id, old_value) VALUES (4, 'old-4');
+        UPDATE alpha.rollout_notes
+        SET old_value = 'shared-4', new_value = 'shared-4' WHERE id = 4;
         SELECT id, old_value, new_value FROM alpha.rollout_notes WHERE id = 1;
         SELECT id, old_value, new_value FROM alpha.rollout_notes WHERE id = 2;
+        SELECT id, old_value, new_value FROM alpha.rollout_notes WHERE id = 4;
         """,
         user="alpha_migrator",
     )
     assert old_application.returncode == 0, old_application.stderr
     assert "1|old-1|old-1" in old_application.stdout
-    assert "2|old-2|old-2" in old_application.stdout
+    assert "2|old-2-updated|old-2-updated" in old_application.stdout
+    assert "4|shared-4|shared-4" in old_application.stdout
     new_application = psql(
         """
         INSERT INTO alpha.rollout_notes (id, new_value) VALUES (3, 'new-3');
+        UPDATE alpha.rollout_notes SET new_value = 'new-3-updated' WHERE id = 3;
         SELECT id, old_value, new_value FROM alpha.rollout_notes WHERE id = 3;
         """,
         user="alpha_migrator",
     )
     assert new_application.returncode == 0, new_application.stderr
-    assert "3|new-3|new-3" in new_application.stdout
+    assert "3|new-3-updated|new-3-updated" in new_application.stdout
+    conflicting_update = psql(
+        """
+        UPDATE alpha.rollout_notes
+        SET old_value = 'conflict-old', new_value = 'conflict-new' WHERE id = 4;
+        """,
+        user="alpha_migrator",
+    )
+    assert conflicting_update.returncode != 0
+    assert (
+        _scalar(
+            psql,
+            "SELECT old_value, new_value FROM alpha.rollout_notes WHERE id = 4;",
+        )
+        == "shared-4|shared-4"
+    )
     assert (
         _scalar(
             psql,
@@ -185,15 +220,27 @@ def test_expand_backfill_and_explicit_contract(
         )
         == "t|t"
     )
+    preserved_updates = psql(
+        "SELECT id, new_value FROM alpha.rollout_notes WHERE id IN (2, 3, 4) ORDER BY id;"
+    )
+    assert preserved_updates.returncode == 0, preserved_updates.stderr
+    assert preserved_updates.stdout.strip().splitlines() == [
+        "2|old-2-updated",
+        "3|new-3-updated",
+        "4|shared-4",
+    ]
     after_contract = psql(
         """
-        INSERT INTO alpha.rollout_notes (id, new_value) VALUES (4, 'new-4');
-        SELECT id, new_value FROM alpha.rollout_notes WHERE id = 4;
+        INSERT INTO alpha.rollout_notes (id, new_value) VALUES (5, 'new-5');
+        UPDATE alpha.rollout_notes SET new_value = 'new-3-after-contract' WHERE id = 3;
+        SELECT id, new_value FROM alpha.rollout_notes WHERE id = 3;
+        SELECT id, new_value FROM alpha.rollout_notes WHERE id = 5;
         """,
         user="alpha_migrator",
     )
     assert after_contract.returncode == 0, after_contract.stderr
-    assert "4|new-4" in after_contract.stdout
+    assert "3|new-3-after-contract" in after_contract.stdout
+    assert "5|new-5" in after_contract.stdout
 
 
 def test_applied_migration_is_noop(psql: Psql, run_migration: Runner, tmp_path: Path) -> None:
@@ -223,6 +270,108 @@ def test_checksum_drift_is_rejected(run_migration: Runner, tmp_path: Path) -> No
 
     assert drifted.returncode == 1
     assert "migration checksum drift for 0001_drift.expand.sql" in drifted.stderr
+
+
+def test_contract_rejects_expand_checksum_drift(
+    psql: Psql, run_migration: Runner, tmp_path: Path
+) -> None:
+    seeded = psql(
+        """
+        CREATE TABLE alpha.contract_checksum (
+            id integer PRIMARY KEY,
+            old_value text NOT NULL
+        );
+        INSERT INTO alpha.contract_checksum VALUES (1, 'keep-me');
+        """,
+        user="alpha_migrator",
+    )
+    assert seeded.returncode == 0, seeded.stderr
+    expand_name = "0001_expand_checksum.expand.sql"
+    expand_sql = """
+    ALTER TABLE alpha.contract_checksum ADD COLUMN new_value text;
+    UPDATE alpha.contract_checksum SET new_value = old_value;
+    """
+    _write_migration(tmp_path, expand_name, expand_sql)
+    _write_migration(
+        tmp_path,
+        "0001_expand_checksum.contract.sql",
+        "ALTER TABLE alpha.contract_checksum DROP COLUMN old_value;",
+    )
+    expanded = run_migration("alpha", tmp_path, "expand")
+    assert expanded.returncode == 0, expanded.stderr
+    _write_migration(tmp_path, expand_name, f"{expand_sql}\n-- changed after expand\n")
+
+    contracted = run_migration("alpha", tmp_path, "contract", "0001")
+
+    remaining_old_columns = _scalar(
+        psql,
+        """
+        SELECT count(*) FROM information_schema.columns
+        WHERE table_schema = 'alpha'
+          AND table_name = 'contract_checksum'
+          AND column_name = 'old_value';
+        """,
+    )
+    assert contracted.returncode != 0 and remaining_old_columns == "1", (
+        f"returncode={contracted.returncode}, "
+        f"remaining_old_columns={remaining_old_columns}, stderr={contracted.stderr}"
+    )
+    assert "expand" in contracted.stderr
+    assert "checksum" in contracted.stderr
+    assert (
+        _scalar(
+            psql,
+            "SELECT count(*) FROM alpha._ars_migration_history WHERE phase = 'contract';",
+        )
+        == "0"
+    )
+
+
+def test_misnamed_sql_fails_closed_and_preserves_other_phase_discovery(
+    psql: Psql, run_migration: Runner, tmp_path: Path
+) -> None:
+    _write_migration(
+        tmp_path,
+        "0001_valid.expand.sql",
+        "CREATE TABLE alpha.misnamed_valid (id integer PRIMARY KEY);",
+    )
+    misspelled = tmp_path / "0002_needed.expnd.sql"
+    _write_migration(
+        tmp_path,
+        misspelled.name,
+        "CREATE TABLE alpha.misnamed_target (id integer PRIMARY KEY);",
+    )
+    _write_migration(
+        tmp_path,
+        "0002_needed.contract.sql",
+        "DROP TABLE alpha.misnamed_target;",
+    )
+
+    result = run_migration("alpha", tmp_path, "expand")
+
+    created_tables = _scalar(
+        psql,
+        """
+        SELECT
+            to_regclass('alpha.misnamed_valid') IS NOT NULL,
+            to_regclass('alpha.misnamed_target') IS NOT NULL;
+        """,
+    )
+    assert result.returncode != 0 and created_tables == "f|f", (
+        f"returncode={result.returncode}, created_tables={created_tables}, stderr={result.stderr}"
+    )
+    assert "0002_needed.expnd.sql" in result.stderr
+    assert "0002_needed.contract.sql" not in result.stderr
+    assert _scalar(psql, "SELECT to_regclass('alpha._ars_migration_history') IS NULL;") == "t"
+
+    # Repair only the spelling; the existing legal contract must remain discoverable.
+    misspelled.rename(tmp_path / "0002_needed.expand.sql")
+    expanded = run_migration("alpha", tmp_path, "expand")
+    assert expanded.returncode == 0, expanded.stderr
+    contracted = run_migration("alpha", tmp_path, "contract", "0002")
+    assert contracted.returncode == 0, contracted.stderr
+    assert _scalar(psql, "SELECT to_regclass('alpha.misnamed_target') IS NULL;") == "t"
+    assert _scalar(psql, "SELECT to_regclass('alpha.misnamed_valid') IS NOT NULL;") == "t"
 
 
 @pytest.mark.parametrize(
@@ -333,6 +482,7 @@ def test_contract_requires_applied_expand(
         user="alpha_migrator",
     )
     assert table.returncode == 0, table.stderr
+    _write_migration(tmp_path, "0001_pending.expand.sql", "SELECT 1;")
     _write_migration(
         tmp_path,
         "0001_pending.contract.sql",

@@ -86,4 +86,5 @@ class S3Client:
             f"{_ALGORITHM} Credential={self._access_key}/{credential_scope}, "
             f"SignedHeaders={signed_headers}, Signature={signature}"
         )
-        return httpx.request(method, url, content=body, headers=headers, timeout=10.0)
+        with httpx.Client(trust_env=False) as client:
+            return client.request(method, url, content=body, headers=headers, timeout=10.0)

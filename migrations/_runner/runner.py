@@ -57,6 +57,13 @@ def revision_argument(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def migration_file_match(path: Path) -> re.Match[str] | None:
+    match = MIGRATION_PATTERN.fullmatch(path.name)
+    if match is None and path.suffix.lower() == ".sql":
+        raise MigrationError(f"invalid migration file name: {path.name}")
+    return match
+
+
 def discover_migrations(directory: Path, phase: str) -> list[Migration]:
     if not directory.is_dir():
         raise MigrationError(f"migration directory does not exist: {directory}")
@@ -65,7 +72,7 @@ def discover_migrations(directory: Path, phase: str) -> list[Migration]:
     for path in sorted(directory.iterdir(), key=lambda item: item.name):
         if not path.is_file():
             continue
-        match = MIGRATION_PATTERN.fullmatch(path.name)
+        match = migration_file_match(path)
         if match is None or match["phase"] != phase:
             continue
         content = path.read_bytes()
@@ -125,18 +132,31 @@ def sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def render_script(domain: str, migration: Migration) -> str:
+def render_script(
+    domain: str, migration: Migration, expand_migration: Migration | None = None
+) -> str:
     schema = f'"{domain}"'
     history = f"{schema}.{HISTORY_TABLE}"
     phase = sql_literal(migration.phase)
     revision = sql_literal(migration.revision)
     checksum = sql_literal(migration.checksum)
     file_name = sql_literal(migration.path.name)
-    expand_applied = (
-        f"EXISTS (SELECT 1 FROM {history} WHERE phase = 'expand' AND revision = {revision})"
-        if migration.phase == "contract"
-        else "TRUE"
-    )
+    expand_applied = "TRUE"
+    expand_checksum_matches = "TRUE"
+    expand_name = ""
+    if migration.phase == "contract":
+        if expand_migration is None:
+            raise MigrationError("contract requires its current expand migration file")
+        expand_applied = (
+            f"EXISTS (SELECT 1 FROM {history} WHERE phase = 'expand' AND revision = {revision})"
+        )
+        expand_checksum = sql_literal(expand_migration.checksum)
+        expand_checksum_matches = (
+            f"EXISTS (SELECT 1 FROM {history} "
+            f"WHERE phase = 'expand' AND revision = {revision} "
+            f"AND checksum = {expand_checksum})"
+        )
+        expand_name = expand_migration.path.name
 
     return f"""\\set ON_ERROR_STOP on
 BEGIN;
@@ -157,7 +177,8 @@ SELECT
         SELECT 1 FROM {history}
         WHERE phase = {phase} AND revision = {revision} AND checksum <> {checksum}
     ) AS drifted,
-    {expand_applied} AS expand_applied
+    {expand_applied} AS expand_applied,
+    {expand_checksum_matches} AS expand_checksum_matches
 \\gset runner_
 \\if :runner_drifted
 DO $runner$
@@ -172,6 +193,14 @@ DO $runner$
 BEGIN
     RAISE EXCEPTION
         'contract {migration.path.name} requires its expand revision to be applied first';
+END
+$runner$;
+\\endif
+\\if :runner_expand_checksum_matches
+\\else
+DO $runner$
+BEGIN
+    RAISE EXCEPTION 'expand checksum drift for {expand_name}';
 END
 $runner$;
 \\endif
@@ -212,12 +241,13 @@ def apply_migration(
     migration: Migration,
     database_url: str,
     command_prefix: Sequence[str],
+    expand_migration: Migration | None = None,
 ) -> bool:
     command = psql_command(command_prefix, database_url)
     try:
         result = subprocess.run(
             command,
-            input=render_script(domain, migration),
+            input=render_script(domain, migration, expand_migration),
             capture_output=True,
             encoding="utf-8",
             check=False,
@@ -286,8 +316,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         migrations = discover_migrations(args.directory, args.phase)
         selected = select_migrations(migrations, args.phase, args.revision)
+        expand_migration = None
+        if args.phase == "contract":
+            expand_migrations = discover_migrations(args.directory, "expand")
+            expand_migration = next(
+                (item for item in expand_migrations if item.revision == args.revision),
+                None,
+            )
+            if expand_migration is None:
+                raise MigrationError(
+                    f"contract revision {args.revision} has no corresponding expand file"
+                )
         for migration in selected:
-            applied = apply_migration(args.domain, migration, args.database_url, command_prefix)
+            applied = apply_migration(
+                args.domain,
+                migration,
+                args.database_url,
+                command_prefix,
+                expand_migration,
+            )
             state = "applied" if applied else "already applied"
             print(f"{args.domain}: {migration.phase} revision {migration.revision} {state}")
     except (MigrationError, OSError) as exc:

@@ -9,7 +9,7 @@ from http.client import RemoteDisconnected
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import quote
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 
 import pytest
 
@@ -21,21 +21,6 @@ READY_TIMEOUT_SECONDS = 60
 class ComposeRuntime:
     postgres_port: int
     s3_port: int
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _local_services_bypass_proxy() -> Iterator[None]:
-    monkeypatch = pytest.MonkeyPatch()
-    try:
-        existing = ",".join(
-            value for value in (os.environ.get("NO_PROXY"), os.environ.get("no_proxy")) if value
-        )
-        value = f"{existing},127.0.0.1,localhost" if existing else "127.0.0.1,localhost"
-        monkeypatch.setenv("NO_PROXY", value)
-        monkeypatch.setenv("no_proxy", value)
-        yield
-    finally:
-        monkeypatch.undo()
 
 
 def _run_compose(
@@ -76,6 +61,7 @@ def _published_port(project: str, compose_file: Path, service: str, port: int) -
 
 
 def _wait_until_ready(project: str, compose_file: Path, s3_endpoint: str) -> None:
+    direct_opener = build_opener(ProxyHandler({}))
     deadline = time.monotonic() + READY_TIMEOUT_SECONDS
     while True:
         postgres = _run_compose(
@@ -105,7 +91,7 @@ def _wait_until_ready(project: str, compose_file: Path, s3_endpoint: str) -> Non
             timeout=5,
         )
         try:
-            with urlopen(f"{s3_endpoint}/minio/health/ready", timeout=2) as response:
+            with direct_opener.open(f"{s3_endpoint}/minio/health/ready", timeout=2) as response:
                 s3_ready = response.status == HTTPStatus.OK
         except (RemoteDisconnected, URLError, TimeoutError):
             s3_ready = False
@@ -129,11 +115,7 @@ def compose_file() -> Path:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _compose_runtime(
-    compose_project: str,
-    compose_file: Path,
-    _local_services_bypass_proxy: None,
-) -> Iterator[ComposeRuntime]:
+def _compose_runtime(compose_project: str, compose_file: Path) -> Iterator[ComposeRuntime]:
     try:
         started = _run_compose(compose_project, compose_file, "up", "--detach", timeout=600)
         if started.returncode != 0:
