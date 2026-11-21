@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ars:identity:actor-verification-evidence:v1",
+  "title": "ARS ActorVerificationEvidence v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "evidence_schema_version",
+    "verified_at",
+    "observed_at",
+    "assertion_jti_digest",
+    "access_token_jti_digest",
+    "introspection_observed_at",
+    "introspection_fingerprint",
+    "verification_library_version",
+    "instance_id",
+    "request_id"
+  ],
+  "properties": {
+    "evidence_schema_version": { "const": 1 },
+    "verified_at": { "$ref": "#/$defs/timestamp" },
+    "observed_at": { "$ref": "#/$defs/timestamp" },
+    "assertion_jti_digest": { "$ref": "#/$defs/nullableDigest" },
+    "access_token_jti_digest": { "$ref": "#/$defs/nullableDigest" },
+    "introspection_observed_at": {
+      "anyOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }]
+    },
+    "introspection_fingerprint": { "$ref": "#/$defs/nullableDigest" },
+    "verification_library_version": {
+      "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }]
+    },
+    "instance_id": {
+      "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }]
+    },
+    "request_id": { "type": "string", "minLength": 1 }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "nullableDigest": {
+      "anyOf": [
+        { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        { "type": "null" }
+      ]
+    }
+  }
+}

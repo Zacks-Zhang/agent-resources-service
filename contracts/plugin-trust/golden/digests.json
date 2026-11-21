@@ -1,0 +1,19 @@
+{
+  "plugin_artifact_envelope": {
+    "domain_separator": "plugin-artifact-envelope/v1",
+    "input": {
+      "plugin_id": "plugin-a",
+      "version": "1.2.3",
+      "runtime": "L2_APKG",
+      "spi_major": 1,
+      "spi_minor": 0,
+      "artifact_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "sbom_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "provenance_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "signer_key_ids": ["key-1"],
+      "signing_time": "2026-11-21T09:00:00Z"
+    },
+    "canonical": "{\"artifact_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"plugin_id\":\"plugin-a\",\"provenance_digest\":\"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"runtime\":\"L2_APKG\",\"sbom_digest\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"signer_key_ids\":[\"key-1\"],\"signing_time\":\"2026-11-21T09:00:00Z\",\"spi_major\":1,\"spi_minor\":0,\"version\":\"1.2.3\"}",
+    "digest": "sha256:3603c42be0a45d495815c95c1b43dd53d331276e0bbab043c5b90de6803b7bc0"
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ars:plugin-trust:policy:v1",
+  "title": "ARS PluginTrustPolicy v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["policy_id", "policy_version", "scope_type", "scope_id", "trust_seq", "status", "valid_from", "valid_until", "minimum_trust_level", "allowed_runtime", "signature_algorithm_allowlist", "required_signatures", "allowed_anchor_ids", "signer_anchor_id", "policy_digest", "policy_signature"],
+  "properties": {
+    "policy_id": { "type": "string", "minLength": 1 },
+    "policy_version": { "$ref": "#/$defs/positiveI64" },
+    "supersedes_revision": {
+      "anyOf": [{ "$ref": "#/$defs/positiveI64" }, { "type": "null" }]
+    },
+    "scope_type": { "enum": ["SYSTEM", "TENANT", "CALLER"] },
+    "scope_id": { "type": "string", "minLength": 1 },
+    "trust_seq": { "$ref": "#/$defs/positiveI64" },
+    "status": { "enum": ["ACTIVE", "SUSPENDED", "WITHDRAWN"] },
+    "valid_from": { "$ref": "#/$defs/timestamp" },
+    "valid_until": {
+      "anyOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }]
+    },
+    "minimum_trust_level": { "enum": ["BUILTIN", "REVIEWED_TRUSTED", "UNTRUSTED"] },
+    "allowed_runtime": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "enum": ["L1_DECLARATIVE", "L2_APKG"] }
+    },
+    "signature_algorithm_allowlist": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "required_signatures": { "$ref": "#/$defs/positiveI64" },
+    "allowed_anchor_ids": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "signer_anchor_id": { "type": "string", "minLength": 1 },
+    "policy_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "policy_signature": { "$ref": "#/$defs/compactJws" }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "policy_version": { "const": 1 } },
+        "required": ["policy_version"]
+      },
+      "then": { "properties": { "supersedes_revision": { "type": "null" } } },
+      "else": { "required": ["supersedes_revision"] }
+    }
+  ],
+  "$defs": {
+    "positiveI64": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "compactJws": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
+    }
+  }
+}

@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ars:plugin-trust:view:v1",
+  "title": "ARS PluginTrustView v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["view_schema_version", "view_revision", "issued_at", "expires_at", "scope_revisions", "policy_digests", "anchor_states", "revocation_watermark", "revocation_index_ref", "revocation_index_digest", "registry_signature"],
+  "properties": {
+    "view_schema_version": { "const": 1 },
+    "view_revision": { "$ref": "#/$defs/positiveI64" },
+    "issued_at": { "$ref": "#/$defs/timestamp" },
+    "expires_at": { "$ref": "#/$defs/timestamp" },
+    "scope_revisions": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/scopeRevision" }
+    },
+    "policy_digests": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/policyDigest" }
+    },
+    "anchor_states": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/anchorState" }
+    },
+    "revocation_watermark": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/scopeRevision" }
+    },
+    "revocation_index_ref": { "type": "string", "minLength": 1 },
+    "revocation_index_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "registry_signature": { "$ref": "#/$defs/compactJws" }
+  },
+  "$defs": {
+    "positiveI64": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "scopeRevision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope_type", "scope_id", "trust_seq"],
+      "properties": {
+        "scope_type": { "enum": ["SYSTEM", "TENANT", "CALLER"] },
+        "scope_id": { "type": "string", "minLength": 1 },
+        "trust_seq": { "$ref": "#/$defs/positiveI64" }
+      }
+    },
+    "policyDigest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy_id", "policy_version", "policy_digest"],
+      "properties": {
+        "policy_id": { "type": "string", "minLength": 1 },
+        "policy_version": { "$ref": "#/$defs/positiveI64" },
+        "policy_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      }
+    },
+    "anchorState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["anchor_id", "public_key_fingerprint", "state"],
+      "properties": {
+        "anchor_id": { "type": "string", "minLength": 1 },
+        "public_key_fingerprint": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "state": { "enum": ["STAGED", "ACTIVE", "RETIRING", "REVOKED", "EXPIRED"] }
+      }
+    },
+    "compactJws": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
+    }
+  }
+}

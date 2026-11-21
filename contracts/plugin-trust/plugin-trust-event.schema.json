@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ars:plugin-trust:event:v1",
+  "title": "ARS PluginTrustEvent v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "event_id", "scope_type", "scope_id", "trust_seq", "trust_view_revision", "subject_type", "subject_id", "reason", "effective_at", "evidence_ref"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "event_id": { "type": "string", "minLength": 1 },
+    "scope_type": { "enum": ["SYSTEM", "TENANT", "CALLER"] },
+    "scope_id": { "type": "string", "minLength": 1 },
+    "trust_seq": { "$ref": "#/$defs/positiveI64" },
+    "trust_view_revision": { "$ref": "#/$defs/positiveI64" },
+    "subject_type": { "enum": ["ARTIFACT", "SIGNING_KEY", "TRUST_ROOT", "POLICY"] },
+    "subject_id": { "type": "string", "minLength": 1 },
+    "reason": { "type": "string", "minLength": 1 },
+    "effective_at": { "$ref": "#/$defs/timestamp" },
+    "evidence_ref": { "type": "string", "minLength": 1 }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "subject_type": { "const": "POLICY" } },
+        "required": ["subject_type"]
+      },
+      "then": {
+        "properties": {
+          "subject_id": { "$ref": "#/$defs/policySubjectId" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "policySubjectId": {
+      "type": "string",
+      "pattern": "^[\\s\\S]+@(?:[1-9][0-9]{0,14}|(?=[1-9])(?:[0-8][0-9]{15}|900[0-6][0-9]{12}|90070[0-9]{11}|90071[0-8][0-9]{10}|900719[0-8][0-9]{9}|9007199[0-1][0-9]{8}|90071992[0-4][0-9]{7}|900719925[0-3][0-9]{6}|9007199254[0-6][0-9]{5}|90071992547[0-3][0-9]{4}|9007199254740[0-8][0-9]{2}|90071992547409[0-8][0-9]|900719925474099[01]))(?![\\s\\S])"
+    },
+    "positiveI64": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    }
+  }
+}

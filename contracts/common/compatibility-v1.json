@@ -1,0 +1,26 @@
+{
+  "format_version": 1,
+  "artifacts": {
+    "common/golden/cursor.json": "sha256:bda4ee8313346c942aeb55c8f36a86df6eeaf4692c50b510f3a56646f69a9401",
+    "common/list-cursor.schema.json": "sha256:56e0a9afc8dbd1b055fdf5b5db6e2ffd208176622151392aeafb9f5339d10166",
+    "common/problem-details.schema.json": "sha256:c2b32c34af939289bc776cdf5986722470bb56d4ce29f665fe3b7b11905bba42",
+    "common/task.schema.json": "sha256:b1e5bb901538c471bf2d6899b36d0d9e5305bf7fc663253c5e663751cc432d5a",
+    "events/consumer-cursor.schema.json": "sha256:220cb3331b1e4da25005c6b666cddea36c3ff276435e3730314c76d14d8973ff",
+    "events/domain-event-metadata.schema.json": "sha256:1bfa2f9f0551e7b61ba3c16b1f8612559e7baedb438d7358351087f97bb8c2f4",
+    "identity/actor-context.schema.json": "sha256:24cc0529424667515c8e762cf86972ed47d4ba55060a7e0f1fe8316b3bbf8d49",
+    "identity/actor-verification-evidence.schema.json": "sha256:5480cfb8eb76010cd56a09bfb927e4ccf523fc121685ee46b0da597d414827bb",
+    "identity/caller-actor-assertion.schema.json": "sha256:fecbe130c4bde170e32c1ef34237e3ca756c268bcdf1c1cd8c359c472788efbd",
+    "identity/caller-actor-signing-key.schema.json": "sha256:65e55f44e8929897b1864c91fd243696fd39cb07fc90c9c614507d425b2f3105",
+    "identity/delegation-entry.schema.json": "sha256:4800c0feafa001609794d97640730605a659fdc2929cda8e074a566bdde30646",
+    "identity/golden/digests.json": "sha256:d7d201e204cda9310642d182dec92465cc0eec7350fadabf17b39dda548918d4",
+    "identity/task-owner-identity.schema.json": "sha256:ca1a6e73340011094e9a8b590eacea25a315435965876b65cc4e43f89d409adc",
+    "plugin-spi/common/spi.schema.json": "sha256:5dac327fa26cd83afe832c816691bf81c6ce02bd0ecb9dded9d6aeb81b4e27b4",
+    "plugin-trust/golden/digests.json": "sha256:2393f37c7117f27227999091343a23f9952d56c4eeab0a9994f1f8c9465afe33",
+    "plugin-trust/plugin-artifact-envelope.schema.json": "sha256:227762005c3caadaa1846925308dd417d033947d803bacb1db7a743629b6e5da",
+    "plugin-trust/plugin-artifact-revocation.schema.json": "sha256:8c0488d2cb518429e42866803163c650cd56bf09566fbf3a321c73c6bfbd7b46",
+    "plugin-trust/plugin-trust-anchor.schema.json": "sha256:613c31ffaa5cb36d1c1ea5b94e9465dd9b43a080d20d0803250bc79e62337a56",
+    "plugin-trust/plugin-trust-event.schema.json": "sha256:971997070fcea9492eb37c72d2eec18f34096067a100030d142c69358293ee9c",
+    "plugin-trust/plugin-trust-policy.schema.json": "sha256:f0e775a0026d4cf7f2e092cfcc2ccb18170e2d7c99760b726dfd34be7ab098b6",
+    "plugin-trust/plugin-trust-view.schema.json": "sha256:9854f5d20b17399f8171642853ff7a378064de7cbea128c6bada32b54581e649"
+  }
+}

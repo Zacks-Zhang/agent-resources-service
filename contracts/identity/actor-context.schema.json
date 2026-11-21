@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ars:identity:actor-context:v1",
+  "title": "ARS ActorContext v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "actor_context_schema_version",
+    "source",
+    "authenticated_client_id",
+    "delegation_chain",
+    "actor_context_not_after"
+  ],
+  "properties": {
+    "actor_context_schema_version": { "const": 1 },
+    "source": {
+      "enum": [
+        "ARS_DELEGATION_TOKEN",
+        "CALLER_ASSERTION",
+        "SERVER_SESSION",
+        "CALLER_ONLY"
+      ]
+    },
+    "actor_issuer": {
+      "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }]
+    },
+    "actor_subject": {
+      "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }]
+    },
+    "authenticated_client_id": { "type": "string", "minLength": 1 },
+    "end_user": {
+      "anyOf": [
+        { "$ref": "#/$defs/endUser" },
+        { "type": "null" }
+      ]
+    },
+    "agent": {
+      "anyOf": [
+        { "$ref": "#/$defs/agent" },
+        { "type": "null" }
+      ]
+    },
+    "session": {
+      "anyOf": [
+        { "$ref": "#/$defs/session" },
+        { "type": "null" }
+      ]
+    },
+    "delegation_chain": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/delegationEntry" }
+    },
+    "assertion_audience": {
+      "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }]
+    },
+    "assertion_key_id": {
+      "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }]
+    },
+    "assertion_key_fingerprint": {
+      "anyOf": [
+        { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        { "type": "null" }
+      ]
+    },
+    "assertion_scope_digest": {
+      "anyOf": [
+        { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        { "type": "null" }
+      ]
+    },
+    "actor_context_not_after": {
+      "anyOf": [
+        { "$ref": "#/$defs/timestamp" },
+        { "type": "null" }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "source": { "const": "CALLER_ASSERTION" } },
+        "required": ["source"]
+      },
+      "then": {
+        "required": [
+          "actor_issuer",
+          "actor_subject",
+          "end_user",
+          "agent",
+          "assertion_audience",
+          "assertion_key_id",
+          "assertion_key_fingerprint",
+          "assertion_scope_digest"
+        ],
+        "properties": {
+          "actor_issuer": { "type": "string", "minLength": 1 },
+          "actor_subject": { "type": "string", "minLength": 1 },
+          "end_user": { "$ref": "#/$defs/endUser" },
+          "agent": { "$ref": "#/$defs/agent" },
+          "assertion_audience": { "type": "string", "minLength": 1 },
+          "assertion_key_id": { "type": "string", "minLength": 1 },
+          "assertion_key_fingerprint": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "assertion_scope_digest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "source": { "const": "ARS_DELEGATION_TOKEN" } },
+        "required": ["source"]
+      },
+      "then": {
+        "required": ["actor_issuer", "actor_subject", "end_user"],
+        "properties": {
+          "actor_issuer": { "type": "string", "minLength": 1 },
+          "actor_subject": { "type": "string", "minLength": 1 },
+          "end_user": { "$ref": "#/$defs/endUser" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "source": { "const": "SERVER_SESSION" } },
+        "required": ["source"]
+      },
+      "then": {
+        "required": ["actor_issuer", "actor_subject", "end_user", "agent", "session"],
+        "properties": {
+          "actor_issuer": { "type": "string", "minLength": 1 },
+          "actor_subject": { "type": "string", "minLength": 1 },
+          "end_user": { "$ref": "#/$defs/endUser" },
+          "agent": { "$ref": "#/$defs/agent" },
+          "session": { "$ref": "#/$defs/session" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "source": { "const": "CALLER_ONLY" } },
+        "required": ["source"]
+      },
+      "then": {
+        "properties": {
+          "actor_issuer": { "type": "null" },
+          "actor_subject": { "type": "null" },
+          "end_user": { "type": "null" },
+          "agent": { "type": "null" },
+          "session": { "type": "null" },
+          "assertion_audience": { "type": "null" },
+          "assertion_key_id": { "type": "null" },
+          "assertion_key_fingerprint": { "type": "null" },
+          "assertion_scope_digest": { "type": "null" },
+          "delegation_chain": { "maxItems": 0 }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "endUser": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issuer", "subject"],
+      "properties": {
+        "issuer": { "type": "string", "minLength": 1 },
+        "subject": { "type": "string", "minLength": 1 }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issuer", "id"],
+      "properties": {
+        "issuer": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issuer", "id", "epoch"],
+      "properties": {
+        "issuer": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "minLength": 1 },
+        "epoch": { "type": "string", "minLength": 1 }
+      }
+    },
+    "delegationEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grant_ref",
+        "issuer",
+        "subject",
+        "audience",
+        "scope_digest",
+        "expires_at"
+      ],
+      "properties": {
+        "grant_ref": { "type": "string", "minLength": 1 },
+        "issuer": { "type": "string", "minLength": 1 },
+        "subject": { "type": "string", "minLength": 1 },
+        "audience": { "type": "string", "minLength": 1 },
+        "scope_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "expires_at": { "$ref": "#/$defs/timestamp" }
+      }
+    }
+  }
+}
