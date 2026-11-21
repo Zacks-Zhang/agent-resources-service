@@ -368,7 +368,18 @@ BEGIN
     SELECT * INTO v_attempt FROM kernel_tasks.task_attempts WHERE tenant_id = p_tenant_id
         AND caller_id = p_caller_id AND task_id = p_task_id AND attempt = p_attempt - 1;
     IF NOT FOUND THEN RETURN; END IF;
-    IF v_attempt.state NOT IN ('PREPARED', 'SEND_AUTHORIZED', 'CANCELLED', 'OUTCOME_UNKNOWN') THEN
+    IF v_attempt.state IN ('CANCELLED', 'OUTCOME_UNKNOWN') THEN
+        SELECT * INTO v_task FROM kernel_tasks.tasks
+            WHERE tenant_id = p_tenant_id AND caller_id = p_caller_id AND task_id = p_task_id
+            AND lease_owner = p_owner AND attempt = p_attempt AND lease_epoch = p_lease_epoch
+            AND fencing_epoch = p_fencing_epoch AND expires_at > clock_timestamp()
+            AND (v_attempt.state = 'OUTCOME_UNKNOWN' AND status = 'outcome_unknown'
+                OR v_attempt.state = 'CANCELLED' AND status IN ('running', 'cancel_requested'));
+        IF NOT FOUND THEN RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001'; END IF;
+        RETURN NEXT v_attempt;
+        RETURN;
+    END IF;
+    IF v_attempt.state NOT IN ('PREPARED', 'SEND_AUTHORIZED') THEN
         RAISE EXCEPTION 'attempt cannot be recovered' USING ERRCODE = 'T0005';
     END IF;
     UPDATE kernel_tasks.tasks SET revision = revision + 1, updated_at = clock_timestamp(),

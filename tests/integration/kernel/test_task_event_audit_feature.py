@@ -306,7 +306,13 @@ def retained_atomic_record(kernel_postgres, caller_scope, bdd_state) -> None:
         aggregate = aggregate_for(caller_scope)
         async with _runtime_session(kernel_postgres, caller_scope) as session:
             task = await TaskRepository(session).create(task_command(caller_scope))
-            event = await EventLogRepository(session).append(event_draft(aggregate, "event-1"))
+            event = await EventLogRepository(session).append(
+                event_draft(
+                    aggregate,
+                    "event-1",
+                    {"sensitive_input": "do-not-store-this-secret"},
+                )
+            )
             await AuditRepository(session).append(audit_for(caller_scope, task, event))
             return task, event
 
@@ -361,12 +367,21 @@ def assert_retained_audit(kernel_postgres, caller_scope, bdd_state) -> None:
             records = await AuditRepository(session).for_event(
                 caller_scope.tenant_id, caller_scope.caller_id, bdd_state["event"].event_id
             )
-            serialized = await session.execute(
-                text("SELECT row_to_json(audit_records)::text FROM kernel_audit.audit_records")
+            serialized_events = await session.execute(
+                text(
+                    "SELECT json_agg(row_to_json(domain_events))::text "
+                    "FROM kernel_events.domain_events"
+                )
             )
-            return records, serialized.scalar_one()
+            serialized_audits = await session.execute(
+                text(
+                    "SELECT json_agg(row_to_json(audit_records))::text "
+                    "FROM kernel_audit.audit_records"
+                )
+            )
+            return records, serialized_events.scalar_one(), serialized_audits.scalar_one()
 
-    records, serialized = asyncio.run(inspect())
+    records, serialized_events, serialized_audits = asyncio.run(inspect())
     assert len(records) == 1
     record = records[0]
     assert record.caller_id == caller_scope.caller_id
@@ -374,4 +389,5 @@ def assert_retained_audit(kernel_postgres, caller_scope, bdd_state) -> None:
     assert record.task_revision == bdd_state["task"].revision
     assert record.event_id == bdd_state["event"].event_id
     assert record.source_revision == bdd_state["event"].aggregate_seq
-    assert "do-not-store-this-secret" not in serialized
+    assert "do-not-store-this-secret" in serialized_events
+    assert "do-not-store-this-secret" not in serialized_audits

@@ -192,7 +192,13 @@ async def test_task_event_outbox_audit_atomicity_correlation_and_secret_scan(
     aggregate = aggregate_for(caller_scope)
     async with caller_transaction(session_factory, caller_scope) as session:
         task = await TaskRepository(session).create(command)
-        event = await EventLogRepository(session).append(event_draft(aggregate, "event-atomic"))
+        event = await EventLogRepository(session).append(
+            event_draft(
+                aggregate,
+                "event-atomic",
+                {"sensitive_input": "do-not-store-this-secret"},
+            )
+        )
         await AuditRepository(session).append(audit_for(caller_scope, task, event))
 
     failed_command = task_command(caller_scope, key="failing-command")
@@ -228,10 +234,18 @@ async def test_task_event_outbox_audit_atomicity_correlation_and_secret_scan(
         assert stored.task_revision == task.revision
         assert stored.event_aggregate_seq == event.aggregate_seq
         assert stored.source_revision == event.aggregate_seq
-        serialized = await session.execute(
-            text("SELECT row_to_json(audit_records)::text FROM kernel_audit.audit_records")
+        serialized_events = await session.execute(
+            text(
+                "SELECT json_agg(row_to_json(domain_events))::text FROM kernel_events.domain_events"
+            )
         )
-        assert "do-not-store-this-secret" not in serialized.scalar_one()
+        assert "do-not-store-this-secret" in serialized_events.scalar_one()
+        serialized_audits = await session.execute(
+            text(
+                "SELECT json_agg(row_to_json(audit_records))::text FROM kernel_audit.audit_records"
+            )
+        )
+        assert "do-not-store-this-secret" not in serialized_audits.scalar_one()
 
 
 @pytest.mark.asyncio
