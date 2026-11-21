@@ -102,8 +102,8 @@ CREATE TABLE kernel_tasks.task_attempts (
         AND result_ref IS NULL AND result_digest IS NULL
         OR state NOT IN ('SUCCEEDED', 'FAILED') AND result_ref IS NULL
         AND result_digest IS NULL AND error_code IS NULL AND error_digest IS NULL),
-    CHECK (state = 'PREPARED' AND authorized_at IS NULL OR state = 'CANCELLED'
-        OR state IN ('SEND_AUTHORIZED', 'SUCCEEDED', 'FAILED', 'OUTCOME_UNKNOWN')
+    CHECK (state = 'PREPARED' AND authorized_at IS NULL OR state IN ('CANCELLED', 'FAILED')
+        OR state IN ('SEND_AUTHORIZED', 'SUCCEEDED', 'OUTCOME_UNKNOWN')
         AND authorized_at IS NOT NULL)
 );
 
