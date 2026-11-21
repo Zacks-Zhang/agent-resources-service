@@ -1,12 +1,17 @@
-from fastapi.testclient import TestClient
+from fastapi import FastAPI
+from pytest_bdd import scenario
 
-from agent_resources_service.main import app
-
-client = TestClient(app)
+from ars.main import create_app
 
 
+@scenario("../features/health.feature", "Service is healthy")
 def test_health() -> None:
-    response = client.get("/health")
+    pass
 
-    assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+
+def test_app_factory_creates_independent_apps() -> None:
+    first = create_app()
+    second = create_app()
+
+    assert isinstance(first, FastAPI)
+    assert first is not second

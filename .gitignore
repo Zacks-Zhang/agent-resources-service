@@ -6,6 +6,9 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
+.coverage
+.mutmut-cache
+mutants/
 dist/
 *.egg-info/
 .local-run/
