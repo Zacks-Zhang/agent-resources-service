@@ -36,7 +36,7 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: ${{ fromJSON(vars.AI_REVIEW_TIMEOUT_MINUTES || '30') }}
     steps:
       - name: Check AI Review configuration
         id: check_config
@@ -55,6 +55,7 @@ jobs:
           OPENAI__API_BASE: ${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           config.model: ${{ secrets.AI_REVIEW_MODEL || 'gpt-6-astra' }}
+          config.ai_timeout: ${{ vars.AI_REVIEW_MODEL_TIMEOUT_SECONDS || '1800' }}
           config.custom_model_max_tokens: ${{ secrets.AI_REVIEW_MAX_INPUT_TOKENS || '1000000' }}
           config.max_model_tokens: ${{ secrets.AI_REVIEW_PROMPT_TOKEN_BUDGET || '100000' }}
           config.fallback_models: '[]'
