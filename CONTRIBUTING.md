@@ -8,22 +8,28 @@
 
 ## 本地开发
 
-环境要求为 Python `>=3.11,<3.14` 和 uv。在项目根目录执行：
+环境要求为 Python 3.12 和 uv，`.python-version` 固定补丁版本。在项目根目录执行：
 
 ```bash
 uv sync --locked
-uv run uvicorn agent_resources_service.main:app --reload
+uv run uvicorn ars.main:app --reload
 ```
 
 提交前按变更范围执行并如实记录验证结果：
 
 ```bash
-uv run pytest
 uv run ruff check .
 uv run ruff format --check .
 uv run ty check
+uv run lint-imports
+uv run python scripts/check_module_size.py src --max-lines 400
+uv run pytest
 uv build
 ```
+
+`uv run pytest` 同时运行分支覆盖率、Gherkin 场景和 import-linter 负向验证；当前 100% 覆盖率门槛来自 16/16 statements 的实测基线。依赖方向另由 `uv run lint-imports` 在正向配置上验证。
+
+夜间定时和手动工作流运行 `uv run mutmut run` 与 `uv run mutmut results`。变异测试不阻塞 PR，但需如实记录并人工审查存活变异体。
 
 ## 提交变更
 
@@ -42,7 +48,7 @@ uv build
 
 ## 自动 PR 审查
 
-- 现有 CI 对 PR 执行 Ruff 静态检查、格式检查和 `ty` 类型检查，并运行测试与构建；AI Review 不重复替代这些检查。
+- 现有 CI 对 PR 执行 Ruff 静态检查、格式检查、`ty` 类型检查、import-linter、模块大小检查、测试与构建；AI Review 不重复替代这些检查。
 - AI Review 使用 PR-Agent `v0.50.0`，Action 固定为提交 `e673a02076ce09a4726c3d0c3cc85780e59ca52b`。自动触发只执行 `/review` 并更新持久评论，不自动生成描述、修改建议或批准合并。
 - 同一仓库的非草稿 PR 在打开、更新和转为就绪时自动审查；`OWNER`、`MEMBER`、`COLLABORATOR` 可在任意 PR（包括 fork）评论 `/review`、`/describe`、`/improve`、`/ask "问题"` 手动触发。fork PR 不自动审查。
 - 配置仓库 Actions secrets：`OPENAI_API_KEY` 为必需项且无默认值，`AI_REVIEW_BASE_URL` 默认为 `https://api.openai.com/v1`，`AI_REVIEW_MODEL` 默认为 `gpt-6-astra`，`AI_REVIEW_MAX_INPUT_TOKENS` 默认为当前模型已验证的 `1000000`（1M）输入 token 上限。未配置 API Key 时，工作流记录 notice 并跳过 PR-Agent，不会失败。
