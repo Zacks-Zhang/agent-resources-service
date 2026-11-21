@@ -235,7 +235,7 @@ L1 的 SPI 编排与 HTTP executor 位于受信 API/worker，YAML 解析、Jinja
 | `ars-worker` | 任务状态在数据库，进程只持临时执行上下文 | 按域和任务类型拆队列、worker pool，避免摄入任务占满模型调用 |
 | L1 执行器 | API/worker 只持已验证模板描述、不可变 revision 和有界 IPC 客户端，请求间无隐藏渲染状态 | 按域隔离队列与连接池；不在 API/worker 内编译或渲染 Jinja |
 | `ars-l1-renderer` | 每个执行单元只处理一次 YAML 解析/编译或有界渲染 | 独立沙箱进程池；CPU、wall-clock、内存、IPC 输出硬上限，超时/超内存/超输出销毁整个进程并重建 |
-| `ars-plugin-host` | L2 provider 配置有 revision，运行态可重启 | 每个 `.apkg` 独立环境；不可信实例必须有独立 UID/GID、user/PID/mount/IPC/network namespace 或等价容器/微 VM，不跨 caller 共享可访问的 IPC、文件或 socket |
+| `ars-plugin-host` | L2 provider 配置有 revision，运行态可重启 | 每个 `.apkg` 独立环境；不可信实例必须使用 `UntrustedPluginSandboxProfile v1`，以每实例独立 UID/GID 与 user/PID/mount/IPC/network namespace 为强制项；容器或微 VM 只能作为实现这些控制项的手段，不能替代任何一项。不跨 caller 共享可访问的 IPC、文件或 socket |
 | `ars-stdio-runner` | stdio 子进程是有状态后端，状态有持久 lease 和归属记录 | 独立节点池；每个不可信 `(caller、server、credential scope)` 实例使用与 L2 同级的每实例 OS sandbox 和私有 tmp |
 | `ars-web` 与 BFF | 浏览器会话在服务端，可有共享会话存储 | 不保存 provider 明文密钥；只暴露管理 API |
 | 数据服务 | PostgreSQL、S3、NATS 各有持久职责，Redis 可丢 | 不用本地磁盘保存唯一事实；共享集群按第 7.5 节划分一致性 |
@@ -1717,7 +1717,7 @@ agent-resources-service/
 | MCP 工具投毒与路由混淆 | 描述和 annotations 不可信、版本 diff、header/body 强校验、签名 snapshot/AliasMap、稳定 mapping ID、单 capability head 与完整 overlay、admission 重检实时授权/grant/binding/trust、缓存和分页绑定完整组合视图、调用审批、服务端变更审计 |
 | Skill 制品与依赖攻击 | 不可变 lock/digest、可信 source allowlist、签名/provenance 与全闭包扫描、撤销、无网隔离安装、原子回滚，默认不执行脚本 |
 | L1 模板注入与 SSRF | 管理员审核/签名、YAML SafeLoader、严格 schema、最小 Jinja 环境、禁二次请求/任意 URL、渲染限额、宿主 egress 与按域连接池 |
-| L2 插件供应链与逃逸 | `.apkg`/OCI digest、锁定 wheel、目标 ABI、SBOM/provenance、全离线重建、进程隔离、只读文件系统、资源限制、默认无网和独占宿主选项 |
+| L2 插件供应链与逃逸 | `.apkg`/OCI digest、锁定 wheel、目标 ABI、SBOM/provenance、全离线重建，以及不可信实例的 `UntrustedPluginSandboxProfile v1` 强制控制 |
 | 插件 artifact/签名信任根撤销失效 | `PluginTrustPolicy`/`PluginTrustAnchor`/`PluginArtifactRevocation` 持久事实源、artifact digest 与 key/root 级联、签名视图 revision、事件缺口 replay、本地缓存失效、宿主 readiness、租约吊销和在途/任务终止；离线超过 60 秒 fail-closed |
 | 密钥注入、上游反射与重放 | `UNTRUSTED + PLUGIN` 的 brokered 路径强制 DPoP/mTLS sender constraint，proxy 持有不可导出私钥；DPoP proof 绑定 `htm`、完整目标 URI（含 query）、content-type、语义 header、body 摘要与 `ath`，上游从实际请求强制校验 `ars_req_digest`；上游在处理任何可能反射的请求前原子消费 `jti`，错误/5xx/重定向路径同样生效，并在 proof 接受窗口内拒绝重复 `jti`，resource server 还须覆盖 token 生命周期，即使 proof 携带有效 nonce；DPoP nonce 是服务端挑战/轮换值，不是一次性 `jti`，proxy 仅在经验证合同内做有界挑战；只验证 nonce、不能校验请求摘要或不能先消费 `jti` 的上游在准入拒绝，无该能力只能走 `HOST_ADAPTER + NARROW_SCHEMA`。无幂等合同的副作用 endpoint 拒绝；租约固定最多 N 个不同步骤并原子绑定步骤 nonce，同一步骤的合法重试复用步骤 nonce、请求摘要和稳定幂等键但生成新 proof/`jti`；步骤 nonce 以信封加密持久化，owner 转移以单调 fencing CAS 线性化，区分 proxy 重启、plugin 崩溃和双崩溃；失败响应按允许列表重建，不依赖上游不反射。覆盖 token/proof 原样、编码、分片、错误体、`Location` 反射、篡改 body/query/header 后带原 proof 重放、第一次失败后反射再重放、有效 nonce 下重复 `jti`、proxy 外重放、过期、撤销和跨 operation 复用；不把 egress 注入、allowlist、脱敏或 Zero-Env 当作不可读性、不可反射或不可重放证明 |
 | 知识与记忆外泄 | 检索前 ACL、返回前复核、完整有效授权上下文缓存键、日志不记正文、forget tombstone |
