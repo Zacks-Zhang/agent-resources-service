@@ -23,14 +23,19 @@ class ComposeRuntime:
     s3_port: int
 
 
-@pytest.fixture(autouse=True)
-def _local_services_bypass_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
-    existing = ",".join(
-        value for value in (os.environ.get("NO_PROXY"), os.environ.get("no_proxy")) if value
-    )
-    value = f"{existing},127.0.0.1,localhost" if existing else "127.0.0.1,localhost"
-    monkeypatch.setenv("NO_PROXY", value)
-    monkeypatch.setenv("no_proxy", value)
+@pytest.fixture(scope="session", autouse=True)
+def _local_services_bypass_proxy() -> Iterator[None]:
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        existing = ",".join(
+            value for value in (os.environ.get("NO_PROXY"), os.environ.get("no_proxy")) if value
+        )
+        value = f"{existing},127.0.0.1,localhost" if existing else "127.0.0.1,localhost"
+        monkeypatch.setenv("NO_PROXY", value)
+        monkeypatch.setenv("no_proxy", value)
+        yield
+    finally:
+        monkeypatch.undo()
 
 
 def _run_compose(
@@ -124,7 +129,11 @@ def compose_file() -> Path:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _compose_runtime(compose_project: str, compose_file: Path) -> Iterator[ComposeRuntime]:
+def _compose_runtime(
+    compose_project: str,
+    compose_file: Path,
+    _local_services_bypass_proxy: None,
+) -> Iterator[ComposeRuntime]:
     try:
         started = _run_compose(compose_project, compose_file, "up", "--detach", timeout=600)
         if started.returncode != 0:
