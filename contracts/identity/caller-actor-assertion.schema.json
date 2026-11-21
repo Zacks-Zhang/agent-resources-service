@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ars:identity:caller-actor-assertion:v1",
+  "title": "ARS CallerActorAssertion Claims v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "iss",
+    "aud",
+    "sub",
+    "caller_id",
+    "tenant_id",
+    "workspace_scope",
+    "end_user",
+    "agent",
+    "delegation_chain",
+    "scope",
+    "iat",
+    "nbf",
+    "exp",
+    "jti"
+  ],
+  "properties": {
+    "iss": { "type": "string", "minLength": 1 },
+    "aud": { "type": "string", "minLength": 1 },
+    "sub": { "type": "string", "minLength": 1 },
+    "caller_id": { "type": "string", "minLength": 1 },
+    "tenant_id": { "type": "string", "minLength": 1 },
+    "workspace_scope": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "end_user": { "$ref": "#/$defs/endUser" },
+    "agent": { "$ref": "#/$defs/agent" },
+    "session": {
+      "anyOf": [
+        { "$ref": "#/$defs/session" },
+        { "type": "null" }
+      ]
+    },
+    "delegation_chain": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/delegationEntry" }
+    },
+    "scope": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "iat": { "$ref": "#/$defs/numericDate" },
+    "nbf": { "$ref": "#/$defs/numericDate" },
+    "exp": { "$ref": "#/$defs/numericDate" },
+    "jti": { "type": "string", "minLength": 1 }
+  },
+  "$defs": {
+    "numericDate": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "endUser": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issuer", "subject"],
+      "properties": {
+        "issuer": { "type": "string", "minLength": 1 },
+        "subject": { "type": "string", "minLength": 1 }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issuer", "id"],
+      "properties": {
+        "issuer": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issuer", "id", "epoch"],
+      "properties": {
+        "issuer": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "minLength": 1 },
+        "epoch": { "type": "string", "minLength": 1 }
+      }
+    },
+    "delegationEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grant_ref",
+        "issuer",
+        "subject",
+        "audience",
+        "scope_digest",
+        "expires_at"
+      ],
+      "properties": {
+        "grant_ref": { "type": "string", "minLength": 1 },
+        "issuer": { "type": "string", "minLength": 1 },
+        "subject": { "type": "string", "minLength": 1 },
+        "audience": { "type": "string", "minLength": 1 },
+        "scope_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "expires_at": { "$ref": "#/$defs/timestamp" }
+      }
+    }
+  }
+}

@@ -1,0 +1,114 @@
+{
+  "actor_context": {
+    "domain_separator": "actor-context/v1",
+    "input": {
+      "actor_context_schema_version": 1,
+      "source": "CALLER_ASSERTION",
+      "actor_issuer": "https://issuer.example",
+      "actor_subject": "actor-123",
+      "authenticated_client_id": "client-a",
+      "end_user": { "issuer": "https://idp.example", "subject": "user-1" },
+      "agent": { "issuer": "https://issuer.example", "id": "agent-1" },
+      "session": { "issuer": "https://issuer.example", "id": "session-1", "epoch": "7" },
+      "delegation_chain": [
+        {
+          "grant_ref": "grant-1",
+          "issuer": "https://issuer.example",
+          "subject": "actor-123",
+          "audience": "ars://resource",
+          "scope_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "expires_at": "2026-11-21T12:00:00Z"
+        }
+      ],
+      "assertion_audience": "ars://resource",
+      "assertion_key_id": "key-1",
+      "assertion_key_fingerprint": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "assertion_scope_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "actor_context_not_after": "2026-11-21T11:00:00Z"
+    },
+    "canonical": "{\"actor_context_not_after\":\"2026-11-21T11:00:00Z\",\"actor_context_schema_version\":1,\"actor_issuer\":\"https://issuer.example\",\"actor_subject\":\"actor-123\",\"agent\":{\"id\":\"agent-1\",\"issuer\":\"https://issuer.example\"},\"assertion_audience\":\"ars://resource\",\"assertion_key_fingerprint\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"assertion_key_id\":\"key-1\",\"assertion_scope_digest\":\"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"authenticated_client_id\":\"client-a\",\"delegation_chain\":[{\"audience\":\"ars://resource\",\"expires_at\":\"2026-11-21T12:00:00Z\",\"grant_ref\":\"grant-1\",\"issuer\":\"https://issuer.example\",\"scope_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"subject\":\"actor-123\"}],\"end_user\":{\"issuer\":\"https://idp.example\",\"subject\":\"user-1\"},\"session\":{\"epoch\":\"7\",\"id\":\"session-1\",\"issuer\":\"https://issuer.example\"},\"source\":\"CALLER_ASSERTION\"}",
+    "digest": "sha256:712c0356149d2d745cb2c79ed9d2ac8bc98a60b6436ac50d2febd2ae1cb9f10a"
+  },
+  "actor_verification_evidence": {
+    "domain_separator": "actor-verification-evidence/v1",
+    "input": {
+      "evidence_schema_version": 1,
+      "verified_at": "2026-11-21T10:00:00Z",
+      "observed_at": "2026-11-21T10:00:01Z",
+      "assertion_jti_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "access_token_jti_digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "introspection_observed_at": null,
+      "introspection_fingerprint": null,
+      "verification_library_version": "verify-1.2.3",
+      "instance_id": "api-a",
+      "request_id": "request-1"
+    },
+    "canonical": "{\"access_token_jti_digest\":\"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"assertion_jti_digest\":\"sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"evidence_schema_version\":1,\"instance_id\":\"api-a\",\"introspection_fingerprint\":null,\"introspection_observed_at\":null,\"observed_at\":\"2026-11-21T10:00:01Z\",\"request_id\":\"request-1\",\"verification_library_version\":\"verify-1.2.3\",\"verified_at\":\"2026-11-21T10:00:00Z\"}",
+    "digest": "sha256:b65183724610370ea182e0f26c7054c302b6a06957853ab6948b97ec08d34ad4"
+  },
+  "task_owner_identity": {
+    "domain_separator": "task-owner-identity/v1",
+    "input": {
+      "tenant_id": "tenant-a",
+      "caller_id": "caller-a",
+      "workspace_id": "workspace-a",
+      "domain": "mcp",
+      "actor_source": "CALLER_ASSERTION",
+      "actor_issuer": "https://issuer.example",
+      "actor_subject": "actor-123",
+      "authenticated_client_id": "client-a",
+      "end_user": { "issuer": "https://idp.example", "subject": "user-1" },
+      "agent": { "issuer": "https://issuer.example", "id": "agent-1" },
+      "session": { "issuer": "https://issuer.example", "id": "session-1", "epoch": "7" },
+      "delegation_chain": [
+        {
+          "grant_ref": "grant-1",
+          "issuer": "https://issuer.example",
+          "subject": "actor-123",
+          "audience": "ars://resource",
+          "scope_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "expires_at": "2026-11-21T12:00:00Z"
+        }
+      ],
+      "effective_scope_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "provider_config_id": "provider-a",
+      "provider_revision": "revision-7"
+    },
+    "canonical": "{\"actor_issuer\":\"https://issuer.example\",\"actor_source\":\"CALLER_ASSERTION\",\"actor_subject\":\"actor-123\",\"agent\":{\"id\":\"agent-1\",\"issuer\":\"https://issuer.example\"},\"authenticated_client_id\":\"client-a\",\"caller_id\":\"caller-a\",\"delegation_chain\":[{\"audience\":\"ars://resource\",\"expires_at\":\"2026-11-21T12:00:00Z\",\"grant_ref\":\"grant-1\",\"issuer\":\"https://issuer.example\",\"scope_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"subject\":\"actor-123\"}],\"domain\":\"mcp\",\"effective_scope_digest\":\"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"end_user\":{\"issuer\":\"https://idp.example\",\"subject\":\"user-1\"},\"provider_config_id\":\"provider-a\",\"provider_revision\":\"revision-7\",\"session\":{\"epoch\":\"7\",\"id\":\"session-1\",\"issuer\":\"https://issuer.example\"},\"tenant_id\":\"tenant-a\",\"workspace_id\":\"workspace-a\"}",
+    "digest": "sha256:03f1e4856c57632200046d6bf9fe6c5be5041cbfff6191bb0e1f236c014fe62c"
+  },
+  "effective_authorization_context": {
+    "domain_separator": "effective-authorization-context/v1",
+    "input": {
+      "actor_context": {
+        "actor_context_schema_version": 1,
+        "source": "CALLER_ASSERTION",
+        "actor_issuer": "https://issuer.example",
+        "actor_subject": "actor-123",
+        "authenticated_client_id": "client-a",
+        "end_user": { "issuer": "https://idp.example", "subject": "user-1" },
+        "agent": { "issuer": "https://issuer.example", "id": "agent-1" },
+        "session": { "issuer": "https://issuer.example", "id": "session-1", "epoch": "7" },
+        "delegation_chain": [
+          {
+            "grant_ref": "grant-1",
+            "issuer": "https://issuer.example",
+            "subject": "actor-123",
+            "audience": "ars://resource",
+            "scope_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "expires_at": "2026-11-21T12:00:00Z"
+          }
+        ],
+        "assertion_audience": "ars://resource",
+        "assertion_key_id": "key-1",
+        "assertion_key_fingerprint": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "assertion_scope_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "actor_context_not_after": "2026-11-21T11:00:00Z"
+      },
+      "credential_generation_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "introspection_fingerprint": null
+    },
+    "canonical": "{\"actor_context\":{\"actor_context_not_after\":\"2026-11-21T11:00:00Z\",\"actor_context_schema_version\":1,\"actor_issuer\":\"https://issuer.example\",\"actor_subject\":\"actor-123\",\"agent\":{\"id\":\"agent-1\",\"issuer\":\"https://issuer.example\"},\"assertion_audience\":\"ars://resource\",\"assertion_key_fingerprint\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"assertion_key_id\":\"key-1\",\"assertion_scope_digest\":\"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"authenticated_client_id\":\"client-a\",\"delegation_chain\":[{\"audience\":\"ars://resource\",\"expires_at\":\"2026-11-21T12:00:00Z\",\"grant_ref\":\"grant-1\",\"issuer\":\"https://issuer.example\",\"scope_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"subject\":\"actor-123\"}],\"end_user\":{\"issuer\":\"https://idp.example\",\"subject\":\"user-1\"},\"session\":{\"epoch\":\"7\",\"id\":\"session-1\",\"issuer\":\"https://issuer.example\"},\"source\":\"CALLER_ASSERTION\"},\"authorization_context_schema_version\":1,\"credential_generation_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"introspection_fingerprint\":null}",
+    "digest": "sha256:f34d5265a75e7d953ccab4d4c6f964437b2a0968e21cbce70f96f1489e360d7e"
+  }
+}

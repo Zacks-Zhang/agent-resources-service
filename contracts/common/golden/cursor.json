@@ -1,0 +1,49 @@
+{
+  "format": "ARS local ListCursor HMAC-SHA256 v1; not an official protocol artifact",
+  "domain_separator": "ars-list-cursor/v1\u0000",
+  "canonicalization": "RFC 8785 JCS",
+  "encoding": "base64url without padding",
+  "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "payload": {
+    "schema_version": "ars-list-cursor/v1",
+    "operation": "knowledge.list",
+    "sort_version": "created-id-v1",
+    "filter_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "tenant_id": "tenant-a",
+    "caller_id": "caller-a",
+    "authz_context_hash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "snapshot_or_view_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "expires_at": "2030-01-01T00:00:00Z",
+    "sort": [
+      {
+        "name": "created_at",
+        "direction": "desc",
+        "nulls": "last",
+        "value_type": "string",
+        "unique_immutable": false
+      },
+      {
+        "name": "id",
+        "direction": "desc",
+        "nulls": "last",
+        "value_type": "string",
+        "unique_immutable": true
+      }
+    ],
+    "keyset": [
+      "2029-12-31T23:59:59Z",
+      "doc-008"
+    ]
+  },
+  "expected_context": {
+    "operation": "knowledge.list",
+    "sort_version": "created-id-v1",
+    "filter_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "tenant_id": "tenant-a",
+    "caller_id": "caller-a",
+    "authz_context_hash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "snapshot_or_view_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "now": "2029-01-01T00:00:00Z",
+  "token": "eyJhdXRoel9jb250ZXh0X2hhc2giOiJzaGEyNTY6MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIsImNhbGxlcl9pZCI6ImNhbGxlci1hIiwiZXhwaXJlc19hdCI6IjIwMzAtMDEtMDFUMDA6MDA6MDBaIiwiZmlsdGVyX2RpZ2VzdCI6InNoYTI1NjowMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmIiwia2V5c2V0IjpbIjIwMjktMTItMzFUMjM6NTk6NTlaIiwiZG9jLTAwOCJdLCJvcGVyYXRpb24iOiJrbm93bGVkZ2UubGlzdCIsInNjaGVtYV92ZXJzaW9uIjoiYXJzLWxpc3QtY3Vyc29yL3YxIiwic25hcHNob3Rfb3Jfdmlld19kaWdlc3QiOiJzaGEyNTY6MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIsInNvcnQiOlt7ImRpcmVjdGlvbiI6ImRlc2MiLCJuYW1lIjoiY3JlYXRlZF9hdCIsIm51bGxzIjoibGFzdCIsInVuaXF1ZV9pbW11dGFibGUiOmZhbHNlLCJ2YWx1ZV90eXBlIjoic3RyaW5nIn0seyJkaXJlY3Rpb24iOiJkZXNjIiwibmFtZSI6ImlkIiwibnVsbHMiOiJsYXN0IiwidW5pcXVlX2ltbXV0YWJsZSI6dHJ1ZSwidmFsdWVfdHlwZSI6InN0cmluZyJ9XSwic29ydF92ZXJzaW9uIjoiY3JlYXRlZC1pZC12MSIsInRlbmFudF9pZCI6InRlbmFudC1hIn0.9-vZwsq3DnnJLa69TfMWtKAbYHuofzJL_306kdw2beI"
+}
