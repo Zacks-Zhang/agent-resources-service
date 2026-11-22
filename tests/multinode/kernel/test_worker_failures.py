@@ -165,7 +165,6 @@ async def test_sigkill_before_send_authorization_allows_safe_successor(
     task = await _create_task(session_factory, caller_scope)
     context = multiprocessing.get_context("spawn")
     result_queue = context.Queue()
-    sink = context.Value("i", 0)
     process = context.Process(
         target=prepared_worker,
         args=(
@@ -181,7 +180,6 @@ async def test_sigkill_before_send_authorization_allows_safe_successor(
         process.kill()
         process.join(timeout=15)
         assert process.exitcode == -signal.SIGKILL
-        assert sink.value == 0
 
         await asyncio.sleep(1.1)
         async with caller_transaction(session_factory, caller_scope) as session:
@@ -195,8 +193,6 @@ async def test_sigkill_before_send_authorization_allows_safe_successor(
             await repository.prepare_attempt(successor)
             authorized = await repository.authorize_send(successor)
             assert authorized.state is AttemptState.SEND_AUTHORIZED
-            with sink.get_lock():
-                sink.value += 1
             completed = await repository.complete_attempt(
                 successor,
                 TaskOutcome(
@@ -206,15 +202,17 @@ async def test_sigkill_before_send_authorization_allows_safe_successor(
                 ),
             )
             assert completed.state is AttemptState.SUCCEEDED
-        assert sink.value == 1
         async with caller_transaction(session_factory, caller_scope) as session:
             stored = await TaskRepository(session).get(task.key)
             assert stored is not None
             assert stored.status is TaskStatus.SUCCEEDED
             attempts = await session.execute(
-                text("SELECT state FROM kernel_tasks.task_attempts ORDER BY attempt")
+                text(
+                    "SELECT state, authorized_at IS NOT NULL "
+                    "FROM kernel_tasks.task_attempts ORDER BY attempt"
+                )
             )
-            assert attempts.scalars().all() == ["CANCELLED", "SUCCEEDED"]
+            assert attempts.all() == [("CANCELLED", False), ("SUCCEEDED", True)]
     finally:
         _stop_process(process)
         result_queue.close()
