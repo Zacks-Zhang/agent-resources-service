@@ -346,3 +346,39 @@ async def test_sql_acquire_rejects_invalid_owner_without_writes(
         before.revision,
         None,
     )
+
+
+@pytest.mark.parametrize(
+    ("field", "scope"),
+    [
+        ("tenant_id", CallerScope("bad/tenant", "caller-safe")),
+        ("caller_id", CallerScope("tenant-safe", "bad/caller")),
+    ],
+)
+@pytest.mark.asyncio
+async def test_sql_create_task_rejects_invalid_scope_without_writes(
+    session_factory: async_sessionmaker[AsyncSession],
+    field: str,
+    scope: CallerScope,
+) -> None:
+    command = _task_command(CallerScope("tenant-safe", "caller-safe"))
+    params = command.__dict__ | {field: getattr(scope, field)}
+    with pytest.raises(DBAPIError) as error_info:
+        async with caller_transaction(session_factory, scope) as session:
+            await session.execute(
+                text(
+                    "SELECT * FROM kernel_tasks.create_task("
+                    ":tenant_id, :caller_id, :task_id, :credential_id, :authz_context_hash, "
+                    ":owner_digest, :domain, :operation, :idempotency_key, :request_hash, "
+                    ":deadline_at)"
+                ),
+                params,
+            )
+    assert getattr(error_info.value.orig, "sqlstate", None) == "23514"
+
+    async with caller_transaction(session_factory, scope) as session:
+        stored = await session.execute(
+            text("SELECT count(*) FROM kernel_tasks.tasks WHERE task_id = :task_id"),
+            {"task_id": command.task_id},
+        )
+        assert stored.scalar_one() == 0

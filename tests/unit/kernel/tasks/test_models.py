@@ -100,6 +100,15 @@ def test_create_rejects_unsupported_domain(domain: str) -> None:
         make_create(domain=domain)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("tenant_id", "bad/tenant"), ("caller_id", "bad/caller")],
+)
+def test_create_rejects_invalid_scope_identifiers(field: str, value: str) -> None:
+    with pytest.raises(ValueError, match="invalid"):
+        make_create(**{field: value})
+
+
 @pytest.mark.parametrize("field", ["authz_context_hash", "owner_digest", "request_hash"])
 def test_create_requires_real_digests(field: str) -> None:
     with pytest.raises(ValueError, match="SHA-256"):

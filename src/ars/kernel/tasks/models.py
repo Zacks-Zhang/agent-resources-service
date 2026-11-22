@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from .errors import InvalidTaskStateError
 
 DOMAINS = frozenset({"skill", "mcp", "knowledge", "ontology", "memory", "model"})
+_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9._:-]{1,255}")
@@ -39,6 +40,12 @@ def _required(value: str, name: str, maximum: int = 255) -> None:
         raise ValueError(f"{name} must be non-empty, trimmed, and at most {maximum} characters")
 
 
+def _scope_identifier(value: str, name: str) -> None:
+    _required(value, name, 256)
+    if _IDENTIFIER.fullmatch(value) is None:
+        raise ValueError(f"invalid {name}")
+
+
 def validate_owner(value: str) -> None:
     _required(value, "owner")
 
@@ -60,8 +67,8 @@ class TaskKey:
     task_id: UUID
 
     def __post_init__(self) -> None:
-        _required(self.tenant_id, "tenant_id")
-        _required(self.caller_id, "caller_id")
+        _scope_identifier(self.tenant_id, "tenant_id")
+        _scope_identifier(self.caller_id, "caller_id")
 
 
 @dataclass(frozen=True)

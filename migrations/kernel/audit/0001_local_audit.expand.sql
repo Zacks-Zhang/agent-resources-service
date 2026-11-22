@@ -1,29 +1,29 @@
 CREATE TABLE kernel_audit.audit_records (
-    audit_id text NOT NULL,
+    audit_id text COLLATE "C" NOT NULL,
     occurred_at timestamptz NOT NULL,
-    tenant_id text NOT NULL,
-    caller_id text NOT NULL,
-    principal_id text NOT NULL,
-    domain text NOT NULL,
-    action text NOT NULL,
-    outcome text NOT NULL,
-    request_id text NOT NULL,
-    trace_id text NOT NULL,
-    request_hash text NOT NULL,
-    resource_digest text NOT NULL,
-    reason_code text NOT NULL,
-    evidence_hash text NOT NULL,
-    actor_digest text,
-    user_digest text,
-    client_digest text,
-    agent_digest text,
-    session_digest text,
-    task_id text,
+    tenant_id text COLLATE "C" NOT NULL,
+    caller_id text COLLATE "C" NOT NULL,
+    principal_id text COLLATE "C" NOT NULL,
+    domain text COLLATE "C" NOT NULL,
+    action text COLLATE "C" NOT NULL,
+    outcome text COLLATE "C" NOT NULL,
+    request_id text COLLATE "C" NOT NULL,
+    trace_id text COLLATE "C" NOT NULL,
+    request_hash text COLLATE "C" NOT NULL,
+    resource_digest text COLLATE "C" NOT NULL,
+    reason_code text COLLATE "C" NOT NULL,
+    evidence_hash text COLLATE "C" NOT NULL,
+    actor_digest text COLLATE "C",
+    user_digest text COLLATE "C",
+    client_digest text COLLATE "C",
+    agent_digest text COLLATE "C",
+    session_digest text COLLATE "C",
+    task_id text COLLATE "C",
     task_revision bigint,
     fencing_epoch bigint,
-    event_id text,
-    event_domain text,
-    event_aggregate_id text,
+    event_id text COLLATE "C",
+    event_domain text COLLATE "C",
+    event_aggregate_id text COLLATE "C",
     event_aggregate_seq bigint,
     provider_revision bigint,
     plugin_revision bigint,
@@ -34,6 +34,10 @@ CREATE TABLE kernel_audit.audit_records (
     PRIMARY KEY (tenant_id, caller_id, audit_id),
     CONSTRAINT audit_identity_nonempty CHECK (
         tenant_id <> '' AND caller_id <> '' AND principal_id <> '' AND audit_id <> ''
+    ),
+    CONSTRAINT audit_scope_format CHECK (
+        tenant_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
+        AND caller_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
     ),
     CONSTRAINT audit_id_format_valid CHECK (
         audit_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
@@ -79,6 +83,13 @@ CREATE TABLE kernel_audit.audit_records (
     ),
     CONSTRAINT audit_event_link_complete CHECK (
         num_nonnulls(event_id, event_domain, event_aggregate_id, event_aggregate_seq) IN (0, 4)
+    ),
+    CONSTRAINT audit_event_id_format CHECK (
+        event_id IS NULL OR event_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
+    ),
+    CONSTRAINT audit_event_aggregate_id_format CHECK (
+        event_aggregate_id IS NULL
+        OR event_aggregate_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
     ),
     CONSTRAINT audit_task_revision_valid CHECK (task_revision IS NULL OR task_revision >= 1),
     CONSTRAINT audit_fencing_epoch_valid CHECK (fencing_epoch IS NULL OR fencing_epoch >= 0),
@@ -169,6 +180,12 @@ $function$;
 
 CREATE TRIGGER audit_correlation_verified BEFORE INSERT ON kernel_audit.audit_records
     FOR EACH ROW EXECUTE FUNCTION kernel_audit.verify_audit_correlation();
+
+ALTER TABLE kernel_audit._ars_migration_history
+    ALTER COLUMN phase TYPE text COLLATE "C",
+    ALTER COLUMN revision TYPE text COLLATE "C",
+    ALTER COLUMN checksum TYPE text COLLATE "C",
+    ALTER COLUMN file_name TYPE text COLLATE "C";
 
 GRANT USAGE ON SCHEMA kernel_audit TO kernel_app;
 GRANT SELECT, INSERT ON kernel_audit.audit_records TO kernel_app;
