@@ -81,8 +81,8 @@ async def test_append_writes_independent_canonical_bytes_and_digest() -> None:
     assert "payload_jcs" in event_write[0]
     assert event_write[1]["payload_jcs"] == canonical_bytes(event.payload)
     assert event_write[1]["payload_hash"] == event.payload_hash
-    assert event_write[1]["payload"] == '{"value":1}'
-    assert event_write[1]["payload_source"] == event_write[1]["payload"]
+    assert "payload" not in event_write[1]
+    assert event_write[1]["payload_source"] == '{"value":1}'
 
 
 def session(results: list[StubResult]) -> tuple[AsyncSession, ScriptedSession]:

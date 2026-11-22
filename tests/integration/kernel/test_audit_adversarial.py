@@ -109,10 +109,10 @@ async def _insert_event(
             text(
                 "INSERT INTO kernel_events.domain_events ("
                 "domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id, "
-                "event_type, occurred_at, schema_version, trace_id, payload, payload_source, "
+                "event_type, occurred_at, schema_version, trace_id, payload_source, "
                 "payload_jcs, payload_hash"
                 ") VALUES ('model', :tenant, :caller, :aggregate, :sequence, :event_id, "
-                "'resource.changed', :occurred, '1.0.0', :trace, CAST('{}' AS jsonb), "
+                "'resource.changed', :occurred, '1.0.0', :trace, "
                 ":payload_source, :payload_jcs, :payload_hash)"
             ),
             {

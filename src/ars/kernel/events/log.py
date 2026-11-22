@@ -78,7 +78,6 @@ class EventLogRepository:
                 "occurred_at": event.occurred_at,
                 "schema_version": event.schema_version,
                 "trace_id": event.trace_id,
-                "payload": payload_text,
                 "payload_source": payload_text,
                 "payload_jcs": canonical_bytes(event.payload),
                 "payload_hash": event.payload_hash,
@@ -90,11 +89,11 @@ class EventLogRepository:
                 INSERT INTO kernel_events.domain_events (
                     domain, tenant_id, caller_id, aggregate_id, aggregate_seq,
                     event_id, event_type, occurred_at, schema_version, trace_id,
-                    payload, payload_source, payload_jcs, payload_hash
+                    payload_source, payload_jcs, payload_hash
                 ) VALUES (
                     :domain, :tenant_id, :caller_id, :aggregate_id, :aggregate_seq,
                     :event_id, :event_type, :occurred_at, :schema_version, :trace_id,
-                    CAST(:payload AS jsonb), :payload_source, :payload_jcs, :payload_hash
+                    :payload_source, :payload_jcs, :payload_hash
                 )
                 """
             ),

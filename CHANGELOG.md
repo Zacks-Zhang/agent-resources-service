@@ -13,8 +13,8 @@
 - 添加 MIT 许可证。
 - 增加本地持久任务内核，支持 owner/epoch fencing 的 acquire、renew、完成和失败恢复；旧 owner 晚写被拒绝，已授权外部调用的消失 worker 只能进入对账，不能盲目重发。
 - 增加事件 outbox/inbox、重复投递去重、缺口持久化与 replay，业务事件、发布记录、消费投影和游标在本地事务内一致提交。
-- 为 StoredEvent 增加数据库内 RFC 8785/JCS 规范化与 SHA-256 校验，统一 repository 和直接 SQL writer 的 canonical payload 写入规则，阻止不可重放事件及其审计关联提交。
-- 为事件 payload 增加 Unicode、ECMAScript 数字、递归深度和 canonical 字节大小的有界失败处理，并保持合法 replay 与 caller 隔离。
+- 为 StoredEvent 增加数据库内 RFC 8785/JCS 规范化与 SHA-256 校验，以原始 JSON source 的递归解析器统一 repository 和直接 SQL writer，移除事件 JSONB 物化依赖，阻止交叉 source/canonical/digest 及不可重放事件提交。
+- 为事件 payload 增加 NUL、全部控制字符、surrogate pair、NFC/NFD、ECMAScript 数字、递归深度和 canonical 字节大小的有界处理；解码字符串与 UTF-16BE 键排序使用 bytea，并保持合法 replay 与 caller 隔离。
 - 在数据库内强制事件流 `seq=MAX(history)+1=head`、JSON 对象唯一键及 inbox 对源事件的完整事实比对，阻止直接 SQL 跳号、折叠重复键或伪造消费证据。
 - 增加本地审计记录，使用受控字段和 digest 关联任务、事件、caller 与 revision，避免持久化自由文本 secret，并拒绝伪造关联。
 - 为任务、事件和审计提供各自独立的迁移 history，启用 `FORCE ROW LEVEL SECURITY`、caller 隔离和最小权限应用账号。

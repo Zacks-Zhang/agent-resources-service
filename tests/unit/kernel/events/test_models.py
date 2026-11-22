@@ -168,7 +168,7 @@ def test_publication_and_delivery_result_validate_lease() -> None:
         Publication(stored(), "worker-a", 1, datetime(2026, 1, 2))
 
 
-def test_event_from_row_accepts_json_text_and_object() -> None:
+def test_event_from_row_reads_original_source_without_jsonb_projection() -> None:
     base = {
         "domain": "skill",
         "tenant_id": "tenant-1",
@@ -184,13 +184,9 @@ def test_event_from_row_accepts_json_text_and_object() -> None:
         "payload_jcs": canonical_bytes({"value": 1}),
         "payload_hash": digest({"value": 1}),
     }
-    assert event_from_row(base | {"payload": {"value": 1}}) == stored()
-    assert event_from_row(base | {"payload": '{"value":1}'}) == stored()
+    assert event_from_row(base) == stored()
     assert (
-        event_from_row(
-            base
-            | {"payload": {"value": 1}, "payload_jcs": memoryview(canonical_bytes({"value": 1}))}
-        )
+        event_from_row(base | {"payload_jcs": memoryview(canonical_bytes({"value": 1}))})
         == stored()
     )
 

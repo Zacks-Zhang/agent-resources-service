@@ -34,7 +34,6 @@ CREATE TABLE kernel_events.domain_events (
     occurred_at timestamptz NOT NULL,
     schema_version text COLLATE "C" NOT NULL,
     trace_id text COLLATE "C" NOT NULL,
-    payload jsonb NOT NULL,
     payload_source text COLLATE "C" NOT NULL,
     payload_jcs bytea NOT NULL,
     payload_hash text COLLATE "C" NOT NULL,
@@ -60,7 +59,6 @@ CREATE TABLE kernel_events.domain_events (
         domain IN ('skill', 'mcp', 'knowledge', 'ontology', 'memory', 'model')
     ),
     CONSTRAINT event_seq_positive CHECK (aggregate_seq >= 1),
-    CONSTRAINT event_payload_object CHECK (jsonb_typeof(payload) = 'object'),
     CONSTRAINT event_payload_hash_valid CHECK (payload_hash ~ '^sha256:[0-9a-f]{64}$'),
     CONSTRAINT event_type_format CHECK (event_type ~ '^[a-z][a-z0-9_.-]{0,127}$'),
     CONSTRAINT event_schema_version_valid CHECK (
@@ -73,35 +71,6 @@ CREATE TABLE kernel_events.domain_events (
         octet_length(payload_jcs) BETWEEN 1 AND 1048576
     )
 );
-
-CREATE FUNCTION kernel_events.quote(value text)
-RETURNS text LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $function$
-DECLARE
-    result text := value;
-    codepoint integer;
-    replacement text;
-BEGIN
-    IF value IS NULL THEN
-        RETURN NULL;
-    END IF;
-    result := pg_catalog.replace(result, E'\\', E'\\\\');
-    result := pg_catalog.replace(result, '"', E'\\"');
-    FOR codepoint IN 1..31 LOOP
-        replacement := CASE
-            WHEN codepoint = 8 THEN E'\\b'
-            WHEN codepoint = 9 THEN E'\\t'
-            WHEN codepoint = 10 THEN E'\\n'
-            WHEN codepoint = 12 THEN E'\\f'
-            WHEN codepoint = 13 THEN E'\\r'
-            ELSE E'\\u' || pg_catalog.lpad(
-                pg_catalog.to_hex(codepoint), 4, '0'
-            )
-        END;
-        result := pg_catalog.replace(result, pg_catalog.chr(codepoint), replacement);
-    END LOOP;
-    RETURN '"' || result || '"';
-END
-$function$;
 
 CREATE FUNCTION kernel_events.utf16be(value text)
 RETURNS bytea LANGUAGE sql IMMUTABLE SET search_path = '' AS $function$
@@ -299,98 +268,423 @@ END
 $function$;
 
 
-CREATE FUNCTION kernel_events.number(value jsonb)
-RETURNS text LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $function$
+CREATE TYPE kernel_events.string_result AS (
+    decoded bytea,
+    sort_key bytea,
+    canonical text,
+    next_position integer
+);
+
+CREATE TYPE kernel_events.value_result AS (
+    kind text,
+    canonical text,
+    next_position integer
+);
+
+CREATE FUNCTION kernel_events.utf8_codepoint(codepoint integer)
+RETURNS bytea LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $function$
 DECLARE
-    source_text text := value #>> '{}';
-    float_value float8;
+    encoded text;
 BEGIN
-    BEGIN
-        float_value := source_text::float8;
-    EXCEPTION WHEN numeric_value_out_of_range THEN
-        RAISE EXCEPTION 'number is outside the IEEE 754 binary64 domain' USING ERRCODE = '22023';
-    END;
-    RETURN kernel_events.number_from_float(float_value);
+    IF codepoint < 0 OR codepoint > 1114111 OR codepoint BETWEEN 55296 AND 57343 THEN
+        RAISE EXCEPTION 'invalid Unicode codepoint' USING ERRCODE = '22023';
+    END IF;
+    IF codepoint <= 127 THEN
+        encoded := pg_catalog.lpad(pg_catalog.to_hex(codepoint), 2, '0');
+    ELSIF codepoint <= 2047 THEN
+        encoded := pg_catalog.lpad(pg_catalog.to_hex(192 + (codepoint >> 6)), 2, '0')
+            || pg_catalog.lpad(pg_catalog.to_hex(128 + (codepoint & 63)), 2, '0');
+    ELSIF codepoint <= 65535 THEN
+        encoded := pg_catalog.lpad(pg_catalog.to_hex(224 + (codepoint >> 12)), 2, '0')
+            || pg_catalog.lpad(pg_catalog.to_hex(128 + ((codepoint >> 6) & 63)), 2, '0')
+            || pg_catalog.lpad(pg_catalog.to_hex(128 + (codepoint & 63)), 2, '0');
+    ELSE
+        encoded := pg_catalog.lpad(pg_catalog.to_hex(240 + (codepoint >> 18)), 2, '0')
+            || pg_catalog.lpad(pg_catalog.to_hex(128 + ((codepoint >> 12) & 63)), 2, '0')
+            || pg_catalog.lpad(pg_catalog.to_hex(128 + ((codepoint >> 6) & 63)), 2, '0')
+            || pg_catalog.lpad(pg_catalog.to_hex(128 + (codepoint & 63)), 2, '0');
+    END IF;
+    RETURN pg_catalog.decode(encoded, 'hex');
 END
 $function$;
 
-
-CREATE FUNCTION kernel_events.validate_integer_tokens(source text)
-RETURNS void LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $function$
-DECLARE
-    without_strings text;
-    v_token text;
-    v_matches text[];
+CREATE FUNCTION kernel_events.canonical_codepoint(codepoint integer)
+RETURNS text LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $function$
 BEGIN
-    without_strings := pg_catalog.regexp_replace(
-        source, E'"(\\\\.|[^"\\\\])*"', '""', 'g'
-    );
-    FOR v_matches IN
-        SELECT pg_catalog.regexp_matches(
-            without_strings, E'(-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?)', 'g'
-        )
-    LOOP
-        v_token := v_matches[1];
-        IF pg_catalog.strpos(v_token, '.') = 0
-            AND pg_catalog.strpos(v_token, 'e') = 0
-            AND pg_catalog.strpos(v_token, 'E') = 0 THEN
-            BEGIN
-                PERFORM kernel_events.validate_integer(v_token::float8, v_token);
-            EXCEPTION WHEN numeric_value_out_of_range THEN
-                RAISE EXCEPTION 'integer is outside the IEEE 754 binary64 domain'
-                    USING ERRCODE = '22023';
-            END;
-        END IF;
+    IF codepoint <= 31 THEN
+        RETURN CASE codepoint
+            WHEN 8 THEN pg_catalog.chr(92) || 'b'
+            WHEN 9 THEN pg_catalog.chr(92) || 't'
+            WHEN 10 THEN pg_catalog.chr(92) || 'n'
+            WHEN 12 THEN pg_catalog.chr(92) || 'f'
+            WHEN 13 THEN pg_catalog.chr(92) || 'r'
+            ELSE pg_catalog.chr(92) || 'u'
+                || pg_catalog.lpad(pg_catalog.to_hex(codepoint), 4, '0')
+        END;
+    END IF;
+    IF codepoint = 34 OR codepoint = 92 THEN
+        RETURN pg_catalog.chr(92) || pg_catalog.chr(codepoint);
+    END IF;
+    RETURN pg_catalog.convert_from(kernel_events.utf8_codepoint(codepoint), 'UTF8');
+END
+$function$;
+
+CREATE FUNCTION kernel_events.skip_json_whitespace(source bytea, start_position integer)
+RETURNS integer LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $function$
+DECLARE
+    current integer := start_position;
+BEGIN
+    WHILE current < pg_catalog.octet_length(source)
+        AND pg_catalog.get_byte(source, current) IN (9, 10, 13, 32) LOOP
+        current := current + 1;
     END LOOP;
+    RETURN current;
 END
 $function$;
 
-
-CREATE FUNCTION kernel_events.canonical(value jsonb, depth integer = 0)
-RETURNS text LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $function$
+CREATE FUNCTION kernel_events.parse_json_string(
+    source bytea, start_position integer, for_key boolean
+)
+RETURNS kernel_events.string_result LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $function$
 DECLARE
-    kind text := pg_catalog.jsonb_typeof(value);
-    key text;
-    member jsonb;
+    result kernel_events.string_result;
+    decoded_parts text[] := ARRAY[]::text[];
+    sort_parts text[] := ARRAY[]::text[];
+    canonical_parts text[] := ARRAY[]::text[];
+    current integer := start_position + 1;
+    chunk_start integer := start_position + 1;
+    current_byte integer;
+    escape_byte integer;
+    codepoint integer;
+    high_surrogate integer;
+    low_surrogate integer;
+    hex_token text;
+    raw bytea;
+    raw_text text;
+BEGIN
+    IF start_position >= pg_catalog.octet_length(source)
+        OR pg_catalog.get_byte(source, start_position) <> 34 THEN
+        RAISE EXCEPTION 'expected a JSON string' USING ERRCODE = '22023';
+    END IF;
+    WHILE current < pg_catalog.octet_length(source) LOOP
+        current_byte := pg_catalog.get_byte(source, current);
+        IF current_byte = 34 OR current_byte = 92 THEN
+            IF current > chunk_start THEN
+                raw := pg_catalog.substr(source, chunk_start + 1, current - chunk_start);
+                raw_text := pg_catalog.convert_from(raw, 'UTF8');
+                decoded_parts := decoded_parts || pg_catalog.encode(raw, 'hex');
+                canonical_parts := canonical_parts || raw_text;
+                IF for_key THEN
+                    sort_parts := sort_parts || pg_catalog.encode(
+                        kernel_events.utf16be(raw_text), 'hex'
+                    );
+                END IF;
+            END IF;
+        END IF;
+        IF current_byte = 34 THEN
+            result.decoded := pg_catalog.decode(
+                pg_catalog.array_to_string(decoded_parts, ''), 'hex'
+            );
+            IF for_key THEN
+                result.sort_key := pg_catalog.decode(
+                    pg_catalog.array_to_string(sort_parts, ''), 'hex'
+                );
+            END IF;
+            result.canonical := '"' || pg_catalog.array_to_string(canonical_parts, '') || '"';
+            result.next_position := current + 1;
+            RETURN result;
+        ELSIF current_byte < 32 THEN
+            RAISE EXCEPTION 'unescaped control character in JSON string' USING ERRCODE = '22023';
+        ELSIF current_byte = 92 THEN
+            IF current + 1 >= pg_catalog.octet_length(source) THEN
+                RAISE EXCEPTION 'unterminated JSON escape' USING ERRCODE = '22023';
+            END IF;
+            escape_byte := pg_catalog.get_byte(source, current + 1);
+            IF escape_byte IN (34, 47, 92, 98, 102, 110, 114, 116) THEN
+                codepoint := CASE escape_byte
+                    WHEN 34 THEN 34 WHEN 47 THEN 47 WHEN 92 THEN 92
+                    WHEN 98 THEN 8 WHEN 102 THEN 12 WHEN 110 THEN 10
+                    WHEN 114 THEN 13 WHEN 116 THEN 9
+                END;
+                decoded_parts := decoded_parts || pg_catalog.lpad(
+                    pg_catalog.to_hex(codepoint), 2, '0'
+                );
+                IF for_key THEN
+                    sort_parts := sort_parts || pg_catalog.lpad(
+                        pg_catalog.to_hex(codepoint), 4, '0'
+                    );
+                END IF;
+                canonical_parts := canonical_parts || CASE escape_byte
+                    WHEN 34 THEN pg_catalog.chr(92) || pg_catalog.chr(34)
+                    WHEN 47 THEN pg_catalog.chr(47)
+                    WHEN 92 THEN pg_catalog.chr(92) || pg_catalog.chr(92)
+                    WHEN 98 THEN pg_catalog.chr(92) || 'b'
+                    WHEN 102 THEN pg_catalog.chr(92) || 'f'
+                    WHEN 110 THEN pg_catalog.chr(92) || 'n'
+                    WHEN 114 THEN pg_catalog.chr(92) || 'r'
+                    WHEN 116 THEN pg_catalog.chr(92) || 't'
+                END;
+                current := current + 2;
+                chunk_start := current;
+                CONTINUE;
+            ELSIF escape_byte <> 117 THEN
+                RAISE EXCEPTION 'invalid JSON escape' USING ERRCODE = '22023';
+            END IF;
+            IF current + 5 >= pg_catalog.octet_length(source) THEN
+                RAISE EXCEPTION 'truncated Unicode escape' USING ERRCODE = '22023';
+            END IF;
+            hex_token := pg_catalog.convert_from(
+                pg_catalog.substr(source, current + 3, 4), 'UTF8'
+            );
+            IF hex_token COLLATE "C" !~ '^[0-9A-Fa-f]{4}$' THEN
+                RAISE EXCEPTION 'invalid Unicode escape' USING ERRCODE = '22023';
+            END IF;
+            codepoint := ('x' || hex_token)::bit(16)::integer;
+            high_surrogate := NULL;
+            IF codepoint BETWEEN 55296 AND 56319 THEN
+                IF current + 11 >= pg_catalog.octet_length(source)
+                    OR pg_catalog.get_byte(source, current + 6) <> 92
+                    OR pg_catalog.get_byte(source, current + 7) <> 117 THEN
+                    RAISE EXCEPTION 'lone high surrogate' USING ERRCODE = '22023';
+                END IF;
+                hex_token := pg_catalog.convert_from(
+                    pg_catalog.substr(source, current + 9, 4), 'UTF8'
+                );
+                IF hex_token COLLATE "C" !~ '^[0-9A-Fa-f]{4}$' THEN
+                    RAISE EXCEPTION 'invalid low surrogate' USING ERRCODE = '22023';
+                END IF;
+                low_surrogate := ('x' || hex_token)::bit(16)::integer;
+                IF low_surrogate NOT BETWEEN 56320 AND 57343 THEN
+                    RAISE EXCEPTION 'invalid low surrogate' USING ERRCODE = '22023';
+                END IF;
+                high_surrogate := codepoint;
+                codepoint := 65536 + ((codepoint - 55296) << 10)
+                    + (low_surrogate - 56320);
+                current := current + 12;
+            ELSIF codepoint BETWEEN 56320 AND 57343 THEN
+                RAISE EXCEPTION 'lone low surrogate' USING ERRCODE = '22023';
+            ELSE
+                current := current + 6;
+            END IF;
+            decoded_parts := decoded_parts || pg_catalog.encode(
+                kernel_events.utf8_codepoint(codepoint), 'hex'
+            );
+            IF for_key THEN
+                IF high_surrogate IS NOT NULL THEN
+                    sort_parts := sort_parts || (
+                        pg_catalog.lpad(pg_catalog.to_hex(high_surrogate), 4, '0')
+                        || pg_catalog.lpad(pg_catalog.to_hex(low_surrogate), 4, '0')
+                    );
+                ELSE
+                    sort_parts := sort_parts || pg_catalog.lpad(
+                        pg_catalog.to_hex(codepoint), 4, '0'
+                    );
+                END IF;
+            END IF;
+            canonical_parts := canonical_parts || kernel_events.canonical_codepoint(codepoint);
+            chunk_start := current;
+            CONTINUE;
+        END IF;
+        current := current + 1;
+    END LOOP;
+    RAISE EXCEPTION 'unterminated JSON string' USING ERRCODE = '22023';
+END
+$function$;
+
+CREATE FUNCTION kernel_events.parse_json_value(source bytea, start_position integer, depth integer)
+RETURNS kernel_events.value_result LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $function$
+DECLARE
+    result kernel_events.value_result;
+    member kernel_events.value_result;
+    key_result kernel_events.string_result;
+    current integer;
+    token_end integer;
+    current_byte integer;
+    token text;
+    float_value float8;
     parts text[] := ARRAY[]::text[];
-    result text;
+    sorted_parts text[] := ARRAY[]::text[];
+    decoded_keys bytea[] := ARRAY[]::bytea[];
+    sort_keys bytea[] := ARRAY[]::bytea[];
+    previous_key bytea;
+    key_index integer;
 BEGIN
     IF depth > 64 THEN
         RAISE EXCEPTION 'JCS nesting depth exceeds 64' USING ERRCODE = '54000';
     END IF;
-    IF pg_catalog.pg_column_size(value) > 1048576 THEN
-        RAISE EXCEPTION 'JSONB input exceeds the bounded JCS input size' USING ERRCODE = '54000';
+    current := kernel_events.skip_json_whitespace(source, start_position);
+    IF current >= pg_catalog.octet_length(source) THEN
+        RAISE EXCEPTION 'missing JSON value' USING ERRCODE = '22023';
     END IF;
-    IF kind = 'string' THEN
-        result := kernel_events.quote(value #>> '{}');
-    ELSIF kind = 'number' THEN
-        result := kernel_events.number(value);
-    ELSIF kind = 'boolean' THEN
-        result := CASE WHEN value::boolean THEN 'true' ELSE 'false' END;
-    ELSIF kind = 'null' THEN
-        result := 'null';
-    ELSIF kind = 'array' THEN
-        FOR member IN SELECT * FROM pg_catalog.jsonb_array_elements(value) LOOP
-            parts := parts || kernel_events.canonical(member, depth + 1);
-        END LOOP;
-        result := '[' || pg_catalog.array_to_string(parts, ',') || ']';
-    ELSIF kind = 'object' THEN
-        FOR key, member IN
-            SELECT e.key, e.value FROM pg_catalog.jsonb_each(value) AS e
-            ORDER BY kernel_events.utf16be(e.key)
+    current_byte := pg_catalog.get_byte(source, current);
+    IF current_byte = 34 THEN
+        key_result := kernel_events.parse_json_string(source, current, false);
+        result.kind := 'string';
+        result.canonical := key_result.canonical;
+        result.next_position := key_result.next_position;
+        RETURN result;
+    ELSIF current_byte = 116 AND pg_catalog.convert_from(
+        pg_catalog.substr(source, current + 1, 4), 'UTF8'
+    ) COLLATE "C" = 'true' THEN
+        result.kind := 'boolean';
+        result.canonical := 'true';
+        result.next_position := current + 4;
+        RETURN result;
+    ELSIF current_byte = 102 AND pg_catalog.convert_from(
+        pg_catalog.substr(source, current + 1, 5), 'UTF8'
+    ) COLLATE "C" = 'false' THEN
+        result.kind := 'boolean';
+        result.canonical := 'false';
+        result.next_position := current + 5;
+        RETURN result;
+    ELSIF current_byte = 110 AND pg_catalog.convert_from(
+        pg_catalog.substr(source, current + 1, 4), 'UTF8'
+    ) COLLATE "C" = 'null' THEN
+        result.kind := 'null';
+        result.canonical := 'null';
+        result.next_position := current + 4;
+        RETURN result;
+    ELSIF current_byte = 91 THEN
+        current := kernel_events.skip_json_whitespace(source, current + 1);
+        IF current < pg_catalog.octet_length(source)
+            AND pg_catalog.get_byte(source, current) = 93 THEN
+            result.kind := 'array';
+            result.canonical := '[]';
+            result.next_position := current + 1;
+            RETURN result;
+        END IF;
         LOOP
-            parts := parts || (
-                kernel_events.quote(key) || ':' || kernel_events.canonical(member, depth + 1)
-            );
+            member := kernel_events.parse_json_value(source, current, depth + 1);
+            parts := parts || member.canonical;
+            current := kernel_events.skip_json_whitespace(source, member.next_position);
+            IF current >= pg_catalog.octet_length(source) THEN
+                RAISE EXCEPTION 'unterminated JSON array' USING ERRCODE = '22023';
+            END IF;
+            current_byte := pg_catalog.get_byte(source, current);
+            IF current_byte = 93 THEN
+                result.kind := 'array';
+                result.canonical := '[' || pg_catalog.array_to_string(parts, ',') || ']';
+                result.next_position := current + 1;
+                RETURN result;
+            ELSIF current_byte <> 44 THEN
+                RAISE EXCEPTION 'expected comma or array terminator' USING ERRCODE = '22023';
+            END IF;
+            current := current + 1;
         END LOOP;
-        result := '{' || pg_catalog.array_to_string(parts, ',') || '}';
-    ELSE
-        RAISE EXCEPTION 'unsupported JSON value' USING ERRCODE = '22023';
+    ELSIF current_byte = 123 THEN
+        current := kernel_events.skip_json_whitespace(source, current + 1);
+        IF current < pg_catalog.octet_length(source)
+            AND pg_catalog.get_byte(source, current) = 125 THEN
+            result.kind := 'object';
+            result.canonical := '{}';
+            result.next_position := current + 1;
+            RETURN result;
+        END IF;
+        LOOP
+            current := kernel_events.skip_json_whitespace(source, current);
+            key_result := kernel_events.parse_json_string(source, current, true);
+            current := kernel_events.skip_json_whitespace(source, key_result.next_position);
+            IF current >= pg_catalog.octet_length(source)
+                OR pg_catalog.get_byte(source, current) <> 58 THEN
+                RAISE EXCEPTION 'expected object colon' USING ERRCODE = '22023';
+            END IF;
+            member := kernel_events.parse_json_value(source, current + 1, depth + 1);
+            decoded_keys := decoded_keys || key_result.decoded;
+            sort_keys := sort_keys || key_result.sort_key;
+            parts := parts || (key_result.canonical || ':' || member.canonical);
+            current := kernel_events.skip_json_whitespace(source, member.next_position);
+            IF current >= pg_catalog.octet_length(source) THEN
+                RAISE EXCEPTION 'unterminated JSON object' USING ERRCODE = '22023';
+            END IF;
+            current_byte := pg_catalog.get_byte(source, current);
+            IF current_byte = 125 THEN
+                FOR key_index IN
+                    SELECT keys.ordinality::integer
+                    FROM unnest(sort_keys) WITH ORDINALITY AS keys(sort_key, ordinality)
+                    ORDER BY keys.sort_key
+                LOOP
+                    IF decoded_keys[key_index] = previous_key THEN
+                        RAISE EXCEPTION 'duplicate object key' USING ERRCODE = '22023';
+                    END IF;
+                    previous_key := decoded_keys[key_index];
+                END LOOP;
+                FOR key_index IN
+                    SELECT keys.ordinality::integer
+                    FROM unnest(sort_keys) WITH ORDINALITY AS keys(sort_key, ordinality)
+                    ORDER BY keys.sort_key
+                LOOP
+                    sorted_parts := sorted_parts || parts[key_index];
+                END LOOP;
+                result.kind := 'object';
+                result.canonical := '{' || pg_catalog.array_to_string(sorted_parts, ',') || '}';
+                result.next_position := current + 1;
+                RETURN result;
+            ELSIF current_byte <> 44 THEN
+                RAISE EXCEPTION 'expected comma or object terminator' USING ERRCODE = '22023';
+            END IF;
+            current := current + 1;
+        END LOOP;
     END IF;
-    IF pg_catalog.octet_length(result) > 1048576 THEN
+    token_end := current;
+    WHILE token_end < pg_catalog.octet_length(source) LOOP
+        current_byte := pg_catalog.get_byte(source, token_end);
+        IF NOT (current_byte BETWEEN 48 AND 57 OR current_byte IN (43, 45, 46, 69, 101)) THEN
+            EXIT;
+        END IF;
+        token_end := token_end + 1;
+    END LOOP;
+    token := pg_catalog.convert_from(
+        pg_catalog.substr(source, current + 1, token_end - current), 'UTF8'
+    );
+    IF token COLLATE "C" !~ '^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$' THEN
+        RAISE EXCEPTION 'invalid JSON value or number' USING ERRCODE = '22023';
+    END IF;
+    BEGIN
+        float_value := token::float8;
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        RAISE EXCEPTION 'number is outside the IEEE 754 binary64 domain' USING ERRCODE = '22023';
+    END;
+    IF pg_catalog.strpos(token, '.') = 0 AND pg_catalog.strpos(token, 'e') = 0
+        AND pg_catalog.strpos(token, 'E') = 0 THEN
+        PERFORM kernel_events.validate_integer(float_value, token);
+    END IF;
+    result.kind := 'number';
+    result.canonical := kernel_events.number_from_float(float_value);
+    result.next_position := token_end;
+    RETURN result;
+END
+$function$;
+
+CREATE FUNCTION kernel_events.parse_json_document(source text)
+RETURNS kernel_events.value_result LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $function$
+DECLARE
+    source_bytes bytea := pg_catalog.convert_to(source, 'UTF8');
+    result kernel_events.value_result;
+    final_position integer;
+BEGIN
+    IF pg_catalog.octet_length(source_bytes) > 1048576 THEN
+        RAISE EXCEPTION 'JSON source exceeds 1 MiB' USING ERRCODE = '54000';
+    END IF;
+    result := kernel_events.parse_json_value(source_bytes, 0, 0);
+    final_position := kernel_events.skip_json_whitespace(source_bytes, result.next_position);
+    IF final_position <> pg_catalog.octet_length(source_bytes) THEN
+        RAISE EXCEPTION 'trailing content after JSON value' USING ERRCODE = '22023';
+    END IF;
+    IF pg_catalog.octet_length(result.canonical) > 1048576 THEN
         RAISE EXCEPTION 'canonical payload exceeds 1 MiB' USING ERRCODE = '54000';
     END IF;
+    result.next_position := final_position;
     RETURN result;
+END
+$function$;
+
+CREATE FUNCTION kernel_events.canonical(source text)
+RETURNS bytea LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $function$
+DECLARE
+    parsed kernel_events.value_result;
+BEGIN
+    parsed := kernel_events.parse_json_document(source);
+    RETURN pg_catalog.convert_to(parsed.canonical, 'UTF8');
 END
 $function$;
 
@@ -398,24 +692,16 @@ $function$;
 CREATE FUNCTION kernel_events.verify_domain_event()
 RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $function$
 DECLARE
-    v_canonical text;
+    v_parsed kernel_events.value_result;
     v_bytes bytea;
     v_head_seq bigint;
     v_previous_seq bigint;
 BEGIN
-    IF pg_catalog.octet_length(NEW.payload_source) > 1048576 THEN
-        RAISE EXCEPTION 'JSON source exceeds 1 MiB' USING ERRCODE = '54000';
+    v_parsed := kernel_events.parse_json_document(NEW.payload_source);
+    IF v_parsed.kind <> 'object' THEN
+        RAISE EXCEPTION 'event payload must be a JSON object' USING ERRCODE = '22023';
     END IF;
-    IF NOT (NEW.payload_source IS JSON WITH UNIQUE KEYS) THEN
-        RAISE EXCEPTION 'JSON source must be valid and contain unique object keys'
-            USING ERRCODE = '22023';
-    END IF;
-    PERFORM kernel_events.validate_integer_tokens(NEW.payload_source);
-    IF NEW.payload_source::jsonb <> NEW.payload THEN
-        RAISE EXCEPTION 'JSON source does not match JSONB payload' USING ERRCODE = '22023';
-    END IF;
-    v_canonical := kernel_events.canonical(NEW.payload, 0);
-    v_bytes := pg_catalog.convert_to(v_canonical, 'UTF8');
+    v_bytes := pg_catalog.convert_to(v_parsed.canonical, 'UTF8');
     IF v_bytes <> NEW.payload_jcs THEN
         RAISE EXCEPTION 'payload_jcs is not the database-computed canonical payload'
             USING ERRCODE = '22023';

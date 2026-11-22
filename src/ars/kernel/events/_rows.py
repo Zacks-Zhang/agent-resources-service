@@ -11,7 +11,7 @@ from .models import Aggregate, StoredEvent, digest
 
 EVENT_COLUMNS = """
     domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id,
-    event_type, occurred_at, schema_version, trace_id, payload, payload_source,
+    event_type, occurred_at, schema_version, trace_id, payload_source,
     payload_jcs, payload_hash
 """
 

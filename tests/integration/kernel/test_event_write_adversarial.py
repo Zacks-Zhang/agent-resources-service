@@ -49,11 +49,11 @@ async def _insert_event(
         text(
             "INSERT INTO kernel_events.domain_events ("
             "domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id, "
-            "event_type, occurred_at, schema_version, trace_id, payload, payload_source, "
+            "event_type, occurred_at, schema_version, trace_id, payload_source, "
             "payload_jcs, payload_hash"
             ") VALUES ('model', :tenant, :caller, :aggregate, :sequence, :event_id, "
             ":event_type, now(), :schema_version, :trace_id, "
-            "CAST(:payload AS jsonb), :payload_source, :payload_jcs, :payload_hash)"
+            ":payload_source, :payload_jcs, :payload_hash)"
         ),
         {
             "tenant": aggregate.tenant_id,
@@ -64,7 +64,6 @@ async def _insert_event(
             "event_type": event_type,
             "schema_version": schema_version,
             "trace_id": trace_id or "1" * 32,
-            "payload": payload_text,
             "payload_source": payload_text,
             "payload_jcs": payload_text.encode() if payload_jcs is None else payload_jcs,
             "payload_hash": payload_hash or digest({"value": 1}),
@@ -528,3 +527,81 @@ async def test_valid_direct_inbox_and_duplicate_delivery_remain_valid(
         assert first.status.value == "duplicate"
         assert second.status.value == "duplicate"
         assert first.last_applied_seq == second.last_applied_seq == event.aggregate_seq
+
+
+@pytest.mark.asyncio
+async def test_cross_source_attack_rolls_back_every_event_consumer_table(
+    session_factory, caller_scope
+) -> None:
+    aggregate, _, event, _ = await _seed(session_factory, caller_scope)
+    consumer = "rollback-guard"
+    tables = (
+        "kernel_events.aggregate_heads",
+        "kernel_events.domain_events",
+        "kernel_events.outbox_publications",
+        "kernel_events.consumer_cursors",
+        "kernel_events.consumer_inbox",
+        "kernel_events.consumer_gaps",
+        "kernel_events.consumer_conflicts",
+        "kernel_audit.audit_records",
+    )
+
+    async def counts(session) -> dict[str, int]:
+        return {
+            table: await session.scalar(text(f"SELECT count(*) FROM {table}")) for table in tables
+        }
+
+    async def apply(_session, _event) -> None:
+        return None
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        delivered = await ConsumerRepository(session, consumer).deliver(event, apply)
+        assert delivered.status.value == "applied"
+        before = await counts(session)
+
+    with pytest.raises(DBAPIError) as error_info:
+        async with caller_transaction(session_factory, caller_scope) as session:
+            parameters = consumer_parameters(consumer, aggregate)
+            attack_hash = digest({"value": "\\u0000"})
+            await session.execute(
+                text(
+                    "INSERT INTO kernel_events.consumer_gaps ("
+                    "consumer_name, domain, tenant_id, caller_id, aggregate_id, "
+                    "expected_seq, observed_seq, event_id, payload_hash"
+                    ") VALUES ("
+                    ":consumer_name, :domain, :tenant_id, :caller_id, :aggregate_id, "
+                    "2, 3, 'cross-source-attack', :payload_hash)"
+                ),
+                parameters | {"payload_hash": attack_hash},
+            )
+            await session.execute(
+                text(
+                    "INSERT INTO kernel_events.consumer_conflicts ("
+                    "consumer_name, domain, tenant_id, caller_id, aggregate_id, "
+                    "expected_seq, observed_seq, event_id, payload_hash, reason_code"
+                    ") VALUES ("
+                    ":consumer_name, :domain, :tenant_id, :caller_id, :aggregate_id, "
+                    "1, 2, 'cross-source-attack', :payload_hash, 'event_identity_mismatch')"
+                ),
+                parameters | {"payload_hash": attack_hash},
+            )
+            await _write_event(
+                session_factory,
+                caller_scope,
+                aggregate,
+                2,
+                "cross-source-attack",
+                payload_text=r'{"value":"\u0000"}',
+                payload_jcs=b'{"value":"\\\\u0000"}',
+                payload_hash=attack_hash,
+            )
+    assert getattr(error_info.value.orig, "sqlstate", None) == "22023"
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        assert await counts(session) == before
+        replayed = await EventLogRepository(session).replay(aggregate)
+        assert [item.event_id for item in replayed] == [event.event_id]
+        audits = await AuditRepository(session).for_event(
+            caller_scope.tenant_id, caller_scope.caller_id, event.event_id
+        )
+        assert len(audits) == 1

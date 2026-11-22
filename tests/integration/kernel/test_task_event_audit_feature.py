@@ -564,7 +564,8 @@ def assert_invalid_payloads_preserve_history(session_factory, caller_scope, bdd_
 
 
 @given(
-    "canonical vectors for Unicode, NFC and NFD, emoji keys, numbers, nesting, ordering, "
+    "canonical vectors for Unicode, NUL and control characters, NFC and NFD, emoji keys, "
+    "numbers, nesting, ordering, "
     "and whitespace"
 )
 def canonical_vectors(session_factory, caller_scope, bdd_state) -> None:
@@ -575,6 +576,13 @@ def canonical_vectors(session_factory, caller_scope, bdd_state) -> None:
         {"😀": 1, "�": 2, "\uffff": 3},
         {"z": [{"b": 2, "a": 1}], "a": {"😀": "x"}},
         {"text": " a \n\t😀 "},
+        {
+            "actual": "\0",
+            "literal": "\\u0000",
+            "\0": "actual-nul-key",
+            "\\u0000": "literal-escape-key",
+        },
+        {"controls": "".join(chr(value) for value in range(1, 32)), "pair": "😀"},
     ]
     aggregate = aggregate_for(caller_scope, "golden-vectors")
 
@@ -634,7 +642,7 @@ def assert_database_matches_golden(session_factory, caller_scope, bdd_state) -> 
             for index, event_id in enumerate(bdd_state["event_ids"]):
                 result = await session.execute(
                     text(
-                        "SELECT payload, payload_source, payload_jcs, payload_hash, "
+                        "SELECT payload_source, payload_jcs, payload_hash, "
                         "encode(sha256(payload_jcs), 'hex') AS database_hash "
                         "FROM kernel_events.domain_events WHERE event_id = :event_id"
                     ),
@@ -649,7 +657,6 @@ def assert_database_matches_golden(session_factory, caller_scope, bdd_state) -> 
         assert bytes(row["payload_jcs"]) == expected_jcs
         assert row["payload_hash"] == expected_hash
         assert row["database_hash"] == expected_hash.removeprefix("sha256:")
-        assert row["payload"] == bdd_state["vectors"][index]
         # Source retains original number lexemes; it is not a canonical declaration.
         assert isinstance(row["payload_source"], str)
         if index == NUMBER_VECTOR_INDEX:
