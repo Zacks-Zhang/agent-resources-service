@@ -452,8 +452,10 @@ BEGIN
         error_digest = p_error_digest, completed_at = clock_timestamp()
         WHERE tenant_id = p_tenant_id AND caller_id = p_caller_id AND task_id = p_task_id
         AND attempt = p_attempt AND lease_owner = p_owner AND lease_epoch = p_lease_epoch
-        AND fencing_epoch = p_fencing_epoch AND state IN ('PREPARED', 'SEND_AUTHORIZED')
-        AND (p_status <> 'succeeded' OR state = 'SEND_AUTHORIZED') RETURNING * INTO v_attempt;
+        AND fencing_epoch = p_fencing_epoch AND (
+            (state = 'PREPARED' AND p_status IN ('failed', 'cancelled'))
+            OR (state = 'SEND_AUTHORIZED' AND p_status IN ('succeeded', 'failed'))
+        ) RETURNING * INTO v_attempt;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'attempt outcome violates its send state' USING ERRCODE = 'T0005';
     END IF;
