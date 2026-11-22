@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import pytest
-from integration.kernel.kernel_steps import aggregate_for
+from integration.kernel.kernel_steps import aggregate_for, event_draft
 from integration.kernel.runtime import CallerScope, caller_transaction
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -362,6 +362,15 @@ async def test_direct_sql_valid_event_replay_and_audit_use_same_jcs(
     event_id = "valid-jcs-event"
     async with caller_transaction(session_factory, caller_scope) as session:
         await _insert_event(session, aggregate, event_id, payload)
+        await session.execute(
+            text(
+                "INSERT INTO kernel_events.outbox_publications ("
+                "domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id) "
+                "SELECT domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id "
+                "FROM kernel_events.domain_events WHERE event_id = :event_id"
+            ),
+            {"event_id": event_id},
+        )
         await _insert_audit(session, aggregate, event_id, "audit-valid-jcs")
 
     async with caller_transaction(session_factory, caller_scope) as session:
@@ -376,6 +385,13 @@ async def test_direct_sql_valid_event_replay_and_audit_use_same_jcs(
         assert len(audits) == 1
         assert audits[0].event_aggregate_seq == stored.aggregate_seq
         assert audits[0].source_revision == stored.aggregate_seq
+        outbox = await session.scalar(
+            text(
+                "SELECT count(*) FROM kernel_events.outbox_publications WHERE event_id = :event_id"
+            ),
+            {"event_id": event_id},
+        )
+        assert outbox == 1
 
 
 @pytest.mark.asyncio
@@ -462,6 +478,181 @@ async def test_integer_and_failure_boundaries(
     with pytest.raises(DBAPIError):
         async with caller_transaction(session_factory, caller_scope) as session:
             await session.scalar(text("SELECT kernel_events.quote(pg_catalog.chr(0))"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "integer_text",
+    (
+        "295147905179352830000",
+        "295147905179352825856",
+        "-295147905179352830000",
+        "-295147905179352825856",
+    ),
+    ids=("canonical-positive", "exact-positive", "canonical-negative", "exact-negative"),
+)
+async def test_integer_source_accepts_exact_or_canonical_binary64_value(
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    integer_text: str,
+) -> None:
+    aggregate = aggregate_for(caller_scope, f"integer-source-{uuid.uuid4().hex}")
+    canonical = ('{"value":' + integer_text + "}").encode()
+    if integer_text.lstrip("-") == "295147905179352825856":
+        canonical = (
+            '{"value":' + ("-" if integer_text.startswith("-") else "") + "295147905179352830000}"
+        ).encode()
+    event_id = f"integer-{uuid.uuid4().hex}"
+    async with caller_transaction(session_factory, caller_scope) as session:
+        await _insert_event(
+            session,
+            aggregate,
+            event_id,
+            {"value": 0},
+            EventOverrides(
+                source='{"value":' + integer_text + "}",
+                payload_jcs=canonical,
+                payload_hash=_hash(canonical),
+            ),
+        )
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        events = await EventLogRepository(session).replay(aggregate)
+        assert len(events) == 1
+        assert events[0].payload_hash == _hash(canonical)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "integer_text",
+    (
+        "9007199254740993",
+        "9007199254740995",
+        "295147905179352825857",
+        "295147905179352829999",
+        "-295147905179352825857",
+        "-295147905179352829999",
+    ),
+)
+async def test_integer_source_rejects_third_lossy_value(
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    integer_text: str,
+) -> None:
+    aggregate = aggregate_for(caller_scope, f"lossy-integer-{uuid.uuid4().hex}")
+    with pytest.raises(DBAPIError):
+        async with caller_transaction(session_factory, caller_scope) as session:
+            await _insert_event(
+                session,
+                aggregate,
+                f"lossy-{uuid.uuid4().hex}",
+                {"value": 0},
+                EventOverrides(
+                    source='{"value":' + integer_text + "}",
+                    payload_jcs=b'{"value":0}',
+                    payload_hash=_hash(b'{"value":0}'),
+                ),
+            )
+
+
+@pytest.mark.asyncio
+async def test_repository_accepts_exact_and_canonical_integer_sources(
+    session_factory: async_sessionmaker[AsyncSession], caller_scope: CallerScope
+) -> None:
+    aggregate = aggregate_for(caller_scope, "repository-integer-source")
+    values = (
+        295147905179352830000,
+        295147905179352825856,
+        -295147905179352830000,
+        -295147905179352825856,
+    )
+    for index, value in enumerate(values, start=1):
+        async with caller_transaction(session_factory, caller_scope) as session:
+            stored = await EventLogRepository(session).append(
+                event_draft(aggregate, f"repository-integer-{index}", {"value": value})
+            )
+            assert stored.aggregate_seq == index
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        events = await EventLogRepository(session).replay(aggregate)
+        assert [event.aggregate_seq for event in events] == [1, 2, 3, 4]
+        assert [event.payload for event in events] == [{"value": value} for value in values]
+        assert events[0].payload_hash == events[1].payload_hash
+        assert events[2].payload_hash == events[3].payload_hash
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "folded"),
+    (
+        ('{"value":1,"value":2}', {"value": 2}),
+        ('{"value":1,"\\u0076alue":2}', {"value": 2}),
+        ('{"outer":{"value":1,"value":2}}', {"outer": {"value": 2}}),
+        ('{"😀":1,"\\ud83d\\ude00":2}', {"😀": 2}),
+    ),
+    ids=("plain", "escaped", "nested", "surrogate-pair"),
+)
+async def test_duplicate_json_keys_are_rejected_before_jsonb(
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    source: str,
+    folded: dict,
+) -> None:
+    aggregate = aggregate_for(caller_scope, f"duplicate-key-{uuid.uuid4().hex}")
+    canonical = canonical_bytes(folded)
+    event_id = f"duplicate-{uuid.uuid4().hex}"
+    with pytest.raises(DBAPIError):
+        async with caller_transaction(session_factory, caller_scope) as session:
+            await _insert_event(
+                session,
+                aggregate,
+                event_id,
+                folded,
+                EventOverrides(
+                    source=source,
+                    payload_jcs=canonical,
+                    payload_hash=_hash(canonical),
+                ),
+            )
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        count = await session.scalar(
+            text("SELECT count(*) FROM kernel_events.domain_events WHERE event_id = :event_id"),
+            {"event_id": event_id},
+        )
+        assert count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "payload"),
+    (
+        ('{"left":{"value":1},"right":{"value":2}}', {"left": {"value": 1}, "right": {"value": 2}}),
+        ('{"é":1,"e\\u0301":2}', {"é": 1, "e\u0301": 2}),
+    ),
+    ids=("different-objects", "nfc-nfd"),
+)
+async def test_nonduplicate_unicode_and_nested_keys_remain_valid(
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    source: str,
+    payload: dict,
+) -> None:
+    aggregate = aggregate_for(caller_scope, f"distinct-key-{uuid.uuid4().hex}")
+    canonical = canonical_bytes(payload)
+    event_id = f"distinct-{uuid.uuid4().hex}"
+    async with caller_transaction(session_factory, caller_scope) as session:
+        await _insert_event(
+            session,
+            aggregate,
+            event_id,
+            payload,
+            EventOverrides(source=source, payload_jcs=canonical, payload_hash=_hash(canonical)),
+        )
+    async with caller_transaction(session_factory, caller_scope) as session:
+        replayed = await EventLogRepository(session).replay(aggregate)
+        assert replayed[0].payload == payload
+        assert replayed[0].payload_hash == _hash(canonical)
 
 
 @pytest.mark.parametrize("size", (100_000, 1_000_000), ids=("100k", "1m"))

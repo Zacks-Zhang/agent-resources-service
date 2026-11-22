@@ -27,7 +27,7 @@ uv run pytest
 uv build
 ```
 
-`uv run pytest` 同时运行分支覆盖率、Gherkin 场景和 import-linter 负向验证；当前 100% 覆盖率门槛来自 16/16 statements 的实测基线。依赖方向另由 `uv run lint-imports` 在正向配置上验证。
+`uv run pytest` 同时运行分支覆盖率、Gherkin 场景和 import-linter 负向验证；`src` 的 statement 与 branch 覆盖率门槛均为 100%，实际数量随代码变化，PR 应记录本次真实结果而不是引用旧行数。依赖方向另由 `uv run lint-imports` 在正向配置上验证。
 
 夜间定时和手动工作流运行 `uv run mutmut run` 与 `uv run mutmut results`。变异测试不阻塞 PR，但需如实记录并人工审查存活变异体。
 
@@ -37,6 +37,7 @@ uv build
 2. 保持变更聚焦，只包含解决当前问题所需的修改，并补充必要的测试和文档。
 3. 用户可见的变化应更新 [CHANGELOG.md](CHANGELOG.md) 的 `Unreleased` 部分。
 4. 提交前自审完整 diff，不包含敏感信息、无关文件或无法解释的生成物。
+5. 提交 PR 前完成文档影响分析，并在同一 PR 更新受影响的设计、使用、迁移和协作文档；未同步受影响文档的 PR 不视为完成。安装、配置、公开入口和流程均未变化时，应说明对应文档无需修改的理由。
 
 ## Pull Request
 
@@ -59,3 +60,4 @@ uv build
 - 启用前须确认模型调用费用，以及将 PR diff 发送至所配置模型服务的数据合规要求，尤其是私有仓库和 fork PR。
 - 工作流使用 `pull_request_target`，但不检出或执行 PR 代码；PR-Agent 通过 GitHub API 读取差异。不要为支持 fork 自动审查而引入 checkout、构建或测试步骤。
 - AI Review 可能漏报或误报，维护者必须核实意见；它是非阻塞辅助信号，不应设为必需合并门禁。
+- 每个 AI finding 必须关联精确 HEAD，并以 `open`、`fixed`、`dismissed-false-positive`、`intentional` 或 `deferred` 结束。`fixed` 须由非作者 verifier 或指定维护者在最终 HEAD 重跑证据后确认；误报须写明理由，延期须记录责任人、Issue 和期限。作者不能只凭新提交自行关闭 finding，AI 运行取消、超时或连接失败不构成任何 finding 终态，也不等于批准。

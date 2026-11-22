@@ -285,6 +285,69 @@ def test_event_from_row_uses_source_to_preserve_binary64_number_lexeme() -> None
     assert event_from_row(base).payload == {"value": 1e23}
 
 
+@pytest.mark.parametrize(
+    ("payload_source", "payload"),
+    [
+        ('{"a":1,"a":2}', {"a": 2}),
+        ('{"a":1,"\\u0061":2}', {"a": 2}),
+        ('{"outer":{"a":1,"a":2}}', {"outer": {"a": 2}}),
+        ('{"😀":1,"\\ud83d\\ude00":2}', {"😀": 2}),
+    ],
+    ids=("plain", "escaped", "nested", "surrogate-pair"),
+)
+def test_event_from_row_rejects_duplicate_keys_with_otherwise_valid_jcs(
+    payload_source: str, payload: dict[str, Any]
+) -> None:
+    base = {
+        "domain": "skill",
+        "tenant_id": "tenant-1",
+        "caller_id": "caller-a",
+        "aggregate_id": "aggregate-1",
+        "aggregate_seq": 1,
+        "event_id": "event-1",
+        "event_type": "skill.created",
+        "occurred_at": NOW,
+        "schema_version": "1.0.0",
+        "trace_id": "1" * 32,
+        "payload": payload,
+        "payload_source": payload_source,
+        "payload_jcs": canonical_bytes(payload),
+        "payload_hash": digest(payload),
+    }
+    with pytest.raises(ValueError, match="duplicate object key"):
+        event_from_row(base)
+
+
+@pytest.mark.parametrize(
+    ("payload_source", "payload"),
+    [
+        ('{"a":1,"nested":{"a":2}}', {"a": 1, "nested": {"a": 2}}),
+        ('{"é":1,"e\\u0301":2}', {"é": 1, "e\u0301": 2}),
+    ],
+    ids=("different-objects", "nfc-nfd"),
+)
+def test_event_from_row_allows_distinct_decoded_keys(
+    payload_source: str, payload: dict[str, Any]
+) -> None:
+    base = {
+        "domain": "skill",
+        "tenant_id": "tenant-1",
+        "caller_id": "caller-a",
+        "aggregate_id": "aggregate-1",
+        "aggregate_seq": 1,
+        "event_id": "event-1",
+        "event_type": "skill.created",
+        "occurred_at": NOW,
+        "schema_version": "1.0.0",
+        "trace_id": "1" * 32,
+        "payload": payload,
+        "payload_source": payload_source,
+        "payload_jcs": canonical_bytes(payload),
+        "payload_hash": digest(payload),
+    }
+    assert event_from_row(base).payload == payload
+
+
 def inbox_row(event: StoredEvent, **changes: Any) -> dict[str, Any]:
     values = {
         "event_id": event.event_id,

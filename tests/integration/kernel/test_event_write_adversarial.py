@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
+from datetime import timedelta
 
 import pytest
 from integration.kernel.kernel_steps import aggregate_for, audit_for, event_draft, task_command
-from integration.kernel.runtime import caller_transaction
+from integration.kernel.runtime import CallerScope, caller_transaction
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from ars.kernel.audit import AuditRepository
-from ars.kernel.events import EventLogRepository
+from ars.kernel.events import ConsumerRepository, EventLogRepository
+from ars.kernel.events.consumer import consumer_parameters
 from ars.kernel.events.models import digest
 from ars.kernel.tasks import TaskRepository
 
@@ -269,3 +272,259 @@ async def test_writer_sequence_gap_rolls_back_head_and_event(session_factory, ca
         assert head is not None
         assert head[0] == valid_event.aggregate_seq
         assert count.scalar_one() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed_first_event", (False, True), ids=("empty-stream", "event-one"))
+async def test_direct_head_and_event_100_roll_back_everything(
+    session_factory, caller_scope, seed_first_event: bool
+) -> None:
+    aggregate = aggregate_for(caller_scope, f"head-100-{seed_first_event}")
+    retained_seq = 0
+    if seed_first_event:
+        async with caller_transaction(session_factory, caller_scope) as session:
+            retained = await EventLogRepository(session).append(
+                event_draft(aggregate, "retained-event-one")
+            )
+            retained_seq = retained.aggregate_seq
+
+    with pytest.raises(DBAPIError):
+        async with caller_transaction(session_factory, caller_scope) as session:
+            await session.execute(
+                text(
+                    "INSERT INTO kernel_events.aggregate_heads ("
+                    "domain, tenant_id, caller_id, aggregate_id, last_event_seq"
+                    ") VALUES (:domain, :tenant, :caller, :aggregate, 100) "
+                    "ON CONFLICT (domain, tenant_id, caller_id, aggregate_id) "
+                    "DO UPDATE SET last_event_seq = 100"
+                ),
+                {
+                    "domain": aggregate.domain,
+                    "tenant": aggregate.tenant_id,
+                    "caller": aggregate.caller_id,
+                    "aggregate": aggregate.aggregate_id,
+                },
+            )
+            await _insert_event(session, aggregate, 100, "head-100-event")
+            await session.execute(
+                text(
+                    "INSERT INTO kernel_events.outbox_publications ("
+                    "domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id"
+                    ") VALUES ('model', :tenant, :caller, :aggregate, 100, 'head-100-event')"
+                ),
+                {
+                    "tenant": aggregate.tenant_id,
+                    "caller": aggregate.caller_id,
+                    "aggregate": aggregate.aggregate_id,
+                },
+            )
+            await session.execute(
+                text(
+                    "INSERT INTO kernel_audit.audit_records ("
+                    "audit_id, occurred_at, tenant_id, caller_id, principal_id, domain, "
+                    "action, outcome, request_id, trace_id, request_hash, resource_digest, "
+                    "reason_code, evidence_hash, event_id, event_domain, "
+                    "event_aggregate_id, event_aggregate_seq, source_revision"
+                    ") VALUES ("
+                    "'audit-head-100', now(), :tenant, :caller, 'principal-test', 'model', "
+                    "'task.create', 'succeeded', 'request-test', :trace, :hash, :hash, "
+                    "'completed', :hash, 'head-100-event', 'model', :aggregate, 100, 100)"
+                ),
+                {
+                    "tenant": aggregate.tenant_id,
+                    "caller": aggregate.caller_id,
+                    "aggregate": aggregate.aggregate_id,
+                    "trace": "1" * 32,
+                    "hash": "sha256:" + "a" * 64,
+                },
+            )
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        head = await EventLogRepository(session).head(aggregate)
+        assert head is None if retained_seq == 0 else head is not None
+        if head is not None:
+            assert head[0] == retained_seq
+        events = await EventLogRepository(session).replay(aggregate)
+        assert [event.aggregate_seq for event in events] == list(range(1, retained_seq + 1))
+        count = await session.scalar(
+            text(
+                "SELECT count(*) FROM kernel_events.domain_events WHERE event_id = 'head-100-event'"
+            )
+        )
+        assert count == 0
+        outbox = await session.scalar(
+            text(
+                "SELECT count(*) FROM kernel_events.outbox_publications "
+                "WHERE event_id = 'head-100-event'"
+            )
+        )
+        audits = await session.scalar(
+            text(
+                "SELECT count(*) FROM kernel_audit.audit_records WHERE event_id = 'head-100-event'"
+            )
+        )
+        assert outbox == audits == 0
+
+
+@pytest.mark.asyncio
+async def test_two_connections_append_sequences_one_and_two(session_factory, caller_scope) -> None:
+    aggregate = aggregate_for(caller_scope, "concurrent-append")
+
+    async def append(event_id: str) -> int:
+        async with caller_transaction(session_factory, caller_scope) as session:
+            event = await EventLogRepository(session).append(event_draft(aggregate, event_id))
+            return event.aggregate_seq
+
+    sequences = await asyncio.gather(append("concurrent-event-a"), append("concurrent-event-b"))
+    assert sorted(sequences) == [1, 2]
+    async with caller_transaction(session_factory, caller_scope) as session:
+        events = await EventLogRepository(session).replay(aggregate)
+        assert [event.aggregate_seq for event in events] == [1, 2]
+        assert {event.event_id for event in events} == {
+            "concurrent-event-a",
+            "concurrent-event-b",
+        }
+        outbox = await session.scalar(
+            text(
+                "SELECT count(*) FROM kernel_events.outbox_publications "
+                "WHERE aggregate_id = :aggregate_id"
+            ),
+            {"aggregate_id": aggregate.aggregate_id},
+        )
+        assert outbox == len(sequences)
+
+
+async def _insert_inbox(session, event, consumer: str, **changes) -> None:
+    parameters = consumer_parameters(consumer, event.aggregate) | {
+        "aggregate_seq": event.aggregate_seq,
+        "event_id": event.event_id,
+        "event_type": event.event_type,
+        "occurred_at": event.occurred_at,
+        "schema_version": event.schema_version,
+        "trace_id": event.trace_id,
+        "payload_hash": event.payload_hash,
+    }
+    parameters.update(changes)
+    columns = ", ".join(parameters)
+    values = ", ".join(f":{name}" for name in parameters)
+    await session.execute(
+        text(f"INSERT INTO kernel_events.consumer_inbox ({columns}) VALUES ({values})"),
+        parameters,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    (
+        {"domain": "skill"},
+        {"aggregate_id": "other-aggregate"},
+        {"aggregate_seq": 2},
+        {"event_type": "resource.deleted"},
+        {"occurred_at": "2000-01-01T00:00:00Z"},
+        {"schema_version": "2.0.0"},
+        {"trace_id": "f" * 32},
+        {"payload_hash": "sha256:" + "0" * 64},
+        {"event_id": "nonexistent-event"},
+    ),
+    ids=(
+        "domain",
+        "aggregate",
+        "sequence",
+        "event-type",
+        "occurred-at",
+        "schema-version",
+        "trace-id",
+        "payload-hash",
+        "missing-event",
+    ),
+)
+async def test_direct_inbox_insert_must_match_source_event(
+    session_factory, caller_scope, change: dict
+) -> None:
+    aggregate, _, event, _ = await _seed(session_factory, caller_scope)
+    consumer = f"tampered-{uuid.uuid4().hex}"
+    if "occurred_at" in change:
+        change["occurred_at"] = event.occurred_at + timedelta(seconds=1)
+
+    with pytest.raises(DBAPIError) as error_info:
+        async with caller_transaction(session_factory, caller_scope) as session:
+            parameters = consumer_parameters(consumer, aggregate)
+            await session.execute(
+                text(
+                    "INSERT INTO kernel_events.consumer_cursors ("
+                    "consumer_name, domain, tenant_id, caller_id, aggregate_id, last_applied_seq"
+                    ") VALUES ("
+                    ":consumer_name, :domain, :tenant_id, :caller_id, :aggregate_id, 1)"
+                ),
+                parameters,
+            )
+            await session.execute(
+                text(
+                    "INSERT INTO kernel_events.consumer_conflicts ("
+                    "consumer_name, domain, tenant_id, caller_id, aggregate_id, "
+                    "expected_seq, observed_seq, event_id, payload_hash, reason_code"
+                    ") VALUES ("
+                    ":consumer_name, :domain, :tenant_id, :caller_id, :aggregate_id, "
+                    "1, 1, :event_id, :payload_hash, 'event_identity_mismatch')"
+                ),
+                parameters | {"event_id": event.event_id, "payload_hash": event.payload_hash},
+            )
+            await _insert_inbox(session, event, consumer, **change)
+    assert getattr(error_info.value.orig, "sqlstate", None) == "A0005", str(error_info.value)
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        for table in ("consumer_inbox", "consumer_conflicts", "consumer_cursors"):
+            count = await session.scalar(
+                text(
+                    f"SELECT count(*) FROM kernel_events.{table} "
+                    "WHERE consumer_name = :consumer_name"
+                ),
+                {"consumer_name": consumer},
+            )
+            assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_cross_caller_inbox_reference_is_rejected(session_factory, caller_scope) -> None:
+    _, _, event, _ = await _seed(session_factory, caller_scope)
+    other = CallerScope(caller_scope.tenant_id, "other-caller")
+    with pytest.raises(DBAPIError) as error_info:
+        async with caller_transaction(session_factory, other) as session:
+            await _insert_inbox(session, event, "cross-caller", caller_id=other.caller_id)
+    assert getattr(error_info.value.orig, "sqlstate", None) == "A0005"
+
+    async with caller_transaction(session_factory, other) as session:
+        for table in ("consumer_inbox", "consumer_conflicts", "consumer_cursors"):
+            count = await session.scalar(text(f"SELECT count(*) FROM kernel_events.{table}"))
+            assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_valid_direct_inbox_and_duplicate_delivery_remain_valid(
+    session_factory, caller_scope
+) -> None:
+    aggregate, _, event, _ = await _seed(session_factory, caller_scope)
+    consumer = "direct-sql-inbox"
+    async with caller_transaction(session_factory, caller_scope) as session:
+        parameters = consumer_parameters(consumer, aggregate)
+        await session.execute(
+            text(
+                "INSERT INTO kernel_events.consumer_cursors ("
+                "consumer_name, domain, tenant_id, caller_id, aggregate_id, last_applied_seq"
+                ") VALUES ("
+                ":consumer_name, :domain, :tenant_id, :caller_id, :aggregate_id, 1)"
+            ),
+            parameters,
+        )
+        await _insert_inbox(session, event, consumer)
+
+    async def unexpected_apply(*_args) -> None:
+        raise AssertionError("duplicate delivery must not execute the projection")
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        first = await ConsumerRepository(session, consumer).deliver(event, unexpected_apply)
+        second = await ConsumerRepository(session, consumer).deliver(event, unexpected_apply)
+        assert first.status.value == "duplicate"
+        assert second.status.value == "duplicate"
+        assert first.last_applied_seq == second.last_applied_seq == event.aggregate_seq

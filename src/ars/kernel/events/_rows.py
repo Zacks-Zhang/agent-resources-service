@@ -20,11 +20,20 @@ def json_text(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate object key")
+        result[key] = value
+    return result
+
+
 def event_from_row(row: Mapping[str, Any]) -> StoredEvent:
     payload_source = row["payload_source"]
     if not isinstance(payload_source, str):
         raise ValueError("payload_source must be original JSON text")
-    payload = json.loads(payload_source)
+    payload = json.loads(payload_source, object_pairs_hook=_unique_object)
     payload_jcs = row["payload_jcs"]
     if isinstance(payload_jcs, memoryview):
         payload_jcs = payload_jcs.tobytes()

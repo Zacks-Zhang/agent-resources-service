@@ -198,7 +198,11 @@ BEGIN
         END IF;
         exact_value := mantissa / divisor;
     END IF;
-    IF exact_value <> pg_catalog.abs(original_text::numeric) THEN
+    IF exact_value = pg_catalog.abs(original_text::numeric) THEN
+        RETURN;
+    END IF;
+    IF pg_catalog.abs(kernel_events.number_from_float(float_value)::numeric)
+        <> pg_catalog.abs(original_text::numeric) THEN
         RAISE EXCEPTION 'integer is not exactly representable in IEEE 754 binary64'
             USING ERRCODE = '22023';
     END IF;
@@ -397,9 +401,14 @@ DECLARE
     v_canonical text;
     v_bytes bytea;
     v_head_seq bigint;
+    v_previous_seq bigint;
 BEGIN
     IF pg_catalog.octet_length(NEW.payload_source) > 1048576 THEN
         RAISE EXCEPTION 'JSON source exceeds 1 MiB' USING ERRCODE = '54000';
+    END IF;
+    IF NOT (NEW.payload_source IS JSON WITH UNIQUE KEYS) THEN
+        RAISE EXCEPTION 'JSON source must be valid and contain unique object keys'
+            USING ERRCODE = '22023';
     END IF;
     PERFORM kernel_events.validate_integer_tokens(NEW.payload_source);
     IF NEW.payload_source::jsonb <> NEW.payload THEN
@@ -421,10 +430,20 @@ BEGIN
         FROM kernel_events.aggregate_heads AS h
         WHERE h.domain = NEW.domain AND h.tenant_id = NEW.tenant_id
         AND h.caller_id = NEW.caller_id AND h.aggregate_id = NEW.aggregate_id
-        FOR SHARE;
+        FOR UPDATE;
     IF NOT FOUND OR v_head_seq IS DISTINCT FROM NEW.aggregate_seq THEN
         RAISE EXCEPTION 'aggregate head does not match the event sequence'
             USING ERRCODE = '22023';
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        SELECT pg_catalog.max(e.aggregate_seq) INTO v_previous_seq
+            FROM kernel_events.domain_events AS e
+            WHERE e.domain = NEW.domain AND e.tenant_id = NEW.tenant_id
+            AND e.caller_id = NEW.caller_id AND e.aggregate_id = NEW.aggregate_id;
+        IF NEW.aggregate_seq IS DISTINCT FROM COALESCE(v_previous_seq, 0::bigint) + 1 THEN
+            RAISE EXCEPTION 'event sequence does not immediately follow retained history'
+                USING ERRCODE = '22023';
+        END IF;
     END IF;
     RETURN NEW;
 END
@@ -532,6 +551,38 @@ CREATE TABLE kernel_events.consumer_inbox (
         domain IN ('skill', 'mcp', 'knowledge', 'ontology', 'memory', 'model')
     )
 );
+
+CREATE FUNCTION kernel_events.verify_consumer_inbox()
+RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $function$
+DECLARE
+    v_event kernel_events.domain_events%ROWTYPE;
+BEGIN
+    SELECT * INTO v_event
+        FROM kernel_events.domain_events AS e
+        WHERE e.tenant_id = NEW.tenant_id AND e.caller_id = NEW.caller_id
+        AND e.event_id = NEW.event_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'inbox event does not exist in the caller scope'
+            USING ERRCODE = 'A0005';
+    END IF;
+    IF NEW.domain IS DISTINCT FROM v_event.domain
+        OR NEW.aggregate_id IS DISTINCT FROM v_event.aggregate_id
+        OR NEW.aggregate_seq IS DISTINCT FROM v_event.aggregate_seq
+        OR NEW.event_type IS DISTINCT FROM v_event.event_type
+        OR NEW.occurred_at IS DISTINCT FROM v_event.occurred_at
+        OR NEW.schema_version IS DISTINCT FROM v_event.schema_version
+        OR NEW.trace_id IS DISTINCT FROM v_event.trace_id
+        OR NEW.payload_hash IS DISTINCT FROM v_event.payload_hash THEN
+        RAISE EXCEPTION 'inbox evidence does not match the stored event'
+            USING ERRCODE = 'A0005';
+    END IF;
+    RETURN NEW;
+END
+$function$;
+
+CREATE TRIGGER consumer_inbox_source_verified
+    BEFORE INSERT ON kernel_events.consumer_inbox
+    FOR EACH ROW EXECUTE FUNCTION kernel_events.verify_consumer_inbox();
 
 CREATE TABLE kernel_events.consumer_gaps (
     consumer_name text COLLATE "C" NOT NULL,
