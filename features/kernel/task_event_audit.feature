@@ -24,3 +24,17 @@ Feature: Durable task, event, and audit kernel
     When any part of the combined transaction fails
     Then no task, event, outbox publication, or success audit is visible
     And retained audit links the caller, task, event, and revisions without secrets
+
+  Scenario: Direct SQL cannot persist an event that replay cannot decode
+    Given a valid stored event and a direct SQL writer
+    When the writer submits event metadata with an invalid type, schema version, or zero trace id
+    Then every invalid event is rejected without a source row or correlated audit
+    When the writer submits a payload with invalid canonical bytes or a mismatched digest
+    Then the payload is rejected without changing the valid event replay or audit history
+
+  Scenario: Database JCS agrees with independent canonical vectors
+    Given canonical vectors for Unicode, NFC and NFD, emoji keys, numbers, nesting, ordering, and whitespace
+    When the repository and direct SQL writer persist those vectors
+    Then the database independently computes the same canonical bytes and SHA-256 digest as the golden implementation
+    And valid events replay with the same payload and digest used by their audit records
+    And noncanonical or excessive input fails closed with a complete transaction rollback

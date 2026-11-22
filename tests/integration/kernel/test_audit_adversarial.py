@@ -6,7 +6,6 @@ from datetime import UTC, datetime
 
 import pytest
 from integration.kernel.kernel_steps import (
-    HASH,
     aggregate_for,
     audit_for,
     event_draft,
@@ -18,6 +17,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
+from ars.contracts.canonicalization import canonical_bytes
 from ars.kernel.audit import (
     AuditCorrelationError,
     AuditDigest,
@@ -26,6 +26,7 @@ from ars.kernel.audit import (
 )
 from ars.kernel.audit.repository import COLUMNS, FIELDS
 from ars.kernel.events import EventLogRepository
+from ars.kernel.events.models import digest
 from ars.kernel.tasks import TaskRepository
 
 SECRET = "bearer:synthetic-secret-value"
@@ -85,13 +86,34 @@ async def _insert_event(
     sequence: int,
 ) -> None:
     async with caller_transaction(factory, scope) as session:
+        head = await session.execute(
+            text(
+                "INSERT INTO kernel_events.aggregate_heads ("
+                "domain, tenant_id, caller_id, aggregate_id, last_event_seq"
+                ") VALUES ('model', :tenant, :caller, :aggregate, :sequence) "
+                "ON CONFLICT (domain, tenant_id, caller_id, aggregate_id) "
+                "DO UPDATE SET last_event_seq = EXCLUDED.last_event_seq "
+                "WHERE aggregate_heads.last_event_seq = :previous"
+            ),
+            {
+                "tenant": scope.tenant_id,
+                "caller": scope.caller_id,
+                "aggregate": aggregate_id,
+                "sequence": sequence,
+                "previous": sequence - 1,
+            },
+        )
+        if getattr(head, "rowcount", 0) != 1:
+            raise RuntimeError("negative-control aggregate head setup failed")
         await session.execute(
             text(
                 "INSERT INTO kernel_events.domain_events ("
                 "domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id, "
-                "event_type, occurred_at, schema_version, trace_id, payload, payload_hash"
+                "event_type, occurred_at, schema_version, trace_id, payload, payload_source, "
+                "payload_jcs, payload_hash"
                 ") VALUES ('model', :tenant, :caller, :aggregate, :sequence, :event_id, "
-                "'resource.changed', :occurred, '1.0.0', :trace, CAST('{}' AS jsonb), :hash)"
+                "'resource.changed', :occurred, '1.0.0', :trace, CAST('{}' AS jsonb), "
+                ":payload_source, :payload_jcs, :payload_hash)"
             ),
             {
                 "tenant": scope.tenant_id,
@@ -101,7 +123,9 @@ async def _insert_event(
                 "event_id": event_id,
                 "occurred": datetime.now(UTC),
                 "trace": uuid.uuid4().hex,
-                "hash": HASH,
+                "payload_source": "{}",
+                "payload_jcs": canonical_bytes({}),
+                "payload_hash": digest({}),
             },
         )
 
@@ -449,7 +473,7 @@ async def test_scope_identifier_is_enforced_without_polluting_reads(
         )
         assert event_error is not None
         assert audit_error is not None
-        assert getattr(event_error.orig, "sqlstate", None) == "23514"
+        assert getattr(event_error.orig, "sqlstate", None) in {"23514", "22023"}
         assert getattr(audit_error.orig, "sqlstate", None) in {"23514", "A0002"}
         assert event_count.scalar_one() == 0
         assert audit_count.scalar_one() == 0
@@ -511,7 +535,7 @@ async def test_event_identifiers_cannot_pollute_audit_or_replay(
         )
         assert event_error is not None
         assert audit_error is not None
-        assert getattr(event_error.orig, "sqlstate", None) == "23514"
+        assert getattr(event_error.orig, "sqlstate", None) in {"23514", "22023"}
         assert getattr(audit_error.orig, "sqlstate", None) in {"23514", "A0002"}
         assert event_count.scalar_one() == 0
         assert audit_count.scalar_one() == 0

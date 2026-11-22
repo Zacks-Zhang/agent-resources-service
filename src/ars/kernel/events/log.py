@@ -6,6 +6,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ars.contracts.canonicalization import canonical_bytes
+
 from ._rows import EVENT_COLUMNS, event_from_row, json_text
 from .errors import ReplayIntegrityError, ResyncRequiredError
 from .models import Aggregate, EventDraft, StoredEvent
@@ -67,6 +69,7 @@ class EventLogRepository:
             payload=draft.payload,
             payload_hash=draft.payload_hash or "",
         )
+        payload_text = json_text(event.payload)
         parameters.update(
             {
                 "aggregate_seq": sequence,
@@ -75,7 +78,9 @@ class EventLogRepository:
                 "occurred_at": event.occurred_at,
                 "schema_version": event.schema_version,
                 "trace_id": event.trace_id,
-                "payload": json_text(event.payload),
+                "payload": payload_text,
+                "payload_source": payload_text,
+                "payload_jcs": canonical_bytes(event.payload),
                 "payload_hash": event.payload_hash,
             }
         )
@@ -85,11 +90,11 @@ class EventLogRepository:
                 INSERT INTO kernel_events.domain_events (
                     domain, tenant_id, caller_id, aggregate_id, aggregate_seq,
                     event_id, event_type, occurred_at, schema_version, trace_id,
-                    payload, payload_hash
+                    payload, payload_source, payload_jcs, payload_hash
                 ) VALUES (
                     :domain, :tenant_id, :caller_id, :aggregate_id, :aggregate_seq,
                     :event_id, :event_type, :occurred_at, :schema_version, :trace_id,
-                    CAST(:payload AS jsonb), :payload_hash
+                    CAST(:payload AS jsonb), :payload_source, :payload_jcs, :payload_hash
                 )
                 """
             ),

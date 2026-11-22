@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from typing import Any
+
+from ars.contracts.canonicalization import canonical_bytes
 
 from .models import Aggregate, StoredEvent, digest
 
 EVENT_COLUMNS = """
     domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id,
-    event_type, occurred_at, schema_version, trace_id, payload, payload_hash
+    event_type, occurred_at, schema_version, trace_id, payload, payload_source,
+    payload_jcs, payload_hash
 """
 
 
@@ -17,9 +21,21 @@ def json_text(value: object) -> str:
 
 
 def event_from_row(row: Mapping[str, Any]) -> StoredEvent:
-    payload = row["payload"]
-    if isinstance(payload, str):
-        payload = json.loads(payload)
+    payload_source = row["payload_source"]
+    if not isinstance(payload_source, str):
+        raise ValueError("payload_source must be original JSON text")
+    payload = json.loads(payload_source)
+    payload_jcs = row["payload_jcs"]
+    if isinstance(payload_jcs, memoryview):
+        payload_jcs = payload_jcs.tobytes()
+    if not isinstance(payload_jcs, bytes):
+        raise ValueError("payload_jcs must be bytes")
+    canonical = canonical_bytes(payload)
+    if canonical != payload_jcs:
+        raise ValueError("payload_jcs does not match canonical payload")
+    expected_hash = "sha256:" + hashlib.sha256(canonical).hexdigest()
+    if row["payload_hash"] != expected_hash:
+        raise ValueError("payload_hash does not match canonical payload")
     return StoredEvent(
         aggregate=Aggregate(
             domain=row["domain"],

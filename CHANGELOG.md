@@ -11,3 +11,5 @@
 
 - 初始化 FastAPI 服务骨架，提供 `GET /health` 健康检查。
 - 添加 MIT 许可证。
+- 为 StoredEvent 增加数据库内 RFC 8785/JCS 规范化与 SHA-256 校验，统一 repository 和直接 SQL writer 的 canonical payload 写入规则，阻止不可重放事件及其审计关联提交。
+- 为事件 payload 增加 Unicode、ECMAScript 数字、递归深度和 canonical 字节大小的有界失败处理，并保持合法 replay 与 caller 隔离。

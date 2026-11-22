@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from integration.kernel.kernel_steps import (
@@ -17,14 +18,22 @@ from integration.kernel.kernel_steps import (
     task_command,
 )
 from integration.kernel.runtime import caller_transaction
+from integration.kernel.test_event_write_adversarial import (
+    _advance_head_and_insert,
+    _seed,
+    _write_correlated_audit,
+    _write_event,
+)
 from pytest_bdd import given, scenario, then, when
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from ars.contracts.canonicalization import canonical_bytes
 from ars.kernel.audit import AuditRepository
 from ars.kernel.events import ConsumerRepository, DeliveryStatus, EventLogRepository
+from ars.kernel.events.models import digest
 from ars.kernel.tasks import (
     AttemptState,
     Resolution,
@@ -37,6 +46,7 @@ from ars.kernel.tasks import (
 FEATURE = str(
     Path(__file__).resolve().parents[3] / "features" / "kernel" / "task_event_audit.feature"
 )
+NUMBER_VECTOR_INDEX = 2
 
 
 @asynccontextmanager
@@ -48,6 +58,14 @@ async def _runtime_session(runtime, scope):
             yield session
     finally:
         await engine.dispose()
+
+
+async def _capture_error(operation) -> DBAPIError | None:
+    try:
+        await operation
+    except DBAPIError as error:
+        return error
+    return None
 
 
 @pytest.fixture
@@ -395,3 +413,352 @@ def assert_retained_audit(kernel_postgres, caller_scope, bdd_state) -> None:
     assert record.source_revision == bdd_state["event"].aggregate_seq
     assert "do-not-store-this-secret" in serialized_events
     assert "do-not-store-this-secret" not in serialized_audits
+
+
+@scenario(FEATURE, "Direct SQL cannot persist an event that replay cannot decode")
+def test_direct_sql_event_feature() -> None:
+    pass
+
+
+@scenario(FEATURE, "Database JCS agrees with independent canonical vectors")
+def test_database_jcs_feature() -> None:
+    pass
+
+
+@given("a valid stored event and a direct SQL writer")
+def valid_event_and_writer(session_factory, caller_scope, bdd_state) -> None:
+    aggregate, task, event, audit = asyncio.run(_seed(session_factory, caller_scope))
+    bdd_state.update(aggregate=aggregate, task=task, event=event, valid_audit=audit)
+
+
+@when("the writer submits event metadata with an invalid type, schema version, or zero trace id")
+def submit_invalid_event_metadata(session_factory, caller_scope, bdd_state) -> None:
+    event = bdd_state["event"]
+    variants = (
+        {"event_type": "Bad Type"},
+        {"schema_version": "v1"},
+        {"trace_id": "0" * 32},
+    )
+    errors = []
+    for index, changes in enumerate(variants, start=1):
+        event_id = f"bdd-invalid-metadata-{index}"
+        sequence = event.aggregate_seq + 1
+        event_error = asyncio.run(
+            _capture_error(
+                _write_event(
+                    session_factory,
+                    caller_scope,
+                    bdd_state["aggregate"],
+                    sequence,
+                    event_id,
+                    **changes,
+                )
+            )
+        )
+        audit_error = asyncio.run(
+            _capture_error(
+                _write_correlated_audit(
+                    session_factory,
+                    caller_scope,
+                    bdd_state["valid_audit"],
+                    event_id,
+                    sequence,
+                )
+            )
+        )
+        errors.append((event_id, event_error, audit_error))
+    bdd_state["metadata_errors"] = errors
+
+
+@then("every invalid event is rejected without a source row or correlated audit")
+def assert_invalid_metadata_rejected(session_factory, caller_scope, bdd_state) -> None:
+    async def inspect():
+        results = []
+        for event_id, event_error, audit_error in bdd_state["metadata_errors"]:
+            async with caller_transaction(session_factory, caller_scope) as session:
+                count = await session.execute(
+                    text("SELECT count(*) FROM kernel_events.domain_events WHERE event_id = :id"),
+                    {"id": event_id},
+                )
+                audits = await AuditRepository(session).for_event(
+                    caller_scope.tenant_id, caller_scope.caller_id, event_id
+                )
+                results.append((event_error, audit_error, count.scalar_one(), audits))
+        return results
+
+    for event_error, audit_error, count, audits in asyncio.run(inspect()):
+        assert event_error is not None
+        assert audit_error is not None
+        assert count == 0
+        assert audits == []
+
+
+@when("the writer submits a payload with invalid canonical bytes or a mismatched digest")
+def submit_invalid_payloads(session_factory, caller_scope, bdd_state) -> None:
+    variants = (
+        ('{ "a": 1, "b": [ 2, true ] }', {"a": 1, "b": [2, True]}, None),
+        ('{"b":[2,true],"a":1}', {"a": 1, "b": [2, True]}, None),
+        ('{"value":1e0}', {"value": 1}, None),
+        ('{"value":1}', {"value": 1}, "sha256:" + "0" * 64),
+    )
+    event = bdd_state["event"]
+    errors = []
+    for index, (payload_text, expected, wrong_hash) in enumerate(variants, start=1):
+        event_id = f"bdd-invalid-payload-{index}"
+        sequence = event.aggregate_seq + 1
+        event_error = asyncio.run(
+            _capture_error(
+                _write_event(
+                    session_factory,
+                    caller_scope,
+                    bdd_state["aggregate"],
+                    sequence,
+                    event_id,
+                    payload_text=payload_text,
+                    payload_hash=wrong_hash or digest(expected),
+                )
+            )
+        )
+        audit_error = asyncio.run(
+            _capture_error(
+                _write_correlated_audit(
+                    session_factory,
+                    caller_scope,
+                    bdd_state["valid_audit"],
+                    event_id,
+                    sequence,
+                )
+            )
+        )
+        errors.append((event_id, event_error, audit_error))
+    bdd_state["payload_errors"] = errors
+
+
+@then("the payload is rejected without changing the valid event replay or audit history")
+def assert_invalid_payloads_preserve_history(session_factory, caller_scope, bdd_state) -> None:
+    async def inspect():
+        async with caller_transaction(session_factory, caller_scope) as session:
+            for event_id, event_error, audit_error in bdd_state["payload_errors"]:
+                count = await session.execute(
+                    text("SELECT count(*) FROM kernel_events.domain_events WHERE event_id = :id"),
+                    {"id": event_id},
+                )
+                audits = await AuditRepository(session).for_event(
+                    caller_scope.tenant_id, caller_scope.caller_id, event_id
+                )
+                assert event_error is not None
+                assert audit_error is not None
+                assert count.scalar_one() == 0
+                assert audits == []
+            replayed = await EventLogRepository(session).replay(bdd_state["aggregate"])
+            retained = await AuditRepository(session).for_event(
+                caller_scope.tenant_id,
+                caller_scope.caller_id,
+                bdd_state["event"].event_id,
+            )
+            return replayed, retained
+
+    replayed, retained = asyncio.run(inspect())
+    assert [item.event_id for item in replayed] == [bdd_state["event"].event_id]
+    assert len(retained) == 1
+
+
+@given(
+    "canonical vectors for Unicode, NFC and NFD, emoji keys, numbers, nesting, ordering, "
+    "and whitespace"
+)
+def canonical_vectors(session_factory, caller_scope, bdd_state) -> None:
+    vectors = [
+        {"unicode": "你好 café"},
+        {"nfc": "é", "nfd": "e\u0301"},
+        {"numbers": [0, -0.0, 1e-7, 1e20, 1e21, 9007199254740991]},
+        {"😀": 1, "�": 2, "\uffff": 3},
+        {"z": [{"b": 2, "a": 1}], "a": {"😀": "x"}},
+        {"text": " a \n\t😀 "},
+    ]
+    aggregate = aggregate_for(caller_scope, "golden-vectors")
+
+    async def create_task():
+        async with caller_transaction(session_factory, caller_scope) as session:
+            return await TaskRepository(session).create(task_command(caller_scope))
+
+    bdd_state["aggregate"] = aggregate
+    bdd_state["task"] = asyncio.run(create_task())
+    bdd_state["vectors"] = vectors
+    bdd_state["golden"] = [(canonical_bytes(value), digest(value)) for value in vectors]
+
+
+@when("the repository and direct SQL writer persist those vectors")
+def persist_canonical_vectors(session_factory, caller_scope, bdd_state) -> None:
+    aggregate = bdd_state["aggregate"]
+    event_ids = []
+    for index, (value, (jcs, payload_hash)) in enumerate(
+        zip(bdd_state["vectors"], bdd_state["golden"], strict=True)
+    ):
+        event_id = f"golden-{index}"
+        sequence = index + 1
+        if index % 2 == 0:
+
+            async def append_repository(value=value, event_id=event_id, aggregate=aggregate):
+                async with caller_transaction(session_factory, caller_scope) as session:
+                    await EventLogRepository(session).append(
+                        event_draft(aggregate, event_id, value)
+                    )
+
+            asyncio.run(append_repository())
+        else:
+            asyncio.run(
+                _write_event(
+                    session_factory,
+                    caller_scope,
+                    aggregate,
+                    sequence,
+                    event_id,
+                    payload_text=jcs.decode("utf-8"),
+                    payload_jcs=jcs,
+                    payload_hash=payload_hash,
+                )
+            )
+        event_ids.append(event_id)
+    bdd_state["event_ids"] = event_ids
+
+
+@then(
+    "the database independently computes the same canonical bytes and SHA-256 digest "
+    "as the golden implementation"
+)
+def assert_database_matches_golden(session_factory, caller_scope, bdd_state) -> None:
+    async def inspect():
+        rows = {}
+        async with caller_transaction(session_factory, caller_scope) as session:
+            for index, event_id in enumerate(bdd_state["event_ids"]):
+                result = await session.execute(
+                    text(
+                        "SELECT payload, payload_source, payload_jcs, payload_hash, "
+                        "encode(sha256(payload_jcs), 'hex') AS database_hash "
+                        "FROM kernel_events.domain_events WHERE event_id = :event_id"
+                    ),
+                    {"event_id": event_id},
+                )
+                rows[event_id] = (index, result.mappings().one())
+        return rows
+
+    rows = asyncio.run(inspect())
+    for _event_id, (index, row) in rows.items():
+        expected_jcs, expected_hash = bdd_state["golden"][index]
+        assert bytes(row["payload_jcs"]) == expected_jcs
+        assert row["payload_hash"] == expected_hash
+        assert row["database_hash"] == expected_hash.removeprefix("sha256:")
+        assert row["payload"] == bdd_state["vectors"][index]
+        # Source retains original number lexemes; it is not a canonical declaration.
+        assert isinstance(row["payload_source"], str)
+        if index == NUMBER_VECTOR_INDEX:
+            assert "1e+20" in row["payload_source"]
+            assert b"100000000000000000000" in expected_jcs
+
+
+@then("valid events replay with the same payload and digest used by their audit records")
+def assert_valid_replay_and_audit(session_factory, caller_scope, bdd_state) -> None:
+    async def inspect():
+        async with caller_transaction(session_factory, caller_scope) as session:
+            replayed = await EventLogRepository(session).replay(bdd_state["aggregate"])
+            for event in replayed:
+                await AuditRepository(session).append(
+                    audit_for(
+                        caller_scope,
+                        bdd_state["task"],
+                        event,
+                        audit_id=f"audit-{event.event_id}",
+                    ),
+                    task=bdd_state["task"],
+                    event=event,
+                )
+            audits = []
+            for event in replayed:
+                records = await AuditRepository(session).for_event(
+                    caller_scope.tenant_id, caller_scope.caller_id, event.event_id
+                )
+                audits.append((event, records))
+            return replayed, audits
+
+    replayed, audits = asyncio.run(inspect())
+    assert len(replayed) == len(bdd_state["vectors"])
+    for event, records in audits:
+        index = int(event.event_id.removeprefix("golden-"))
+        assert event.payload == bdd_state["vectors"][index]
+        assert event.payload_hash == bdd_state["golden"][index][1]
+        assert len(records) == 1
+        assert records[0].event_aggregate_seq == event.aggregate_seq
+
+
+@then("noncanonical or excessive input fails closed with a complete transaction rollback")
+def assert_excessive_input_rolls_back(session_factory, caller_scope, bdd_state) -> None:
+    deep = None
+    for _ in range(65):
+        deep = [deep]
+    cases: dict[str, tuple[Any, str]] = {"noncanonical": ({"value": 1}, '{"value": 1}')}
+    for name, value in (("depth", deep), ("size", {"value": "x" * 1_048_576})):
+        cases[name] = (value, canonical_bytes(value).decode("utf-8"))
+
+    for name, (value, payload_text) in cases.items():
+
+        async def fail(name=name, value=value, payload_text=payload_text):
+            async with caller_transaction(session_factory, caller_scope) as session:
+                repository = EventLogRepository(session)
+                before = await repository.head(bdd_state["aggregate"])
+                assert before is not None
+                candidate = await repository.append(
+                    event_draft(bdd_state["aggregate"], f"rollback-{name}")
+                )
+                await AuditRepository(session).append(
+                    audit_for(
+                        caller_scope,
+                        bdd_state["task"],
+                        candidate,
+                        audit_id=f"audit-rollback-{name}",
+                    ),
+                    task=bdd_state["task"],
+                    event=candidate,
+                )
+                await _advance_head_and_insert(
+                    session,
+                    bdd_state["aggregate"],
+                    candidate.aggregate_seq + 1,
+                    f"excessive-{name}",
+                    payload_text=payload_text,
+                    payload_jcs=payload_text.encode(),
+                    payload_hash=digest(value),
+                )
+                return before
+
+        with pytest.raises(DBAPIError):
+            asyncio.run(fail())
+
+        async def inspect(name=name):
+            async with caller_transaction(session_factory, caller_scope) as session:
+                head = await EventLogRepository(session).head(bdd_state["aggregate"])
+                candidates = await session.execute(
+                    text(
+                        "SELECT count(*) FROM kernel_events.domain_events "
+                        "WHERE event_id IN (:candidate, :invalid)"
+                    ),
+                    {"candidate": f"rollback-{name}", "invalid": f"excessive-{name}"},
+                )
+                outbox = await session.execute(
+                    text(
+                        "SELECT count(*) FROM kernel_events.outbox_publications "
+                        "WHERE event_id = :candidate"
+                    ),
+                    {"candidate": f"rollback-{name}"},
+                )
+                audits = await AuditRepository(session).for_event(
+                    caller_scope.tenant_id, caller_scope.caller_id, f"rollback-{name}"
+                )
+                return head, candidates.scalar_one(), outbox.scalar_one(), audits
+
+        head, candidates, outbox, audits = asyncio.run(inspect())
+        assert head is not None
+        assert head[0] == len(bdd_state["vectors"])
+        assert candidates == 0
+        assert outbox == 0
+        assert audits == []

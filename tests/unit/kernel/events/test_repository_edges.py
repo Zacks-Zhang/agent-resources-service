@@ -5,8 +5,9 @@ from typing import Any, cast
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
-from unit.kernel.events.test_models import aggregate, inbox_row, stored
+from unit.kernel.events.test_models import aggregate, draft, inbox_row, stored
 
+from ars.contracts.canonicalization import canonical_bytes
 from ars.kernel.events import (
     ConsumerRepository,
     DeliveryResult,
@@ -51,6 +52,9 @@ class StubResult:
     def scalar_one_or_none(self) -> Any:
         return self.scalar
 
+    def scalar_one(self) -> Any:
+        return self.scalar
+
 
 class ScriptedSession:
     def __init__(self, results: list[StubResult]) -> None:
@@ -63,6 +67,22 @@ class ScriptedSession:
             return next(self.results)
         except StopIteration as error:
             raise AssertionError("unexpected additional database call") from error
+
+
+@pytest.mark.asyncio
+async def test_append_writes_independent_canonical_bytes_and_digest() -> None:
+    async_session, scripted = session(
+        [StubResult(), StubResult(scalar=1), StubResult(), StubResult()]
+    )
+
+    event = await EventLogRepository(async_session).append(draft())
+
+    event_write = scripted.calls[2]
+    assert "payload_jcs" in event_write[0]
+    assert event_write[1]["payload_jcs"] == canonical_bytes(event.payload)
+    assert event_write[1]["payload_hash"] == event.payload_hash
+    assert event_write[1]["payload"] == '{"value":1}'
+    assert event_write[1]["payload_source"] == event_write[1]["payload"]
 
 
 def session(results: list[StubResult]) -> tuple[AsyncSession, ScriptedSession]:

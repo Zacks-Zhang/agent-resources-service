@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from ars.contracts.canonicalization import canonical_bytes
 from ars.kernel.events import (
     Aggregate,
     DeliveryResult,
@@ -179,10 +180,109 @@ def test_event_from_row_accepts_json_text_and_object() -> None:
         "occurred_at": NOW,
         "schema_version": "1.0.0",
         "trace_id": "1" * 32,
+        "payload_source": '{"value":1}',
+        "payload_jcs": canonical_bytes({"value": 1}),
         "payload_hash": digest({"value": 1}),
     }
     assert event_from_row(base | {"payload": {"value": 1}}) == stored()
     assert event_from_row(base | {"payload": '{"value":1}'}) == stored()
+    assert (
+        event_from_row(
+            base
+            | {"payload": {"value": 1}, "payload_jcs": memoryview(canonical_bytes({"value": 1}))}
+        )
+        == stored()
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload_jcs", "message"),
+    (
+        (b'{"value": 1}', "payload_jcs does not match"),
+        ("not-bytes", "payload_jcs must be bytes"),
+    ),
+)
+def test_event_from_row_rejects_noncanonical_bytes(payload_jcs: object, message: str) -> None:
+    base = {
+        "domain": "skill",
+        "tenant_id": "tenant-1",
+        "caller_id": "caller-a",
+        "aggregate_id": "aggregate-1",
+        "aggregate_seq": 1,
+        "event_id": "event-1",
+        "event_type": "skill.created",
+        "occurred_at": NOW,
+        "schema_version": "1.0.0",
+        "trace_id": "1" * 32,
+        "payload": {"value": 1},
+        "payload_source": '{"value":1}',
+        "payload_jcs": payload_jcs,
+        "payload_hash": digest({"value": 1}),
+    }
+    with pytest.raises(ValueError, match=message):
+        event_from_row(base)
+
+
+def test_event_from_row_rejects_missing_original_source_text() -> None:
+    base = {
+        "domain": "skill",
+        "tenant_id": "tenant-1",
+        "caller_id": "caller-a",
+        "aggregate_id": "aggregate-1",
+        "aggregate_seq": 1,
+        "event_id": "event-1",
+        "event_type": "skill.created",
+        "occurred_at": NOW,
+        "schema_version": "1.0.0",
+        "trace_id": "1" * 32,
+        "payload": {"value": 1},
+        "payload_source": None,
+        "payload_jcs": canonical_bytes({"value": 1}),
+        "payload_hash": digest({"value": 1}),
+    }
+    with pytest.raises(ValueError, match="payload_source must be original JSON text"):
+        event_from_row(base)
+
+
+def test_event_from_row_rejects_hash_mismatch_before_model_construction() -> None:
+    base = {
+        "domain": "skill",
+        "tenant_id": "tenant-1",
+        "caller_id": "caller-a",
+        "aggregate_id": "aggregate-1",
+        "aggregate_seq": 1,
+        "event_id": "event-1",
+        "event_type": "skill.created",
+        "occurred_at": NOW,
+        "schema_version": "1.0.0",
+        "trace_id": "1" * 32,
+        "payload": {"value": 1},
+        "payload_source": '{"value":1}',
+        "payload_jcs": canonical_bytes({"value": 1}),
+        "payload_hash": "sha256:" + "0" * 64,
+    }
+    with pytest.raises(ValueError, match="payload_hash does not match canonical payload"):
+        event_from_row(base)
+
+
+def test_event_from_row_uses_source_to_preserve_binary64_number_lexeme() -> None:
+    base = {
+        "domain": "skill",
+        "tenant_id": "tenant-1",
+        "caller_id": "caller-a",
+        "aggregate_id": "aggregate-1",
+        "aggregate_seq": 1,
+        "event_id": "event-1",
+        "event_type": "skill.created",
+        "occurred_at": NOW,
+        "schema_version": "1.0.0",
+        "trace_id": "1" * 32,
+        "payload": {"value": 100000000000000000000000},
+        "payload_source": '{"value":1e23}',
+        "payload_jcs": canonical_bytes({"value": 1e23}),
+        "payload_hash": digest({"value": 1e23}),
+    }
+    assert event_from_row(base).payload == {"value": 1e23}
 
 
 def inbox_row(event: StoredEvent, **changes: Any) -> dict[str, Any]:
