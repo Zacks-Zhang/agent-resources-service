@@ -286,3 +286,44 @@ def test_attempt_key_is_scoped() -> None:
     attempt = TaskAttempt(**cast(Any, values))
 
     assert attempt.key == TaskKey("tenant-1", "caller-1", UUID(str(TASK_ID)))
+
+
+@pytest.mark.parametrize(
+    "raw_seconds",
+    [True, False, 1.0, 1.5, "1", "1.0", None, object()],
+    ids=(
+        "true",
+        "false",
+        "integral-float",
+        "fractional-float",
+        "integer-string",
+        "decimal-string",
+        "none",
+        "object",
+    ),
+)
+@pytest.mark.asyncio
+async def test_lease_duration_requires_an_integer_before_database_work(
+    raw_seconds: object,
+) -> None:
+    seconds = cast(int, raw_seconds)
+    session = FakeSession([])
+    repository = repository_for(session)
+
+    with pytest.raises(ValueError, match="integer"):
+        await repository.acquire(KEY, "worker-1", seconds)
+    with pytest.raises(ValueError, match="integer"):
+        await repository.renew(make_task().current_lease(), seconds)
+    assert session.calls == []
+
+
+@pytest.mark.parametrize("seconds", [1, 3600])
+@pytest.mark.asyncio
+async def test_lease_duration_accepts_integer_boundaries(seconds: int) -> None:
+    task = make_task()
+    session = FakeSession([None, task_row(task)])
+    repository = repository_for(session)
+
+    assert await repository.acquire(KEY, "worker-1", seconds) is None
+    assert await repository.renew(task.current_lease(), seconds) == task
+    assert [call[1]["lease_seconds"] for call in session.calls] == [seconds, seconds]

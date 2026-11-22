@@ -216,5 +216,7 @@ class TaskRepository:
 
     @staticmethod
     def _validate_lease_seconds(lease_seconds: int) -> None:
+        if not isinstance(lease_seconds, int) or isinstance(lease_seconds, bool):
+            raise ValueError("lease_seconds must be an integer")
         if not 1 <= lease_seconds <= _MAX_LEASE_SECONDS:
             raise ValueError("lease_seconds must be between 1 and 3600")
