@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from .errors import InvalidTaskStateError
 
+DOMAINS = frozenset({"skill", "mcp", "knowledge", "ontology", "memory", "model"})
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9._:-]{1,255}")
@@ -77,6 +78,8 @@ class CreateTask:
         TaskKey(self.tenant_id, self.caller_id, self.task_id)
         _required(self.credential_id, "credential_id")
         _required(self.domain, "domain", 64)
+        if self.domain not in DOMAINS:
+            raise ValueError("unsupported task domain")
         _required(self.operation, "operation", 128)
         _digest(self.authz_context_hash, "authz_context_hash")
         _digest(self.owner_digest, "owner_digest")

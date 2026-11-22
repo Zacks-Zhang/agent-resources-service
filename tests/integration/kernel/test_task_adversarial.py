@@ -258,3 +258,47 @@ async def test_concurrent_recover_is_single_effect_and_retry_is_stable(
     async with caller_transaction(session_factory, caller_scope) as session:
         fenced = await TaskRepository(session).get(task.key)
     assert fenced == stored
+
+
+@pytest.mark.asyncio
+async def test_sql_create_task_rejects_unsupported_domain_without_writes(
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+) -> None:
+    command = _task_command(caller_scope)
+    params = command.__dict__ | {"domain": "custom"}
+    with pytest.raises(DBAPIError) as error_info:
+        async with caller_transaction(session_factory, caller_scope) as session:
+            await session.execute(
+                text(
+                    "SELECT * FROM kernel_tasks.create_task("
+                    ":tenant_id, :caller_id, :task_id, :credential_id, :authz_context_hash, "
+                    ":owner_digest, :domain, :operation, :idempotency_key, :request_hash, "
+                    ":deadline_at)"
+                ),
+                params,
+            )
+    assert getattr(error_info.value.orig, "sqlstate", None) == "23514"
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        stored = await session.execute(
+            text("SELECT count(*) FROM kernel_tasks.tasks WHERE task_id = :task_id"),
+            {"task_id": command.task_id},
+        )
+        assert stored.scalar_one() == 0
+
+
+@pytest.mark.parametrize("domain", ["skill", "mcp", "knowledge", "ontology", "memory", "model"])
+@pytest.mark.asyncio
+async def test_supported_domains_create_and_read(
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    domain: str,
+) -> None:
+    command = replace(_task_command(caller_scope), domain=domain)
+    async with caller_transaction(session_factory, caller_scope) as session:
+        repository = TaskRepository(session)
+        task = await repository.create(command)
+        stored = await repository.get(task.key)
+    assert task.domain == domain
+    assert stored == task

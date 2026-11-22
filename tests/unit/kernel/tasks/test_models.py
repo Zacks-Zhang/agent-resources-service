@@ -89,6 +89,17 @@ def test_create_rejects_empty_required_fields(field: str) -> None:
         make_create(**{field: ""})
 
 
+@pytest.mark.parametrize("domain", ["skill", "mcp", "knowledge", "ontology", "memory", "model"])
+def test_create_accepts_all_supported_domains(domain: str) -> None:
+    assert make_create(domain=domain).domain == domain
+
+
+@pytest.mark.parametrize("domain", ["custom", "Model"])
+def test_create_rejects_unsupported_domain(domain: str) -> None:
+    with pytest.raises(ValueError, match="unsupported task domain"):
+        make_create(domain=domain)
+
+
 @pytest.mark.parametrize("field", ["authz_context_hash", "owner_digest", "request_hash"])
 def test_create_requires_real_digests(field: str) -> None:
     with pytest.raises(ValueError, match="SHA-256"):

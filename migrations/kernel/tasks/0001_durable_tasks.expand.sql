@@ -15,7 +15,9 @@ CREATE TABLE kernel_tasks.tasks (
     credential_id text NOT NULL CHECK (credential_id <> ''),
     authz_context_hash text NOT NULL CHECK (authz_context_hash ~ '^[0-9a-f]{64}$'),
     owner_digest text NOT NULL CHECK (owner_digest ~ '^[0-9a-f]{64}$'),
-    domain text NOT NULL CHECK (domain <> '' AND length(domain) <= 64),
+    domain text NOT NULL CHECK (
+        domain IN ('skill', 'mcp', 'knowledge', 'ontology', 'memory', 'model')
+    ),
     operation text NOT NULL CHECK (operation <> '' AND length(operation) <= 128),
     idempotency_key text NOT NULL CHECK (idempotency_key ~ '^[A-Za-z0-9._:-]{1,255}$'),
     request_hash text NOT NULL CHECK (request_hash ~ '^[0-9a-f]{64}$'),
