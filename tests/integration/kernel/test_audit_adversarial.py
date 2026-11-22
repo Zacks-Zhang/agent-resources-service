@@ -41,9 +41,10 @@ async def _facts(factory, scope):
 
 async def _insert_direct_variant(factory, scope, changes: dict[str, str]) -> None:
     selected = [changes.get(name, name) for name in FIELDS[1:]]
+    audit_id = changes.get("audit_id", "audit_id || '-direct-forged'")
     statement = text(
         f"INSERT INTO kernel_audit.audit_records ({COLUMNS}) "
-        f"SELECT audit_id || '-direct-forged', {', '.join(selected)} "
+        f"SELECT {audit_id}, {', '.join(selected)} "
         "FROM kernel_audit.audit_records"
     )
     async with caller_transaction(factory, scope) as session:
@@ -293,3 +294,48 @@ async def test_direct_sql_cannot_add_source_to_unlinked_audit(
             )
         )
         assert count.scalar_one() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    (
+        {"audit_id": "'bad/id'"},
+        {"principal_id": "'bad/id'"},
+        {"request_id": "''"},
+        {"action": "'Bad Action'"},
+        {"reason_code": "'Bad Reason'"},
+    ),
+    ids=("audit-id", "principal-id", "request-id", "action", "reason-code"),
+)
+async def test_direct_sql_enforces_controlled_audit_field_formats(
+    session_factory, caller_scope, changes: dict[str, str]
+) -> None:
+    task, event = await _facts(session_factory, caller_scope)
+    async with caller_transaction(session_factory, caller_scope) as session:
+        await AuditRepository(session).append(
+            audit_for(caller_scope, task, event), task=task, event=event
+        )
+
+    error = None
+    try:
+        await _insert_direct_variant(session_factory, caller_scope, changes)
+    except DBAPIError as caught:
+        error = caught
+    if error is not None:
+        assert getattr(error.orig, "sqlstate", None) == "23514"
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        count = await session.execute(text("SELECT count(*) FROM kernel_audit.audit_records"))
+        records = await AuditRepository(session).for_event(
+            caller_scope.tenant_id, caller_scope.caller_id, event.event_id
+        )
+        assert error is not None
+        assert count.scalar_one() == 1
+        assert len(records) == 1
+        stored = records[0]
+        assert stored.audit_id == "audit-1"
+        assert stored.principal_id == "principal-test"
+        assert stored.request_id == "request-test"
+        assert stored.action == "task.create"
+        assert stored.reason_code == "completed"

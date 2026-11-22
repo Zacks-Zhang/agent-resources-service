@@ -35,6 +35,21 @@ CREATE TABLE kernel_audit.audit_records (
     CONSTRAINT audit_identity_nonempty CHECK (
         tenant_id <> '' AND caller_id <> '' AND principal_id <> '' AND audit_id <> ''
     ),
+    CONSTRAINT audit_id_format_valid CHECK (
+        audit_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
+    ),
+    CONSTRAINT audit_principal_id_format_valid CHECK (
+        principal_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
+    ),
+    CONSTRAINT audit_request_id_format_valid CHECK (
+        request_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
+    ),
+    CONSTRAINT audit_action_format_valid CHECK (
+        action ~ '^[a-z][a-z0-9_.:-]{0,127}$'
+    ),
+    CONSTRAINT audit_reason_code_format_valid CHECK (
+        reason_code ~ '^[a-z][a-z0-9_.-]{0,127}$'
+    ),
     CONSTRAINT audit_domain_valid CHECK (
         domain IN ('skill', 'mcp', 'knowledge', 'ontology', 'memory', 'model')
     ),

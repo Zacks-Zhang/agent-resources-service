@@ -1,3 +1,13 @@
+CREATE FUNCTION kernel_tasks.is_valid_result_ref(p_result_ref text)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = '' AS $function$
+    SELECT p_result_ref IS NOT NULL
+        AND pg_catalog.length(p_result_ref) BETWEEN 1 AND 1024
+        AND p_result_ref = pg_catalog.btrim(
+            p_result_ref,
+            E'\u0009\u000A\u000B\u000C\u000D\u001C\u001D\u001E\u001F\u0020\u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000'
+        );
+$function$;
+
 CREATE TABLE kernel_tasks.tasks (
     tenant_id text NOT NULL CHECK (tenant_id <> '' AND length(tenant_id) <= 255),
     caller_id text NOT NULL CHECK (caller_id <> '' AND length(caller_id) <= 255),
@@ -22,7 +32,7 @@ CREATE TABLE kernel_tasks.tasks (
     expires_at timestamptz,
     heartbeat_at timestamptz,
     deadline_at timestamptz,
-    result_ref text,
+    result_ref text CHECK (result_ref IS NULL OR kernel_tasks.is_valid_result_ref(result_ref)),
     result_digest text CHECK (result_digest IS NULL OR result_digest ~ '^[0-9a-f]{64}$'),
     error_code text CHECK (error_code IS NULL OR error_code ~ '^[a-z][a-z0-9_]{0,63}$'),
     error_digest text CHECK (error_digest IS NULL OR error_digest ~ '^[0-9a-f]{64}$'),
@@ -84,7 +94,7 @@ CREATE TABLE kernel_tasks.task_attempts (
     lease_epoch bigint NOT NULL CHECK (lease_epoch > 0),
     fencing_epoch bigint NOT NULL CHECK (fencing_epoch > 0),
     provider_request_id text,
-    result_ref text,
+    result_ref text CHECK (result_ref IS NULL OR kernel_tasks.is_valid_result_ref(result_ref)),
     result_digest text CHECK (result_digest IS NULL OR result_digest ~ '^[0-9a-f]{64}$'),
     error_code text CHECK (error_code IS NULL OR error_code ~ '^[a-z][a-z0-9_]{0,63}$'),
     error_digest text CHECK (error_digest IS NULL OR error_digest ~ '^[0-9a-f]{64}$'),
@@ -460,7 +470,8 @@ BEGIN
     IF p_status IS NULL OR p_status NOT IN ('succeeded', 'failed', 'cancelled') THEN
         RAISE EXCEPTION 'task outcome must be terminal' USING ERRCODE = 'T0003';
     END IF;
-    IF (p_status = 'succeeded' AND (p_result_ref IS NULL OR p_result_digest IS NULL
+    IF (p_status = 'succeeded' AND (NOT kernel_tasks.is_valid_result_ref(p_result_ref)
+            OR p_result_digest IS NULL
             OR p_error_code IS NOT NULL OR p_error_digest IS NOT NULL))
         OR (p_status = 'failed' AND (p_error_code IS NULL OR p_error_digest IS NULL
             OR p_result_ref IS NOT NULL OR p_result_digest IS NOT NULL))

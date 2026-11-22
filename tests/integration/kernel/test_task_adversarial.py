@@ -108,6 +108,22 @@ async def _recover_twice(
             {"status": "succeeded", "result_ref": RESULT_REF}, id="success-missing-result-digest"
         ),
         pytest.param(
+            {"status": "succeeded", "result_ref": "", "result_digest": DIGEST},
+            id="success-empty-result-ref",
+        ),
+        pytest.param(
+            {"status": "succeeded", "result_ref": "   ", "result_digest": DIGEST},
+            id="success-whitespace-result-ref",
+        ),
+        pytest.param(
+            {"status": "succeeded", "result_ref": "\u00a0" + RESULT_REF, "result_digest": DIGEST},
+            id="success-leading-nbsp-result-ref",
+        ),
+        pytest.param(
+            {"status": "succeeded", "result_ref": "r" * 1025, "result_digest": DIGEST},
+            id="success-overlong-result-ref",
+        ),
+        pytest.param(
             {
                 "status": "succeeded",
                 "result_ref": RESULT_REF,
@@ -187,10 +203,11 @@ async def test_sql_complete_task_rejects_invalid_status_and_outcome_without_writ
         after = await TaskRepository(session).get(task.key)
     assert after == before
     assert after is not None
-    assert (after.status, after.revision, after.completed_at) == (
+    assert (after.status, after.revision, after.completed_at, after.updated_at) == (
         TaskStatus.RUNNING,
         before.revision,
         None,
+        before.updated_at,
     )
 
 
