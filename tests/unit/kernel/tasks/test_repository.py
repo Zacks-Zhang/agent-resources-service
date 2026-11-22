@@ -141,6 +141,17 @@ async def test_acquire_renew_and_cancel_return_current_task() -> None:
     assert session.calls[2][1]["expected_revision"] == EXPECTED_REVISION
 
 
+@pytest.mark.parametrize("owner", ["", " owner", "owner ", "\u00a0owner", "x" * 256])
+@pytest.mark.asyncio
+async def test_acquire_rejects_invalid_owner_without_sql(owner: str) -> None:
+    session = FakeSession([None])
+
+    with pytest.raises(ValueError, match="owner"):
+        await repository_for(session).acquire(KEY, owner)
+
+    assert session.calls == []
+
+
 @pytest.mark.asyncio
 async def test_prepare_authorize_and_recover_use_the_exact_lease() -> None:
     task = make_task()

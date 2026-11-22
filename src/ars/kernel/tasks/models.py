@@ -39,6 +39,10 @@ def _required(value: str, name: str, maximum: int = 255) -> None:
         raise ValueError(f"{name} must be non-empty, trimmed, and at most {maximum} characters")
 
 
+def validate_owner(value: str) -> None:
+    _required(value, "owner")
+
+
 def _digest(value: str, name: str) -> None:
     if _DIGEST.fullmatch(value) is None:
         raise ValueError(f"{name} must be a lowercase SHA-256 digest")
@@ -97,7 +101,7 @@ class Lease:
     fencing_epoch: int
 
     def __post_init__(self) -> None:
-        _required(self.owner, "owner")
+        validate_owner(self.owner)
         if self.attempt < 1 or self.lease_epoch < 1 or self.fencing_epoch < 1:
             raise ValueError("attempt and lease epochs must be positive")
 

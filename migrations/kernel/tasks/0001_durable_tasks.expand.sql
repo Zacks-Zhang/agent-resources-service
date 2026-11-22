@@ -8,6 +8,16 @@ RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = '' AS $function$
         );
 $function$;
 
+CREATE FUNCTION kernel_tasks.is_valid_lease_owner(p_owner text)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = '' AS $function$
+    SELECT p_owner IS NOT NULL
+        AND pg_catalog.length(p_owner) BETWEEN 1 AND 255
+        AND p_owner = pg_catalog.btrim(
+            p_owner,
+            E'\u0009\u000A\u000B\u000C\u000D\u001C\u001D\u001E\u001F\u0020\u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000'
+        );
+$function$;
+
 CREATE TABLE kernel_tasks.tasks (
     tenant_id text NOT NULL CHECK (tenant_id <> '' AND length(tenant_id) <= 255),
     caller_id text NOT NULL CHECK (caller_id <> '' AND length(caller_id) <= 255),
@@ -27,7 +37,7 @@ CREATE TABLE kernel_tasks.tasks (
     )),
     attempt integer NOT NULL DEFAULT 0 CHECK (attempt >= 0),
     revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
-    lease_owner text CHECK (lease_owner IS NULL OR lease_owner <> ''),
+    lease_owner text CHECK (lease_owner IS NULL OR kernel_tasks.is_valid_lease_owner(lease_owner)),
     lease_epoch bigint NOT NULL DEFAULT 0 CHECK (lease_epoch >= 0),
     fencing_epoch bigint NOT NULL DEFAULT 0 CHECK (fencing_epoch >= 0),
     acquired_at timestamptz,
@@ -92,7 +102,7 @@ CREATE TABLE kernel_tasks.task_attempts (
     state text NOT NULL CHECK (state IN (
         'PREPARED', 'SEND_AUTHORIZED', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'OUTCOME_UNKNOWN'
     )),
-    lease_owner text NOT NULL CHECK (lease_owner <> ''),
+    lease_owner text NOT NULL CHECK (kernel_tasks.is_valid_lease_owner(lease_owner)),
     lease_epoch bigint NOT NULL CHECK (lease_epoch > 0),
     fencing_epoch bigint NOT NULL CHECK (fencing_epoch > 0),
     provider_request_id text,
@@ -232,6 +242,9 @@ CREATE FUNCTION kernel_tasks.acquire_task(
 DECLARE v_task kernel_tasks.tasks%ROWTYPE;
 BEGIN
     PERFORM kernel_tasks.assert_scope(p_tenant_id, p_caller_id);
+    IF NOT kernel_tasks.is_valid_lease_owner(p_owner) THEN
+        RAISE EXCEPTION 'invalid lease owner' USING ERRCODE = '22023';
+    END IF;
     IF p_lease_seconds <= 0 OR p_lease_seconds > 3600 THEN
         RAISE EXCEPTION 'lease seconds out of range' USING ERRCODE = '22023';
     END IF;

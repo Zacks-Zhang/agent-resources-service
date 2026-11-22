@@ -131,7 +131,16 @@ def test_required_fields_must_be_trimmed_and_bounded() -> None:
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("attempt", 0), ("lease_epoch", 0), ("fencing_epoch", 0), ("owner", "")],
+    [
+        ("attempt", 0),
+        ("lease_epoch", 0),
+        ("fencing_epoch", 0),
+        ("owner", ""),
+        ("owner", " owner"),
+        ("owner", "owner "),
+        ("owner", "\u00a0owner"),
+        ("owner", "x" * 256),
+    ],
 )
 def test_lease_requires_current_positive_fencing_values(field: str, value: object) -> None:
     values = {"owner": "worker-1", "attempt": 1, "lease_epoch": 1, "fencing_epoch": 1}

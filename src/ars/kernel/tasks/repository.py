@@ -27,6 +27,7 @@ from .models import (
     TaskKey,
     TaskOutcome,
     TaskStatus,
+    validate_owner,
 )
 
 _DB_ERRORS: dict[str, type[TaskKernelError]] = {
@@ -126,6 +127,7 @@ class TaskRepository:
         return _task(row) if row is not None else None
 
     async def acquire(self, key: TaskKey, owner: str, lease_seconds: int = 30) -> Task | None:
+        validate_owner(owner)
         self._validate_lease_seconds(lease_seconds)
         row = await self._execute(
             "SELECT * FROM kernel_tasks.acquire_task("

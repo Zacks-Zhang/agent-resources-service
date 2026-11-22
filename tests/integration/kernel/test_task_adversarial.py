@@ -302,3 +302,47 @@ async def test_supported_domains_create_and_read(
         stored = await repository.get(task.key)
     assert task.domain == domain
     assert stored == task
+
+
+@pytest.mark.parametrize(
+    "owner",
+    [
+        pytest.param("", id="empty"),
+        pytest.param(" owner", id="leading-whitespace"),
+        pytest.param("x" * 256, id="overlong"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_sql_acquire_rejects_invalid_owner_without_writes(
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    owner: str,
+) -> None:
+    async with caller_transaction(session_factory, caller_scope) as session:
+        before = await TaskRepository(session).create(_task_command(caller_scope))
+
+    with pytest.raises(DBAPIError) as error_info:
+        async with caller_transaction(session_factory, caller_scope) as session:
+            await session.execute(
+                text(
+                    "SELECT * FROM kernel_tasks.acquire_task("
+                    ":tenant_id, :caller_id, :task_id, :owner, 30)"
+                ),
+                {
+                    "tenant_id": caller_scope.tenant_id,
+                    "caller_id": caller_scope.caller_id,
+                    "task_id": before.task_id,
+                    "owner": owner,
+                },
+            )
+    assert getattr(error_info.value.orig, "sqlstate", None) == "22023"
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        after = await TaskRepository(session).get(before.key)
+    assert after == before
+    assert after is not None
+    assert (after.status, after.revision, after.lease_owner) == (
+        TaskStatus.QUEUED,
+        before.revision,
+        None,
+    )
