@@ -220,6 +220,8 @@ def classify_result(
     kind = result.get("resultType")
     if not isinstance(kind, str):
         raise _invalid("required resultType", field="resultType")
+    if "_meta" in result and not isinstance(result["_meta"], Mapping):
+        raise _invalid("_meta must be an object", field="_meta")
     if kind == "complete":
         return _complete(result, method, request)
     if kind == "input_required":

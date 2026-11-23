@@ -18,7 +18,7 @@ class BooleanSchema(ClosedModel):
     type: Literal["boolean"]
 
 
-class CancelTaskRequestParams(ClosedModel):
+class CancelTaskRequestParams(OpenModel):
     task_id: StrictStr = Field(
         alias="taskId",
     )
@@ -43,7 +43,7 @@ class ElicitResult(ClosedModel):
     content: dict[str, ElicitResultContentValue] = optional_field()
 
 
-class GetTaskRequestParams(ClosedModel):
+class GetTaskRequestParams(OpenModel):
     task_id: StrictStr = Field(
         alias="taskId",
     )

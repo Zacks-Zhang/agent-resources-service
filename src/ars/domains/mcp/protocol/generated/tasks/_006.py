@@ -192,7 +192,7 @@ class TaskStatusNotification(ClosedModel):
     params: TaskStatusNotificationParams
 
 
-class UpdateTaskRequestParams(ClosedModel):
+class UpdateTaskRequestParams(OpenModel):
     task_id: StrictStr = Field(
         alias="taskId",
     )

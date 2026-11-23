@@ -448,7 +448,9 @@ class Builder:
         open_meta = name.endswith("MetaObject")
         open_schema = name.endswith(("InputSchema", "OutputSchema"))
         open_task = name.startswith("TaskStatusNotificationParams")
-        return "OpenModel" if open_meta or open_schema or open_task else "ClosedModel"
+        open_additional = schema.get("additionalProperties") in ({}, True)
+        is_open = open_meta or open_schema or open_task or open_additional
+        return "OpenModel" if is_open else "ClosedModel"
 
     def _is_model(self, schema: dict[str, Any]) -> bool:
         return schema.get("type") == "object" and "properties" in schema

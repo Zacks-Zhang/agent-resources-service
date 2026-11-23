@@ -298,7 +298,9 @@ def _validate_model_preferences(value: Any) -> None:
 def _validate_sampling_content(value: Any) -> None:
     content = _object(value, "sampling content must be an object")
     kind = content.get("type")
-    if kind not in {"tool_use", "tool_result"}:
+    if kind not in {"text", "image", "audio", "tool_use", "tool_result"}:
+        raise _invalid(f"unknown sampling content type: {kind}", field="type")
+    if kind in {"text", "image", "audio"}:
         validate_content_block(content)
         return
     if kind == "tool_use":
