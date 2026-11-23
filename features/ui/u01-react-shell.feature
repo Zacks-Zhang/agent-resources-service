@@ -1,0 +1,57 @@
+Feature: ARS React application shell
+  As an authorized ARS operator
+  I want one React application in Portal and standalone delivery modes
+  So that identity, scope, failures, tasks, and secret writes have consistent safe behavior
+
+  Background:
+    Given the application receives its session from the ARS BFF below Foundation SSO
+    And the caller choices and permissions come only from that server session
+
+  Scenario: Start standalone without inventing an identity
+    Given no browser session can be verified
+    When the standalone application starts
+    Then it shows that Foundation SSO and the BFF are required
+    And it does not create a caller from local storage or a post message
+
+  Scenario: Switch caller and rebuild the request scope
+    Given the session grants access to two callers with different scopes
+    When the operator switches the active caller
+    Then the visible request scope is rebuilt from the selected server-authorized caller
+    And later requests send the selected caller identifier for server-side authorization
+
+  Scenario: Explain a permission denial
+    Given an action is unavailable in the current caller scope
+    When the common permission component renders
+    Then it explains that the API still enforces authorization
+    And hiding or disabling the action is not presented as a security boundary
+
+  Scenario: Present an RFC 9457 problem
+    Given the API returns a problem details response
+    When the common error panel renders
+    Then it shows the safe title, status, detail, request ID, and remediation
+    And a missing optional problem field does not expose an exception
+
+  Scenario: Reconcile an unknown task outcome
+    Given a task has status outcome_unknown
+    When the common task card renders
+    Then it uses a dedicated unknown-outcome state
+    And it offers a reconciliation action without automatically replaying the operation
+
+  Scenario: Write a secret without reading it back
+    Given an operator can replace a secret reference
+    When the operator submits a new value
+    Then the value is sent only in the write request
+    And the editor clears it and shows only the returned reference and update time
+    And the client rejects any response that contains a plausible secret field
+
+  Scenario: Show only a redacted connection test
+    Given a secret reference has a connection test
+    When the test completes
+    Then the UI accepts only a redacted result with an allow-listed outcome
+    And it never renders provider credentials or token material
+
+  Scenario: Use one application for both delivery modes
+    Given the same React entry is built for standalone WebUI and Portal remote
+    When both builds complete
+    Then each manifest identifies the same application entry
+    And only the Portal build publishes a locked-version Module Federation remoteEntry

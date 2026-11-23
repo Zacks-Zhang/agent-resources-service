@@ -1,0 +1,177 @@
+import { describe, expect, it, vi } from "vitest";
+import { ArsApiClient, loadBffSession } from "../../src/api/client";
+import { ApiTransportError, ProblemDetailsError } from "../../src/api/problem";
+import {
+  assertConnectionTestResult,
+  assertSecretReference,
+  requestScopeForCaller,
+} from "../../src/api/types";
+import {
+  connectionFixture,
+  docsCaller,
+  platformCaller,
+  secretFixture,
+  sessionFixture,
+  unknownTaskFixture,
+} from "./fixtures";
+
+function captureRequests(
+  responseFactory: (request: Request) => Response,
+): {
+  fetcher: typeof fetch;
+  requests: Request[];
+} {
+  const requests: Request[] = [];
+  const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    requests.push(request.clone());
+    return responseFactory(request);
+  }) as typeof fetch;
+  return { fetcher, requests };
+}
+
+describe("OpenAPI client request scope", () => {
+  it("loads the session from the same-origin BFF without a fabricated caller", async () => {
+    const { fetcher, requests } = captureRequests(
+      () =>
+        new Response(JSON.stringify(sessionFixture), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    await expect(loadBffSession({ fetcher })).resolves.toEqual(sessionFixture);
+    expect(requests[0]?.url).toContain("/api/v1/ui/session");
+    expect(requests[0]?.headers.get("X-ARS-Caller-Id")).toBeNull();
+    expect(requests[0]?.credentials).toBe("include");
+  });
+
+  it("rebuilds the typed scope and caller header after a caller switch", async () => {
+    const { fetcher, requests } = captureRequests(
+      () =>
+        new Response(JSON.stringify(unknownTaskFixture), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const first = new ArsApiClient(platformCaller, { fetcher });
+    const second = new ArsApiClient(docsCaller, { fetcher });
+
+    expect(first.scope).toEqual({
+      callerId: platformCaller.callerId,
+      tenantId: platformCaller.tenantId,
+      scopes: platformCaller.scopes,
+      source: "server-session",
+    });
+    expect(second.scope.scopes).not.toEqual(first.scope.scopes);
+    expect(Object.isFrozen(second.scope)).toBe(true);
+    expect(Object.isFrozen(second.scope.scopes)).toBe(true);
+
+    await first.getTask("task-shadow-42");
+    await second.getTask("task-shadow-42");
+    expect(requests[0]?.headers.get("X-ARS-Caller-Id")).toBe(
+      platformCaller.callerId,
+    );
+    expect(requests[1]?.headers.get("X-ARS-Caller-Id")).toBe(
+      docsCaller.callerId,
+    );
+  });
+
+  it("maps RFC 9457 responses to a typed problem error", async () => {
+    const { fetcher } = captureRequests(
+      () =>
+        new Response(
+          JSON.stringify({
+            type: "https://errors.example/scope-denied",
+            title: "Scope denied",
+            status: 403,
+            detail: "Missing tasks:reconcile",
+            requestId: "req-403",
+          }),
+          {
+            status: 403,
+            headers: {
+              "content-type": "application/problem+json",
+            },
+          },
+        ),
+    );
+    const client = new ArsApiClient(platformCaller, { fetcher });
+
+    await expect(client.reconcileTask("task-shadow-42")).rejects.toMatchObject({
+      problem: {
+        title: "Scope denied",
+        status: 403,
+        requestId: "req-403",
+      },
+    });
+  });
+
+  it("marks non-GET transport failure as outcome unknown", async () => {
+    const fetcher = vi.fn(async () => {
+      throw new TypeError("connection dropped");
+    }) as typeof fetch;
+    const client = new ArsApiClient(platformCaller, { fetcher });
+
+    const error = await client
+      .reconcileTask("task-shadow-42")
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ApiTransportError);
+    expect((error as ApiTransportError).outcomeUnknown).toBe(true);
+  });
+});
+
+describe("scope and response safety", () => {
+  it("derives scope only from the supplied server-session caller", () => {
+    const scope = requestScopeForCaller(docsCaller);
+    expect(scope).toEqual({
+      callerId: "caller-docs",
+      tenantId: "tenant-lab",
+      scopes: ["tasks:read"],
+      source: "server-session",
+    });
+  });
+
+  it("rejects a secret write response that contains plaintext material", () => {
+    expect(() => {
+      assertSecretReference({
+        ...secretFixture,
+        value: "must-never-return",
+      });
+    }).toThrow(/forbidden secret material field: value/);
+  });
+
+  it("accepts only allow-listed redacted connection results", () => {
+    expect(() => {
+      assertConnectionTestResult(connectionFixture);
+    }).not.toThrow();
+    expect(() => {
+      assertConnectionTestResult({
+        ...connectionFixture,
+        redacted: false,
+        raw: "provider-token",
+      });
+    }).toThrow(/non-allow-listed/);
+  });
+
+  it("keeps ProblemDetails errors distinguishable from unknown outcomes", async () => {
+    const { fetcher } = captureRequests(
+      () =>
+        new Response(
+          JSON.stringify({
+            type: "about:blank",
+            title: "Conflict",
+            status: 409,
+          }),
+          {
+            status: 409,
+            headers: { "content-type": "application/problem+json" },
+          },
+        ),
+    );
+    const client = new ArsApiClient(platformCaller, { fetcher });
+    await expect(client.reconcileTask("task-1")).rejects.toBeInstanceOf(
+      ProblemDetailsError,
+    );
+  });
+});

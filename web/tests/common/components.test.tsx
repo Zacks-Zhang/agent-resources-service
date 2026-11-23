@@ -1,0 +1,202 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { ApiTransportError } from "../../src/api/problem";
+import type { CommonApi, SecretReference, TaskView } from "../../src/api/types";
+import App from "../../src/app/App";
+import type { AppServices } from "../../src/app/services";
+import { PermissionNotice } from "../../src/components/PermissionNotice";
+import { ProblemPanel } from "../../src/components/ProblemPanel";
+import { SecretReferenceCard } from "../../src/components/SecretReferenceCard";
+import { TaskStatusCard } from "../../src/components/TaskStatusCard";
+import {
+  docsCaller,
+  platformCaller,
+  problemFixture,
+  secretFixture,
+  sessionFixture,
+  unknownTaskFixture,
+} from "./fixtures";
+
+function fixtureApi(callerId: string): CommonApi {
+  const caller =
+    sessionFixture.callers.find((item) => item.callerId === callerId) ??
+    platformCaller;
+  return {
+    scope: {
+      callerId: caller.callerId,
+      tenantId: caller.tenantId,
+      scopes: caller.scopes,
+      source: "server-session",
+    },
+    async getTask() {
+      return unknownTaskFixture;
+    },
+    async reconcileTask(): Promise<TaskView> {
+      return { ...unknownTaskFixture, status: "running", revision: 8 };
+    },
+    async writeSecret(): Promise<SecretReference> {
+      return {
+        ...secretFixture,
+        reference: "secret://tenant-lab/provider/new",
+        revision: 5,
+      };
+    },
+    async testSecretConnection() {
+      return {
+        redacted: true as const,
+        outcome: "succeeded" as const,
+        provider: "fixture-provider",
+        checkedAt: "2026-11-23T15:21:00Z",
+        requestId: "req-fixture-probe",
+      };
+    },
+  };
+}
+
+function services(loadSession = async () => sessionFixture): AppServices {
+  return {
+    loadSession,
+    createApi(caller) {
+      return fixtureApi(caller.callerId);
+    },
+  };
+}
+
+describe("application identity boundary", () => {
+  it("shows the Foundation/BFF boundary when a browser session cannot be verified", async () => {
+    render(
+      <App
+        services={services(async () => {
+          throw new ApiTransportError("GET", new Error("offline"));
+        })}
+      />,
+    );
+    expect(
+      await screen.findByRole("heading", { name: "身份检查未完成" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/不创建本地身份.*postMessage/),
+    ).toBeInTheDocument();
+  });
+
+  it("switches only among server-provided callers and rebuilds scope", async () => {
+    const user = userEvent.setup();
+    render(<App services={services()} />);
+    expect(
+      await screen.findByText(platformCaller.callerId),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("combobox", { name: "当前 caller" }));
+    await user.click(await screen.findByText(docsCaller.displayName));
+
+    expect(
+      await screen.findByRole("heading", {
+        name: docsCaller.callerId,
+        level: 3,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Secret 写入 不可用")).toBeInTheDocument();
+  });
+});
+
+describe("shared authorization and problem components", () => {
+  it("states that hiding controls is not the authorization boundary", () => {
+    render(
+      <PermissionNotice
+        actionLabel="发布"
+        requiredScope="plugins:publish"
+        scopes={["plugins:read"]}
+      />,
+    );
+    expect(screen.getByText("发布 不可用")).toBeInTheDocument();
+    expect(
+      screen.getByText(/界面隐藏或禁用不是安全边界/),
+    ).toBeInTheDocument();
+  });
+
+  it("renders missing optional RFC 9457 fields without crashing", () => {
+    render(
+      <ProblemPanel
+        problem={{
+          ...problemFixture,
+          detail: undefined,
+          instance: undefined,
+          code: undefined,
+          requestId: undefined,
+        }}
+      />,
+    );
+    expect(screen.getByText("当前 caller 无权执行此操作")).toBeInTheDocument();
+    expect(screen.getAllByText("未提供")).toHaveLength(3);
+  });
+});
+
+describe("task unknown outcome", () => {
+  it("uses a dedicated state and reconciliation action without automatic replay", async () => {
+    const user = userEvent.setup();
+    const reconcile = vi.fn();
+    render(
+      <TaskStatusCard task={unknownTaskFixture} onReconcile={reconcile} />,
+    );
+    expect(screen.getByText("结果未知")).toBeInTheDocument();
+    expect(screen.getByText(/不自动重试原始操作/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "开始对账" }));
+    expect(reconcile).toHaveBeenCalledOnce();
+  });
+});
+
+describe("write-only secret and redacted probe", () => {
+  it("clears the submitted value and returns only reference metadata", async () => {
+    const user = userEvent.setup();
+    const onWrite = vi.fn(async () => ({
+      ...secretFixture,
+      reference: "secret://tenant-lab/provider/new",
+      revision: 5,
+      updatedAt: "2026-11-23T15:22:00Z",
+    }));
+    render(
+      <SecretReferenceCard
+        initialReference={secretFixture}
+        canWrite
+        onWrite={onWrite}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /写入新值/ }));
+    const input = screen.getByLabelText("新 secret 值");
+    await user.type(input, "plaintext-never-render");
+    await user.click(screen.getByRole("button", { name: "保存引用" }));
+
+    await waitFor(() => {
+      expect(screen.queryByLabelText("新 secret 值")).not.toBeInTheDocument();
+    });
+    expect(onWrite).toHaveBeenCalledWith("plaintext-never-render");
+    expect(
+      screen.getByText("secret://tenant-lab/provider/new"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("plaintext-never-render")).not.toBeInTheDocument();
+  });
+
+  it("shows only a redacted allow-listed connection outcome", async () => {
+    const user = userEvent.setup();
+    render(
+      <SecretReferenceCard
+        initialReference={secretFixture}
+        canWrite
+        onWrite={async () => secretFixture}
+        onTestConnection={async () => ({
+          redacted: true,
+          outcome: "authentication_failed",
+          provider: "fixture-provider",
+          checkedAt: "2026-11-23T15:21:00Z",
+          requestId: "req-probe",
+        })}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /测试连接/ }));
+    expect(
+      await screen.findByText("认证失败；secret 内容未返回"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/provider-token/)).not.toBeInTheDocument();
+  });
+});

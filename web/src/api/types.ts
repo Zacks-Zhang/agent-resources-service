@@ -1,0 +1,195 @@
+import type { components } from "./schema";
+
+export type UiSessionContext = components["schemas"]["UiSessionContext"];
+export type CallerAccess = components["schemas"]["CallerAccess"];
+export type ProblemDetails = components["schemas"]["ProblemDetails"];
+export type TaskView = components["schemas"]["TaskView"];
+export type TaskStatus = TaskView["status"];
+export type SecretReference = components["schemas"]["SecretReference"];
+export type ConnectionTestResult = components["schemas"]["ConnectionTestResult"];
+
+export interface RequestScope {
+  readonly callerId: string;
+  readonly tenantId: string;
+  readonly scopes: readonly string[];
+  readonly source: "server-session";
+}
+
+export interface CommonApi {
+  readonly scope: RequestScope;
+  getTask(taskId: string, signal?: AbortSignal): Promise<TaskView>;
+  reconcileTask(
+    taskId: string,
+    signal?: AbortSignal,
+  ): Promise<TaskView>;
+  writeSecret(
+    reference: string,
+    value: string,
+    signal?: AbortSignal,
+  ): Promise<SecretReference>;
+  testSecretConnection(
+    reference: string,
+    signal?: AbortSignal,
+  ): Promise<ConnectionTestResult>;
+}
+
+const sensitiveKey =
+  /(?:^|_)(?:value|password|passwd|token|secret|credential|api_?key)(?:$|_)/i;
+
+function findSensitiveKey(value: unknown, depth = 0): string | null {
+  if (depth > 6 || value === null || typeof value !== "object") {
+    return null;
+  }
+
+  for (const [key, child] of Object.entries(value)) {
+    if (sensitiveKey.test(key)) {
+      return key;
+    }
+    const nested = findSensitiveKey(child, depth + 1);
+    if (nested) {
+      return nested;
+    }
+  }
+  return null;
+}
+
+function assertNoSecretMaterial(value: unknown, label: string): void {
+  const key = findSensitiveKey(value);
+  if (key) {
+    throw new Error(
+      label + " response contained forbidden secret material field: " + key,
+    );
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function assertSessionContext(
+  value: unknown,
+): asserts value is UiSessionContext {
+  if (
+    !isRecord(value) ||
+    !isRecord(value.actor) ||
+    typeof value.actor.id !== "string" ||
+    typeof value.actor.displayName !== "string" ||
+    typeof value.tenantId !== "string" ||
+    typeof value.activeCallerId !== "string" ||
+    !Array.isArray(value.callers) ||
+    value.callers.length === 0
+  ) {
+    throw new Error("BFF session did not provide an authorized caller context");
+  }
+
+  const ids = new Set<string>();
+  for (const caller of value.callers) {
+    if (
+      !isRecord(caller) ||
+      typeof caller.callerId !== "string" ||
+      caller.callerId.length === 0 ||
+      typeof caller.displayName !== "string" ||
+      caller.displayName.length === 0 ||
+      typeof caller.tenantId !== "string" ||
+      caller.tenantId.length === 0 ||
+      !Array.isArray(caller.scopes) ||
+      !caller.scopes.every(
+        (scope) => typeof scope === "string" && scope.length > 0,
+      )
+    ) {
+      throw new Error("BFF session contained an invalid caller access entry");
+    }
+    if (ids.has(caller.callerId)) {
+      throw new Error("BFF session contained duplicate caller access");
+    }
+    ids.add(caller.callerId);
+  }
+
+  if (!ids.has(value.activeCallerId)) {
+    throw new Error("BFF session active caller was not authorized");
+  }
+}
+
+export function requestScopeForCaller(caller: CallerAccess): RequestScope {
+  return Object.freeze({
+    callerId: caller.callerId,
+    tenantId: caller.tenantId,
+    scopes: Object.freeze([...caller.scopes]),
+    source: "server-session",
+  });
+}
+
+export function assertTaskView(value: unknown): asserts value is TaskView {
+  const statuses: readonly string[] = [
+    "queued",
+    "running",
+    "input_required",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "outcome_unknown",
+  ];
+  if (
+    !isRecord(value) ||
+    typeof value.id !== "string" ||
+    typeof value.status !== "string" ||
+    !statuses.includes(value.status) ||
+    typeof value.updatedAt !== "string"
+  ) {
+    throw new Error("Task response did not match the supported task contract");
+  }
+}
+
+export function assertSecretReference(
+  value: unknown,
+): asserts value is SecretReference {
+  assertNoSecretMaterial(value, "Secret write");
+  if (
+    !isRecord(value) ||
+    typeof value.reference !== "string" ||
+    typeof value.updatedAt !== "string" ||
+    typeof value.revision !== "number"
+  ) {
+    throw new Error("Secret write response did not return reference metadata");
+  }
+}
+
+export function assertConnectionTestResult(
+  value: unknown,
+): asserts value is ConnectionTestResult {
+  assertNoSecretMaterial(value, "Connection test");
+  if (!isRecord(value)) {
+    throw new Error("Connection test response was not an object");
+  }
+
+  const allowedKeys = new Set([
+    "redacted",
+    "outcome",
+    "provider",
+    "checkedAt",
+    "requestId",
+  ]);
+  if (Object.keys(value).some((key) => !allowedKeys.has(key))) {
+    throw new Error("Connection test response contained non-allow-listed fields");
+  }
+
+  const outcomes = new Set([
+    "succeeded",
+    "authentication_failed",
+    "unreachable",
+    "scope_rejected",
+  ]);
+  if (
+    value.redacted !== true ||
+    typeof value.outcome !== "string" ||
+    !outcomes.has(value.outcome) ||
+    typeof value.provider !== "string" ||
+    value.provider.length === 0 ||
+    value.provider.length > 80 ||
+    typeof value.checkedAt !== "string" ||
+    typeof value.requestId !== "string" ||
+    value.requestId.length === 0
+  ) {
+    throw new Error("Connection test response was not allow-listed and redacted");
+  }
+}
