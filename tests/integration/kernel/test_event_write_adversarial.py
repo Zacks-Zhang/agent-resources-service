@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 import uuid
+from dataclasses import dataclass
 from datetime import timedelta
 
+import asyncpg
 import pytest
 from integration.kernel.kernel_steps import aggregate_for, audit_for, event_draft, task_command
-from integration.kernel.runtime import CallerScope, caller_transaction
+from integration.kernel.runtime import DATABASE, LOCAL_PASSWORD, CallerScope, caller_transaction
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from ars.contracts.canonicalization import canonical_bytes
 from ars.kernel.audit import AuditRepository
 from ars.kernel.events import ConsumerRepository, EventLogRepository
 from ars.kernel.events.consumer import consumer_parameters
@@ -607,33 +612,196 @@ async def test_cross_source_attack_rolls_back_every_event_consumer_table(
         assert len(audits) == 1
 
 
+LOCK_SECOND_SEQUENCE = 2
+LOCK_THIRD_SEQUENCE = 3
+
+
+@dataclass(frozen=True)
+class LockVector:
+    source: str
+    jcs: bytes
+    digest: str
+
+
+def _lock_vector(payload: dict) -> LockVector:
+    return LockVector(
+        source=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        jcs=canonical_bytes(payload),
+        digest=digest(payload),
+    )
+
+
+async def _lock_connection(kernel_postgres, aggregate, user: str = "kernel_app"):
+    connection = await asyncpg.connect(
+        user=user,
+        password=LOCAL_PASSWORD,
+        database=DATABASE,
+        host="127.0.0.1",
+        port=kernel_postgres.port,
+    )
+    if user == "kernel_app":
+        await connection.execute(
+            "SELECT set_config('app.tenant_id', $1, false)", aggregate.tenant_id
+        )
+        await connection.execute(
+            "SELECT set_config('app.caller_id', $1, false)", aggregate.caller_id
+        )
+    return connection
+
+
+async def _insert_lock_event(connection, aggregate, sequence, event_id, vector: LockVector) -> None:
+    parameters = (
+        aggregate.domain,
+        aggregate.tenant_id,
+        aggregate.caller_id,
+        aggregate.aggregate_id,
+        sequence,
+        event_id,
+        uuid.uuid4().hex,
+        vector.source,
+        vector.jcs,
+        vector.digest,
+    )
+    await connection.execute(
+        "INSERT INTO kernel_events.domain_events ("
+        "domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id, "
+        "event_type, occurred_at, schema_version, trace_id, "
+        "payload_source, payload_jcs, payload_hash) VALUES ("
+        "$1, $2, $3, $4, $5, $6, 'resource.changed', now(), '1.0.0', $7, $8, $9, $10)",
+        *parameters,
+    )
+    await connection.execute(
+        "INSERT INTO kernel_events.outbox_publications ("
+        "domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id) "
+        "VALUES ($1, $2, $3, $4, $5, $6)",
+        *parameters[:6],
+    )
+
+
+async def _observe_transaction_lock(observer, locked, observed, second_pid) -> dict:
+    await locked.wait()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        row = await observer.fetchrow(
+            "SELECT pid, wait_event_type, wait_event, state FROM pg_stat_activity "
+            "WHERE pid = $1 AND wait_event_type = 'Lock' AND wait_event = 'transactionid'",
+            second_pid,
+        )
+        if row is not None:
+            observed.set()
+            evidence = dict(row)
+            print(f"LOCK_WAIT_OBSERVED={evidence}")
+            return evidence
+        await asyncio.sleep(0.01)
+    raise TimeoutError("second writer never appeared in Lock/transactionid")
+
+
+async def _assert_lock_rows(first, aggregate, large: LockVector, tail: LockVector) -> None:
+    head = await first.fetchval(
+        "SELECT last_event_seq FROM kernel_events.aggregate_heads "
+        "WHERE domain = $1 AND tenant_id = $2 AND caller_id = $3 AND aggregate_id = $4",
+        aggregate.domain,
+        aggregate.tenant_id,
+        aggregate.caller_id,
+        aggregate.aggregate_id,
+    )
+    assert head == LOCK_THIRD_SEQUENCE
+    rows = await first.fetch(
+        "SELECT aggregate_seq, payload_source, payload_jcs, payload_hash "
+        "FROM kernel_events.domain_events ORDER BY aggregate_seq"
+    )
+    assert [row["aggregate_seq"] for row in rows] == [1, 2, 3]
+    assert rows[1]["payload_source"] == large.source
+    assert rows[1]["payload_jcs"] == large.jcs
+    assert rows[1]["payload_hash"] == large.digest
+    assert rows[2]["payload_source"] == tail.source
+    assert rows[2]["payload_jcs"] == tail.jcs
+    outbox = await first.fetchval("SELECT count(*) FROM kernel_events.outbox_publications")
+    assert outbox == LOCK_THIRD_SEQUENCE
+
+
 @pytest.mark.asyncio
 async def test_large_event_head_lock_competition_preserves_sequence_and_hash(
-    session_factory, caller_scope
+    kernel_postgres, session_factory, caller_scope
 ) -> None:
     aggregate = aggregate_for(caller_scope, "large-lock-competition")
-    payload = {"message": "x" * 1_000_000}
+    large_payload = {"message": "x" * 1_000_000}
+    large = _lock_vector(large_payload)
+    tail = _lock_vector({"tail": True})
 
-    async def append(event_id: str, body: dict):
-        async with caller_transaction(session_factory, caller_scope) as session:
-            return await EventLogRepository(session).append(event_draft(aggregate, event_id, body))
-
-    large, tail = await asyncio.wait_for(
-        asyncio.gather(
-            append("large-lock-event", payload),
-            append("tail-lock-event", {"tail": True}),
-        ),
-        timeout=10,
-    )
-    assert sorted((large.aggregate_seq, tail.aggregate_seq)) == [1, 2]
-    expected_order = (
-        [large.event_id, tail.event_id]
-        if large.aggregate_seq == 1
-        else [tail.event_id, large.event_id]
-    )
     async with caller_transaction(session_factory, caller_scope) as session:
-        events = await EventLogRepository(session).replay(aggregate)
-        assert [event.event_id for event in events] == expected_order
-        by_id = {event.event_id: event for event in events}
-        assert by_id["large-lock-event"].payload_hash == digest(payload)
-        assert by_id["tail-lock-event"].payload_hash == digest({"tail": True})
+        first_event = await EventLogRepository(session).append(
+            event_draft(aggregate, "lock-event-1", {"tail": True})
+        )
+        assert first_event.aggregate_seq == 1
+
+    first = await _lock_connection(kernel_postgres, aggregate)
+    second = await _lock_connection(kernel_postgres, aggregate)
+    observer = await _lock_connection(kernel_postgres, aggregate, "ars_admin")
+    locked = asyncio.Event()
+    observed = asyncio.Event()
+    second_pid = await second.fetchval("SELECT pg_backend_pid()")
+
+    async def write_large_event() -> None:
+        async with first.transaction():
+            updated = await first.execute(
+                "UPDATE kernel_events.aggregate_heads SET last_event_seq = 2 "
+                "WHERE domain = $1 AND tenant_id = $2 AND caller_id = $3 "
+                "AND aggregate_id = $4 AND last_event_seq = 1",
+                aggregate.domain,
+                aggregate.tenant_id,
+                aggregate.caller_id,
+                aggregate.aggregate_id,
+            )
+            assert updated == "UPDATE 1"
+            locked.set()
+            await asyncio.wait_for(observed.wait(), timeout=10)
+            await _insert_lock_event(first, aggregate, 2, "lock-event-2", large)
+
+    async def write_tail_event() -> None:
+        await locked.wait()
+        async with second.transaction():
+            head = await second.fetchval(
+                "SELECT last_event_seq FROM kernel_events.aggregate_heads "
+                "WHERE domain = $1 AND tenant_id = $2 AND caller_id = $3 "
+                "AND aggregate_id = $4 FOR UPDATE",
+                aggregate.domain,
+                aggregate.tenant_id,
+                aggregate.caller_id,
+                aggregate.aggregate_id,
+            )
+            assert head == LOCK_SECOND_SEQUENCE
+            updated = await second.execute(
+                "UPDATE kernel_events.aggregate_heads SET last_event_seq = 3 "
+                "WHERE domain = $1 AND tenant_id = $2 AND caller_id = $3 "
+                "AND aggregate_id = $4 AND last_event_seq = 2",
+                aggregate.domain,
+                aggregate.tenant_id,
+                aggregate.caller_id,
+                aggregate.aggregate_id,
+            )
+            assert updated == "UPDATE 1"
+            await _insert_lock_event(second, aggregate, 3, "lock-event-3", tail)
+
+    try:
+        _, _, wait_evidence = await asyncio.wait_for(
+            asyncio.gather(
+                write_large_event(),
+                write_tail_event(),
+                _observe_transaction_lock(observer, locked, observed, second_pid),
+            ),
+            timeout=15,
+        )
+        assert wait_evidence["wait_event_type"] == "Lock"
+        assert wait_evidence["wait_event"] == "transactionid"
+        await _assert_lock_rows(first, aggregate, large, tail)
+    finally:
+        await first.close()
+        await second.close()
+        await observer.close()
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        replayed = await EventLogRepository(session).replay(aggregate)
+        assert [event.aggregate_seq for event in replayed] == [1, 2, 3]
+        assert replayed[1].payload_hash == large.digest
+        assert replayed[2].payload_hash == tail.digest

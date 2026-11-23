@@ -15,7 +15,7 @@
 - 增加事件 outbox/inbox、重复投递去重、缺口持久化与 replay，业务事件、发布记录、消费投影和游标在本地事务内一致提交。
 - 为 StoredEvent 增加数据库内 RFC 8785/JCS 规范化与 SHA-256 校验，以原始 JSON source 的递归解析器统一 repository 和直接 SQL writer，移除事件 JSONB 物化依赖，阻止交叉 source/canonical/digest 及不可重放事件提交。
 - 为事件 payload 增加 NUL、全部控制字符、surrogate pair、NFC/NFD、ECMAScript 数字、递归深度和 canonical 字节大小的有界处理；解码字符串与 UTF-16BE 键排序使用 bytea，并保持合法 replay 与 caller 隔离。
-- 优化 source parser 的字符串 chunk、数组和对象成员构造，使用 expanded array 索引赋值并合并对象去重/排序循环，减少追加调用开销而不改变 JSON/JCS、事务或安全语义；性能以同实例新旧交错测量为准，不宣称未经证明的数量级提升。
+- 在独立性能复核后回退无收益的 parser 索引赋值，保留 PostgreSQL expanded-array append 与全部 JSON/JCS 语义；强化大事件 head 锁竞争测试，要求数据库观察到 `Lock/transactionid` 后严格完成 event1、2、3 及对应 outbox 和 digest 校验。
 - 在数据库内强制事件流 `seq=MAX(history)+1=head`、JSON 对象唯一键及 inbox 对源事件的完整事实比对，阻止直接 SQL 跳号、折叠重复键或伪造消费证据。
 - 增加本地审计记录，使用受控字段和 digest 关联任务、事件、caller 与 revision，避免持久化自由文本 secret，并拒绝伪造关联。
 - 为任务、事件和审计提供各自独立的迁移 history，启用 `FORCE ROW LEVEL SECURITY`、caller 隔离和最小权限应用账号。
