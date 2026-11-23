@@ -7,13 +7,20 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from .raw_content import validate_content_block, validate_input_requests
+from .raw_content import (
+    validate_content_block,
+    validate_error,
+    validate_json_value,
+    validate_resource_contents,
+    validate_server_capabilities,
+)
 from .raw_headers import (
     PROTOCOL_VERSION,
     RawProtocolError,
     missing_tasks_capability_error,
     require_tasks_capability,
 )
+from .raw_input import validate_input_requests
 
 _EXTENSION_KEY = re.compile(
     r"(?:[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+"
@@ -118,11 +125,9 @@ def _validate_task(result: Mapping[str, Any], *, detailed: bool) -> int | None:
     if status == "input_required":
         validate_input_requests(_required(result, "inputRequests", Mapping))
     elif status == "completed":
-        _required(result, "result", Mapping)
+        validate_json_value(_required(result, "result", Mapping))
     elif status == "failed":
-        error = _required(result, "error", Mapping)
-        _required(error, "code", int)
-        _required(error, "message", str)
+        validate_error(_required(result, "error", Mapping))
     return ttl
 
 
@@ -136,7 +141,8 @@ def _discover(result: Mapping[str, Any]) -> RawResult:
         raise _invalid("supportedVersions must contain version strings", field="supportedVersions")
     if PROTOCOL_VERSION not in versions:
         raise _invalid("frozen protocol version is not advertised", field="supportedVersions")
-    _required(result, "capabilities", Mapping)
+    validate_server_capabilities(_required(result, "capabilities", Mapping))
+    _optional(result, "instructions")
     return RawResult("complete", "DiscoverResult", cache_ttl_ms=_cache_ttl(result))
 
 
@@ -144,6 +150,8 @@ def _call_tool(result: Mapping[str, Any]) -> RawResult:
     _check_keys(result, _fields("resultType _meta content structuredContent isError"))
     for block in _required(result, "content", list):
         validate_content_block(block)
+    if "structuredContent" in result:
+        validate_json_value(result["structuredContent"])
     if "isError" in result and not isinstance(result["isError"], bool):
         raise _invalid("isError must be boolean", field="isError")
     return RawResult("complete", "CallToolResult")
@@ -151,7 +159,8 @@ def _call_tool(result: Mapping[str, Any]) -> RawResult:
 
 def _read_resource(result: Mapping[str, Any]) -> RawResult:
     _check_keys(result, _fields("resultType _meta contents ttlMs cacheScope"))
-    _required(result, "contents", list)
+    for contents in _required(result, "contents", list):
+        validate_resource_contents(contents)
     return RawResult("complete", "ReadResourceResult", cache_ttl_ms=_cache_ttl(result))
 
 

@@ -27,8 +27,13 @@ from ._002 import (
     PromptReference,
     RequestId,
     RequestMetaObject,
-    RequestParams,
 )
+
+
+class RequestParams(ClosedModel):
+    meta: RequestMetaObject = Field(
+        alias="_meta",
+    )
 
 
 class DiscoverRequest(ClosedModel):
@@ -238,6 +243,9 @@ class ImageContent(ClosedModel):
         alias="mimeType",
     )
     type: Literal["image"]
+
+
+RequestParams.model_rebuild()
 
 
 DiscoverRequest.model_rebuild()

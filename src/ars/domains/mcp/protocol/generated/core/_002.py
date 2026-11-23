@@ -23,6 +23,11 @@ from ._001 import (
 )
 
 
+class Notification(ClosedModel):
+    method: StrictStr
+    params: dict[str, JSONValue] = optional_field()
+
+
 class NumberSchema(ClosedModel):
     default: StrictInt | StrictFloat = optional_field()
     description: StrictStr = optional_field()
@@ -231,10 +236,7 @@ class PaginatedRequest(ClosedModel):
     params: PaginatedRequestParams
 
 
-class RequestParams(ClosedModel):
-    meta: RequestMetaObject = Field(
-        alias="_meta",
-    )
+Notification.model_rebuild()
 
 
 NumberSchema.model_rebuild()
@@ -316,6 +318,3 @@ ListToolsRequest.model_rebuild()
 
 
 PaginatedRequest.model_rebuild()
-
-
-RequestParams.model_rebuild()

@@ -1,5 +1,6 @@
 """Shared Pydantic configuration for generated MCP wire models."""
 
+import math
 import re
 from typing import Any, Self
 
@@ -7,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 _LABEL = r"[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
 _NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
-_RESULT_EXTENSION = re.compile(rf"{_LABEL}(?:\.{_LABEL})+/{_NAME}")
+_EXTENSION_KEY = re.compile(rf"{_LABEL}(?:\.{_LABEL})+/{_NAME}")
 _RESERVED_SECOND_LABELS = frozenset({"mcp", "modelcontextprotocol"})
 
 
@@ -39,6 +40,12 @@ class OpenModel(BaseModel):
         serialize_by_alias=True,
     )
 
+    @model_validator(mode="after")
+    def validate_extra_json(self) -> Self:
+        for key, value in (self.__pydantic_extra__ or {}).items():
+            validate_json_value({key: value})
+        return self
+
 
 class ResultModel(OpenModel):
     """A result whose extra fields use non-reserved reverse-domain keys."""
@@ -65,7 +72,45 @@ class InputRequiredResultModel(ResultModel):
 
 
 def _valid_result_extension(key: str) -> bool:
-    if _RESULT_EXTENSION.fullmatch(key) is None:
+    if not _valid_extension_key(key):
         return False
     second_label = key.split("/", 1)[0].split(".")[1]
     return second_label.lower() not in _RESERVED_SECOND_LABELS
+
+
+def _valid_extension_key(key: object) -> bool:
+    return isinstance(key, str) and _EXTENSION_KEY.fullmatch(key) is not None
+
+
+def validate_capabilities_extensions(value: Any) -> Any:
+    """Validate mandatory-prefixed capability keys without limiting JSON values."""
+    if type(value) is not dict:
+        return value
+    for key in value:
+        if not _valid_extension_key(key):
+            raise ValueError(f"invalid capability extension key: {key!r}")
+    return value
+
+
+def validate_json_value(value: Any) -> Any:
+    """Preserve real JSON values while rejecting Python-only container coercion."""
+    if not _is_json_scalar(value):
+        if type(value) is list:
+            for child in value:
+                validate_json_value(child)
+        elif type(value) is dict:
+            for key, child in value.items():
+                if type(key) is not str:
+                    raise ValueError(f"non-JSON object key: {key!r}")
+                validate_json_value(child)
+        else:
+            raise ValueError(f"non-JSON value: {type(value).__name__}")
+    return value
+
+
+def _is_json_scalar(value: Any) -> bool:
+    return (
+        value is None
+        or type(value) in {str, bool, int}
+        or (type(value) is float and math.isfinite(value))
+    )

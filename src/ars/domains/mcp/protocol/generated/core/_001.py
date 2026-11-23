@@ -6,9 +6,14 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr
+from pydantic import BeforeValidator, Field, StrictBool, StrictFloat, StrictInt, StrictStr
 
-from ars.domains.mcp.protocol._model_base import ClosedModel, optional_field
+from ars.domains.mcp.protocol._model_base import (
+    ClosedModel,
+    optional_field,
+    validate_capabilities_extensions,
+    validate_json_value,
+)
 
 
 class BaseMetadata(ClosedModel):
@@ -91,7 +96,16 @@ type JSONArray = list[JSONValue]
 type JSONObject = dict[str, JSONValue]
 
 
-type JSONValue = JSONObject | JSONArray | StrictStr | StrictInt | StrictBool | StrictFloat | None
+type JSONValue = Annotated[
+    JSONObject | JSONArray | StrictStr | StrictInt | StrictBool | StrictFloat | None,
+    BeforeValidator(validate_json_value),
+]
+
+
+type CapabilitiesExtensions = Annotated[
+    dict[str, JSONObject],
+    BeforeValidator(validate_capabilities_extensions),
+]
 
 
 class ClientCapabilitiesElicitation(ClosedModel):
@@ -107,7 +121,7 @@ class ClientCapabilitiesSampling(ClosedModel):
 class ClientCapabilities(ClosedModel):
     elicitation: ClientCapabilitiesElicitation = optional_field()
     experimental: dict[str, JSONObject] = optional_field()
-    extensions: dict[str, JSONObject] = optional_field()
+    extensions: CapabilitiesExtensions = optional_field()
     roots: ClientCapabilitiesRoots = optional_field()
     sampling: ClientCapabilitiesSampling = optional_field()
 
@@ -224,11 +238,6 @@ class ModelPreferences(ClosedModel):
     )
 
 
-class Notification(ClosedModel):
-    method: StrictStr
-    params: dict[str, JSONValue] = optional_field()
-
-
 BaseMetadata.model_rebuild()
 
 
@@ -314,6 +323,3 @@ ModelHint.model_rebuild()
 
 
 ModelPreferences.model_rebuild()
-
-
-Notification.model_rebuild()

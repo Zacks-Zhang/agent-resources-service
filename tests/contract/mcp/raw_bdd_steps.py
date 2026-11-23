@@ -125,6 +125,7 @@ def raw_harness_has_no_generated_imports() -> None:
         root / "src/ars/domains/mcp/protocol/raw_headers.py",
         root / "src/ars/domains/mcp/protocol/raw_results.py",
         root / "src/ars/domains/mcp/protocol/raw_content.py",
+        root / "src/ars/domains/mcp/protocol/raw_input.py",
         Path(__file__).with_name("raw_vectors.py"),
         Path(__file__),
     ]
@@ -141,6 +142,7 @@ def raw_harness_has_no_generated_imports() -> None:
                         "raw_headers",
                         "raw_results",
                         "raw_content",
+                        "raw_input",
                     }
                 assert "generated" not in module
 

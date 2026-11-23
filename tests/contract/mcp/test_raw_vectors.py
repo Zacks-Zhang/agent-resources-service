@@ -60,6 +60,7 @@ def test_raw_modules_and_vector_loader_cannot_depend_on_generated_types_or_netwo
         ROOT / "src/ars/domains/mcp/protocol/raw_headers.py",
         ROOT / "src/ars/domains/mcp/protocol/raw_results.py",
         ROOT / "src/ars/domains/mcp/protocol/raw_content.py",
+        ROOT / "src/ars/domains/mcp/protocol/raw_input.py",
         Path(__file__).with_name("raw_vectors.py"),
     ]
     for path in paths:
@@ -71,8 +72,9 @@ def test_raw_modules_and_vector_loader_cannot_depend_on_generated_types_or_netwo
             elif isinstance(node, ast.ImportFrom):
                 if node.level:
                     allowed = {
-                        "raw_results.py": {"raw_headers", "raw_content"},
+                        "raw_results.py": {"raw_headers", "raw_content", "raw_input"},
                         "raw_content.py": {"raw_headers"},
+                        "raw_input.py": {"raw_content"},
                     }
                     assert node.module in allowed.get(path.name, set())
                 else:

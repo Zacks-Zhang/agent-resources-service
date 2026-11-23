@@ -10,7 +10,7 @@ from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from ars.domains.mcp.protocol._model_base import ClosedModel, ResultModel, optional_field
 
-from ._001 import Icon, JSONObject, MetaObject
+from ._001 import CapabilitiesExtensions, Icon, JSONObject, MetaObject
 from ._002 import NotificationMetaObject, RequestId, RequestMetaObject
 from ._003 import Annotations, ResultMetaObject
 
@@ -151,7 +151,7 @@ class ServerCapabilitiesTools(ClosedModel):
 class ServerCapabilities(ClosedModel):
     completions: JSONObject = optional_field()
     experimental: dict[str, JSONObject] = optional_field()
-    extensions: dict[str, JSONObject] = optional_field()
+    extensions: CapabilitiesExtensions = optional_field()
     logging: JSONObject = optional_field()
     prompts: ServerCapabilitiesPrompts = optional_field()
     resources: ServerCapabilitiesResources = optional_field()

@@ -6,9 +6,15 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr
+from pydantic import BeforeValidator, Field, StrictBool, StrictFloat, StrictInt, StrictStr
 
-from ars.domains.mcp.protocol._model_base import ClosedModel, OpenModel, ResultModel, optional_field
+from ars.domains.mcp.protocol._model_base import (
+    ClosedModel,
+    OpenModel,
+    ResultModel,
+    optional_field,
+    validate_json_value,
+)
 
 
 class BooleanSchema(ClosedModel):
@@ -75,7 +81,10 @@ type JSONArray = list[JSONValue]
 type JSONObject = dict[str, JSONValue]
 
 
-type JSONValue = JSONObject | JSONArray | StrictStr | StrictInt | StrictBool | StrictFloat | None
+type JSONValue = Annotated[
+    JSONObject | JSONArray | StrictStr | StrictInt | StrictBool | StrictFloat | None,
+    BeforeValidator(validate_json_value),
+]
 
 
 class Error(ClosedModel):

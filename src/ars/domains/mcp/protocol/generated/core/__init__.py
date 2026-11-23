@@ -30,7 +30,6 @@ from ._001 import (
     MethodNotFoundError,
     ModelHint,
     ModelPreferences,
-    Notification,
 )
 from ._002 import (
     CancelledNotification,
@@ -46,6 +45,7 @@ from ._002 import (
     LoggingMessageNotification,
     LoggingMessageNotificationParams,
     MissingRequiredClientCapabilityError,
+    Notification,
     NotificationMetaObject,
     NotificationParams,
     NumberSchema,
@@ -62,7 +62,6 @@ from ._002 import (
     Request,
     RequestId,
     RequestMetaObject,
-    RequestParams,
 )
 from ._003 import (
     Annotations,
@@ -82,6 +81,7 @@ from ._003 import (
     ListPromptsResult,
     ListPromptsResultResponse,
     PaginatedResult,
+    RequestParams,
     ResourceContents,
     ResourceListChangedNotification,
     ResourceRequestParams,

@@ -416,6 +416,18 @@ class Builder:
         if name == "JSONRPCMessage":
             expressions = ["JSONRPCRequest", "JSONRPCNotification", "JSONRPCResponse"]
             dependencies = set(expressions)
+        if name == "JSONValue":
+            self.definitions[name] = Definition(
+                name,
+                [
+                    "type JSONValue = Annotated[",
+                    f"    {' | '.join(expressions)},",
+                    "    BeforeValidator(validate_json_value),",
+                    "]",
+                ],
+                dependencies,
+            )
+            return
         self.definitions[name] = Definition(
             name,
             self._alias_lines(name, " | ".join(expressions), schema),
@@ -456,6 +468,9 @@ class Builder:
         return schema.get("type") == "object" and "properties" in schema
 
     def expression(self, schema: dict[str, Any] | bool, path: str) -> tuple[str, set[str]]:
+        if path in {"ClientCapabilitiesExtensions", "ServerCapabilitiesExtensions"}:
+            self._add_capabilities_extensions()
+            return "CapabilitiesExtensions", {"CapabilitiesExtensions"}
         if isinstance(schema, bool):
             return ("JSONValue", {"JSONValue"}) if schema else ("Never", set())
         special = self._special_expression(schema, path)
@@ -541,6 +556,20 @@ class Builder:
         expression = "Annotated[StrictInt, Field(ge=-9007199254740991, le=9007199254740991)]"
         self.definitions["TaskInteger"] = Definition(
             "TaskInteger", [f"type TaskInteger = {expression}"]
+        )
+
+    def _add_capabilities_extensions(self) -> None:
+        if "CapabilitiesExtensions" in self.definitions:
+            return
+        self.definitions["CapabilitiesExtensions"] = Definition(
+            "CapabilitiesExtensions",
+            [
+                "type CapabilitiesExtensions = Annotated[",
+                "    dict[str, JSONObject],",
+                "    BeforeValidator(validate_capabilities_extensions),",
+                "]",
+            ],
+            {"JSONObject"},
         )
 
     def _object_expression(self, schema: dict[str, Any], path: str) -> tuple[str, set[str]]:
@@ -801,7 +830,14 @@ def _imports(body: list[str]) -> list[str]:
     ]
     pydantic_names = [
         name
-        for name in ("Field", "StrictBool", "StrictFloat", "StrictInt", "StrictStr")
+        for name in (
+            "BeforeValidator",
+            "Field",
+            "StrictBool",
+            "StrictFloat",
+            "StrictInt",
+            "StrictStr",
+        )
         if re.search(rf"\b{name}\b", text)
     ]
     lines: list[str] = []
@@ -819,6 +855,8 @@ def _imports(body: list[str]) -> list[str]:
             "OpenModel",
             "ResultModel",
             "optional_field",
+            "validate_capabilities_extensions",
+            "validate_json_value",
         )
         if re.search(rf"\b{name}\b", text)
     ]
