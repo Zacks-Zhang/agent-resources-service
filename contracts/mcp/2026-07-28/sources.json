@@ -1,0 +1,49 @@
+{
+  "manifestVersion": 1,
+  "protocolVersion": "2026-07-28",
+  "digestAlgorithm": "SHA256",
+  "digestProvenance": "以下摘要由本项目从固定提交检出内容与固定 raw URL 下载内容独立计算并交叉核对，不是上游发布的签名或签名清单。",
+  "core": {
+    "repository": "https://github.com/modelcontextprotocol/modelcontextprotocol",
+    "officialTag": "2026-07-28",
+    "commit": "5f5440bb26a62e2cf3440b92da5a667efa03b267",
+    "files": [
+      {
+        "path": "core/schema.json",
+        "kind": "json-schema",
+        "rawUrl": "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/5f5440bb26a62e2cf3440b92da5a667efa03b267/schema/2026-07-28/schema.json",
+        "sha256": "ef70b61f99b6d2e5e3b46863822eab08dff6a45bedc7a08914e0e5b133f40203"
+      },
+      {
+        "path": "core/schema.ts",
+        "kind": "typescript-cross-check",
+        "rawUrl": "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/5f5440bb26a62e2cf3440b92da5a667efa03b267/schema/2026-07-28/schema.ts",
+        "sha256": "742750af0bb8c716e7030c4977c992b55d1adc4407e9e66997db5846baedc2cd"
+      }
+    ]
+  },
+  "tasks": {
+    "extensionId": "io.modelcontextprotocol/tasks",
+    "repository": "https://github.com/modelcontextprotocol/ext-tasks",
+    "officialTag": "v0.2.3",
+    "commit": "cc9aaac1047a9440b07486e38f37060bbebeef4c",
+    "specification": {
+      "rawUrl": "https://raw.githubusercontent.com/modelcontextprotocol/ext-tasks/cc9aaac1047a9440b07486e38f37060bbebeef4c/specification/2026-07-28/tasks.md",
+      "sha256": "5fc22b9b5ff248703927c69855f751a061c2d6170f4dc3923204452f859f91a5"
+    },
+    "files": [
+      {
+        "path": "tasks/schema.json",
+        "kind": "json-schema",
+        "rawUrl": "https://raw.githubusercontent.com/modelcontextprotocol/ext-tasks/cc9aaac1047a9440b07486e38f37060bbebeef4c/schema/2026-07-28/schema.json",
+        "sha256": "bf30afb7ac251e3e22c037b7a685f60ef6603031b5484c0d08b1fa0bbe86d460"
+      },
+      {
+        "path": "tasks/schema.ts",
+        "kind": "typescript-cross-check",
+        "rawUrl": "https://raw.githubusercontent.com/modelcontextprotocol/ext-tasks/cc9aaac1047a9440b07486e38f37060bbebeef4c/schema/2026-07-28/schema.ts",
+        "sha256": "35a4ae593e60410716196773b5b63e8cb4677ddb49edc1afb8bbb43753dda4e7"
+      }
+    ]
+  }
+}

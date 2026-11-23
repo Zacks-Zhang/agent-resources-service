@@ -1,0 +1,23 @@
+{
+  "valid": [
+    {"name": "safe_ascii", "body": "search", "header": "search"},
+    {"name": "safe_ascii_encoded", "body": "search", "header": "=?base64?c2VhcmNo?="},
+    {"name": "unicode", "body": "搜索🔍", "header": "=?base64?5pCc57Si8J+UjQ==?="},
+    {"name": "surrounding_whitespace", "body": " search ", "header": "=?base64?IHNlYXJjaCA=?="},
+    {"name": "control_character", "body": "line\nbreak", "header": "=?base64?bGluZQpicmVhaw==?="},
+    {"name": "literal_sentinel", "body": "=?base64?c2VhcmNo?=", "header": "=?base64?PT9iYXNlNjQ/YzJWaGNtTm8/PQ==?="}
+  ],
+  "invalid": [
+    {"name": "non_ascii_literal", "body": "搜索🔍", "header": "搜索🔍", "reason": "invalid header characters"},
+    {"name": "invalid_alphabet", "body": "search", "header": "=?base64?%%%?=", "reason": "invalid Base64"},
+    {"name": "invalid_length", "body": "search", "header": "=?base64?c2VhcmNoA?=", "reason": "invalid Base64"},
+    {"name": "invalid_padding", "body": "search", "header": "=?base64?c2VhcmNo===?=", "reason": "invalid Base64"},
+    {"name": "nonzero_pad_bits", "body": "f", "header": "=?base64?Zh==?=", "reason": "not canonical"},
+    {"name": "invalid_utf8", "body": "ÿ", "header": "=?base64?/w==?=", "reason": "not UTF-8"},
+    {"name": "wrong_sentinel_case", "body": "search", "header": "=?BASE64?c2VhcmNo?=", "reason": "does not match"},
+    {"name": "body_mismatch", "body": "search", "header": "=?base64?b3RoZXI=?=", "reason": "does not match"},
+    {"name": "plain_whitespace", "body": " search ", "header": " search ", "reason": "does not match"},
+    {"name": "plain_control", "body": "line\nbreak", "header": "line\nbreak", "reason": "invalid header characters"},
+    {"name": "ambiguous_literal", "body": "=?base64?c2VhcmNo?=", "header": "=?base64?c2VhcmNo?=", "reason": "does not match"}
+  ]
+}
