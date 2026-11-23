@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from typing import cast
 
 import pytest
 from integration.kernel.kernel_steps import (
@@ -13,7 +14,7 @@ from integration.kernel.kernel_steps import (
 )
 from integration.kernel.runtime import caller_transaction
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from ars.kernel.events import (
@@ -241,3 +242,71 @@ async def test_replay_rejects_missing_start_and_middle_sequences(
         assert head is not None
         assert head[0] == len(events)
         assert events[1].aggregate_seq == events[0].aggregate_seq + 1
+
+
+class ReplayCommitBarrier:
+    def __init__(self, session, entered, release, statements) -> None:
+        self.session = session
+        self.entered = entered
+        self.release = release
+        self.statements = statements
+
+    async def execute(self, statement, parameters):
+        result = await self.session.execute(statement, parameters)
+        sql = str(statement)
+        self.statements.append(sql)
+        if "aggregate_seq > :after_seq" in sql:
+            self.entered.set()
+            await self.release.wait()
+        return result
+
+
+async def _replay_paused_after_batch(factory, scope, aggregate, after_seq, barrier):
+    async with caller_transaction(factory, scope) as session:
+        isolation = await session.scalar(text("SHOW transaction_isolation"))
+        assert isolation == "read committed"
+        paused = ReplayCommitBarrier(session, barrier[0], barrier[1], barrier[2])
+        repository = EventLogRepository(cast(AsyncSession, paused))
+        return await repository.replay(aggregate, after_seq=after_seq)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("after_seq", "initial_events"), [(1, 1), (0, 0)], ids=("healthy-tail", "first-event")
+)
+async def test_replay_empty_batch_and_head_use_one_statement_snapshot(
+    kernel_postgres, session_factory, caller_scope, after_seq: int, initial_events: int
+) -> None:
+    aggregate, _ = await _append_events(session_factory, caller_scope, count=initial_events)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    statements = []
+    replay = asyncio.create_task(
+        _replay_paused_after_batch(
+            session_factory,
+            caller_scope,
+            aggregate,
+            after_seq,
+            (entered, release, statements),
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=15)
+        async with caller_transaction(session_factory, caller_scope) as session:
+            appended = await EventLogRepository(session).append(
+                event_draft(aggregate, f"concurrent-replay-{after_seq}")
+            )
+            assert appended.aggregate_seq == initial_events + 1
+        release.set()
+        replayed = await asyncio.wait_for(replay, timeout=15)
+    finally:
+        release.set()
+        if not replay.done():
+            replay.cancel()
+            await asyncio.gather(replay, return_exceptions=True)
+
+    assert replayed == []
+    assert len(statements) == 1
+    async with caller_transaction(session_factory, caller_scope) as session:
+        following = await EventLogRepository(session).replay(aggregate, after_seq=after_seq)
+    assert [event.event_id for event in following] == [appended.event_id]

@@ -1471,6 +1471,10 @@ erDiagram
 
 cloud webhook 与事件流使用同一算法，`consumer_name` 由稳定 cloud 部署身份与 subscription ID 组成，不能随进程重启或实例切换改变；同部署的多个 cloud 实例共享持久游标。cloud 在 gap 时通过上述所属域 replay API 补取，不能直接访问 ARS 数据库；只有事件已应用或已持久 park 且恢复任务已登记时才返回 webhook 2xx，否则返回可重试非 2xx。ARS 重投沿用 event ID，cloud 的游标确保 `seq=2 -> seq=1`、重复和跨实例重投不会把 task 从 succeeded 回退为 running。
 
+replay 的 batch 与空 batch 后的 aggregate head 必须在同一条 SQL 语句的同一快照读取。READ COMMITTED 下，正常并发 append 可以在调用之间提交，健康 tail 和首事件不得因此被误判为 retention 缺口；无并发时未知首事件仍返回空页，真实 retention 缺失仍为 ResyncRequiredError，未来 cursor 和未知非空后缀仍为 ReplayIntegrityError，不能依赖调用方提高隔离级别或重试掩盖快照问题。
+
+任务 acquire 与 renew 的 lease_seconds 在 SQL 入口必须是非 NULL 整数且范围为 1..3600，NULL 与越界值统一以 22023 拒绝并完整回滚。成功时 `expires_at=min(clock_timestamp()+lease_seconds, deadline_at)`，无 deadline 时仅受 lease 时长约束；有未来 deadline 也不能让 NULL 间接延长到 deadline，不能依赖后续 CHECK 的 23514 作为输入校验。正常到期后新 owner 才可接管，旧 owner 仍受 owner/epoch/fencing 阻断。
+
 任务与审计的中央只读投影允许晚于领域提交，API 必须返回各 stream 的 `last_applied_seq` 与投影延迟；执行、取消、对账和权限判断始终回源所属域，不能读取陈旧投影后直接修改状态。
 
 ```mermaid

@@ -267,7 +267,7 @@ BEGIN
     IF NOT kernel_tasks.is_valid_lease_owner(p_owner) THEN
         RAISE EXCEPTION 'invalid lease owner' USING ERRCODE = '22023';
     END IF;
-    IF p_lease_seconds <= 0 OR p_lease_seconds > 3600 THEN
+    IF p_lease_seconds IS NULL OR p_lease_seconds <= 0 OR p_lease_seconds > 3600 THEN
         RAISE EXCEPTION 'lease seconds out of range' USING ERRCODE = '22023';
     END IF;
     UPDATE kernel_tasks.tasks SET
@@ -295,7 +295,7 @@ CREATE FUNCTION kernel_tasks.renew_task(
 DECLARE v_task kernel_tasks.tasks%ROWTYPE;
 BEGIN
     PERFORM kernel_tasks.assert_scope(p_tenant_id, p_caller_id);
-    IF p_lease_seconds <= 0 OR p_lease_seconds > 3600 THEN
+    IF p_lease_seconds IS NULL OR p_lease_seconds <= 0 OR p_lease_seconds > 3600 THEN
         RAISE EXCEPTION 'lease seconds out of range' USING ERRCODE = '22023';
     END IF;
     UPDATE kernel_tasks.tasks SET revision = revision + 1, heartbeat_at = clock_timestamp(),

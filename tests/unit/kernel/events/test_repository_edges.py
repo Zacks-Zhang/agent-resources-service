@@ -184,9 +184,8 @@ async def test_cursor_cas_failure_is_not_silently_committed() -> None:
 
 @pytest.mark.asyncio
 async def test_replay_rejects_suffix_of_unknown_aggregate() -> None:
-    async_session, _ = session([StubResult(scalar=None)])
     with pytest.raises(ReplayIntegrityError, match="unknown aggregate"):
-        await EventLogRepository(async_session)._check_empty_replay(aggregate(), after_seq=1)
+        EventLogRepository._check_empty_replay(None, after_seq=1)
 
 
 @pytest.mark.asyncio
@@ -200,15 +199,17 @@ async def test_replay_rejects_suffix_of_unknown_aggregate() -> None:
 async def test_empty_replay_distinguishes_retention_loss_and_future_cursor(
     head: int, after: int, error: type[Exception]
 ) -> None:
-    async_session, _ = session([StubResult(scalar=head)])
     with pytest.raises(error, match="retained head"):
-        await EventLogRepository(async_session)._check_empty_replay(aggregate(), after_seq=after)
+        EventLogRepository._check_empty_replay(head, after_seq=after)
 
 
 @pytest.mark.asyncio
 async def test_empty_replay_at_retained_head_is_complete() -> None:
-    async_session, _ = session([StubResult(scalar=3)])
-    await EventLogRepository(async_session)._check_empty_replay(aggregate(), after_seq=3)
+    row = {"aggregate_seq": None, "_head_last_event_seq": 3}
+    async_session, scripted = session([StubResult(rows=[row])])
+    assert await EventLogRepository(async_session).replay(aggregate(), after_seq=3) == []
+    assert len(scripted.calls) == 1
+    assert "FULL OUTER JOIN head_snapshot" in scripted.calls[0][0]
 
 
 @pytest.mark.asyncio

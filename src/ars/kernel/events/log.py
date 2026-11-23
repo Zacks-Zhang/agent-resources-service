@@ -123,19 +123,32 @@ class EventLogRepository:
         result = await self.session.execute(
             text(
                 f"""
-                SELECT {EVENT_COLUMNS} FROM kernel_events.domain_events
-                WHERE domain = :domain AND tenant_id = :tenant_id
-                  AND caller_id = :caller_id AND aggregate_id = :aggregate_id
-                  AND aggregate_seq > :after_seq
-                ORDER BY aggregate_seq LIMIT :limit
+                WITH replay_batch AS MATERIALIZED (
+                    SELECT {EVENT_COLUMNS} FROM kernel_events.domain_events
+                    WHERE domain = :domain AND tenant_id = :tenant_id
+                      AND caller_id = :caller_id AND aggregate_id = :aggregate_id
+                      AND aggregate_seq > :after_seq
+                    ORDER BY aggregate_seq LIMIT :limit
+                ), head_snapshot AS MATERIALIZED (
+                    SELECT last_event_seq FROM kernel_events.aggregate_heads
+                    WHERE domain = :domain AND tenant_id = :tenant_id
+                      AND caller_id = :caller_id AND aggregate_id = :aggregate_id
+                )
+                SELECT replay_batch.*,
+                    head_snapshot.last_event_seq AS _head_last_event_seq
+                FROM replay_batch
+                FULL OUTER JOIN head_snapshot ON TRUE
+                ORDER BY replay_batch.aggregate_seq
                 """
             ),
             stream_parameters(aggregate) | {"after_seq": after_seq, "limit": limit},
         )
-        events = [event_from_row(row) for row in result.mappings()]
+        rows = list(result.mappings())
+        events = [event_from_row(row) for row in rows if row["aggregate_seq"] is not None]
         self._check_replay(events, after_seq)
         if not events:
-            await self._check_empty_replay(aggregate, after_seq)
+            head = rows[0]["_head_last_event_seq"] if rows else None
+            self._check_empty_replay(head, after_seq)
         return events
 
     @staticmethod
@@ -147,18 +160,8 @@ class EventLogRepository:
                 raise error(f"expected aggregate_seq={expected}, got {event.aggregate_seq}")
             expected += 1
 
-    async def _check_empty_replay(self, aggregate: Aggregate, after_seq: int) -> None:
-        result = await self.session.execute(
-            text(
-                """
-                SELECT last_event_seq FROM kernel_events.aggregate_heads
-                WHERE domain = :domain AND tenant_id = :tenant_id
-                  AND caller_id = :caller_id AND aggregate_id = :aggregate_id
-                """
-            ),
-            stream_parameters(aggregate),
-        )
-        head = result.scalar_one_or_none()
+    @staticmethod
+    def _check_empty_replay(head: int | None, after_seq: int) -> None:
         if head is None and after_seq > 0:
             raise ReplayIntegrityError("cannot replay a nonempty suffix of an unknown aggregate")
         if head is not None and head != after_seq:

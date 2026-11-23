@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from integration.kernel.runtime import (
@@ -499,3 +500,120 @@ async def test_sql_create_task_rejects_invalid_scope_without_writes(
             {"task_id": command.task_id},
         )
         assert stored.scalar_one() == 0
+
+
+@pytest.mark.parametrize("operation", ("acquire", "renew"))
+@pytest.mark.parametrize("has_deadline", (False, True), ids=("no-deadline", "future-deadline"))
+@pytest.mark.asyncio
+async def test_sql_lease_seconds_null_is_rejected_without_writes(
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    operation: str,
+    has_deadline: bool,
+) -> None:
+    deadline_at = datetime.now(UTC) + timedelta(hours=2) if has_deadline else None
+    command = replace(_task_command(caller_scope), deadline_at=deadline_at)
+    async with caller_transaction(session_factory, caller_scope) as session:
+        repository = TaskRepository(session)
+        task = await repository.create(command)
+        before = task
+        lease = None
+        if operation == "renew":
+            before = await repository.acquire(task.key, "raw-sql-owner", 30)
+            assert before is not None
+            lease = before.current_lease()
+
+    parameters: dict[str, object] = {
+        "tenant_id": caller_scope.tenant_id,
+        "caller_id": caller_scope.caller_id,
+        "task_id": task.task_id,
+        "owner": "raw-sql-owner",
+    }
+    if lease is not None:
+        parameters |= {
+            "attempt": lease.attempt,
+            "lease_epoch": lease.lease_epoch,
+            "fencing_epoch": lease.fencing_epoch,
+        }
+    statement = (
+        "SELECT * FROM kernel_tasks.acquire_task(:tenant_id, :caller_id, :task_id, :owner, NULL)"
+        if operation == "acquire"
+        else "SELECT * FROM kernel_tasks.renew_task("
+        ":tenant_id, :caller_id, :task_id, :owner, :attempt, "
+        ":lease_epoch, :fencing_epoch, NULL)"
+    )
+    with pytest.raises(DBAPIError) as error_info:
+        async with caller_transaction(session_factory, caller_scope) as session:
+            await session.execute(text(statement), parameters)
+    assert getattr(error_info.value.orig, "sqlstate", None) == "22023"
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        after = await TaskRepository(session).get(task.key)
+    assert after == before
+
+
+@pytest.mark.parametrize("operation", ("acquire", "renew"))
+@pytest.mark.parametrize("seconds", (1, 30, 0, -1, 3601))
+@pytest.mark.asyncio
+async def test_sql_lease_seconds_range_and_deadline_cap(
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    operation: str,
+    seconds: int,
+) -> None:
+    deadline_at = datetime.now(UTC) + timedelta(hours=2)
+    command = replace(_task_command(caller_scope), deadline_at=deadline_at)
+    async with caller_transaction(session_factory, caller_scope) as session:
+        repository = TaskRepository(session)
+        task = await repository.create(command)
+        before = task
+        lease = None
+        if operation == "renew":
+            before = await repository.acquire(task.key, "raw-sql-owner", 30)
+            assert before is not None
+            lease = before.current_lease()
+
+    parameters: dict[str, object] = {
+        "tenant_id": caller_scope.tenant_id,
+        "caller_id": caller_scope.caller_id,
+        "task_id": task.task_id,
+        "owner": "raw-sql-owner",
+        "seconds": seconds,
+    }
+    if lease is not None:
+        parameters |= {
+            "attempt": lease.attempt,
+            "lease_epoch": lease.lease_epoch,
+            "fencing_epoch": lease.fencing_epoch,
+        }
+    statement = (
+        "SELECT * FROM kernel_tasks.acquire_task("
+        ":tenant_id, :caller_id, :task_id, :owner, :seconds)"
+        if operation == "acquire"
+        else "SELECT * FROM kernel_tasks.renew_task("
+        ":tenant_id, :caller_id, :task_id, :owner, :attempt, "
+        ":lease_epoch, :fencing_epoch, :seconds)"
+    )
+    if seconds in {1, 30}:
+        async with caller_transaction(session_factory, caller_scope) as session:
+            row = (await session.execute(text(statement), parameters)).mappings().one()
+            assert row["status"] == "running"
+            assert row["expires_at"] < deadline_at
+            bounded = await session.scalar(
+                text(
+                    "SELECT expires_at <= clock_timestamp() + make_interval(secs => :seconds) "
+                    "FROM kernel_tasks.tasks WHERE tenant_id = :tenant_id "
+                    "AND caller_id = :caller_id AND task_id = :task_id"
+                ),
+                parameters,
+            )
+            assert bounded
+        return
+
+    with pytest.raises(DBAPIError) as error_info:
+        async with caller_transaction(session_factory, caller_scope) as session:
+            await session.execute(text(statement), parameters)
+    assert getattr(error_info.value.orig, "sqlstate", None) == "22023"
+    async with caller_transaction(session_factory, caller_scope) as session:
+        after = await TaskRepository(session).get(task.key)
+    assert after == before
