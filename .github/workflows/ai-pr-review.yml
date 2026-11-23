@@ -36,7 +36,7 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ fromJSON(vars.AI_REVIEW_TIMEOUT_MINUTES || '30') }}
+    timeout-minutes: ${{ fromJSON(vars.AI_REVIEW_TIMEOUT_MINUTES || '60') }}
     steps:
       - name: Check AI Review configuration
         id: check_config

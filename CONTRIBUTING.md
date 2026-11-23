@@ -54,8 +54,8 @@ uv build
 - 配置仓库 Actions secrets：`OPENAI_API_KEY` 为必需项且无默认值，`AI_REVIEW_BASE_URL` 默认为 `https://api.openai.com/v1`，`AI_REVIEW_MODEL` 默认为 `gpt-6-astra`，`AI_REVIEW_MAX_INPUT_TOKENS` 默认为当前模型已验证的 `1000000`（1M）输入 token 上限。未配置 API Key 时，工作流记录 notice 并跳过 PR-Agent，不会失败。
 - 工作流将 `AI_REVIEW_MAX_INPUT_TOKENS` 映射为 `config.custom_model_max_tokens`，用于补足 PR-Agent 内置限额表和 LiteLLM 元数据中缺失的模型输入上限；更换模型或端点时必须同步核实并调整。`config.max_model_tokens` 只能进一步限制已解析的输入预算，不能代替模型能力配置；不要猜测模型限额。
 - 常规 `/review` 的输入提示词预算由 `AI_REVIEW_PROMPT_TOKEN_BUDGET` 配置，默认为 `100000`（100k），映射为 `config.max_model_tokens`。可按调用成本、时延和审查质量调整；它不是输出上限，也不会提高模型自身能力上限。
-- `review` 任务默认超时为 `30` 分钟（`1800` 秒）。可通过仓库 Actions 变量 `AI_REVIEW_TIMEOUT_MINUTES` 设置正整数分钟数覆盖默认值；该配置不是敏感信息，无需存入 Secrets。
-- 单次模型请求默认超时为 `1800` 秒，可通过仓库 Actions 变量 `AI_REVIEW_MODEL_TIMEOUT_SECONDS` 设置正整数秒数覆盖默认值，映射为 `config.ai_timeout`。它与 GitHub Job 超时独立；若需覆盖完整的 1800 秒请求及后续处理，应同时将 `AI_REVIEW_TIMEOUT_MINUTES` 调大到 `30` 分钟以上。
+- `review` 任务默认超时为 `60` 分钟（`3600` 秒）。可通过仓库 Actions 变量 `AI_REVIEW_TIMEOUT_MINUTES` 设置正整数分钟数覆盖默认值；该配置不是敏感信息，无需存入 Secrets。
+- 单次模型请求默认超时为 `1800` 秒，可通过仓库 Actions 变量 `AI_REVIEW_MODEL_TIMEOUT_SECONDS` 设置正整数秒数覆盖默认值，映射为 `config.ai_timeout`。它与 GitHub Job 超时独立；若需覆盖完整的 1800 秒请求及后续处理，`AI_REVIEW_TIMEOUT_MINUTES` 必须大于 `30` 分钟；默认 `60` 分钟已为后续处理预留时间。
 - 启用前须确认模型调用费用，以及将 PR diff 发送至所配置模型服务的数据合规要求，尤其是私有仓库和 fork PR。
 - 工作流使用 `pull_request_target`，但不检出或执行 PR 代码；PR-Agent 通过 GitHub API 读取差异。不要为支持 fork 自动审查而引入 checkout、构建或测试步骤。
 - AI Review 可能漏报或误报，维护者必须核实意见；它是非阻塞辅助信号，不应设为必需合并门禁。
