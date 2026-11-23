@@ -691,6 +691,36 @@ async def test_large_event_string_is_canonicalized_within_deadline(
         assert actual_hash == _hash(expected_jcs)
 
 
+@pytest.mark.asyncio
+async def test_member_construction_performance(
+    session_factory: async_sessionmaker[AsyncSession], caller_scope: CallerScope
+) -> None:
+    multi_escape = {"message": '"' + "\\" + "/" + "\b\t\n\f\r" + chr(1) + "😀"}
+    multi_escape["message"] *= 20_000
+    cases = {
+        "multi-escape": multi_escape,
+        "array-members": {"value": [0] * 500_000},
+        "object-members": {f"k{index:05d}": index for index in reversed(range(40_000))},
+    }
+    for kind, payload in cases.items():
+        expected_jcs = canonical_bytes(payload)
+        aggregate = aggregate_for(caller_scope, f"performance-{kind}")
+        event_id = f"performance-{kind}-event"
+        async with caller_transaction(session_factory, caller_scope) as session:
+            await asyncio.wait_for(_insert_event(session, aggregate, event_id, payload), timeout=10)
+            actual_jcs, actual_hash = (
+                await session.execute(
+                    text(
+                        "SELECT payload_jcs, payload_hash FROM kernel_events.domain_events "
+                        "WHERE event_id = :event_id"
+                    ),
+                    {"event_id": event_id},
+                )
+            ).one()
+            assert actual_jcs == expected_jcs
+            assert actual_hash == _hash(expected_jcs)
+
+
 @pytest.mark.asyncio()
 async def test_large_utf16_keys_and_strings_are_canonicalized_within_deadline(
     session_factory: async_sessionmaker[AsyncSession], caller_scope: CallerScope
@@ -717,11 +747,17 @@ async def test_large_utf16_keys_and_strings_are_canonicalized_within_deadline(
 
     async with caller_transaction(session_factory, caller_scope) as session:
         await asyncio.wait_for(_insert_event(session, aggregate, event_id, payload), timeout=10)
-        actual_jcs = await session.scalar(
-            text("SELECT payload_jcs FROM kernel_events.domain_events WHERE event_id = :event_id"),
-            {"event_id": event_id},
-        )
+        actual_jcs, actual_hash = (
+            await session.execute(
+                text(
+                    "SELECT payload_jcs, payload_hash FROM kernel_events.domain_events "
+                    "WHERE event_id = :event_id"
+                ),
+                {"event_id": event_id},
+            )
+        ).one()
         assert actual_jcs == expected_jcs
+        assert actual_hash == _hash(expected_jcs)
 
 
 @pytest.mark.asyncio()

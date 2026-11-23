@@ -605,3 +605,35 @@ async def test_cross_source_attack_rolls_back_every_event_consumer_table(
             caller_scope.tenant_id, caller_scope.caller_id, event.event_id
         )
         assert len(audits) == 1
+
+
+@pytest.mark.asyncio
+async def test_large_event_head_lock_competition_preserves_sequence_and_hash(
+    session_factory, caller_scope
+) -> None:
+    aggregate = aggregate_for(caller_scope, "large-lock-competition")
+    payload = {"message": "x" * 1_000_000}
+
+    async def append(event_id: str, body: dict):
+        async with caller_transaction(session_factory, caller_scope) as session:
+            return await EventLogRepository(session).append(event_draft(aggregate, event_id, body))
+
+    large, tail = await asyncio.wait_for(
+        asyncio.gather(
+            append("large-lock-event", payload),
+            append("tail-lock-event", {"tail": True}),
+        ),
+        timeout=10,
+    )
+    assert sorted((large.aggregate_seq, tail.aggregate_seq)) == [1, 2]
+    expected_order = (
+        [large.event_id, tail.event_id]
+        if large.aggregate_seq == 1
+        else [tail.event_id, large.event_id]
+    )
+    async with caller_transaction(session_factory, caller_scope) as session:
+        events = await EventLogRepository(session).replay(aggregate)
+        assert [event.event_id for event in events] == expected_order
+        by_id = {event.event_id: event for event in events}
+        assert by_id["large-lock-event"].payload_hash == digest(payload)
+        assert by_id["tail-lock-event"].payload_hash == digest({"tail": True})
