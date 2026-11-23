@@ -22,16 +22,21 @@ from multinode.kernel.worker import (
     uncommitted_consumer_worker,
 )
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 
 from ars.kernel.events import ConsumerRepository, DeliveryStatus, EventLogRepository
 from ars.kernel.tasks import (
     AttemptState,
     InvalidAttemptStateError,
     StaleLeaseError,
+    TaskAttempt,
     TaskOutcome,
     TaskRepository,
     TaskStatus,
 )
+
+SECOND_ATTEMPT = 2
 
 
 def _stop_process(process) -> None:
@@ -258,3 +263,101 @@ async def test_sigkill_rolls_back_uncommitted_projection_inbox_and_cursor(
         _stop_process(process)
         result_queue.close()
         result_queue.join_thread()
+
+
+async def _recover_prepare_race(kernel_postgres, session_factory, caller_scope, task, successor):
+    sink = 0
+
+    async def recover():
+        async with caller_transaction(session_factory, caller_scope) as session:
+            return await TaskRepository(session).recover_attempt(successor)
+
+    async def prepare_and_send():
+        nonlocal sink
+        async with caller_transaction(session_factory, caller_scope) as session:
+            repository = TaskRepository(session)
+            prepared = await repository.prepare_attempt(successor)
+            await repository.authorize_send(successor)
+            sink += 1
+            return prepared
+
+    admin = create_async_engine(kernel_postgres.administrator_url, poolclass=NullPool)
+    lock_connection = await admin.connect()
+    pending = []
+    try:
+        await lock_connection.execute(
+            text("SELECT task_id FROM kernel_tasks.tasks WHERE task_id = :task_id FOR UPDATE"),
+            {"task_id": task.task_id},
+        )
+        pending = [asyncio.create_task(recover()), asyncio.create_task(prepare_and_send())]
+        blocked = {"recover_attempt": 0, "prepare_attempt": 0}
+        for _ in range(100):
+            async with admin.connect() as activity:
+                for function in blocked:
+                    result = await activity.execute(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE datname = current_database() "
+                            "AND query LIKE :query AND wait_event_type = 'Lock'"
+                        ),
+                        {"query": f"%kernel_tasks.{function}%"},
+                    )
+                    blocked[function] = result.scalar_one()
+            if all(count == 1 for count in blocked.values()):
+                break
+            await asyncio.sleep(0.05)
+        assert blocked == {"recover_attempt": 1, "prepare_attempt": 1}
+        await lock_connection.rollback()
+        recovered, prepared = await asyncio.wait_for(
+            asyncio.gather(*pending, return_exceptions=True), timeout=15
+        )
+    finally:
+        for operation in pending:
+            if not operation.done():
+                operation.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await lock_connection.close()
+        await admin.dispose()
+
+    return recovered, prepared, sink
+
+
+@pytest.mark.asyncio
+async def test_concurrent_successor_recover_and_prepare_cannot_skip_reconciliation(
+    kernel_postgres, session_factory, caller_scope
+) -> None:
+    task = await _create_task(session_factory, caller_scope)
+    async with caller_transaction(session_factory, caller_scope) as session:
+        repository = TaskRepository(session)
+        acquired = await repository.acquire(task.key, "worker-a", 1)
+        assert acquired is not None
+        lease = acquired.current_lease()
+        await repository.prepare_attempt(lease)
+        await repository.authorize_send(lease)
+
+    await asyncio.sleep(1.1)
+    async with caller_transaction(session_factory, caller_scope) as session:
+        acquired = await TaskRepository(session).acquire(task.key, "worker-b", 1)
+        assert acquired is not None and acquired.attempt == SECOND_ATTEMPT
+
+    await asyncio.sleep(1.1)
+    async with caller_transaction(session_factory, caller_scope) as session:
+        acquired = await TaskRepository(session).acquire(task.key, "worker-c", 30)
+        assert acquired is not None
+        successor = acquired.current_lease()
+
+    recovered, prepared, sink = await _recover_prepare_race(
+        kernel_postgres, session_factory, caller_scope, task, successor
+    )
+
+    assert isinstance(recovered, TaskAttempt) and recovered.state is AttemptState.OUTCOME_UNKNOWN
+    assert isinstance(prepared, (StaleLeaseError, InvalidAttemptStateError))
+    assert sink == 0
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        current = await TaskRepository(session).get(task.key)
+        assert current is not None and current.status is TaskStatus.OUTCOME_UNKNOWN
+        attempts = await session.execute(
+            text("SELECT attempt, state FROM kernel_tasks.task_attempts ORDER BY attempt")
+        )
+        assert attempts.all() == [(1, "OUTCOME_UNKNOWN")]

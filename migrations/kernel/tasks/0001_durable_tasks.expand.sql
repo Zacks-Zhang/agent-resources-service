@@ -338,6 +338,23 @@ BEGIN
 END
 $function$;
 
+CREATE FUNCTION kernel_tasks.pending_attempts(
+    p_tenant_id text, p_caller_id text, p_task_id uuid, p_exclude_attempt integer
+) RETURNS SETOF kernel_tasks.task_attempts LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $function$
+    SELECT a.* FROM kernel_tasks.task_attempts AS a
+    JOIN kernel_tasks.tasks AS t ON t.tenant_id = a.tenant_id AND t.caller_id = a.caller_id
+        AND t.task_id = a.task_id
+    WHERE a.tenant_id = p_tenant_id COLLATE "C" AND a.caller_id = p_caller_id COLLATE "C"
+        AND a.task_id = p_task_id
+        AND (p_exclude_attempt IS NULL OR a.attempt <> p_exclude_attempt)
+        AND (
+            a.state IN ('PREPARED', 'SEND_AUTHORIZED')
+            OR (a.state = 'OUTCOME_UNKNOWN'
+                AND (t.status <> 'outcome_unknown' OR t.resolved_at IS NULL))
+        )
+    ORDER BY a.attempt;
+$function$;
+
 CREATE FUNCTION kernel_tasks.prepare_attempt(
     p_tenant_id text, p_caller_id text, p_task_id uuid, p_owner text, p_attempt integer,
     p_lease_epoch bigint, p_fencing_epoch bigint
@@ -353,9 +370,8 @@ BEGIN
         AND fencing_epoch = p_fencing_epoch AND expires_at > clock_timestamp() AND status = 'running'
         RETURNING * INTO v_task;
     IF NOT FOUND THEN RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001'; END IF;
-    IF EXISTS (SELECT 1 FROM kernel_tasks.task_attempts WHERE tenant_id = p_tenant_id COLLATE "C"
-        AND caller_id = p_caller_id COLLATE "C" AND task_id = p_task_id AND attempt = p_attempt - 1
-        AND state IN ('PREPARED', 'SEND_AUTHORIZED')) THEN
+    IF EXISTS (SELECT 1 FROM kernel_tasks.pending_attempts(
+        p_tenant_id, p_caller_id, p_task_id, p_attempt)) THEN
         RAISE EXCEPTION 'previous attempt requires recovery' USING ERRCODE = 'T0005';
     END IF;
     INSERT INTO kernel_tasks.task_attempts (
@@ -392,6 +408,10 @@ BEGIN
         AND fencing_epoch = p_fencing_epoch AND expires_at > clock_timestamp() AND status = 'running'
         RETURNING * INTO v_task;
     IF NOT FOUND THEN RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001'; END IF;
+    IF EXISTS (SELECT 1 FROM kernel_tasks.pending_attempts(
+        p_tenant_id, p_caller_id, p_task_id, p_attempt)) THEN
+        RAISE EXCEPTION 'previous attempt requires recovery' USING ERRCODE = 'T0005';
+    END IF;
     UPDATE kernel_tasks.task_attempts SET state = 'SEND_AUTHORIZED', authorized_at = clock_timestamp()
         WHERE tenant_id = p_tenant_id COLLATE "C" AND caller_id = p_caller_id COLLATE "C" AND task_id = p_task_id
         AND attempt = p_attempt AND lease_owner = p_owner COLLATE "C" AND lease_epoch = p_lease_epoch
@@ -410,6 +430,7 @@ CREATE FUNCTION kernel_tasks.recover_attempt(
 DECLARE
     v_task kernel_tasks.tasks%ROWTYPE;
     v_attempt kernel_tasks.task_attempts%ROWTYPE;
+    v_unknown_count integer;
 BEGIN
     PERFORM kernel_tasks.assert_scope(p_tenant_id, p_caller_id);
     SELECT * INTO v_task FROM kernel_tasks.tasks
@@ -423,23 +444,49 @@ BEGIN
         RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001';
     END IF;
 
-    SELECT * INTO v_attempt FROM kernel_tasks.task_attempts WHERE tenant_id = p_tenant_id COLLATE "C"
-        AND caller_id = p_caller_id COLLATE "C" AND task_id = p_task_id AND attempt = p_attempt - 1;
-    IF NOT FOUND THEN RETURN; END IF;
-    IF v_attempt.state IN ('CANCELLED', 'OUTCOME_UNKNOWN') THEN
-        IF (v_attempt.state = 'OUTCOME_UNKNOWN' AND v_task.status <> 'outcome_unknown')
-            OR (v_attempt.state = 'CANCELLED'
-                AND v_task.status NOT IN ('running', 'cancel_requested')) THEN
-            RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001';
+    IF v_task.status = 'outcome_unknown' THEN
+        SELECT count(*) INTO v_unknown_count FROM kernel_tasks.task_attempts
+            WHERE tenant_id = p_tenant_id COLLATE "C" AND caller_id = p_caller_id COLLATE "C"
+            AND task_id = p_task_id AND state = 'OUTCOME_UNKNOWN';
+        IF v_unknown_count <> 1 THEN
+            RAISE EXCEPTION 'ambiguous unknown attempts require manual reconciliation' USING ERRCODE = 'T0005';
+        END IF;
+        SELECT * INTO v_attempt FROM kernel_tasks.task_attempts
+            WHERE tenant_id = p_tenant_id COLLATE "C" AND caller_id = p_caller_id COLLATE "C"
+            AND task_id = p_task_id AND state = 'OUTCOME_UNKNOWN';
+        IF v_attempt.attempt >= p_attempt THEN
+            RAISE EXCEPTION 'future attempt requires its own lease' USING ERRCODE = 'T0005';
         END IF;
         RETURN NEXT v_attempt;
         RETURN;
     END IF;
+
+    IF EXISTS (SELECT 1 FROM kernel_tasks.task_attempts WHERE tenant_id = p_tenant_id COLLATE "C"
+        AND caller_id = p_caller_id COLLATE "C" AND task_id = p_task_id
+        AND state = 'OUTCOME_UNKNOWN') THEN
+        RAISE EXCEPTION 'unknown attempt outside outcome_unknown state' USING ERRCODE = 'T0005';
+    END IF;
+    SELECT * INTO v_attempt FROM kernel_tasks.task_attempts
+        WHERE tenant_id = p_tenant_id COLLATE "C" AND caller_id = p_caller_id COLLATE "C"
+        AND task_id = p_task_id AND attempt < p_attempt AND state = 'CANCELLED'
+        AND recovered_at > v_task.acquired_at
+        ORDER BY attempt DESC LIMIT 1;
+    IF FOUND THEN
+        IF v_attempt.attempt >= p_attempt THEN
+            RAISE EXCEPTION 'future attempt requires its own lease' USING ERRCODE = 'T0005';
+        END IF;
+        RETURN NEXT v_attempt;
+        RETURN;
+    END IF;
+    SELECT * INTO v_attempt FROM kernel_tasks.pending_attempts(
+        p_tenant_id, p_caller_id, p_task_id, p_attempt
+    ) LIMIT 1;
+    IF NOT FOUND THEN RETURN; END IF;
+    IF v_attempt.attempt >= p_attempt THEN
+        RAISE EXCEPTION 'future attempt requires its own lease' USING ERRCODE = 'T0005';
+    END IF;
     IF v_attempt.state NOT IN ('PREPARED', 'SEND_AUTHORIZED') THEN
         RAISE EXCEPTION 'attempt cannot be recovered' USING ERRCODE = 'T0005';
-    END IF;
-    IF v_task.status NOT IN ('running', 'cancel_requested') THEN
-        RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001';
     END IF;
     UPDATE kernel_tasks.tasks SET revision = revision + 1, updated_at = clock_timestamp(),
         status = CASE WHEN v_attempt.state = 'SEND_AUTHORIZED' THEN 'outcome_unknown' ELSE status END,
@@ -455,7 +502,7 @@ BEGIN
         state = CASE WHEN state = 'SEND_AUTHORIZED' THEN 'OUTCOME_UNKNOWN' ELSE 'CANCELLED' END,
         recovered_at = clock_timestamp(), completed_at = clock_timestamp()
         WHERE tenant_id = p_tenant_id COLLATE "C" AND caller_id = p_caller_id COLLATE "C" AND task_id = p_task_id
-        AND attempt = p_attempt - 1 AND state = v_attempt.state RETURNING * INTO v_attempt;
+        AND attempt = v_attempt.attempt AND state = v_attempt.state RETURNING * INTO v_attempt;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'attempt changed during recovery' USING ERRCODE = 'T0005';
     END IF;
@@ -482,6 +529,10 @@ BEGIN
         AND fencing_epoch = p_fencing_epoch AND expires_at > clock_timestamp()
         AND status IN ('running', 'cancel_requested') RETURNING * INTO v_task;
     IF NOT FOUND THEN RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001'; END IF;
+    IF EXISTS (SELECT 1 FROM kernel_tasks.pending_attempts(
+        p_tenant_id, p_caller_id, p_task_id, p_attempt)) THEN
+        RAISE EXCEPTION 'other attempts require recovery' USING ERRCODE = 'T0005';
+    END IF;
     UPDATE kernel_tasks.task_attempts SET state = upper(p_status COLLATE "C"), provider_request_id = p_provider_request_id,
         result_ref = p_result_ref, result_digest = p_result_digest, error_code = p_error_code,
         error_digest = p_error_digest, completed_at = clock_timestamp()
@@ -527,9 +578,8 @@ BEGIN
         AND fencing_epoch = p_fencing_epoch AND expires_at > clock_timestamp()
         AND status IN ('running', 'cancel_requested') RETURNING * INTO v_task;
     IF NOT FOUND THEN RAISE EXCEPTION 'stale task lease' USING ERRCODE = 'T0001'; END IF;
-    IF EXISTS (SELECT 1 FROM kernel_tasks.task_attempts WHERE tenant_id = p_tenant_id COLLATE "C"
-        AND caller_id = p_caller_id COLLATE "C" AND task_id = p_task_id
-        AND state IN ('PREPARED', 'SEND_AUTHORIZED')) THEN
+    IF EXISTS (SELECT 1 FROM kernel_tasks.pending_attempts(
+        p_tenant_id, p_caller_id, p_task_id, NULL)) THEN
         RAISE EXCEPTION 'unrecovered attempt blocks direct completion' USING ERRCODE = 'T0005';
     END IF;
     RETURN NEXT v_task;
@@ -540,7 +590,10 @@ CREATE FUNCTION kernel_tasks.resolve_unknown(
     p_tenant_id text, p_caller_id text, p_task_id uuid, p_outcome text,
     p_evidence_digest text, p_provider_request_id text
 ) RETURNS SETOF kernel_tasks.tasks LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $function$
-DECLARE v_task kernel_tasks.tasks%ROWTYPE;
+DECLARE
+    v_task kernel_tasks.tasks%ROWTYPE;
+    v_attempt kernel_tasks.task_attempts%ROWTYPE;
+    v_unknown_count integer;
 BEGIN
     PERFORM kernel_tasks.assert_scope(p_tenant_id, p_caller_id);
     SELECT * INTO v_task FROM kernel_tasks.tasks WHERE tenant_id = p_tenant_id COLLATE "C"
@@ -549,6 +602,15 @@ BEGIN
     IF v_task.status <> 'outcome_unknown' THEN
         RAISE EXCEPTION 'only outcome_unknown can be resolved' USING ERRCODE = 'T0003';
     END IF;
+    SELECT count(*) INTO v_unknown_count FROM kernel_tasks.task_attempts
+        WHERE tenant_id = p_tenant_id COLLATE "C" AND caller_id = p_caller_id COLLATE "C"
+        AND task_id = p_task_id AND state = 'OUTCOME_UNKNOWN';
+    IF v_unknown_count <> 1 THEN
+        RAISE EXCEPTION 'ambiguous unknown attempts require manual reconciliation' USING ERRCODE = 'T0005';
+    END IF;
+    SELECT * INTO v_attempt FROM kernel_tasks.task_attempts
+        WHERE tenant_id = p_tenant_id COLLATE "C" AND caller_id = p_caller_id COLLATE "C"
+        AND task_id = p_task_id AND state = 'OUTCOME_UNKNOWN';
     IF v_task.resolution_outcome IS NOT NULL THEN
         IF v_task.resolution_outcome = (p_outcome COLLATE "C")
             AND v_task.resolution_evidence_digest = (p_evidence_digest COLLATE "C")
@@ -558,6 +620,11 @@ BEGIN
             RETURN;
         END IF;
         RAISE EXCEPTION 'resolution evidence is already persisted' USING ERRCODE = 'T0006';
+    END IF;
+    IF EXISTS (SELECT 1 FROM kernel_tasks.pending_attempts(
+        p_tenant_id, p_caller_id, p_task_id, v_attempt.attempt
+    ) AS pending WHERE pending.attempt < v_attempt.attempt) THEN
+        RAISE EXCEPTION 'earlier attempt requires recovery before resolution' USING ERRCODE = 'T0005';
     END IF;
     UPDATE kernel_tasks.tasks SET resolution_outcome = p_outcome,
         resolution_evidence_digest = p_evidence_digest,
@@ -580,6 +647,7 @@ GRANT SELECT ON kernel_tasks.tasks, kernel_tasks.task_idempotency, kernel_tasks.
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA kernel_tasks FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION kernel_tasks.create_task(text, text, uuid, text, text, text, text, text, text, text, timestamptz) TO kernel_app;
 GRANT EXECUTE ON FUNCTION kernel_tasks.acquire_task(text, text, uuid, text, integer) TO kernel_app;
+GRANT EXECUTE ON FUNCTION kernel_tasks.pending_attempts(text, text, uuid, integer) TO kernel_app;
 GRANT EXECUTE ON FUNCTION kernel_tasks.renew_task(text, text, uuid, text, integer, bigint, bigint, integer) TO kernel_app;
 GRANT EXECUTE ON FUNCTION kernel_tasks.request_cancel(text, text, uuid, bigint) TO kernel_app;
 GRANT EXECUTE ON FUNCTION kernel_tasks.prepare_attempt(text, text, uuid, text, integer, bigint, bigint) TO kernel_app;

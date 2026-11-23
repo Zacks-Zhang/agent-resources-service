@@ -26,6 +26,7 @@ from ars.kernel.tasks import (
 )
 
 DIGEST = "a" * 64
+SECOND_ATTEMPT = 2
 RECOVERY_WORKERS = 2
 RESULT_REF = "result://task/adversarial"
 
@@ -286,6 +287,122 @@ async def test_sql_create_task_rejects_unsupported_domain_without_writes(
             {"task_id": command.task_id},
         )
         assert stored.scalar_one() == 0
+
+
+@pytest.mark.parametrize("operation", ("prepare", "authorize", "complete", "complete_task"))
+@pytest.mark.asyncio
+async def test_direct_sql_cannot_skip_unreconciled_attempts(
+    kernel_postgres: KernelPostgres,
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    operation: str,
+) -> None:
+    sink = 0
+    async with caller_transaction(session_factory, caller_scope) as session:
+        repository = TaskRepository(session)
+        task = await repository.create(_task_command(caller_scope))
+        acquired = await repository.acquire(task.key, "worker-a", 1)
+        assert acquired is not None
+        lease = acquired.current_lease()
+        await repository.prepare_attempt(lease)
+        await repository.authorize_send(lease)
+
+    await asyncio.sleep(1.1)
+    async with caller_transaction(session_factory, caller_scope) as session:
+        acquired = await TaskRepository(session).acquire(task.key, "worker-b", 1)
+        assert acquired is not None and acquired.attempt == SECOND_ATTEMPT
+
+    await asyncio.sleep(1.1)
+    async with caller_transaction(session_factory, caller_scope) as session:
+        repository = TaskRepository(session)
+        acquired = await repository.acquire(task.key, "worker-c", 30)
+        assert acquired is not None
+        successor = acquired.current_lease()
+        parameters = {
+            "tenant_id": successor.key.tenant_id,
+            "caller_id": successor.key.caller_id,
+            "task_id": successor.key.task_id,
+            "owner": successor.owner,
+            "attempt": successor.attempt,
+            "lease_epoch": successor.lease_epoch,
+            "fencing_epoch": successor.fencing_epoch,
+        }
+        if operation != "prepare":
+            admin = create_async_engine(kernel_postgres.administrator_url, poolclass=NullPool)
+            try:
+                async with admin.begin() as connection:
+                    await connection.execute(
+                        text(
+                            "INSERT INTO kernel_tasks.task_attempts ("
+                            "tenant_id, caller_id, task_id, attempt, request_hash, "
+                            "provider_idempotency_key, state, lease_owner, lease_epoch, "
+                            "fencing_epoch, authorized_at"
+                            ") VALUES ("
+                            ":tenant_id, :caller_id, :task_id, :attempt, :request_hash, "
+                            ":provider_key, :state, :owner, :lease_epoch, :fencing_epoch, "
+                            "CASE WHEN :state = 'SEND_AUTHORIZED' THEN now() ELSE NULL END)"
+                        ),
+                        parameters
+                        | {
+                            "request_hash": acquired.request_hash,
+                            "provider_key": f"ars:{task.task_id}:3",
+                            "state": "PREPARED" if operation == "authorize" else "SEND_AUTHORIZED",
+                        },
+                    )
+            finally:
+                await admin.dispose()
+
+        with pytest.raises(DBAPIError) as error_info:
+            if operation == "prepare":
+                await session.execute(
+                    text(
+                        "SELECT * FROM kernel_tasks.prepare_attempt("
+                        ":tenant_id, :caller_id, :task_id, :owner, :attempt, "
+                        ":lease_epoch, :fencing_epoch)"
+                    ),
+                    parameters,
+                )
+            elif operation == "authorize":
+                await session.execute(
+                    text(
+                        "SELECT * FROM kernel_tasks.authorize_send("
+                        ":tenant_id, :caller_id, :task_id, :owner, :attempt, "
+                        ":lease_epoch, :fencing_epoch)"
+                    ),
+                    parameters,
+                )
+            elif operation == "complete":
+                await session.execute(
+                    text(
+                        "SELECT * FROM kernel_tasks.complete_attempt("
+                        ":tenant_id, :caller_id, :task_id, :owner, :attempt, "
+                        ":lease_epoch, :fencing_epoch, 'succeeded', :result_ref, "
+                        ":result_digest, NULL, NULL, 'provider-gap')"
+                    ),
+                    parameters | {"result_ref": "result://gap", "result_digest": DIGEST},
+                )
+            else:
+                await session.execute(
+                    text(
+                        "SELECT * FROM kernel_tasks.complete_task("
+                        ":tenant_id, :caller_id, :task_id, :owner, :attempt, "
+                        ":lease_epoch, :fencing_epoch, 'succeeded', :result_ref, "
+                        ":result_digest, NULL, NULL, 'provider-gap')"
+                    ),
+                    parameters | {"result_ref": "result://gap", "result_digest": DIGEST},
+                )
+        assert getattr(error_info.value.orig, "sqlstate", None) == "T0005"
+        assert sink == 0
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        current = await TaskRepository(session).get(task.key)
+        assert current is not None and current.status is TaskStatus.RUNNING
+        attempts = await session.execute(
+            text("SELECT attempt, state FROM kernel_tasks.task_attempts ORDER BY attempt")
+        )
+        rows = attempts.all()
+        assert rows[0] == (1, "SEND_AUTHORIZED")
+        assert all(state != "SUCCEEDED" for _, state in rows)
 
 
 @pytest.mark.parametrize("domain", ["skill", "mcp", "knowledge", "ontology", "memory", "model"])
