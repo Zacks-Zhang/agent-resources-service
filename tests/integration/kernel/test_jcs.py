@@ -194,6 +194,44 @@ async def _insert_event(
     )
 
 
+async def _insert_event_with_independent_bytes(
+    session: AsyncSession,
+    aggregate: Aggregate,
+    event_id: str,
+    expected_source: bytes,
+    expected_jcs: bytes,
+) -> None:
+    await _insert_event(
+        session,
+        aggregate,
+        event_id,
+        None,
+        EventOverrides(
+            source=expected_source.decode("utf-8"),
+            payload_jcs=expected_jcs,
+            payload_hash=_hash(expected_jcs),
+        ),
+    )
+
+
+async def _assert_event_bytes(
+    session: AsyncSession, event_id: str, expected_source: bytes, expected_jcs: bytes
+) -> None:
+    stored = await session.execute(
+        text(
+            "SELECT payload_source, payload_jcs, payload_hash, "
+            "'sha256:' || lower(encode(sha256(payload_jcs), 'hex')) AS recomputed_hash "
+            "FROM kernel_events.domain_events WHERE event_id = :event_id"
+        ),
+        {"event_id": event_id},
+    )
+    actual_source, actual_jcs, actual_hash, recomputed_hash = stored.one()
+    assert actual_source.encode("utf-8") == expected_source
+    assert actual_jcs == expected_jcs
+    assert actual_hash == _hash(expected_jcs)
+    assert recomputed_hash == actual_hash
+
+
 async def _insert_audit(
     session: AsyncSession, aggregate: Aggregate, event_id: str, audit_id: str
 ) -> None:
@@ -667,58 +705,59 @@ async def test_nonduplicate_unicode_and_nested_keys_remain_valid(
         assert replayed[0].payload_hash == _hash(canonical)
 
 
-@pytest.mark.parametrize("size", (100_000, 1_000_000), ids=("100k", "1m"))
+@pytest.mark.parametrize("size", (100 * 1024, 1024 * 1024), ids=("100KiB", "1MiB"))
 @pytest.mark.asyncio()
 async def test_large_event_string_is_canonicalized_within_deadline(
     session_factory: async_sessionmaker[AsyncSession], caller_scope: CallerScope, size: int
 ) -> None:
     aggregate = aggregate_for(caller_scope, f"large-string-{size}")
     event_id = f"large-string-event-{size}"
-    payload = {"message": "x" * size}
-    expected_jcs = b'{"message":"' + b"x" * size + b'"}'
+    wrapper = b'{"message":""}'
+    expected_source = b'{"message":"' + b"x" * (size - len(wrapper)) + b'"}'
+    expected_jcs = expected_source
+    assert len(expected_source) == size
 
     async with caller_transaction(session_factory, caller_scope) as session:
-        await asyncio.wait_for(_insert_event(session, aggregate, event_id, payload), timeout=10)
-        stored = await session.execute(
-            text(
-                "SELECT payload_jcs, payload_hash FROM kernel_events.domain_events "
-                "WHERE event_id = :event_id"
+        await asyncio.wait_for(
+            _insert_event_with_independent_bytes(
+                session, aggregate, event_id, expected_source, expected_jcs
             ),
-            {"event_id": event_id},
+            timeout=10,
         )
-        actual_jcs, actual_hash = stored.one()
-        assert actual_jcs == expected_jcs
-        assert actual_hash == _hash(expected_jcs)
+        await _assert_event_bytes(session, event_id, expected_source, expected_jcs)
 
 
 @pytest.mark.asyncio
 async def test_member_construction_performance(
     session_factory: async_sessionmaker[AsyncSession], caller_scope: CallerScope
 ) -> None:
-    multi_escape = {"message": '"' + "\\" + "/" + "\b\t\n\f\r" + chr(1) + "😀"}
-    multi_escape["message"] *= 20_000
+    escaped_segment = rb"\"" + rb"\\" + b"/" + rb"\b\t\n\f\r" + rb"\u0001" + "😀".encode()
+    multi_escape = b'{"message":"' + escaped_segment * 20_000 + b'"}'
+    array_members = b'{"value":[' + b",".join([b"0"] * 500_000) + b"]}"
+    object_source = (
+        b"{"
+        + b",".join(f'"k{index:05d}":{index}'.encode() for index in reversed(range(40_000)))
+        + b"}"
+    )
+    object_jcs = (
+        b"{" + b",".join(f'"k{index:05d}":{index}'.encode() for index in range(40_000)) + b"}"
+    )
     cases = {
-        "multi-escape": multi_escape,
-        "array-members": {"value": [0] * 500_000},
-        "object-members": {f"k{index:05d}": index for index in reversed(range(40_000))},
+        "multi-escape": (multi_escape, multi_escape),
+        "array-members": (array_members, array_members),
+        "object-members": (object_source, object_jcs),
     }
-    for kind, payload in cases.items():
-        expected_jcs = canonical_bytes(payload)
+    for kind, (expected_source, expected_jcs) in cases.items():
         aggregate = aggregate_for(caller_scope, f"performance-{kind}")
         event_id = f"performance-{kind}-event"
         async with caller_transaction(session_factory, caller_scope) as session:
-            await asyncio.wait_for(_insert_event(session, aggregate, event_id, payload), timeout=10)
-            actual_jcs, actual_hash = (
-                await session.execute(
-                    text(
-                        "SELECT payload_jcs, payload_hash FROM kernel_events.domain_events "
-                        "WHERE event_id = :event_id"
-                    ),
-                    {"event_id": event_id},
-                )
-            ).one()
-            assert actual_jcs == expected_jcs
-            assert actual_hash == _hash(expected_jcs)
+            await asyncio.wait_for(
+                _insert_event_with_independent_bytes(
+                    session, aggregate, event_id, expected_source, expected_jcs
+                ),
+                timeout=10,
+            )
+            await _assert_event_bytes(session, event_id, expected_source, expected_jcs)
 
 
 @pytest.mark.asyncio()
@@ -729,35 +768,39 @@ async def test_large_utf16_keys_and_strings_are_canonicalized_within_deadline(
     event_id = "large-utf16-event"
     emoji_key = "\U0001f600" * 20_000
     private_use_key = "\ue000" * 20_000
-    payload = {
-        private_use_key: "e\u0301" * 20_000,
-        emoji_key: "\U0001f600" * 20_000,
-    }
+    emoji_value = "\U0001f600" * 20_000
+    private_use_value = "e\u0301" * 20_000
+    expected_source = (
+        b'{"'
+        + private_use_key.encode()
+        + b'":"'
+        + private_use_value.encode()
+        + b'","'
+        + emoji_key.encode()
+        + b'":"'
+        + emoji_value.encode()
+        + b'"}'
+    )
     expected_jcs = (
         b'{"'
         + emoji_key.encode()
         + b'":"'
-        + payload[emoji_key].encode()
+        + emoji_value.encode()
         + b'","'
         + private_use_key.encode()
         + b'":"'
-        + payload[private_use_key].encode()
+        + private_use_value.encode()
         + b'"}'
     )
 
     async with caller_transaction(session_factory, caller_scope) as session:
-        await asyncio.wait_for(_insert_event(session, aggregate, event_id, payload), timeout=10)
-        actual_jcs, actual_hash = (
-            await session.execute(
-                text(
-                    "SELECT payload_jcs, payload_hash FROM kernel_events.domain_events "
-                    "WHERE event_id = :event_id"
-                ),
-                {"event_id": event_id},
-            )
-        ).one()
-        assert actual_jcs == expected_jcs
-        assert actual_hash == _hash(expected_jcs)
+        await asyncio.wait_for(
+            _insert_event_with_independent_bytes(
+                session, aggregate, event_id, expected_source, expected_jcs
+            ),
+            timeout=10,
+        )
+        await _assert_event_bytes(session, event_id, expected_source, expected_jcs)
 
 
 @pytest.mark.asyncio()
@@ -902,24 +945,38 @@ async def test_parser_performance_boundaries(
     session_factory: async_sessionmaker[AsyncSession], caller_scope: CallerScope, kind: str
 ) -> None:
     if kind == "nul-dense":
-        payload = {"message": "\0" * 160_000}
+        expected_jcs = b'{"message":"' + rb"\u0000" * 160_000 + b'"}'
     elif kind == "controls":
-        payload = {"message": "".join(chr(value) for value in range(1, 32)) * 5_000}
+        short_escapes = {8: rb"\b", 9: rb"\t", 10: rb"\n", 12: rb"\f", 13: rb"\r"}
+        control_segment = b"".join(
+            short_escapes.get(value, f"\\u{value:04x}".encode()) for value in range(1, 32)
+        )
+        expected_jcs = b'{"message":"' + control_segment * 5_000 + b'"}'
     elif kind == "many-long-keys":
-        payload = {f"{index:03d}" + "😀" * 128: str(index) for index in range(256)}
+        expected_jcs = (
+            b"{"
+            + b",".join(
+                b'"'
+                + f"{index:03d}".encode()
+                + "😀".encode() * 128
+                + b'":"'
+                + str(index).encode()
+                + b'"'
+                for index in range(256)
+            )
+            + b"}"
+        )
     else:
-        nested = 0
-        for _ in range(63):
-            nested = [nested]
-        payload = {"value": nested}
-    expected_jcs = canonical_bytes(payload)
+        expected_jcs = b'{"value":' + b"[" * 63 + b"0" + b"]" * 63 + b"}"
+    expected_source = expected_jcs
     aggregate = aggregate_for(caller_scope, f"performance-{kind}")
     event_id = f"performance-{kind}-event"
 
     async with caller_transaction(session_factory, caller_scope) as session:
-        await asyncio.wait_for(_insert_event(session, aggregate, event_id, payload), timeout=10)
-        actual_jcs = await session.scalar(
-            text("SELECT payload_jcs FROM kernel_events.domain_events WHERE event_id = :event_id"),
-            {"event_id": event_id},
+        await asyncio.wait_for(
+            _insert_event_with_independent_bytes(
+                session, aggregate, event_id, expected_source, expected_jcs
+            ),
+            timeout=10,
         )
-        assert actual_jcs == expected_jcs
+        await _assert_event_bytes(session, event_id, expected_source, expected_jcs)

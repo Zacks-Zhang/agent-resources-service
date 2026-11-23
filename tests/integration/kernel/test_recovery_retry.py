@@ -22,6 +22,7 @@ from ars.kernel.tasks import (
 
 DIGEST = "a" * 64
 SECOND_ATTEMPT = 2
+THIRD_ATTEMPT = 3
 
 
 async def _acquire_after_delay(factory, scope, task, owner: str, lease_seconds: int = 1):
@@ -470,3 +471,89 @@ async def test_multiple_prepared_recoveries_are_idempotent_per_acquire(
             (SECOND_ATTEMPT, "CANCELLED"),
         ]
     assert sink == []
+
+
+async def _task_and_attempt_rows(session):
+    stored = await session.execute(text("SELECT * FROM kernel_tasks.tasks"))
+    attempts = await session.execute(
+        text("SELECT * FROM kernel_tasks.task_attempts ORDER BY attempt")
+    )
+    return stored.mappings().all(), attempts.mappings().all()
+
+
+@pytest.mark.parametrize("resolved_first", (False, True), ids=("initial", "idempotent-replay"))
+@pytest.mark.parametrize("injected_state", (AttemptState.PREPARED, AttemptState.SEND_AUTHORIZED))
+@pytest.mark.asyncio
+async def test_earlier_pending_always_blocks_resolution(
+    kernel_postgres: KernelPostgres,
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_scope: CallerScope,
+    resolved_first: bool,
+    injected_state: AttemptState,
+) -> None:
+    sink: list[int] = []
+    async with caller_transaction(session_factory, caller_scope) as session:
+        repository = TaskRepository(session)
+        task = await repository.create(task_command(caller_scope))
+        acquired = await repository.acquire(task.key, "worker-a", 1)
+        assert acquired is not None
+        await repository.prepare_attempt(acquired.current_lease())
+
+    await asyncio.sleep(1.1)
+    async with caller_transaction(session_factory, caller_scope) as session:
+        repository = TaskRepository(session)
+        acquired = await repository.acquire(task.key, "worker-b", 1)
+        assert acquired is not None and acquired.attempt == SECOND_ATTEMPT
+        second = acquired.current_lease()
+        cancelled = await repository.recover_attempt(second)
+        assert cancelled is not None and cancelled.state is AttemptState.CANCELLED
+        await repository.prepare_attempt(second)
+        await repository.authorize_send(second)
+        sink.append(second.attempt)
+
+    await asyncio.sleep(1.1)
+    resolution = Resolution(TaskStatus.SUCCEEDED, DIGEST, "provider-integrity")
+    async with caller_transaction(session_factory, caller_scope) as session:
+        repository = TaskRepository(session)
+        acquired = await repository.acquire(task.key, "worker-c", 30)
+        assert acquired is not None and acquired.attempt == THIRD_ATTEMPT
+        unknown = await repository.recover_attempt(acquired.current_lease())
+        assert unknown is not None and unknown.attempt == SECOND_ATTEMPT
+        assert unknown.state is AttemptState.OUTCOME_UNKNOWN
+        if resolved_first:
+            persisted = await repository.resolve_unknown(task.key, resolution)
+            assert persisted is not None and persisted.resolved_at is not None
+
+    admin = create_async_engine(kernel_postgres.administrator_url, poolclass=NullPool)
+    try:
+        async with admin.begin() as connection:
+            result = await connection.execute(
+                text(
+                    "UPDATE kernel_tasks.task_attempts SET state = :state, "
+                    "authorized_at = CASE WHEN :state = 'SEND_AUTHORIZED' "
+                    "THEN clock_timestamp() ELSE NULL END "
+                    "WHERE tenant_id = :tenant_id AND caller_id = :caller_id "
+                    "AND task_id = :task_id AND attempt = 1"
+                ),
+                {
+                    "state": injected_state.value,
+                    "tenant_id": task.tenant_id,
+                    "caller_id": task.caller_id,
+                    "task_id": task.task_id,
+                },
+            )
+            assert result.rowcount == 1
+    finally:
+        await admin.dispose()
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        before = await _task_and_attempt_rows(session)
+
+    with pytest.raises(InvalidAttemptStateError):
+        async with caller_transaction(session_factory, caller_scope) as session:
+            await TaskRepository(session).resolve_unknown(task.key, resolution)
+
+    async with caller_transaction(session_factory, caller_scope) as session:
+        after = await _task_and_attempt_rows(session)
+    assert before == after
+    assert sink == [SECOND_ATTEMPT]

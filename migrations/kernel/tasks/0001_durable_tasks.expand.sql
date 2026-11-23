@@ -611,6 +611,11 @@ BEGIN
     SELECT * INTO v_attempt FROM kernel_tasks.task_attempts
         WHERE tenant_id = p_tenant_id COLLATE "C" AND caller_id = p_caller_id COLLATE "C"
         AND task_id = p_task_id AND state = 'OUTCOME_UNKNOWN';
+    IF EXISTS (SELECT 1 FROM kernel_tasks.pending_attempts(
+        p_tenant_id, p_caller_id, p_task_id, v_attempt.attempt
+    ) AS pending WHERE pending.attempt < v_attempt.attempt) THEN
+        RAISE EXCEPTION 'earlier attempt requires recovery before resolution' USING ERRCODE = 'T0005';
+    END IF;
     IF v_task.resolution_outcome IS NOT NULL THEN
         IF v_task.resolution_outcome = (p_outcome COLLATE "C")
             AND v_task.resolution_evidence_digest = (p_evidence_digest COLLATE "C")
@@ -620,11 +625,6 @@ BEGIN
             RETURN;
         END IF;
         RAISE EXCEPTION 'resolution evidence is already persisted' USING ERRCODE = 'T0006';
-    END IF;
-    IF EXISTS (SELECT 1 FROM kernel_tasks.pending_attempts(
-        p_tenant_id, p_caller_id, p_task_id, v_attempt.attempt
-    ) AS pending WHERE pending.attempt < v_attempt.attempt) THEN
-        RAISE EXCEPTION 'earlier attempt requires recovery before resolution' USING ERRCODE = 'T0005';
     END IF;
     UPDATE kernel_tasks.tasks SET resolution_outcome = p_outcome,
         resolution_evidence_digest = p_evidence_digest,
