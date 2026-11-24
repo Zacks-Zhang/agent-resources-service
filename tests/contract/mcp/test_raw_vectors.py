@@ -63,6 +63,8 @@ def test_raw_modules_and_vector_loader_cannot_depend_on_generated_types_or_netwo
         ROOT / "src/ars/domains/mcp/protocol/raw_results.py",
         ROOT / "src/ars/domains/mcp/protocol/raw_content.py",
         ROOT / "src/ars/domains/mcp/protocol/raw_input.py",
+        ROOT / "src/ars/domains/mcp/protocol/raw_accept.py",
+        ROOT / "src/ars/domains/mcp/protocol/raw_capabilities.py",
         ROOT / "src/ars/domains/mcp/protocol/_naming.py",
         Path(__file__).with_name("raw_vectors.py"),
     ]
@@ -77,12 +79,16 @@ def test_raw_modules_and_vector_loader_cannot_depend_on_generated_types_or_netwo
                     allowed = {
                         "raw_results.py": {
                             "_naming",
+                            "raw_accept",
+                            "raw_capabilities",
                             "raw_headers",
                             "raw_content",
                             "raw_input",
                         },
+                        "raw_headers.py": {"raw_accept", "raw_capabilities"},
                         "raw_content.py": {"_naming", "raw_headers"},
                         "raw_input.py": {"raw_content"},
+                        "raw_capabilities.py": {"_naming"},
                     }
                     assert node.module in allowed.get(path.name, set())
                 else:

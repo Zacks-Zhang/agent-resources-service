@@ -12,7 +12,12 @@ from raw_vectors import regression_vector, request_vector, result_vector
 
 from ars.domains.mcp import protocol
 from ars.domains.mcp.protocol import core, tasks
-from ars.domains.mcp.protocol.raw_headers import RawProtocolError
+from ars.domains.mcp.protocol.raw_headers import (
+    CLIENT_CAPABILITIES_META,
+    RawProtocolError,
+    validate_http_request,
+    validate_modern_request,
+)
 from ars.domains.mcp.protocol.raw_results import classify_result as classify_raw_result
 from ars.domains.mcp.protocol.raw_results import validate_content_block
 from ars.domains.mcp.protocol.typed import classify_result as classify_typed_result
@@ -21,6 +26,7 @@ from ars.domains.mcp.protocol.typed import parse_content_block as parse_typed_co
 ROOT = Path(__file__).resolve().parents[3]
 SAFE_INT_MAX = 9007199254740991
 INVALID_RESULT_CODE = -32603
+INVALID_PARAMS_CODE = -32602
 TASK_STATUSES = ["working", "input_required", "completed", "failed", "cancelled"]
 
 
@@ -711,12 +717,20 @@ def assert_clean():
     assert not any(name.startswith("ars.domains.mcp.protocol.generated") for name in sys.modules)
 
 from ars.domains.mcp.protocol._naming import is_free_form_extension_key
+from ars.domains.mcp.protocol.raw_accept import parse_accept
+from ars.domains.mcp.protocol.raw_capabilities import validate_client_capabilities
 from ars.domains.mcp.protocol.raw_headers import validate_http_request
 from ars.domains.mcp.protocol.raw_results import classify_result
 from raw_vectors import request_vector, result_vector
 
 assert_clean()
 assert is_free_form_extension_key("com.example.vendor/trace")
+assert parse_accept("application/json, text/event-stream") == {
+    "application/json": 1.0,
+    "text/event-stream": 1.0,
+}
+validate_client_capabilities({"extensions": {"io.modelcontextprotocol/tasks": {}}})
+assert_clean()
 request, headers = request_vector("discover")
 validate_http_request(request, headers)
 vector = result_vector("discover_complete")
@@ -745,3 +759,42 @@ print("raw imports and harness are independent")
 def test_lazy_protocol_package_rejects_unknown_export() -> None:
     with pytest.raises(AttributeError, match="not_an_export"):
         _ = protocol.not_an_export
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "accepted"),
+    [
+        (
+            {
+                "extensions": {
+                    "io.modelcontextprotocol/tasks": {},
+                    "io.modelcontextprotocol/oauth-client-credentials": {},
+                    "com.example.vendor/extension": {"enabled": True},
+                }
+            },
+            True,
+        ),
+        ({"extensions": {"bad": {}}}, False),
+        ({"extensions": {"io.modelcontextprotocol/tasks": []}}, False),
+        ({"experimental": []}, False),
+    ],
+)
+def test_client_capability_json_and_http_validation_agree(
+    capabilities: dict[str, Any], accepted: bool
+) -> None:
+    def request_pair() -> tuple[dict[str, Any], dict[str, str]]:
+        request, headers = request_vector("discover")
+        request["params"]["_meta"][CLIENT_CAPABILITIES_META] = capabilities
+        return request, headers
+
+    if accepted:
+        request, headers = request_pair()
+        validate_modern_request(request)
+        validate_http_request(request, headers)
+        return
+
+    with pytest.raises(RawProtocolError) as json_error:
+        validate_modern_request(request_pair()[0])
+    with pytest.raises(RawProtocolError) as http_error:
+        validate_http_request(*request_pair())
+    assert json_error.value.code == http_error.value.code == INVALID_PARAMS_CODE

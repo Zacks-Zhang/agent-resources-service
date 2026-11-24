@@ -7,9 +7,11 @@ import sys
 from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
+from ars.domains.mcp.protocol.raw_accept import AcceptError, parse_accept
 from ars.domains.mcp.protocol.raw_headers import RawProtocolError, validate_http_request
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -37,6 +39,42 @@ REQUEST_HEADERS = {
     "MCP-Protocol-Version": "2026-07-28",
     "Mcp-Method": "server/discover",
 }
+
+
+def test_accept_parser_is_independent_from_protocol_error() -> None:
+    assert parse_accept("application/json, text/event-stream") == {
+        "application/json": 1.0,
+        "text/event-stream": 1.0,
+    }
+
+    with pytest.raises(AcceptError) as caught:
+        parse_accept("application/json")
+    assert not isinstance(caught.value, RawProtocolError)
+
+    with pytest.raises(AcceptError, match="must be a string"):
+        parse_accept(cast(Any, None))
+    with pytest.raises(AcceptError, match="duplicate supported media range"):
+        parse_accept("application/json; q=0, application/json; q=1, text/event-stream")
+
+
+def test_raw_accept_and_capabilities_import_without_generated_or_pydantic() -> None:
+    code = """
+import sys
+from ars.domains.mcp.protocol import raw_accept, raw_capabilities
+assert 'pydantic' not in sys.modules
+assert not any(name.startswith('ars.domains.mcp.protocol.generated') for name in sys.modules)
+print(raw_accept.parse_accept('application/json, text/event-stream'))
+print(raw_capabilities.validate_client_capabilities({}))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(

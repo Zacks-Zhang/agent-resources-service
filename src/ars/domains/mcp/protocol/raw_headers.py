@@ -9,8 +9,10 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
-from email.message import Message
 from typing import Any
+
+from .raw_accept import AcceptError, parse_accept
+from .raw_capabilities import ClientCapabilitiesError, validate_client_capabilities
 
 PROTOCOL_VERSION = "2026-07-28"
 PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion"
@@ -48,17 +50,6 @@ _NAME_FIELDS = {
 _VERSION_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 _SENTINEL_PREFIX = "=?base64?"
 _SENTINEL_SUFFIX = "?="
-_ACCEPT_MEDIA_TYPES = frozenset({"application/json", "text/event-stream"})
-_QVALUE_PATTERN = re.compile(r"(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)\Z")
-_TOKEN = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
-_VALUE = rf'(?:{_TOKEN}|"(?:[\t !#-\[\]-~]|\\[\t !-~])*")'
-_OWS = r"[ \t]*"
-_ACCEPT_MEMBER_PATTERN = (
-    rf"{_OWS}(?:{_TOKEN}/{_TOKEN})(?:{_OWS};{_OWS}{_TOKEN}{_OWS}={_OWS}{_VALUE})*{_OWS}"
-)
-_ACCEPT_HEADER_PATTERN = re.compile(rf"{_ACCEPT_MEMBER_PATTERN}(?:,{_ACCEPT_MEMBER_PATTERN})*\Z")
-_QUOTED_PARAMETER_PATTERN = re.compile(r'"(?:\\[\t !-~]|[\t !#-\[\]-~])*"')
-_ACCEPT_Q_PATTERN = re.compile(rf";{_OWS}q{_OWS}={_OWS}([^; \t]+)", re.IGNORECASE)
 
 
 class RawProtocolError(ValueError):
@@ -107,6 +98,13 @@ def _header_mismatch(message: str) -> RawProtocolError:
 
 def _invalid_params(message: str) -> RawProtocolError:
     return _error(-32602, message, "InvalidParams")
+
+
+def _validate_client_capabilities(capabilities: Any) -> None:
+    try:
+        validate_client_capabilities(capabilities)
+    except ClientCapabilitiesError as error:
+        raise _invalid_params(str(error)) from error
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -165,8 +163,10 @@ def _request_parts(request: Any) -> tuple[str, Mapping[str, Any], Mapping[str, A
     version = meta.get(PROTOCOL_VERSION_META)
     if not _valid_version(version):
         raise _invalid_params(f"required {PROTOCOL_VERSION_META}")
-    if not isinstance(meta.get(CLIENT_CAPABILITIES_META), Mapping):
+    capabilities = meta.get(CLIENT_CAPABILITIES_META)
+    if not isinstance(capabilities, Mapping):
         raise _invalid_params(f"required {CLIENT_CAPABILITIES_META}")
+    _validate_client_capabilities(capabilities)
     name_field = _NAME_FIELDS.get(method)
     if name_field is not None and not isinstance(params.get(name_field), str):
         raise _invalid_params(f"required params.{name_field}")
@@ -296,41 +296,11 @@ def _required_header(headers: Mapping[str, str], name: str) -> str:
     return value
 
 
-def _parse_accept_member(member: str) -> tuple[str, float]:
-    media_type = member.split(";", 1)[0].strip(" \t").lower()
-    top_level, subtype = media_type.split("/", 1)
-    if top_level == "*" and subtype != "*":
-        raise _header_mismatch("Accept contains a malformed wildcard media type")
-    message = Message()
-    message["Accept"] = member
-    parameters = message.get_params(header="accept", failobj=[])[1:]
-    parameter_names = [name.lower() for name, _ in parameters]
-    if len(parameter_names) != len(set(parameter_names)):
-        raise _header_mismatch("Accept contains a duplicate parameter")
-    unquoted = _QUOTED_PARAMETER_PATTERN.sub("xx", member)
-    qualities = list(_ACCEPT_Q_PATTERN.finditer(unquoted))
-    quality_value = qualities[0].group(1) if qualities else "1"
-    if not _QVALUE_PATTERN.fullmatch(quality_value):
-        raise _header_mismatch("Accept contains an invalid quality value")
-    quality = float(quality_value)
-    return media_type, quality
-
-
-def _parse_accept(value: str) -> dict[str, float]:
-    qualities: dict[str, float] = {}
-    if _ACCEPT_HEADER_PATTERN.fullmatch(value) is None:
-        raise _header_mismatch("Accept contains malformed media types")
-    members = [match.group().strip(" \t") for match in re.finditer(_ACCEPT_MEMBER_PATTERN, value)]
-    for member in members:
-        media_type, quality = _parse_accept_member(member)
-        if media_type in _ACCEPT_MEDIA_TYPES:
-            if media_type in qualities:
-                raise _header_mismatch("Accept contains a duplicate supported media range")
-            qualities[media_type] = quality
-    missing = _ACCEPT_MEDIA_TYPES.difference(qualities)
-    if missing or 0 in qualities.values():
-        raise _header_mismatch("Accept must make both media types available")
-    return qualities
+def _validate_accept(headers: Mapping[str, str]) -> None:
+    try:
+        parse_accept(_required_header(headers, "Accept"))
+    except AcceptError as error:
+        raise _header_mismatch(str(error)) from error
 
 
 def _validate_transport(
@@ -383,7 +353,7 @@ def validate_http_request(
 
     normalized = _normalized_headers(headers)
     _validate_transport(normalized, http_method, path, response_media_type)
-    _parse_accept(_required_header(normalized, "Accept"))
+    _validate_accept(normalized)
     header_version = _required_header(normalized, "MCP-Protocol-Version")
     if not _valid_version(header_version):
         raise _header_mismatch("MCP-Protocol-Version is malformed")

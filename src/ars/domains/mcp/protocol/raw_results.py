@@ -35,6 +35,14 @@ _TASK_BASE_FIELDS = _fields(
     "resultType _meta taskId status statusMessage createdAt lastUpdatedAt ttlMs pollIntervalMs"
 )
 _DETAILED_TASK_FIELDS = _TASK_BASE_FIELDS | _fields("inputRequests result error")
+_DETAILED_STATE_FIELDS = {
+    "working": _fields(""),
+    "cancelled": _fields(""),
+    "input_required": _fields("inputRequests"),
+    "completed": _fields("result"),
+    "failed": _fields("error"),
+}
+_DETAILED_STATE_FIELD_NAMES = _fields("inputRequests result error")
 
 
 @dataclass(frozen=True)
@@ -118,6 +126,11 @@ def _validate_task(result: Mapping[str, Any], *, detailed: bool) -> int | None:
     _optional(result, "statusMessage")
     if not detailed:
         return ttl
+    present_state_fields = frozenset(result.keys()) & _DETAILED_STATE_FIELD_NAMES
+    disallowed = present_state_fields - _DETAILED_STATE_FIELDS[status]
+    if disallowed:
+        names = ", ".join(sorted(disallowed))
+        raise _invalid(f"{status} task does not allow {names}", field=names)
     if status == "input_required":
         validate_input_requests(_required(result, "inputRequests", Mapping))
     elif status == "completed":
