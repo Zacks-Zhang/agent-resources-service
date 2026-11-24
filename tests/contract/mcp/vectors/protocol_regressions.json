@@ -1,0 +1,130 @@
+{
+  "mrtr": {
+    "official": {
+      "github_login": {
+        "method": "elicitation/create",
+        "params": {
+          "mode": "form",
+          "message": "Please provide your GitHub username",
+          "requestedSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"]
+          }
+        }
+      },
+      "capital_of_france": {
+        "method": "sampling/createMessage",
+        "params": {
+          "messages": [
+            {"role": "user", "content": {"type": "text", "text": "What is the capital of France?"}}
+          ],
+          "maxTokens": 100
+        }
+      },
+      "roots": {"method": "roots/list"},
+      "oauth": {
+        "method": "elicitation/create",
+        "params": {
+          "mode": "url",
+          "message": "Authorize this client",
+          "url": "https://mcp.example.com/authorize"
+        }
+      }
+    },
+    "sampling_tools": {
+      "tool_exchange": {
+        "method": "sampling/createMessage",
+        "params": {
+          "messages": [
+            {
+              "role": "assistant",
+              "content": {
+                "type": "tool_use",
+                "id": "call-1",
+                "name": "search",
+                "input": {"query": "MCP"}
+              }
+            },
+            {
+              "role": "user",
+              "content": {
+                "type": "tool_result",
+                "toolUseId": "call-1",
+                "content": [{"type": "text", "text": "done"}],
+                "isError": false
+              }
+            }
+          ],
+          "maxTokens": 100,
+          "includeContext": "none",
+          "temperature": 0.5,
+          "stopSequences": ["STOP"],
+          "metadata": {},
+          "modelPreferences": {},
+          "toolChoice": {},
+          "tools": []
+        }
+      }
+    },
+    "future_method": {
+      "future": {"method": "future/method", "params": {}}
+    }
+  },
+  "content": {
+    "text_wrong_scalar": {"type": "text", "text": 7},
+    "image_wrong_data": {"type": "image", "data": 7, "mimeType": "image/png"},
+    "audio_wrong_mime": {"type": "audio", "data": "AA==", "mimeType": 7},
+    "resource_link_wrong_uri": {"type": "resource_link", "name": "file", "uri": 7},
+    "resource_link_missing_name": {"type": "resource_link", "uri": "file:///tmp/file"},
+    "resource_link_bad_icon": {
+      "type": "resource_link",
+      "name": "file",
+      "uri": "file:///tmp/file",
+      "icons": [{"src": 7}]
+    },
+    "resource_link_icons_not_list": {
+      "type": "resource_link",
+      "name": "file",
+      "uri": "file:///tmp/file",
+      "icons": {}
+    },
+    "resource_link_bad_sizes": {
+      "type": "resource_link",
+      "name": "file",
+      "uri": "file:///tmp/file",
+      "icons": [{"src": "https://example.com/icon.png", "sizes": [7]}]
+    },
+    "resource_link_bad_theme": {
+      "type": "resource_link",
+      "name": "file",
+      "uri": "file:///tmp/file",
+      "icons": [{"src": "https://example.com/icon.png", "theme": "future"}]
+    },
+    "embedded_resource_list": {"type": "resource", "resource": []},
+    "embedded_text_wrong": {
+      "type": "resource",
+      "resource": {"uri": "file:///tmp/file", "text": 7}
+    },
+    "embedded_blob_wrong": {
+      "type": "resource",
+      "resource": {"uri": "file:///tmp/file", "blob": 7}
+    },
+    "embedded_missing_payload": {
+      "type": "resource",
+      "resource": {"uri": "file:///tmp/file"}
+    },
+    "embedded_both_payloads": {
+      "type": "resource",
+      "resource": {"uri": "file:///tmp/file", "text": "text", "blob": "AA=="}
+    },
+    "annotations_wrong": {"type": "text", "text": "hello", "annotations": []},
+    "unknown_core_field": {"type": "text", "text": "hello", "vendorNote": true}
+  },
+  "complete": {
+    "partial_call_tool": {
+      "resultType": "complete",
+      "content": [{"type": "text"}]
+    }
+  }
+}

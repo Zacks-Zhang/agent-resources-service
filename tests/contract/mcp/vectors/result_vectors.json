@@ -1,0 +1,144 @@
+{
+  "discover_complete": {
+    "method": "server/discover",
+    "request": "discover",
+    "expect": {"kind": "complete", "shape": "DiscoverResult", "cacheTtlMs": 0},
+    "value": {
+      "resultType": "complete",
+      "ttlMs": 0,
+      "cacheScope": "private",
+      "supportedVersions": ["2026-07-28"],
+      "capabilities": {
+        "tools": {},
+        "extensions": {"io.modelcontextprotocol/tasks": {}}
+      },
+      "_meta": {
+        "com.example.vendor/discovery": {"region": "test", "degraded": false}
+      },
+      "com.example.vendor/resultExtension": {"values": [1, null, true]}
+    }
+  },
+  "call_complete": {
+    "method": "tools/call",
+    "request": "tools_call",
+    "expect": {"kind": "complete", "shape": "CallToolResult"},
+    "value": {
+      "resultType": "complete",
+      "content": [{"type": "text", "text": "tool failed safely"}],
+      "isError": true,
+      "com.example.vendor/diagnostic": {
+        "attempts": 2,
+        "tags": ["primary", "fallback"],
+        "detail": {"cacheHit": false, "reason": null}
+      }
+    }
+  },
+  "input_required": {
+    "method": "tools/call",
+    "request": "tools_call",
+    "expect": {"kind": "input_required", "shape": "InputRequiredResult"},
+    "value": {
+      "resultType": "input_required",
+      "requestState": "opaque-state",
+      "com.example.vendor/inputMetadata": {"retryable": true}
+    }
+  },
+  "create_task": {
+    "method": "tools/call",
+    "request": "tools_call_tasks",
+    "expect": {"kind": "task", "shape": "CreateTaskResult", "taskTtlMs": 60000},
+    "value": {
+      "resultType": "task",
+      "taskId": "task-123",
+      "status": "working",
+      "createdAt": "2026-07-28T10:30:00Z",
+      "lastUpdatedAt": "2026-07-28T10:30:00Z",
+      "ttlMs": 60000,
+      "pollIntervalMs": 5000
+    }
+  },
+  "get_task": {
+    "method": "tasks/get",
+    "request": "tasks_get",
+    "expect": {"kind": "complete", "shape": "GetTaskResult", "taskTtlMs": 60000},
+    "value": {
+      "resultType": "complete",
+      "taskId": "task-123",
+      "status": "working",
+      "createdAt": "2026-07-28T10:30:00Z",
+      "lastUpdatedAt": "2026-07-28T10:40:00Z",
+      "ttlMs": 60000,
+      "pollIntervalMs": 5000
+    }
+  },
+  "update_task": {
+    "method": "tasks/update",
+    "request": "tasks_update",
+    "expect": {"kind": "complete", "shape": "TaskAcknowledgementResult"},
+    "value": {"resultType": "complete"}
+  },
+  "cancel_task": {
+    "method": "tasks/cancel",
+    "request": "tasks_cancel",
+    "expect": {"kind": "complete", "shape": "TaskAcknowledgementResult"},
+    "value": {"resultType": "complete"}
+  },
+  "unknown_core_result_type": {
+    "method": "tools/call",
+    "request": "tools_call",
+    "expectError": "unknown resultType",
+    "value": {"resultType": "future_success", "content": []}
+  },
+  "unknown_core_content_type": {
+    "method": "tools/call",
+    "request": "tools_call",
+    "expectError": "unknown content type",
+    "value": {
+      "resultType": "complete",
+      "content": [{"type": "future_content", "text": "not TextContent"}]
+    }
+  },
+  "unknown_task_status": {
+    "method": "tasks/get",
+    "request": "tasks_get",
+    "expectError": "unknown task status",
+    "value": {
+      "resultType": "complete",
+      "taskId": "task-123",
+      "status": "pending",
+      "createdAt": "2026-07-28T10:30:00Z",
+      "lastUpdatedAt": "2026-07-28T10:40:00Z",
+      "ttlMs": 60000
+    }
+  },
+  "missing_result_type": {
+    "method": "tools/call",
+    "request": "tools_call",
+    "expectError": "required resultType",
+    "value": {"content": []}
+  },
+  "malformed_create_task": {
+    "method": "tools/call",
+    "request": "tools_call_tasks",
+    "expectError": "required taskId",
+    "value": {
+      "resultType": "task",
+      "status": "working",
+      "createdAt": "2026-07-28T10:30:00Z",
+      "lastUpdatedAt": "2026-07-28T10:30:00Z"
+    }
+  },
+  "unprefixed_core_extension_field": {
+    "method": "server/discover",
+    "request": "discover",
+    "expectError": "unknown core field",
+    "value": {
+      "resultType": "complete",
+      "ttlMs": 0,
+      "cacheScope": "private",
+      "supportedVersions": ["2026-07-28"],
+      "capabilities": {},
+      "vendorNote": {"not": "a reverse-domain extension"}
+    }
+  }
+}
