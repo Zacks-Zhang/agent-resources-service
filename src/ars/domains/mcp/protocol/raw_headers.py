@@ -345,7 +345,10 @@ def _validate_transport(
         )
     if "last-event-id" in headers:
         raise _error(-32600, "Last-Event-ID is not modern MCP resumption", "InvalidTransport")
-    if response_media_type not in {"application/json", "text/event-stream"}:
+    if not isinstance(response_media_type, str) or response_media_type not in {
+        "application/json",
+        "text/event-stream",
+    }:
         raise RawProtocolError(
             -32600,
             "response must be JSON or request-level SSE",

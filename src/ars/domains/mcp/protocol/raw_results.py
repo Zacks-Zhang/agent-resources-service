@@ -92,7 +92,8 @@ def _task_interval(result: Mapping[str, Any], field: str) -> int:
 
 def _cache_ttl(result: Mapping[str, Any]) -> int:
     ttl = _nonnegative_ms(result, "ttlMs")
-    if result.get("cacheScope") not in {"public", "private"}:
+    cache_scope = result.get("cacheScope")
+    if not isinstance(cache_scope, str) or cache_scope not in {"public", "private"}:
         raise _invalid("unknown cacheScope", field="cacheScope")
     return ttl
 
@@ -221,6 +222,8 @@ def classify_result(
     """Classify a raw result by resultType first, then by status/content discriminators."""
 
     result = _object(value, "result must be an object")
+    if not isinstance(method, str):
+        raise _invalid("method must be a string", field="method")
     kind = result.get("resultType")
     if not isinstance(kind, str):
         raise _invalid("required resultType", field="resultType")

@@ -7,12 +7,14 @@ from typing import Any
 
 from .raw_content import (
     _check_keys,
+    _enum,
     _fields,
     _invalid,
     _list,
     _number,
     _object,
     _optional,
+    _optional_enum,
     _required,
     _string_list,
     validate_content_block,
@@ -52,8 +54,12 @@ def _string_schema(schema: Mapping[str, Any]) -> None:
         _optional(schema, "minLength", int)
         _optional(schema, "maxLength", int)
         _optional(schema, "default")
-        if schema.get("format") not in {None, "email", "uri", "date", "date-time"}:
-            raise _invalid("unknown string schema format", field="format")
+        _optional_enum(
+            schema,
+            "format",
+            _fields("email uri date date-time"),
+            "unknown string schema format",
+        )
 
 
 def _multi_select_schema(schema: Mapping[str, Any]) -> None:
@@ -77,6 +83,8 @@ def _multi_select_schema(schema: Mapping[str, Any]) -> None:
 def _primitive_schema(value: Any) -> None:
     schema = _object(value, "primitive schema must be an object")
     kind = schema.get("type")
+    if not isinstance(kind, str):
+        raise _invalid(f"unknown primitive schema type: {kind}", field="type")
     if kind == "string":
         _string_schema(schema)
     elif kind == "array":
@@ -172,8 +180,12 @@ def _validate_model_preferences(value: Any) -> None:
 def _validate_sampling_content(value: Any) -> None:
     content = _object(value, "sampling content must be an object")
     kind = content.get("type")
-    if kind not in {"text", "image", "audio", "tool_use", "tool_result"}:
-        raise _invalid(f"unknown sampling content type: {kind}", field="type")
+    _enum(
+        kind,
+        "type",
+        _fields("text image audio tool_use tool_result"),
+        f"unknown sampling content type: {kind}",
+    )
     if kind in {"text", "image", "audio"}:
         validate_content_block(content)
         return
@@ -204,8 +216,12 @@ def _validate_sampling_request(request: Mapping[str, Any]) -> None:
     for message_value in _required(params, "messages", list):
         message = _object(message_value, "sampling message must be an object")
         _check_keys(message, _fields("role content _meta"))
-        if message.get("role") not in {"user", "assistant"}:
-            raise _invalid("unknown sampling role", field="role")
+        _enum(
+            message.get("role"),
+            "role",
+            _fields("user assistant"),
+            "unknown sampling role",
+        )
         _optional(message, "_meta", Mapping)
         content = message.get("content")
         for block in content if isinstance(content, list) else [content]:
@@ -215,8 +231,12 @@ def _validate_sampling_request(request: Mapping[str, Any]) -> None:
 
 def _validate_sampling_options(params: Mapping[str, Any]) -> None:
     _optional(params, "systemPrompt")
-    if params.get("includeContext") not in {None, "none", "thisServer", "allServers"}:
-        raise _invalid("unknown includeContext", field="includeContext")
+    _optional_enum(
+        params,
+        "includeContext",
+        _fields("none thisServer allServers"),
+        "unknown includeContext",
+    )
     if "temperature" in params:
         _number(params["temperature"], "temperature", float("-inf"), float("inf"))
     if "stopSequences" in params:
@@ -227,8 +247,7 @@ def _validate_sampling_options(params: Mapping[str, Any]) -> None:
     if "toolChoice" in params:
         choice = _required(params, "toolChoice", Mapping)
         _check_keys(choice, _fields("mode"))
-        if choice.get("mode") not in {None, "auto", "required", "none"}:
-            raise _invalid("unknown toolChoice.mode", field="mode")
+        _optional_enum(choice, "mode", _fields("auto required none"), "unknown toolChoice.mode")
     for tool in _list(params.get("tools", []), "tools"):
         _validate_tool(tool)
 

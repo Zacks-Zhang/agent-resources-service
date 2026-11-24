@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -123,3 +124,14 @@ def test_legacy_or_removed_methods_are_not_modern(method: str) -> None:
 
     _error(-32601, "MethodNotFound", lambda: validate_modern_request(request))
     _error(-32601, "MethodNotFound", lambda: validate_http_request(request, headers))
+
+
+@pytest.mark.parametrize("media_type", [[], {}])
+def test_non_string_response_media_is_invalid_transport(media_type: Any) -> None:
+    request, headers = _request("server/discover")
+    error = _error(
+        -32600,
+        "InvalidTransport",
+        lambda: validate_http_request(request, headers, response_media_type=media_type),
+    )
+    assert error.http_status == HTTPStatus.NOT_ACCEPTABLE

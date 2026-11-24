@@ -39,6 +39,19 @@ def _optional(value: Mapping[str, Any], field: str, expected: type = str) -> Non
         _required(value, field, expected)
 
 
+def _enum(value: Any, field: str, allowed: frozenset[str], message: str) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise _invalid(message, field=field)
+    return value
+
+
+def _optional_enum(
+    value: Mapping[str, Any], field: str, allowed: frozenset[str], message: str
+) -> None:
+    if field in value:
+        _enum(value[field], field, allowed, message)
+
+
 def _fields(value: str) -> frozenset[str]:
     return frozenset(value.split())
 
@@ -68,8 +81,8 @@ def validate_annotations(value: Any) -> None:
     _check_keys(annotations, _fields("audience priority lastModified"))
     if "audience" in annotations:
         audience = _required(annotations, "audience", list)
-        if not all(role in {"user", "assistant"} for role in audience):
-            raise _invalid("unknown audience role", field="audience")
+        for role in audience:
+            _enum(role, "audience", _fields("user assistant"), "unknown audience role")
     if "priority" in annotations:
         _number(annotations["priority"], "priority")
     _optional(annotations, "lastModified")
@@ -85,8 +98,7 @@ def validate_icons(value: Any) -> None:
         _optional(icon, "mimeType")
         if "sizes" in icon:
             _string_list(icon["sizes"], "sizes")
-        if icon.get("theme") not in {None, "light", "dark"}:
-            raise _invalid("unknown icon theme", field="theme")
+        _optional_enum(icon, "theme", _fields("light dark"), "unknown icon theme")
 
 
 def _resource_contents(content: Mapping[str, Any]) -> None:
