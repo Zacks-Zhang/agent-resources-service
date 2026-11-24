@@ -14,6 +14,12 @@ Tasks 没有同名日期标签；`v0.2.3` 是本次固定且已核验的扩展�
 
 离线门禁证明本地交付未偏离冻结常量；它不重新证明远端内容，也不阻止同时篡改所有代码与常量的恶意行为。
 
+## 许可证与资产归属
+
+vendored 资产的来源、许可证正文路径及 SHA256 见 [MCP 第三方许可声明](../../../contracts/mcp/THIRD_PARTY_NOTICES.md)。仓库根的 MIT License 仅适用于本项目原创代码，不会覆盖上游协议资产的适用条款，也不重新许可 vendored 资产。
+
+核心上游的 `LICENSE` 是 MIT to Apache-2.0 的过渡文本，同时保留 Apache-2.0、MIT 和 CC-BY-4.0 的相关条款，不能概括为整批资产已统一重新许可。Tasks 扩展的固定提交以 Apache-2.0 副本为准。notice 只说明来源与适用范围，不修改本仓库的根 `LICENSE`。
+
 ## 现代线协议
 
 ### 无 initialize 握手，逐请求声明
@@ -30,7 +36,9 @@ Tasks 没有同名日期标签；`v0.2.3` 是本次固定且已核验的扩展�
 
 ### 单 POST endpoint 与 header
 
-Streamable HTTP 使用一个支持 POST 的 MCP endpoint。每条 JSON-RPC 消息都是一个新的 POST，body 是单个 request 或 notification，不是 batch 或 response。请求的 `Accept` 同时声明 `application/json` 和 `text/event-stream`；服务器按请求返回单个 JSON 对象或该请求作用域内的 SSE 流。
+Streamable HTTP 使用一个支持 POST 的 MCP endpoint。每条 JSON-RPC 消息都是一个新的 POST，body 是单个 request 或 notification，不是 batch 或 response。请求的 `Accept` 必须明确同时声明可接受的 `application/json` 与 `text/event-stream`，`*/*` 或 `application/*` 不能替代任一明确声明；服务器按请求返回单个 JSON 对象或该请求作用域内的 SSE 流。
+
+两种媒体类型均须以合法参数和 `q>0` 表示可用，`q=0` 或无效 `q` 视为不可接受。为避免 `q=0` 被后续重复声明掩盖，任一受支持媒体类型重复出现都返回 HTTP 400 和 `-32020 HeaderMismatch`。
 
 现代传输不建立协议 session，不使用独立 GET stream 或 `Last-Event-ID` 恢复。每个 POST 必须有 `MCP-Protocol-Version`，其值与正文 `_meta` 中的版本一致。`Mcp-Method` 与 JSON-RPC `method` 一致；`tools/call`、`resources/read`、`prompts/get` 还必须让 `Mcp-Name` 分别对应 `params.name` 或 `params.uri`。
 
@@ -81,7 +89,7 @@ uv run pytest --no-cov tests/contract/mcp -q
 
 本切片新增机器协议资产和协议专用说明，因此同步更新 `contracts/mcp/README.md`、`contracts/mcp/2026-07-28/sources.json` 与本文。权威设计已经描述同一线协议，无需在本切片改写设计。
 
-本切片不改变仓库入门流程、贡献流程或已发布版本历史，所以根 `README.md`、`CONTRIBUTING.md`、`CHANGELOG.md` 无需随此切片修改。若后续发布政策把这些根文件列为强制更新项，应在完成前取得相应写边界，不能由本切片静默扩写。
+本切片同时新增 vendored 许可证和第三方 notice，因此根 `README.md` 增加资产归属入口，本文件与 `contracts/mcp/README.md` 指向同一 notice。根 `LICENSE` 保持不变，以维持本项目原创代码的既有许可；`CONTRIBUTING.md` 与 `CHANGELOG.md` 不因本切片发生变化。若后续发布政策要求维护版本历史或重新选择项目许可证，应在完成前取得相应写边界。
 
 ## UNCOVERED
 

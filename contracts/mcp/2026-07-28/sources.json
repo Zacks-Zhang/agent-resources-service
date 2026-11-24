@@ -28,6 +28,7 @@
     "officialTag": "v0.2.3",
     "commit": "cc9aaac1047a9440b07486e38f37060bbebeef4c",
     "specification": {
+      "path": "tasks/specification.md",
       "rawUrl": "https://raw.githubusercontent.com/modelcontextprotocol/ext-tasks/cc9aaac1047a9440b07486e38f37060bbebeef4c/specification/2026-07-28/tasks.md",
       "sha256": "5fc22b9b5ff248703927c69855f751a061c2d6170f4dc3923204452f859f91a5"
     },

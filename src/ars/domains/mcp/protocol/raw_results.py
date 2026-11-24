@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ._naming import is_free_form_extension_key
 from .raw_content import (
     validate_content_block,
     validate_error,
@@ -22,11 +22,6 @@ from .raw_headers import (
 )
 from .raw_input import validate_input_requests
 
-_EXTENSION_KEY = re.compile(
-    r"(?:[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+"
-    r"[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?/"
-    r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\Z"
-)
 _TASK_STATUSES = frozenset({"working", "input_required", "completed", "cancelled", "failed"})
 _TASK_METHODS = frozenset({"tasks/get", "tasks/update", "tasks/cancel"})
 _SAFE_INT_MAX = 9007199254740991
@@ -65,7 +60,7 @@ def _object(value: Any, message: str) -> Mapping[str, Any]:
 
 def _check_keys(result: Mapping[str, Any], core_fields: frozenset[str]) -> None:
     for key in result:
-        if key not in core_fields and not _EXTENSION_KEY.fullmatch(key):
+        if key not in core_fields and not is_free_form_extension_key(key):
             raise _invalid(f"unknown core field: {key}", field=key)
 
 

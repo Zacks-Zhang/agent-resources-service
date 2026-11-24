@@ -1,15 +1,11 @@
 """Shared Pydantic configuration for generated MCP wire models."""
 
 import math
-import re
 from typing import Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-_LABEL = r"[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
-_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
-_EXTENSION_KEY = re.compile(rf"{_LABEL}(?:\.{_LABEL})+/{_NAME}")
-_RESERVED_SECOND_LABELS = frozenset({"mcp", "modelcontextprotocol"})
+from ._naming import is_extension_key, is_free_form_extension_key
 
 
 def optional_field(**kwargs: Any) -> Any:
@@ -53,7 +49,7 @@ class ResultModel(OpenModel):
     @model_validator(mode="after")
     def validate_extension_keys(self) -> Self:
         for key in self.__pydantic_extra__ or {}:
-            if not _valid_result_extension(key):
+            if not is_free_form_extension_key(key):
                 raise ValueError(f"invalid result extension key: {key!r}")
         return self
 
@@ -71,23 +67,12 @@ class InputRequiredResultModel(ResultModel):
         return self
 
 
-def _valid_result_extension(key: str) -> bool:
-    if not _valid_extension_key(key):
-        return False
-    second_label = key.split("/", 1)[0].split(".")[1]
-    return second_label.lower() not in _RESERVED_SECOND_LABELS
-
-
-def _valid_extension_key(key: object) -> bool:
-    return isinstance(key, str) and _EXTENSION_KEY.fullmatch(key) is not None
-
-
 def validate_capabilities_extensions(value: Any) -> Any:
     """Validate mandatory-prefixed capability keys without limiting JSON values."""
     if type(value) is not dict:
         return value
     for key in value:
-        if not _valid_extension_key(key):
+        if not is_extension_key(key):
             raise ValueError(f"invalid capability extension key: {key!r}")
     return value
 

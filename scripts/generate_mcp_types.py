@@ -65,6 +65,11 @@ FROZEN_SOURCES = {
         "repository": "modelcontextprotocol/ext-tasks",
         "tag": "v0.2.3",
         "commit": "cc9aaac1047a9440b07486e38f37060bbebeef4c",
+        "specification": {
+            "localPath": "tasks/specification.md",
+            "upstreamPath": "specification/2026-07-28/tasks.md",
+            "sha256": "5fc22b9b5ff248703927c69855f751a061c2d6170f4dc3923204452f859f91a5",
+        },
         "assets": {
             "schema.json": (
                 "schema/2026-07-28/schema.json",
@@ -1004,7 +1009,7 @@ def _validate_source_family(
     for filename in ("schema.json", "schema.ts"):
         _validate_source_file(root, family, filename, by_path[f"{family}/{filename}"], facts)
     if family == "tasks":
-        _validate_task_specification(section, facts)
+        _validate_task_specification(root, section, facts)
 
 
 def _validate_release_identity(family: str, section: dict[str, Any], facts: dict[str, Any]) -> None:
@@ -1046,15 +1051,38 @@ def _validate_source_file(
         )
 
 
-def _validate_task_specification(section: dict[str, Any], facts: dict[str, Any]) -> None:
+def _validate_task_specification(
+    root: Path, section: dict[str, Any], facts: dict[str, Any]
+) -> None:
     specification = section.get("specification")
     if not isinstance(specification, dict):
         raise GenerationError("sources.json: missing Tasks specification provenance")
-    expected_url = _release_url(facts, f"specification/{PROTOCOL_VERSION}/tasks.md")
+    local_path = facts["specification"]["localPath"]
+    upstream_path = facts["specification"]["upstreamPath"]
+    frozen_digest = facts["specification"]["sha256"]
+    relative = specification.get("path")
+    if relative != local_path:
+        raise GenerationError(
+            "sources.json: tasks/specification path drift: "
+            f"actual={relative!r}, expected={local_path!r}"
+        )
+    expected_url = _release_url(facts, upstream_path)
     _validate_raw_url("tasks/specification", specification.get("rawUrl"), expected_url)
     digest = specification.get("sha256")
-    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-        raise GenerationError("sources.json: invalid Tasks specification digest")
+    if digest != frozen_digest:
+        raise GenerationError(
+            "sources.json: tasks/specification manifest digest mismatch with frozen facts: "
+            f"manifest={digest!r}, frozen={frozen_digest!r}"
+        )
+    path = root / local_path
+    if not path.is_file():
+        raise GenerationError("sources.json: missing local Tasks specification")
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual != frozen_digest:
+        raise GenerationError(
+            "sources.json: tasks/specification local digest mismatch with frozen facts: "
+            f"local={actual!r}, frozen={frozen_digest!r}"
+        )
 
 
 def _release_url(facts: dict[str, Any], path: str) -> str:

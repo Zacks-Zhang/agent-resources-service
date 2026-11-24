@@ -710,11 +710,13 @@ def assert_clean():
     assert not any(name == "pydantic" or name.startswith("pydantic.") for name in sys.modules)
     assert not any(name.startswith("ars.domains.mcp.protocol.generated") for name in sys.modules)
 
+from ars.domains.mcp.protocol._naming import is_free_form_extension_key
 from ars.domains.mcp.protocol.raw_headers import validate_http_request
 from ars.domains.mcp.protocol.raw_results import classify_result
 from raw_vectors import request_vector, result_vector
 
 assert_clean()
+assert is_free_form_extension_key("com.example.vendor/trace")
 request, headers = request_vector("discover")
 validate_http_request(request, headers)
 vector = result_vector("discover_complete")

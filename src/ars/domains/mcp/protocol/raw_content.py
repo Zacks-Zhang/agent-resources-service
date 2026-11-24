@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Mapping
 from typing import Any
 
+from ._naming import is_extension_key
 from .raw_headers import RawProtocolError
 
 
@@ -128,13 +128,6 @@ def validate_json_value(value: Any) -> None:
     raise _invalid(f"value is not JSON-compatible: {type(value).__name__}")
 
 
-_EXTENSION_KEY = re.compile(
-    r"(?:[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+"
-    r"[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?/"
-    r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\Z"
-)
-
-
 def _capability_flags(value: Any, fields: str) -> None:
     capability = _object(value, "capability must be an object")
     _check_keys(capability, _fields(fields))
@@ -166,7 +159,7 @@ def validate_server_capabilities(value: Any) -> None:
     if "extensions" in capabilities:
         extensions = _required(capabilities, "extensions", Mapping)
         for name, settings in extensions.items():
-            if not isinstance(name, str) or not _EXTENSION_KEY.fullmatch(name):
+            if not is_extension_key(name):
                 raise _invalid(f"invalid extension identifier: {name}", field="extensions")
             validate_json_value(settings)
             _object(settings, "extension settings must be an object")

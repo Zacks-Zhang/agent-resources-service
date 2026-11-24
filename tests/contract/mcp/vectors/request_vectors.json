@@ -13,7 +13,8 @@
     },
     "headers": {
       "MCP-Protocol-Version": "2026-07-28",
-      "Mcp-Method": "server/discover"
+      "Mcp-Method": "server/discover",
+      "Accept": "application/json, text/event-stream"
     }
   },
   "tools_call": {
@@ -33,7 +34,8 @@
     "headers": {
       "MCP-Protocol-Version": "2026-07-28",
       "Mcp-Method": "tools/call",
-      "Mcp-Name": "search"
+      "Mcp-Name": "search",
+      "Accept": "application/json, text/event-stream"
     }
   },
   "tools_call_tasks": {
@@ -55,7 +57,8 @@
     "headers": {
       "MCP-Protocol-Version": "2026-07-28",
       "Mcp-Method": "tools/call",
-      "Mcp-Name": "search"
+      "Mcp-Name": "search",
+      "Accept": "application/json, text/event-stream"
     }
   },
   "resources_read_tasks": {
@@ -76,7 +79,8 @@
     "headers": {
       "MCP-Protocol-Version": "2026-07-28",
       "Mcp-Method": "resources/read",
-      "Mcp-Name": "file:///tmp/example.txt"
+      "Mcp-Name": "file:///tmp/example.txt",
+      "Accept": "application/json, text/event-stream"
     }
   },
   "tasks_get": {
@@ -97,7 +101,8 @@
     "headers": {
       "MCP-Protocol-Version": "2026-07-28",
       "Mcp-Method": "tasks/get",
-      "Mcp-Name": "task-123"
+      "Mcp-Name": "task-123",
+      "Accept": "application/json, text/event-stream"
     }
   },
   "tasks_update": {
@@ -119,7 +124,8 @@
     "headers": {
       "MCP-Protocol-Version": "2026-07-28",
       "Mcp-Method": "tasks/update",
-      "Mcp-Name": "task-123"
+      "Mcp-Name": "task-123",
+      "Accept": "application/json, text/event-stream"
     }
   },
   "tasks_cancel": {
@@ -140,7 +146,8 @@
     "headers": {
       "MCP-Protocol-Version": "2026-07-28",
       "Mcp-Method": "tasks/cancel",
-      "Mcp-Name": "task-123"
+      "Mcp-Name": "task-123",
+      "Accept": "application/json, text/event-stream"
     }
   },
   "completion_complete": {
@@ -159,7 +166,8 @@
     },
     "headers": {
       "MCP-Protocol-Version": "2026-07-28",
-      "Mcp-Method": "completion/complete"
+      "Mcp-Method": "completion/complete",
+      "Accept": "application/json, text/event-stream"
     }
   },
   "resource_templates_list": {
@@ -176,7 +184,8 @@
     },
     "headers": {
       "MCP-Protocol-Version": "2026-07-28",
-      "Mcp-Method": "resources/templates/list"
+      "Mcp-Method": "resources/templates/list",
+      "Accept": "application/json, text/event-stream"
     }
   },
   "subscriptions_listen": {
@@ -194,7 +203,8 @@
     },
     "headers": {
       "MCP-Protocol-Version": "2026-07-28",
-      "Mcp-Method": "subscriptions/listen"
+      "Mcp-Method": "subscriptions/listen",
+      "Accept": "application/json, text/event-stream"
     }
   },
   "initialize": {

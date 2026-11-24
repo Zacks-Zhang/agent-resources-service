@@ -2,6 +2,8 @@
 
 本目录保存 MCP `2026-07-28` 核心协议与官方 Tasks 扩展的离线协议基线。版本目录中的四份 `schema.json` / `schema.ts` 是上游固定提交的逐字节副本，不在本仓库手改。
 
+上游资产与许可证边界集中记录在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。根 MIT License 仅适用于本项目原创代码，不覆盖或取代 vendored 协议资产。
+
 官方 `core/schema.json` 自带末尾空行，`core/.gitattributes` 仅对该文件豁免 `blank-at-eof` 检查并保留 `trailing-space` 检查，以保持官方字节和 digest。
 
 ## 目录与来源
@@ -9,6 +11,9 @@
 - `2026-07-28/core/`：核心 JSON Schema 与 TypeScript 定义。
 - `2026-07-28/tasks/`：`io.modelcontextprotocol/tasks` 扩展 JSON Schema 与 TypeScript 定义。
 - `2026-07-28/sources.json`：官方标签、不可变提交、逐文件固定 raw URL 和 SHA256；也记录 Tasks 正式规范的 URL 与摘要。
+- `2026-07-28/core/LICENSE`：核心上游固定提交的许可证正文逐字节副本。
+- `2026-07-28/tasks/LICENSE`：Tasks 上游固定提交的许可证正文逐字节副本。
+- `THIRD_PARTY_NOTICES.md`：vendored 路径、上游来源、许可证适用范围和根 MIT 边界。
 
 摘要由本项目从固定提交独立计算并交叉核对，不是上游签名。`scripts/generate_mcp_types.py` 内的 `FROZEN_SOURCES` 独立固定 core/Tasks 的 tag、commit、四个 upstream path 和 SHA256；默认生成与 `--check` 都要求 `sources.json` 精确匹配这些冻结事实，再核对本地资产 digest。
 

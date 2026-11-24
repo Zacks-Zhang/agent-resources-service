@@ -19,5 +19,37 @@
     {"name": "plain_whitespace", "body": " search ", "header": " search ", "reason": "does not match"},
     {"name": "plain_control", "body": "line\nbreak", "header": "line\nbreak", "reason": "invalid header characters"},
     {"name": "ambiguous_literal", "body": "=?base64?c2VhcmNo?=", "header": "=?base64?c2VhcmNo?=", "reason": "does not match"}
+  ],
+  "accept_valid": [
+    {"name": "canonical_order", "value": "application/json, text/event-stream"},
+    {"name": "weighted_reverse_order", "value": "text/event-stream; q=0.7, application/json; q=0.9"},
+    {"name": "case_and_parameters", "value": "APPLICATION/JSON ; q=0.4, TEXT/EVENT-STREAM ; retry=1000 ; q=0.8"},
+    {"name": "quoted_comma_parameter", "value": "application/json; profile=\"widget,v1\"; q=0.8, text/event-stream; q=0.7"},
+    {"name": "charset_parameter", "value": "text/event-stream, application/json; charset=utf-8; q=0.25"},
+    {"name": "additional_ranges", "value": "application/xml; q=0, text/event-stream; q=0.7, */*; q=0.1, application/json; q=0.9"},
+    {"name": "quality_before_parameter", "value": "application/json; q=0.8; profile=widget, text/event-stream; Q=0.7; retry=1000"}
+  ],
+  "accept_invalid": [
+    {"name": "missing", "value": null, "reason": "required HTTP header: Accept"},
+    {"name": "json_only", "value": "application/json", "reason": "must make"},
+    {"name": "sse_only", "value": "text/event-stream", "reason": "must make"},
+    {"name": "wildcard_only", "value": "*/*", "reason": "must make"},
+    {"name": "unknown_with_json", "value": "application/xml, application/json", "reason": "must make"},
+    {"name": "json_excluded", "value": "application/json; q=0, text/event-stream", "reason": "must make"},
+    {"name": "sse_excluded", "value": "application/json, text/event-stream; q=0.000", "reason": "must make"},
+    {"name": "duplicate_json_range_q0_then_q1", "value": "application/json; q=0, application/json; q=1, text/event-stream", "reason": "duplicate supported media range"},
+    {"name": "duplicate_sse_range_q0_then_q1", "value": "application/json, text/event-stream; q=0, text/event-stream; q=1", "reason": "duplicate supported media range"},
+    {"name": "invalid_quality", "value": "application/json, text/event-stream; q=bogus", "reason": "invalid quality"},
+    {"name": "quoted_quality", "value": "application/json; q=0.8, text/event-stream; q=\"0.7\"", "reason": "invalid quality"},
+    {"name": "quality_over_one", "value": "application/json, text/event-stream; q=1.1", "reason": "invalid quality"},
+    {"name": "malformed_wildcard", "value": "*/json, application/json, text/event-stream", "reason": "malformed wildcard media type"},
+    {"name": "malformed_media_type", "value": "application/json/v2, text/event-stream", "reason": "malformed media type"},
+    {"name": "unescaped_backslash_comma", "value": "application/json, text/event-stream; foo=a\\,b", "reason": "malformed parameter"},
+    {"name": "unescaped_backslash_token", "value": "application/json, text/event-stream; foo=a\\qb", "reason": "malformed parameter"},
+    {"name": "unescaped_backslash_space", "value": "application/json, text/event-stream; foo=a\\ b", "reason": "malformed parameter"},
+    {"name": "empty_member", "value": "application/json,, text/event-stream", "reason": "empty list member"},
+    {"name": "duplicate_parameter", "value": "application/json; q=0.5; Q=0.6, text/event-stream", "reason": "duplicate parameter"},
+    {"name": "duplicate_non_quality_parameter", "value": "application/json; profile=a; profile=b, text/event-stream", "reason": "duplicate parameter"},
+    {"name": "unterminated_quote", "value": "application/json, text/event-stream; profile=\"unterminated", "reason": "malformed media type"}
   ]
 }

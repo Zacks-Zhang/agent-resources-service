@@ -126,6 +126,7 @@ def raw_harness_has_no_generated_imports() -> None:
         root / "src/ars/domains/mcp/protocol/raw_results.py",
         root / "src/ars/domains/mcp/protocol/raw_content.py",
         root / "src/ars/domains/mcp/protocol/raw_input.py",
+        root / "src/ars/domains/mcp/protocol/_naming.py",
         Path(__file__).with_name("raw_vectors.py"),
         Path(__file__),
     ]
@@ -139,6 +140,7 @@ def raw_harness_has_no_generated_imports() -> None:
             for module in modules:
                 if module.startswith("ars.domains.mcp.protocol"):
                     assert module.rsplit(".", 1)[-1] in {
+                        "_naming",
                         "raw_headers",
                         "raw_results",
                         "raw_content",

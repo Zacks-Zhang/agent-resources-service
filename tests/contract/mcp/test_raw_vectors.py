@@ -12,6 +12,7 @@ import pytest
 from raw_vectors import header_vectors, request_vector, result_vector
 
 from ars.domains.mcp.protocol.raw_headers import (
+    HEADER_MISMATCH,
     MISSING_REQUIRED_CLIENT_CAPABILITY,
     PROTOCOL_VERSION_META,
     RawProtocolError,
@@ -25,6 +26,7 @@ from ars.domains.mcp.protocol.raw_headers import (
 from ars.domains.mcp.protocol.raw_results import classify_result
 
 ROOT = Path(__file__).resolve().parents[3]
+STANDARD_ACCEPT = "application/json, text/event-stream"
 VALID_REQUESTS = (
     "discover",
     "tools_call",
@@ -61,6 +63,7 @@ def test_raw_modules_and_vector_loader_cannot_depend_on_generated_types_or_netwo
         ROOT / "src/ars/domains/mcp/protocol/raw_results.py",
         ROOT / "src/ars/domains/mcp/protocol/raw_content.py",
         ROOT / "src/ars/domains/mcp/protocol/raw_input.py",
+        ROOT / "src/ars/domains/mcp/protocol/_naming.py",
         Path(__file__).with_name("raw_vectors.py"),
     ]
     for path in paths:
@@ -72,8 +75,13 @@ def test_raw_modules_and_vector_loader_cannot_depend_on_generated_types_or_netwo
             elif isinstance(node, ast.ImportFrom):
                 if node.level:
                     allowed = {
-                        "raw_results.py": {"raw_headers", "raw_content", "raw_input"},
-                        "raw_content.py": {"raw_headers"},
+                        "raw_results.py": {
+                            "_naming",
+                            "raw_headers",
+                            "raw_content",
+                            "raw_input",
+                        },
+                        "raw_content.py": {"_naming", "raw_headers"},
                         "raw_input.py": {"raw_content"},
                     }
                     assert node.module in allowed.get(path.name, set())
@@ -91,6 +99,34 @@ def test_valid_raw_requests_and_http_bindings(name: str) -> None:
     assert binding.method == request["method"]
     assert binding.protocol_version == "2026-07-28"
     assert binding.path == "/mcp"
+
+
+@pytest.mark.parametrize(
+    "vector", header_vectors("accept_valid"), ids=lambda vector: vector["name"]
+)
+def test_accept_golden_vectors_bind_successfully(vector: dict[str, str]) -> None:
+    request, headers = request_vector("discover")
+
+    binding = validate_http_request(request, headers | {"Accept": vector["value"]})
+
+    assert binding.method == "server/discover"
+    assert binding.path == "/mcp"
+
+
+@pytest.mark.parametrize(
+    "vector", header_vectors("accept_invalid"), ids=lambda vector: vector["name"]
+)
+def test_accept_golden_vectors_fail_closed(vector: dict[str, str | None]) -> None:
+    request, headers = request_vector("discover")
+    if vector["value"] is None:
+        headers.pop("Accept")
+    else:
+        headers["Accept"] = vector["value"]
+
+    with _error(HEADER_MISMATCH, "HeaderMismatch") as caught:
+        validate_http_request(request, headers)
+
+    assert caught.value.http_status == HTTPStatus.BAD_REQUEST
 
 
 def test_single_post_supports_sse_and_rejects_legacy_transport() -> None:
@@ -121,6 +157,7 @@ def test_unsupported_version_uses_official_error_data_fields() -> None:
 )
 def test_missing_required_meta_is_invalid_params_for_raw_json_and_http(name: str) -> None:
     request, headers = request_vector(name)
+    headers["Accept"] = STANDARD_ACCEPT
     with _error(-32602, "InvalidParams"):
         validate_modern_request(deepcopy(request))
     with _error(-32602, "InvalidParams") as caught:
@@ -142,6 +179,7 @@ def test_missing_header_and_present_value_mismatch_are_header_errors() -> None:
 
 def test_initialize_is_an_unknown_modern_method_without_session_state() -> None:
     request, headers = request_vector("initialize")
+    headers["Accept"] = STANDARD_ACCEPT
     with _error(-32601, "MethodNotFound"):
         validate_http_request(request, headers)
 
