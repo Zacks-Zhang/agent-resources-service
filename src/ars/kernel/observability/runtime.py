@@ -4,6 +4,13 @@ import asyncio
 from collections import deque
 from typing import Protocol
 
+from ars.kernel.quota.models import (
+    BackpressureError,
+    QuotaConflictError,
+    QuotaExceededError,
+    QuotaUnavailableError,
+)
+
 from .models import (
     LogRecord,
     MetricLabels,
@@ -28,6 +35,20 @@ class LogSink(Protocol):
 
 _ERROR_CLASSES: tuple[tuple[type[BaseException], SafeErrorCode, bool, RuntimeResult], ...] = (
     (asyncio.CancelledError, SafeErrorCode.REQUEST_CANCELLED, False, RuntimeResult.CANCELLED),
+    (
+        BackpressureError,
+        SafeErrorCode.CAPACITY_REJECTED,
+        True,
+        RuntimeResult.REJECTED,
+    ),
+    (QuotaExceededError, SafeErrorCode.RATE_LIMITED, True, RuntimeResult.REJECTED),
+    (QuotaConflictError, SafeErrorCode.CONFLICT, False, RuntimeResult.REJECTED),
+    (
+        QuotaUnavailableError,
+        SafeErrorCode.DEPENDENCY_UNAVAILABLE,
+        True,
+        RuntimeResult.OUTCOME_UNKNOWN,
+    ),
     (TimeoutError, SafeErrorCode.REQUEST_TIMEOUT, True, RuntimeResult.FAILED),
     (PermissionError, SafeErrorCode.ACCESS_DENIED, False, RuntimeResult.REJECTED),
     (ValueError, SafeErrorCode.INVALID_INPUT, False, RuntimeResult.REJECTED),

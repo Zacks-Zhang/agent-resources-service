@@ -201,6 +201,10 @@ BEGIN
             RAISE EXCEPTION 'quota request conflicts with persisted request'
                 USING ERRCODE = 'Q0001';
         END IF;
+        IF v_existing.state <> 'reserved' THEN
+            RAISE EXCEPTION 'terminal quota request cannot be admitted again'
+                USING ERRCODE = 'Q0001';
+        END IF;
         RETURN QUERY SELECT true, v_existing.request_id, v_existing.units::integer,
             v_existing.state, v_existing.expires_at, v_existing.outcome;
         RETURN;

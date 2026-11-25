@@ -72,6 +72,9 @@ class LogLevel(StrEnum):
 
 
 class SafeErrorCode(StrEnum):
+    CAPACITY_REJECTED = "capacity_rejected"
+    RATE_LIMITED = "rate_limited"
+    CONFLICT = "conflict"
     REQUEST_TIMEOUT = "request_timeout"
     REQUEST_CANCELLED = "request_cancelled"
     ACCESS_DENIED = "access_denied"

@@ -390,18 +390,31 @@ def full_observation_buffer(bdd_state: dict[str, Any]) -> None:
             raise RuntimeError("unavailable")
 
     bdd_state["pressure_safe"] = SafeObservability(BrokenMetrics(), BrokenLogs(), max_buffer=1)
+    bdd_state["pressure_bulkhead"] = PartitionBulkhead(
+        BulkheadConfig(max_concurrency=1, max_waiters=0)
+    )
 
 
 @when("more runtime observations arrive")
 def observability_pressure(bdd_state: dict[str, Any]) -> None:
-    safe: SafeObservability = bdd_state["pressure_safe"]
-    sample = MetricSample(MetricName.OUTCOMES, 1, _labels(RuntimeResult.SUCCESS))
-    safe.record_metric(sample)
-    safe.record_metric(sample)
+    async def run() -> None:
+        safe: SafeObservability = bdd_state["pressure_safe"]
+        bulkhead: PartitionBulkhead = bdd_state["pressure_bulkhead"]
+        lease = await bulkhead.enter(_key())
+        try:
+            sample = MetricSample(MetricName.OUTCOMES, 1, _labels(RuntimeResult.SUCCESS))
+            safe.record_metric(sample)
+            safe.record_metric(sample)
+            bdd_state["protected_result"] = "succeeded"
+        finally:
+            lease.release()
+
+    asyncio.run(run())
 
 
 @then("the resource call remains successful")
 def resource_call_unaffected(bdd_state: dict[str, Any]) -> None:
+    assert bdd_state["protected_result"] == "succeeded"
     assert bdd_state["pressure_safe"].dropped_count == 1
 
 

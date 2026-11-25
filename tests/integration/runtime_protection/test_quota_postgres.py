@@ -85,11 +85,11 @@ async def test_commit_is_idempotent_and_conflicts_fail_closed(quota_factory) -> 
         repository = QuotaRepository(session)
         first = await repository.settle(reservation, QuotaOutcome.SUCCEEDED)
         second = await repository.settle(reservation, QuotaOutcome.SUCCEEDED)
-        replayed = await repository.reserve(command)
         assert first.state is QuotaState.COMMITTED
         assert second.state is QuotaState.COMMITTED
-        assert replayed is not None
-        assert replayed.state is QuotaState.COMMITTED
+
+    with pytest.raises(QuotaConflictError):
+        await _reserve(quota_factory, command)
 
     conflicting = QuotaCommand(key, command.request_id, 2, 2, 60, 30)
     with pytest.raises(QuotaConflictError):
@@ -110,6 +110,8 @@ async def test_release_is_idempotent_and_restores_capacity(quota_factory) -> Non
         assert released.state is QuotaState.RELEASED
         assert replayed.state is QuotaState.RELEASED
 
+    with pytest.raises(QuotaConflictError):
+        await _reserve(quota_factory, first)
     second = QuotaCommand(key, uuid4(), 1, 1, 60, 30)
     assert await _reserve(quota_factory, second) is not None
 
@@ -126,6 +128,8 @@ async def test_outcome_unknown_is_billable_and_not_success(quota_factory) -> Non
         assert settled.state is QuotaState.OUTCOME_UNKNOWN
         assert settled.outcome is QuotaOutcome.OUTCOME_UNKNOWN
 
+    with pytest.raises(QuotaConflictError):
+        await _reserve(quota_factory, command)
     assert await _reserve(quota_factory, QuotaCommand(key, uuid4(), 1, 1, 60, 30)) is None
 
 

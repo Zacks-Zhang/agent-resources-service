@@ -44,7 +44,7 @@ finally:
 | 可能已向上游发送但无法确认 | `settle(OUTCOME_UNKNOWN)` | 是，禁止盲重试 |
 | 确定未发送/未产生副作用 | `release()` | 否 |
 
-`request_id` 是持久幂等键。同一 request ID 的 units、domain 或 window 变更必须失败；重复读取不能重复扣费。`window_seconds`、limit 和 lease 由受控配置产生，不允许请求正文改变。策略在窗口中途变化时，数据库显式拒绝并等待下一个窗口，避免同一窗口被部分调用按不同上限执行。
+`request_id` 是持久幂等键。并发重复请求在 reservation 仍为 active 时返回同一租约；一旦 reservation 已提交、释放或进入 `outcome_unknown`，同一 ID 不得再次准入，调用方必须读取终态或使用新的 request ID，不能把释放后的旧 ID 或未知结果当作免费/可盲重试许可。同一 request ID 的 units、domain 或 window 变更必须失败；重复读取不能重复扣费。`window_seconds`、limit 和 lease 由受控配置产生，不允许请求正文改变。策略在窗口中途变化时，数据库显式拒绝并等待下一个窗口，避免同一窗口被部分调用按不同上限执行。
 
 ## 3. 建议初始阈值
 
@@ -109,7 +109,7 @@ tenant、caller、resource、request、URL、用户、文档标题、prompt 和�
 
 关键指标包括请求/结果、in-flight、queue depth、waiters、rejection、lease loss 和 dropped observation。metric 与 log 使用彼此独立的本地有界缓冲；任一 sink 不可用时，另一类观测仍可继续，超过各自上限只增加 dropped 计数，绝不阻塞或失败资源调用。
 
-日志只由受控 event、level、同一组枚举 label、计数和受控 `error_code` 组成。`SafeObservability.safe_error()` 根据异常类别映射错误码，不保留原始异常 message。
+日志只由受控 event、level、同一组枚举 label、计数和受控 `error_code` 组成。`SafeObservability.safe_error()` 根据异常类别映射错误码，不保留原始异常 message；舱壁/ACL 类拒绝映射为 `rejected`，配额超限映射为可重试的 `rate_limited`，冲突映射为不可重试的 `conflict`，数据库不可用映射为 `dependency_unavailable + outcome_unknown`。
 
 ## 7. 发布、回滚与故障处置
 

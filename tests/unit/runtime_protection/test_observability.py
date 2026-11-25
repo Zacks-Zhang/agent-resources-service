@@ -22,6 +22,13 @@ from ars.kernel.observability import (
     SafeErrorCode,
     SafeObservability,
 )
+from ars.kernel.quota import (
+    BackpressureError,
+    BackpressureReason,
+    QuotaConflictError,
+    QuotaExceededError,
+    QuotaUnavailableError,
+)
 
 SECRETS = ("Bearer raw-token", "secret-value", "cookie-value", "private document")
 
@@ -144,6 +151,22 @@ def test_observations_have_fixed_labels_and_no_free_form_content() -> None:
 def test_errors_use_controlled_classes_and_never_exception_text() -> None:
     mappings = (
         (asyncio.CancelledError(), SafeErrorCode.REQUEST_CANCELLED, RuntimeResult.CANCELLED),
+        (
+            BackpressureError(BackpressureReason.QUEUE_FULL),
+            SafeErrorCode.CAPACITY_REJECTED,
+            RuntimeResult.REJECTED,
+        ),
+        (
+            QuotaExceededError(retry_after_seconds=1),
+            SafeErrorCode.RATE_LIMITED,
+            RuntimeResult.REJECTED,
+        ),
+        (QuotaConflictError(), SafeErrorCode.CONFLICT, RuntimeResult.REJECTED),
+        (
+            QuotaUnavailableError(),
+            SafeErrorCode.DEPENDENCY_UNAVAILABLE,
+            RuntimeResult.OUTCOME_UNKNOWN,
+        ),
         (TimeoutError("Bearer raw-token"), SafeErrorCode.REQUEST_TIMEOUT, RuntimeResult.FAILED),
         (PermissionError("secret-value"), SafeErrorCode.ACCESS_DENIED, RuntimeResult.REJECTED),
         (ValueError("private document"), SafeErrorCode.INVALID_INPUT, RuntimeResult.REJECTED),
