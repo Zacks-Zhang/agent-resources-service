@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from decimal import Decimal
 
 _ESCAPES = {
     '"': '\\"',
@@ -48,9 +49,11 @@ def _serialize_int(value: int) -> str:
         as_float = float(value)
     except OverflowError as error:
         raise ValueError("integer is outside the IEEE 754 binary64 domain") from error
-    if int(as_float) != value:
-        raise ValueError("integer is not exactly representable in IEEE 754 binary64")
-    return _serialize_float(as_float)
+    serialized = _serialize_float(as_float)
+    original = Decimal(value)
+    if Decimal(int(as_float)) != original and Decimal(serialized) != original:
+        raise ValueError("integer matches neither the exact nor canonical binary64 value")
+    return serialized
 
 
 def _serialize_float(value: float) -> str:
@@ -115,9 +118,9 @@ def canonical_bytes(value: object) -> bytes:
     """Return the RFC 8785 canonical JSON representation as UTF-8 bytes.
 
     Only JSON-compatible ``dict``, ``list``, ``str``, ``bool``, ``int``,
-    ``float`` and ``None`` values are accepted. Integers must be exactly
-    representable as IEEE 754 binary64 so canonicalization cannot silently
-    discard integer precision.
+    ``float`` and ``None`` values are accepted. An integer must equal either
+    the exact binary64 value or the decimal value of its canonical serialization,
+    so canonicalization cannot silently discard integer precision.
     """
 
     return _serialize(value).encode("utf-8")

@@ -100,6 +100,10 @@ uv run mutmut results
 
 请勿通过公开 Issue 披露漏洞细节。安全报告渠道状态与处理边界见 [SECURITY.md](SECURITY.md)。
 
+## 协议资产与第三方许可
+
+`contracts/mcp/` 中的 MCP 与 Tasks 协议资产来自固定上游提交。本项目代码采用 MIT 许可证，但该许可证不覆盖、取代或重新许可这些 vendored 资产；其来源、许可证副本与适用边界见 [MCP 第三方许可声明](contracts/mcp/THIRD_PARTY_NOTICES.md)。
+
 ## 许可证
 
-本项目采用 [MIT 许可证](LICENSE)。
+本项目原创代码采用 [MIT 许可证](LICENSE)；第三方协议资产以其 notice 指向的许可证为准。

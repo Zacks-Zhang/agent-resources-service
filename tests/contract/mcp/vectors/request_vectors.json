@@ -1,0 +1,276 @@
+{
+  "discover": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "server/discover",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "server/discover",
+      "Accept": "application/json, text/event-stream"
+    }
+  },
+  "tools_call": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "call-1",
+      "method": "tools/call",
+      "params": {
+        "name": "search",
+        "arguments": {"query": "MCP"},
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "search",
+      "Accept": "application/json, text/event-stream"
+    }
+  },
+  "tools_call_tasks": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "call-tasks-1",
+      "method": "tools/call",
+      "params": {
+        "name": "search",
+        "arguments": {"query": "MCP"},
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {
+            "extensions": {"io.modelcontextprotocol/tasks": {}}
+          }
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "search",
+      "Accept": "application/json, text/event-stream"
+    }
+  },
+  "resources_read_tasks": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "read-tasks-1",
+      "method": "resources/read",
+      "params": {
+        "uri": "file:///tmp/example.txt",
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {
+            "extensions": {"io.modelcontextprotocol/tasks": {}}
+          }
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "resources/read",
+      "Mcp-Name": "file:///tmp/example.txt",
+      "Accept": "application/json, text/event-stream"
+    }
+  },
+  "tasks_get": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "task-get-1",
+      "method": "tasks/get",
+      "params": {
+        "taskId": "task-123",
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {
+            "extensions": {"io.modelcontextprotocol/tasks": {}}
+          }
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tasks/get",
+      "Mcp-Name": "task-123",
+      "Accept": "application/json, text/event-stream"
+    }
+  },
+  "tasks_update": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "task-update-1",
+      "method": "tasks/update",
+      "params": {
+        "taskId": "task-123",
+        "inputResponses": {},
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {
+            "extensions": {"io.modelcontextprotocol/tasks": {}}
+          }
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tasks/update",
+      "Mcp-Name": "task-123",
+      "Accept": "application/json, text/event-stream"
+    }
+  },
+  "tasks_cancel": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "task-cancel-1",
+      "method": "tasks/cancel",
+      "params": {
+        "taskId": "task-123",
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {
+            "extensions": {"io.modelcontextprotocol/tasks": {}}
+          }
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tasks/cancel",
+      "Mcp-Name": "task-123",
+      "Accept": "application/json, text/event-stream"
+    }
+  },
+  "completion_complete": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "complete-1",
+      "method": "completion/complete",
+      "params": {
+        "ref": {"type": "ref/prompt", "name": "review"},
+        "argument": {"name": "topic", "value": "MCP"},
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "completion/complete",
+      "Accept": "application/json, text/event-stream"
+    }
+  },
+  "resource_templates_list": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "templates-1",
+      "method": "resources/templates/list",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "resources/templates/list",
+      "Accept": "application/json, text/event-stream"
+    }
+  },
+  "subscriptions_listen": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "subscriptions-1",
+      "method": "subscriptions/listen",
+      "params": {
+        "notifications": {},
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "subscriptions/listen",
+      "Accept": "application/json, text/event-stream"
+    }
+  },
+  "initialize": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 99,
+      "method": "initialize",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "initialize"
+    }
+  },
+  "missing_protocol_version_meta": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 10,
+      "method": "server/discover",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/clientCapabilities": {}
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "server/discover"
+    }
+  },
+  "missing_client_capabilities_meta": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 11,
+      "method": "server/discover",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "server/discover"
+    }
+  },
+  "unsupported_jsonrpc_version": {
+    "request": {
+      "jsonrpc": "1.0",
+      "id": 12,
+      "method": "server/discover",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
+        }
+      }
+    },
+    "headers": {
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "server/discover"
+    }
+  }
+}
