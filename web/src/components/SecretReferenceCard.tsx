@@ -17,6 +17,7 @@ import {
 import type { InputRef } from "antd";
 import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import { isApiTransportError } from "../api/problem";
 import type {
   ConnectionTestResult,
   SecretReference,
@@ -89,7 +90,11 @@ export function SecretReferenceCard({
     } catch (cause) {
       setTestResult(null);
       setError(
-        cause instanceof Error ? cause.message : "测试连接未完成。",
+        isApiTransportError(cause)
+          ? "连接测试未完成；未修改 secret 引用，可以重新测试。"
+          : cause instanceof Error
+            ? cause.message
+            : "测试连接未完成。",
       );
     } finally {
       setTesting(false);

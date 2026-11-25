@@ -51,6 +51,7 @@ Feature: ARS React application shell
     When the test completes
     Then the UI accepts only a redacted result with an allow-listed outcome
     And it never renders provider credentials or token material
+    And a transport failure is not described as an unknown secret write
 
   Scenario: Use one application for both delivery modes
     Given the same React entry is built for standalone WebUI and Portal remote

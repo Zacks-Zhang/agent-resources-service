@@ -46,6 +46,7 @@ npm run build creates both products and checks that their Vite manifests use the
 - outcome_unknown is a distinct task state. Its reconciliation action does not automatically replay the original side effect.
 - Secret writes clear the password DOM and React state before awaiting the PUT; pending, success, and failure states never restore plaintext. Runtime guards reject unknown fields and enforce non-empty references, positive integer revisions, and RFC 3339 timestamps.
 - Connection tests accept only a redacted, allow-listed outcome. No raw provider message is rendered.
+- A connection-test transport failure is described as a retryable read-only probe that did not modify the secret reference; it is not presented as an unknown write.
 - Browser controls can be hidden or disabled for usability, but they are never described as security enforcement.
 
 ## OpenAPI types

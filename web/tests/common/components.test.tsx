@@ -350,4 +350,26 @@ describe("write-only secret and redacted probe", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText(/provider-token/)).not.toBeInTheDocument();
   });
+
+  it("does not describe a probe transport failure as an unknown write", async () => {
+    const user = userEvent.setup();
+    render(
+      <SecretReferenceCard
+        initialReference={secretFixture}
+        canWrite
+        onWrite={async () => secretFixture}
+        onTestConnection={async () => {
+          throw new ApiTransportError("POST", new Error("offline"));
+        }}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /测试连接/ }));
+    expect(
+      await screen.findByText(
+        "连接测试未完成；未修改 secret 引用，可以重新测试。",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/不要重试写操作/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/请先对账/)).not.toBeInTheDocument();
+  });
 });
