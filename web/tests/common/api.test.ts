@@ -138,7 +138,7 @@ describe("scope and response safety", () => {
         ...secretFixture,
         value: "must-never-return",
       });
-    }).toThrow(/forbidden secret material field: value/);
+    }).toThrow(/Secret write contract violation/);
   });
 
   it("rejects secret write response fields outside the metadata allow-list", () => {
@@ -197,6 +197,23 @@ describe("scope and response safety", () => {
     await expect(
       client.writeSecret(secretFixture.reference, "write-only-value"),
     ).rejects.toBeInstanceOf(ProblemDetailsError);
+  });
+
+  it("classifies a malformed successful session as a contract problem", async () => {
+    const { fetcher } = captureRequests(
+      () =>
+        new Response(
+          JSON.stringify({ ...sessionFixture, activeCallerId: "not-authorized" }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+    );
+
+    await expect(loadBffSession({ fetcher })).rejects.toBeInstanceOf(
+      ProblemDetailsError,
+    );
   });
 
   it("keeps ProblemDetails errors distinguishable from unknown outcomes", async () => {

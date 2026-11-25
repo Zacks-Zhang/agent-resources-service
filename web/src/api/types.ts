@@ -66,7 +66,8 @@ function findSensitiveKey(value: unknown, depth = 0): string | null {
 function assertNoSecretMaterial(value: unknown, label: string): void {
   const key = findSensitiveKey(value);
   if (key) {
-    throw new Error(
+    throw contractViolation(
+      label + " contract violation",
       label + " response contained forbidden secret material field: " + key,
     );
   }
@@ -89,7 +90,10 @@ export function assertSessionContext(
     !Array.isArray(value.callers) ||
     value.callers.length === 0
   ) {
-    throw new Error("BFF session did not provide an authorized caller context");
+    throw contractViolation(
+      "Session contract violation",
+      "BFF session did not provide an authorized caller context",
+    );
   }
 
   const ids = new Set<string>();
@@ -107,16 +111,25 @@ export function assertSessionContext(
         (scope) => typeof scope === "string" && scope.length > 0,
       )
     ) {
-      throw new Error("BFF session contained an invalid caller access entry");
+      throw contractViolation(
+        "Session contract violation",
+        "BFF session contained an invalid caller access entry",
+      );
     }
     if (ids.has(caller.callerId)) {
-      throw new Error("BFF session contained duplicate caller access");
+      throw contractViolation(
+        "Session contract violation",
+        "BFF session contained duplicate caller access",
+      );
     }
     ids.add(caller.callerId);
   }
 
   if (!ids.has(value.activeCallerId)) {
-    throw new Error("BFF session active caller was not authorized");
+    throw contractViolation(
+      "Session contract violation",
+      "BFF session active caller was not authorized",
+    );
   }
 }
 
