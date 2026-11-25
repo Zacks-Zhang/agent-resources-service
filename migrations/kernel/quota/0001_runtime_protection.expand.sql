@@ -172,7 +172,7 @@ DECLARE
     v_window_start timestamptz;
     v_limit bigint;
     v_used bigint;
-    v_now timestamptz := clock_timestamp();
+    v_now timestamptz;
 BEGIN
     PERFORM kernel_quota.assert_scope(p_tenant_id, p_caller_id);
     IF p_tenant_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
@@ -186,6 +186,11 @@ BEGIN
     PERFORM pg_catalog.pg_advisory_xact_lock(
         pg_catalog.hashtextextended(
             p_tenant_id || ':' || p_caller_id || ':' || p_request_id::text, 0
+        )
+    );
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtextextended(
+            p_tenant_id || ':' || p_caller_id || ':' || p_domain || ':quota-policy', 0
         )
     );
     PERFORM kernel_quota.recover_expired_quota(p_tenant_id, p_caller_id);
@@ -211,6 +216,19 @@ BEGIN
         RETURN;
     END IF;
 
+    v_now := clock_timestamp();
+    PERFORM 1 FROM kernel_quota.quota_windows AS windows
+    WHERE windows.tenant_id = p_tenant_id COLLATE "C"
+      AND windows.caller_id = p_caller_id COLLATE "C"
+      AND windows.domain = p_domain COLLATE "C"
+      AND windows.window_seconds <> p_window_seconds
+      AND v_now >= windows.window_start
+      AND v_now < windows.window_start + make_interval(secs => windows.window_seconds)
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'quota window length is already active for this partition'
+            USING ERRCODE = 'Q0002';
+    END IF;
     v_window_start := to_timestamp(
         floor(extract(epoch FROM v_now) / p_window_seconds) * p_window_seconds
     );

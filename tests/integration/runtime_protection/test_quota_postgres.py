@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
@@ -130,6 +131,51 @@ async def test_replay_waits_for_concurrent_terminal_settlement(quota_factory) ->
     assert not completed_early
     with pytest.raises(QuotaConflictError):
         await replaying
+
+
+@pytest.mark.asyncio
+async def test_window_length_change_is_rejected_while_series_is_active(quota_factory) -> None:
+    key = _key()
+    first = QuotaCommand(key, uuid4(), 1, 2, 60, 30)
+    assert await _reserve(quota_factory, first) is not None
+    changed_window = QuotaCommand(key, uuid4(), 1, 2, 120, 30)
+    with pytest.raises(QuotaConflictError):
+        await _reserve(quota_factory, changed_window)
+
+
+@pytest.mark.asyncio
+async def test_reservation_time_starts_after_partition_lock_wait(quota_factory) -> None:
+    key = _key()
+    holder_started = asyncio.Event()
+    release_holder = asyncio.Event()
+    waiter_started = asyncio.Event()
+    holder_command = QuotaCommand(key, uuid4(), 1, 4, 60, 5)
+    waiter_command = QuotaCommand(key, uuid4(), 1, 4, 60, 1)
+
+    async def hold_partition() -> None:
+        async with quota_factory() as session, session.begin():
+            await _set_scope(session, key)
+            assert await QuotaRepository(session).reserve(holder_command) is not None
+            holder_started.set()
+            await release_holder.wait()
+
+    async def wait_for_partition() -> QuotaReservation | None:
+        waiter_started.set()
+        return await _reserve(quota_factory, waiter_command)
+
+    holding = asyncio.create_task(hold_partition())
+    await holder_started.wait()
+    waiting = asyncio.create_task(wait_for_partition())
+    await waiter_started.wait()
+    try:
+        await asyncio.sleep(1.1)
+    finally:
+        release_holder.set()
+        await holding
+    reservation = await waiting
+    assert reservation is not None
+    minimum_remaining = 0.8
+    assert (reservation.expires_at - datetime.now(UTC)).total_seconds() > minimum_remaining
 
 
 @pytest.mark.asyncio
