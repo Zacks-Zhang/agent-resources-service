@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -141,6 +142,24 @@ async def test_window_length_change_is_rejected_while_series_is_active(quota_fac
     changed_window = QuotaCommand(key, uuid4(), 1, 2, 120, 30)
     with pytest.raises(QuotaConflictError):
         await _reserve(quota_factory, changed_window)
+
+
+@pytest.mark.asyncio
+async def test_new_series_cannot_overlap_recent_finer_window(quota_factory) -> None:
+    loop = asyncio.get_running_loop()
+    phase_limit = 0.2
+    while time.time() % 2 > phase_limit:
+        await asyncio.sleep(phase_limit / 10)
+    key = _key()
+    finer = QuotaCommand(key, uuid4(), 1, 2, 1, 30)
+    assert await _reserve(quota_factory, finer) is not None
+    await asyncio.sleep(1.05)
+    overlapping = QuotaCommand(key, uuid4(), 1, 2, 2, 30)
+    started = loop.time()
+    maximum_reject_elapsed = 1.0
+    with pytest.raises(QuotaConflictError):
+        await _reserve(quota_factory, overlapping)
+    assert loop.time() - started < maximum_reject_elapsed
 
 
 @pytest.mark.asyncio

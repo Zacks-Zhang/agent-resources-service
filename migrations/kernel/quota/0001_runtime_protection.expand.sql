@@ -217,21 +217,22 @@ BEGIN
     END IF;
 
     v_now := clock_timestamp();
+    v_window_start := to_timestamp(
+        floor(extract(epoch FROM v_now) / p_window_seconds) * p_window_seconds
+    );
     PERFORM 1 FROM kernel_quota.quota_windows AS windows
     WHERE windows.tenant_id = p_tenant_id COLLATE "C"
       AND windows.caller_id = p_caller_id COLLATE "C"
       AND windows.domain = p_domain COLLATE "C"
       AND windows.window_seconds <> p_window_seconds
-      AND v_now >= windows.window_start
-      AND v_now < windows.window_start + make_interval(secs => windows.window_seconds)
+      AND windows.window_start < v_window_start + make_interval(secs => p_window_seconds)
+      AND windows.window_start + make_interval(secs => windows.window_seconds)
+          > v_window_start
     LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'quota window length is already active for this partition'
             USING ERRCODE = 'Q0002';
     END IF;
-    v_window_start := to_timestamp(
-        floor(extract(epoch FROM v_now) / p_window_seconds) * p_window_seconds
-    );
     INSERT INTO kernel_quota.quota_windows (
         tenant_id, caller_id, domain, window_start, window_seconds, limit_units
     ) VALUES (
