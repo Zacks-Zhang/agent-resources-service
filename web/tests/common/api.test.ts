@@ -147,7 +147,7 @@ describe("scope and response safety", () => {
         ...secretFixture,
         secretValue: "must-never-return",
       });
-    }).toThrow(/non-allow-listed fields/);
+    }).toThrow(/Secret response contract violation/);
   });
 
   it.each([
@@ -167,7 +167,7 @@ describe("scope and response safety", () => {
     },
   ])("rejects secret metadata with $field", ({ value }) => {
     expect(() => assertSecretReference(value)).toThrow(
-      /did not return reference metadata/,
+      /Secret response contract violation/,
     );
   });
 
@@ -181,7 +181,22 @@ describe("scope and response safety", () => {
         redacted: false,
         raw: "provider-token",
       });
-    }).toThrow(/non-allow-listed/);
+    }).toThrow(/Connection test contract violation/);
+  });
+
+  it("classifies an invalid successful secret payload as a contract problem", async () => {
+    const { fetcher } = captureRequests(
+      () =>
+        new Response(JSON.stringify({ ...secretFixture, revision: 0 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const client = new ArsApiClient(platformCaller, { fetcher });
+
+    await expect(
+      client.writeSecret(secretFixture.reference, "write-only-value"),
+    ).rejects.toBeInstanceOf(ProblemDetailsError);
   });
 
   it("keeps ProblemDetails errors distinguishable from unknown outcomes", async () => {

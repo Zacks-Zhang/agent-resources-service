@@ -1,4 +1,5 @@
 import type { components } from "./schema";
+import { ProblemDetailsError } from "./problem";
 
 export type UiSessionContext = components["schemas"]["UiSessionContext"];
 export type CallerAccess = components["schemas"]["CallerAccess"];
@@ -7,6 +8,15 @@ export type TaskView = components["schemas"]["TaskView"];
 export type TaskStatus = TaskView["status"];
 export type SecretReference = components["schemas"]["SecretReference"];
 export type ConnectionTestResult = components["schemas"]["ConnectionTestResult"];
+
+function contractViolation(title: string, detail: string): ProblemDetailsError {
+  return new ProblemDetailsError({
+    type: "urn:ars:client-error:contract-violation",
+    title,
+    status: 502,
+    detail,
+  });
+}
 
 export interface RequestScope {
   readonly callerId: string;
@@ -136,7 +146,10 @@ export function assertTaskView(value: unknown): asserts value is TaskView {
     !statuses.includes(value.status) ||
     typeof value.updatedAt !== "string"
   ) {
-    throw new Error("Task response did not match the supported task contract");
+    throw contractViolation(
+      "Task response contract violation",
+      "Task response did not match the supported task contract",
+    );
   }
 }
 
@@ -177,12 +190,18 @@ export function assertSecretReference(
 ): asserts value is SecretReference {
   assertNoSecretMaterial(value, "Secret write");
   if (!isRecord(value)) {
-    throw new Error("Secret write response was not an object");
+    throw contractViolation(
+      "Secret response contract violation",
+      "Secret write response was not an object",
+    );
   }
 
   const allowedKeys = new Set(["reference", "updatedAt", "revision"]);
   if (Object.keys(value).some((key) => !allowedKeys.has(key))) {
-    throw new Error("Secret write response contained non-allow-listed fields");
+    throw contractViolation(
+      "Secret response contract violation",
+      "Secret write response contained non-allow-listed fields",
+    );
   }
 
   if (
@@ -194,7 +213,10 @@ export function assertSecretReference(
     !Number.isSafeInteger(value.revision) ||
     value.revision < 1
   ) {
-    throw new Error("Secret write response did not return reference metadata");
+    throw contractViolation(
+      "Secret response contract violation",
+      "Secret write response did not return reference metadata",
+    );
   }
 }
 
@@ -203,7 +225,10 @@ export function assertConnectionTestResult(
 ): asserts value is ConnectionTestResult {
   assertNoSecretMaterial(value, "Connection test");
   if (!isRecord(value)) {
-    throw new Error("Connection test response was not an object");
+    throw contractViolation(
+      "Connection test contract violation",
+      "Connection test response was not an object",
+    );
   }
 
   const allowedKeys = new Set([
@@ -214,7 +239,10 @@ export function assertConnectionTestResult(
     "requestId",
   ]);
   if (Object.keys(value).some((key) => !allowedKeys.has(key))) {
-    throw new Error("Connection test response contained non-allow-listed fields");
+    throw contractViolation(
+      "Connection test contract violation",
+      "Connection test response contained non-allow-listed fields",
+    );
   }
 
   const outcomes = new Set([
@@ -234,6 +262,9 @@ export function assertConnectionTestResult(
     typeof value.requestId !== "string" ||
     value.requestId.length === 0
   ) {
-    throw new Error("Connection test response was not allow-listed and redacted");
+    throw contractViolation(
+      "Connection test contract violation",
+      "Connection test response was not allow-listed and redacted",
+    );
   }
 }
