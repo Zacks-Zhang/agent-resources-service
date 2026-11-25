@@ -179,3 +179,24 @@ async def test_timed_out_woken_waiter_hands_off_to_successor() -> None:
     successor = loop.create_future()
     BoundedStreamQueue._rehand_wakeup(deque([successor]), resolved)
     assert successor.done()
+
+
+@pytest.mark.asyncio
+async def test_relative_timeout_is_cumulative_across_wakeups() -> None:
+    queue = BoundedStreamQueue[int](max_items=1, max_waiters=2)
+    loop = asyncio.get_running_loop()
+    short_wait = 0.2
+    maximum_elapsed = 0.3
+    first = asyncio.create_task(queue.get(timeout_seconds=short_wait))
+    second = asyncio.create_task(queue.get(timeout_seconds=short_wait))
+    await asyncio.sleep(0)
+    started = loop.time()
+    queue.put_nowait(1)
+    assert queue.get_nowait() == 1
+    with pytest.raises(BackpressureError) as timeout:
+        await first
+    elapsed = loop.time() - started
+    assert timeout.value.reason is BackpressureReason.WAIT_TIMEOUT
+    assert elapsed < maximum_elapsed
+    with pytest.raises(BackpressureError):
+        await second
