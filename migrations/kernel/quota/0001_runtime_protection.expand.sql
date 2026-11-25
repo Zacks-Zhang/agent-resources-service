@@ -247,7 +247,7 @@ BEGIN
           AND window_seconds = p_window_seconds
           AND reservations.state = 'reserved'
     ) usage;
-    IF v_used + p_units > p_limit_units THEN
+    IF v_used > p_limit_units - p_units THEN
         RETURN QUERY SELECT false, NULL::uuid, NULL::bigint, NULL::text,
             NULL::timestamptz, NULL::text;
         RETURN;

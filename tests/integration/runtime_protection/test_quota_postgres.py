@@ -65,6 +65,16 @@ async def test_units_above_int4_cross_the_database_boundary(quota_factory) -> No
 
 
 @pytest.mark.asyncio
+async def test_quota_limit_at_bigint_max_rejects_without_overflow(quota_factory) -> None:
+    key = _key()
+    maximum = 2**63 - 1
+    first = QuotaCommand(key, uuid4(), maximum, maximum, 60, 30)
+    assert await _reserve(quota_factory, first) is not None
+    overflow = QuotaCommand(key, uuid4(), 1, maximum, 60, 30)
+    assert await _reserve(quota_factory, overflow) is None
+
+
+@pytest.mark.asyncio
 async def test_concurrent_duplicate_request_is_idempotent(
     quota_factory, quota_admin_factory
 ) -> None:
