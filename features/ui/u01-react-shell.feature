@@ -43,7 +43,9 @@ Feature: ARS React application shell
     Then the password field and React state are cleared before the write request settles
     And pending, success, and failure states never restore the plaintext
     And caller switching is disabled while the write is pending
+    And the password field and form cannot start a duplicate write
     And the original editor remains mounted to show success, error, or unknown outcome
+    And running a connection test does not clear an unknown-write warning
     And caller switching is restored after the write settles
     And the value is sent only in the write request
     And the editor shows only validated reference metadata

@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ApiTransportError } from "../../src/api/problem";
@@ -331,13 +331,14 @@ describe("write-only secret and redacted probe", () => {
   it("locks caller switching until a delayed secret write succeeds", async () => {
     const user = userEvent.setup();
     const pending = deferred<SecretReference>();
+    const writeSecret = vi.fn(() => pending.promise);
     const delayedServices: AppServices = {
       loadSession: async () => sessionFixture,
       createApi(caller) {
         const api = fixtureApi(caller.callerId);
         return {
           ...api,
-          writeSecret: () => pending.promise,
+          writeSecret,
         };
       },
     };
@@ -354,6 +355,12 @@ describe("write-only secret and redacted probe", () => {
     expect(
       screen.getByRole("combobox", { name: "当前 caller" }),
     ).toBeDisabled();
+    const secretInput = screen.getByLabelText(
+      "新 secret 值",
+    ) as HTMLInputElement;
+    expect(secretInput).toBeDisabled();
+    fireEvent.submit(secretInput.closest("form") as HTMLFormElement);
+    expect(writeSecret).toHaveBeenCalledOnce();
     expect(
       screen.getByText("凭据写入进行中；完成后才能切换 caller。"),
     ).toBeInTheDocument();
@@ -376,6 +383,7 @@ describe("write-only secret and redacted probe", () => {
     expect(
       screen.getByRole("combobox", { name: "当前 caller" }),
     ).toBeEnabled();
+
   });
 
   it("keeps an unknown secret outcome visible and unlocks caller switching", async () => {
@@ -415,6 +423,14 @@ describe("write-only secret and redacted probe", () => {
     expect(
       screen.getByRole("combobox", { name: "当前 caller" }),
     ).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: /测试连接/ }));
+    expect(
+      await screen.findByText("连接成功（结果已脱敏）"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("请求结果未知。请先对账，不要重试写操作。"),
+    ).toBeInTheDocument();
   });
 
   it("shows only a redacted allow-listed connection outcome", async () => {

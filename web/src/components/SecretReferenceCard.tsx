@@ -48,12 +48,13 @@ export function SecretReferenceCard({
   const [value, setValue] = useState("");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [writeError, setWriteError] = useState<string | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
   const secretInput = useRef<InputRef>(null);
 
   async function submit() {
-    if (!canWrite || !reference || value.length === 0) {
+    if (saving || !canWrite || !reference || value.length === 0) {
       return;
     }
     const submittedValue = value;
@@ -64,14 +65,14 @@ export function SecretReferenceCard({
     flushSync(() => {
       setValue("");
       setSaving(true);
-      setError(null);
+      setWriteError(null);
     });
     try {
       const next = await onWrite(submittedValue);
       setReference(next);
       setEditing(false);
     } catch (cause) {
-      setError(
+      setWriteError(
         cause instanceof Error ? cause.message : "secret 写入未完成，请先对账。",
       );
     } finally {
@@ -84,12 +85,12 @@ export function SecretReferenceCard({
       return;
     }
     setTesting(true);
-    setError(null);
+    setProbeError(null);
     try {
       setTestResult(await onTestConnection());
     } catch (cause) {
       setTestResult(null);
-      setError(
+      setProbeError(
         isApiTransportError(cause)
           ? "连接测试未完成；未修改 secret 引用，可以重新测试。"
           : cause instanceof Error
@@ -189,6 +190,7 @@ export function SecretReferenceCard({
               ref={secretInput}
               aria-label="新 secret 值"
               autoComplete="new-password"
+              disabled={saving}
               value={value}
               onChange={(event) => setValue(event.target.value)}
             />
@@ -230,7 +232,8 @@ export function SecretReferenceCard({
           }
         />
       ) : null}
-      {error ? <Alert type="error" showIcon title={error} /> : null}
+      {writeError ? <Alert type="error" showIcon title={writeError} /> : null}
+      {probeError ? <Alert type="error" showIcon title={probeError} /> : null}
     </section>
   );
 }
