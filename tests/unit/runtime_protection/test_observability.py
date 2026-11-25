@@ -146,6 +146,15 @@ def test_observations_have_fixed_labels_and_no_free_form_content() -> None:
 
     with pytest.raises(TypeError):
         safe.record_metric(cast(MetricSample, "secret-value"))
+    with pytest.raises(TypeError):
+        safe.record_metric(
+            cast(
+                MetricSample,
+                LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels()),
+            )
+        )
+    with pytest.raises(TypeError):
+        safe.record_log(cast(LogRecord, MetricSample(MetricName.REQUESTS, 1, labels())))
 
 
 def test_errors_use_controlled_classes_and_never_exception_text() -> None:

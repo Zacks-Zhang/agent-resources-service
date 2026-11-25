@@ -120,10 +120,10 @@ def other_partitions_continue(bdd_state: dict[str, Any]) -> None:
     asyncio.run(run())
 
 
-@given("a partition bulkhead with one execution slot and one waiter slot")
+@given("a partition bulkhead with one execution slot and two waiter slots")
 def fair_bulkhead(bdd_state: dict[str, Any]) -> None:
     bdd_state["bulkhead"] = PartitionBulkhead(
-        BulkheadConfig(max_concurrency=1, max_waiters=1, wait_timeout_seconds=1)
+        BulkheadConfig(max_concurrency=1, max_waiters=2, wait_timeout_seconds=1)
     )
 
 
@@ -132,18 +132,34 @@ def contending_waiters(bdd_state: dict[str, Any]) -> None:
     async def run() -> None:
         bulkhead: PartitionBulkhead = bdd_state["bulkhead"]
         held = await bulkhead.enter(_key())
-        first = asyncio.create_task(bulkhead.enter(_key()))
+        admitted: list[int] = []
+
+        async def waiter(number: int) -> None:
+            lease = await bulkhead.enter(_key())
+            admitted.append(number)
+            lease.release()
+
+        first = asyncio.create_task(waiter(0))
+        second = asyncio.create_task(waiter(1))
         await asyncio.sleep(0)
         try:
             await bulkhead.enter(_key())
         except BackpressureError as error:
             bdd_state["bounded_error"] = error
+        loop = asyncio.get_running_loop()
+        with pytest.raises(BackpressureError):
+            await bulkhead.enter(_key(), deadline=loop.time() - 1)
         held.release()
-        first.cancel()
+        await asyncio.gather(first, second)
+
+        held_again = await bulkhead.enter(_key())
+        canceled = asyncio.create_task(bulkhead.enter(_key()))
+        await asyncio.sleep(0)
+        canceled.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await first
-        successor = await bulkhead.enter(_key())
-        successor.release()
+            await canceled
+        held_again.release()
+        bdd_state["admitted"] = admitted
 
     asyncio.run(run())
 
@@ -151,6 +167,7 @@ def contending_waiters(bdd_state: dict[str, Any]) -> None:
 @then("waiters are admitted in arrival order at most once")
 def waiters_fifo(bdd_state: dict[str, Any]) -> None:
     bulkhead: PartitionBulkhead = bdd_state["bulkhead"]
+    assert bdd_state["admitted"] == [0, 1]
     assert bulkhead.stats(_key()).in_flight == 0
     assert bulkhead.stats(_key()).waiters == 0
 

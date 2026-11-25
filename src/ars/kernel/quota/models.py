@@ -69,7 +69,9 @@ class QuotaExceededError(RuntimeProtectionError):
     code = "quota_exceeded"
 
     def __init__(self, *, retry_after_seconds: int) -> None:
-        if isinstance(retry_after_seconds, bool) or retry_after_seconds < 1:
+        if isinstance(retry_after_seconds, bool) or not isinstance(retry_after_seconds, int):
+            raise TypeError("retry_after_seconds must be an integer")
+        if retry_after_seconds < 1:
             raise ValueError("retry_after_seconds must be positive")
         self.retry_after_seconds = retry_after_seconds
         super().__init__()
@@ -107,6 +109,17 @@ class BulkheadConfig:
     wait_timeout_seconds: float = 30.0
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_concurrency, bool)
+            or not isinstance(self.max_concurrency, int)
+            or isinstance(self.max_waiters, bool)
+            or not isinstance(self.max_waiters, int)
+        ):
+            raise TypeError("bulkhead capacities must be integers")
+        if isinstance(self.wait_timeout_seconds, bool) or not isinstance(
+            self.wait_timeout_seconds, (int, float)
+        ):
+            raise TypeError("wait_timeout_seconds must be numeric")
         if not 1 <= self.max_concurrency <= _MAX_CONCURRENCY:
             raise ValueError("max_concurrency must be between 1 and 10000")
         if not 0 <= self.max_waiters <= _MAX_WAITERS:
@@ -133,6 +146,10 @@ class QuotaCommand:
     def __post_init__(self) -> None:
         if not isinstance(self.request_id, UUID):
             raise ValueError("request_id must be a UUID")
+        for name in ("units", "limit", "window_seconds", "lease_seconds"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} must be an integer")
         if not 1 <= self.units <= self.limit <= 2**63 - 1:
             raise ValueError("quota must satisfy 1 <= units <= limit")
         if not 1 <= self.window_seconds <= _MAX_WINDOW_SECONDS:

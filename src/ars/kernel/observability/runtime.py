@@ -78,9 +78,13 @@ class SafeObservability:
         return len(self._metric_buffer) + len(self._log_buffer)
 
     def record_metric(self, sample: MetricSample) -> bool:
+        if not isinstance(sample, MetricSample):
+            raise TypeError("metric observations must be MetricSample")
         return self._enqueue(sample, self._metric_buffer)
 
     def record_log(self, record: LogRecord) -> bool:
+        if not isinstance(record, LogRecord):
+            raise TypeError("log observations must be LogRecord")
         return self._enqueue(record, self._log_buffer)
 
     def flush(self) -> None:
@@ -104,8 +108,6 @@ class SafeObservability:
         )
 
     def _enqueue[T: Observation](self, observation: T, buffer: deque[T]) -> bool:
-        if not isinstance(observation, (MetricSample, LogRecord)):
-            raise TypeError("observations must use controlled types")
         if len(buffer) >= self._max_buffer:
             self._dropped += 1
             return False

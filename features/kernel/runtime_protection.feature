@@ -6,7 +6,7 @@ Feature: Partitioned runtime protection
     And another caller and another domain continue without waiting
 
   Scenario: Partition admission is bounded and fair
-    Given a partition bulkhead with one execution slot and one waiter slot
+    Given a partition bulkhead with one execution slot and two waiter slots
     When two callers contend for the same partition while cancellation and deadlines occur
     Then waiters are admitted in arrival order at most once
     And the waiter bound is never exceeded
