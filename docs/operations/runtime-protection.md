@@ -71,6 +71,8 @@ finally:
 - `quota_reservations` 保存幂等 request、reserved/committed/released/outcome_unknown 状态和 lease；
 - `quota_charges` 是追加型最终 charge，应用身份不能直接修改或删除。
 
+quota units、limit 与数据库函数参数统一使用 PostgreSQL `bigint`，不由 Python 侧接受后再由 int4 驱动转换拒绝。
+
 同一窗口行使用 `SELECT FOR UPDATE` 串行化配额判定；可用量等于已提交 charge 加尚未到期的 active reservation。`reserve_quota` 在同一事务内恢复本 caller 的到期 reservation，把状态与 charge 原子转成 `outcome_unknown`。新 worker、进程重启或旧 owner 消失后看到的都是同一数据库事实。
 
 运行角色要求：

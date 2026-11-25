@@ -155,14 +155,14 @@ CREATE FUNCTION kernel_quota.reserve_quota(
     p_caller_id text,
     p_domain text,
     p_request_id uuid,
-    p_units integer,
+    p_units bigint,
     p_limit_units bigint,
     p_window_seconds integer,
     p_lease_seconds integer
 ) RETURNS TABLE (
     accepted boolean,
     request_id uuid,
-    units integer,
+    units bigint,
     state text,
     expires_at timestamptz,
     outcome text
@@ -205,7 +205,7 @@ BEGIN
             RAISE EXCEPTION 'terminal quota request cannot be admitted again'
                 USING ERRCODE = 'Q0001';
         END IF;
-        RETURN QUERY SELECT true, v_existing.request_id, v_existing.units::integer,
+        RETURN QUERY SELECT true, v_existing.request_id, v_existing.units,
             v_existing.state, v_existing.expires_at, v_existing.outcome;
         RETURN;
     END IF;
@@ -248,7 +248,7 @@ BEGIN
           AND reservations.state = 'reserved'
     ) usage;
     IF v_used + p_units > p_limit_units THEN
-        RETURN QUERY SELECT false, NULL::uuid, NULL::integer, NULL::text,
+        RETURN QUERY SELECT false, NULL::uuid, NULL::bigint, NULL::text,
             NULL::timestamptz, NULL::text;
         RETURN;
     END IF;
@@ -268,7 +268,7 @@ $function$;
 CREATE FUNCTION kernel_quota.settle_quota(
     p_tenant_id text, p_caller_id text, p_request_id uuid, p_outcome text
 ) RETURNS TABLE (
-    request_id uuid, units integer, state text, expires_at timestamptz, outcome text
+    request_id uuid, units bigint, state text, expires_at timestamptz, outcome text
 ) LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $function$
 DECLARE
     v_row kernel_quota.quota_reservations%ROWTYPE;
@@ -287,7 +287,7 @@ BEGIN
         RAISE EXCEPTION 'quota reservation not found' USING ERRCODE = 'Q0003';
     END IF;
     IF v_row.state = 'outcome_unknown' THEN
-        RETURN QUERY SELECT v_row.request_id, v_row.units::integer, v_row.state,
+        RETURN QUERY SELECT v_row.request_id, v_row.units, v_row.state,
             v_row.expires_at, v_row.outcome;
         RETURN;
     END IF;
@@ -296,7 +296,7 @@ BEGIN
             RAISE EXCEPTION 'quota outcome conflicts with final charge'
                 USING ERRCODE = 'Q0001';
         END IF;
-        RETURN QUERY SELECT v_row.request_id, v_row.units::integer, v_row.state,
+        RETURN QUERY SELECT v_row.request_id, v_row.units, v_row.state,
             v_row.expires_at, v_row.outcome;
         RETURN;
     END IF;
@@ -323,7 +323,7 @@ BEGIN
     WHERE tenant_id = p_tenant_id COLLATE "C"
       AND caller_id = p_caller_id COLLATE "C"
       AND reservations.request_id = p_request_id;
-    RETURN QUERY SELECT v_row.request_id, v_row.units::integer, v_row.state,
+    RETURN QUERY SELECT v_row.request_id, v_row.units, v_row.state,
         v_row.expires_at, v_row.outcome;
 END
 $function$;
@@ -331,7 +331,7 @@ $function$;
 CREATE FUNCTION kernel_quota.release_quota(
     p_tenant_id text, p_caller_id text, p_request_id uuid
 ) RETURNS TABLE (
-    request_id uuid, units integer, state text, expires_at timestamptz, outcome text
+    request_id uuid, units bigint, state text, expires_at timestamptz, outcome text
 ) LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $function$
 DECLARE
     v_row kernel_quota.quota_reservations%ROWTYPE;
@@ -347,7 +347,7 @@ BEGIN
         RAISE EXCEPTION 'quota reservation not found' USING ERRCODE = 'Q0003';
     END IF;
     IF v_row.state = 'released' THEN
-        RETURN QUERY SELECT v_row.request_id, v_row.units::integer, v_row.state,
+        RETURN QUERY SELECT v_row.request_id, v_row.units, v_row.state,
             v_row.expires_at, v_row.outcome;
         RETURN;
     END IF;
@@ -364,7 +364,7 @@ BEGIN
     WHERE tenant_id = p_tenant_id COLLATE "C"
       AND caller_id = p_caller_id COLLATE "C"
       AND reservations.request_id = p_request_id;
-    RETURN QUERY SELECT v_row.request_id, v_row.units::integer, v_row.state,
+    RETURN QUERY SELECT v_row.request_id, v_row.units, v_row.state,
         v_row.expires_at, v_row.outcome;
 END
 $function$;
@@ -375,7 +375,7 @@ REVOKE ALL ON kernel_quota.quota_charges FROM PUBLIC;
 REVOKE ALL ON FUNCTION kernel_quota.assert_scope(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION kernel_quota.recover_expired_quota(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION kernel_quota.reserve_quota(
-    text, text, text, uuid, integer, bigint, integer, integer
+    text, text, text, uuid, bigint, bigint, integer, integer
 ) FROM PUBLIC;
 REVOKE ALL ON FUNCTION kernel_quota.settle_quota(text, text, uuid, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION kernel_quota.release_quota(text, text, uuid) FROM PUBLIC;
@@ -384,7 +384,7 @@ DO $grant$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'kernel_quota_app') THEN
         GRANT USAGE ON SCHEMA kernel_quota TO kernel_quota_app;
         GRANT EXECUTE ON FUNCTION kernel_quota.reserve_quota(
-            text, text, text, uuid, integer, bigint, integer, integer
+            text, text, text, uuid, bigint, bigint, integer, integer
         ) TO kernel_quota_app;
         GRANT EXECUTE ON FUNCTION kernel_quota.settle_quota(
             text, text, uuid, text

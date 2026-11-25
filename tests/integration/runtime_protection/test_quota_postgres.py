@@ -51,6 +51,20 @@ async def test_concurrent_workers_share_one_authoritative_window(quota_factory) 
 
 
 @pytest.mark.asyncio
+async def test_units_above_int4_cross_the_database_boundary(quota_factory) -> None:
+    key = _key()
+    large_units = 2**31
+    command = QuotaCommand(key, uuid4(), large_units, large_units, 60, 30)
+    reservation = await _reserve(quota_factory, command)
+    assert reservation is not None
+    assert reservation.units == large_units
+    async with quota_factory() as session, session.begin():
+        await _set_scope(session, key)
+        released = await QuotaRepository(session).release(reservation)
+    assert released.state is QuotaState.RELEASED
+
+
+@pytest.mark.asyncio
 async def test_concurrent_duplicate_request_is_idempotent(
     quota_factory, quota_admin_factory
 ) -> None:

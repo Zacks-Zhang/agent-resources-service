@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -359,6 +359,13 @@ def safe_adapter(bdd_state: dict[str, Any]) -> None:
     bdd_state["metrics"] = _Metrics()
     bdd_state["logs"] = _Logs()
     bdd_state["safe"] = SafeObservability(bdd_state["metrics"], bdd_state["logs"])
+    bdd_state["unsafe_values"] = (
+        "Bearer raw-token",
+        "secret-value",
+        "cookie-value",
+        "prompt=private-document",
+    )
+    bdd_state["safe_errors"] = []
 
 
 @when("successes, failures, cancellations, rejections, and outcome_unknown are recorded")
@@ -367,6 +374,12 @@ def record_runtime_results(bdd_state: dict[str, Any]) -> None:
     for result in RuntimeResult:
         safe.record_result(_labels(result))
         safe.record_log(LogRecord(LogEvent.REQUEST_FINISHED, LogLevel.INFO, _labels(result)))
+    for unsafe in bdd_state["unsafe_values"]:
+        with pytest.raises(TypeError):
+            safe.record_metric(cast(MetricSample, unsafe))
+        with pytest.raises(TypeError):
+            safe.record_log(cast(LogRecord, unsafe))
+        bdd_state["safe_errors"].append(SafeObservability.safe_error(RuntimeError(unsafe)))
 
 
 @then("metric labels contain only the fixed low-cardinality allowlist")
@@ -381,7 +394,15 @@ def labels_are_bounded(bdd_state: dict[str, Any]) -> None:
     "content never appear"
 )
 def observations_are_redacted(bdd_state: dict[str, Any]) -> None:
-    payload = json.dumps(repr((bdd_state["metrics"].samples, bdd_state["logs"].records)))
+    payload = json.dumps(
+        repr(
+            (
+                bdd_state["metrics"].samples,
+                bdd_state["logs"].records,
+                bdd_state["safe_errors"],
+            )
+        )
+    )
     for sensitive in ("Bearer", "token", "secret", "cookie", "prompt", "document"):
         assert sensitive not in payload
 
