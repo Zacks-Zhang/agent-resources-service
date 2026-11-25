@@ -200,3 +200,16 @@ async def test_relative_timeout_is_cumulative_across_wakeups() -> None:
     assert elapsed < maximum_elapsed
     with pytest.raises(BackpressureError):
         await second
+
+
+@pytest.mark.asyncio
+async def test_stream_wait_is_capped_and_rejects_non_finite_values() -> None:
+    loop = asyncio.get_running_loop()
+    deadline, reason = BoundedStreamQueue._admission_deadline(deadline=None, timeout_seconds=10_000)
+    expected_cap = 30.0
+    assert deadline - loop.time() <= expected_cap
+    assert reason is BackpressureReason.WAIT_TIMEOUT
+    with pytest.raises(ValueError):
+        BoundedStreamQueue._admission_deadline(deadline=None, timeout_seconds=float("inf"))
+    with pytest.raises(ValueError):
+        BoundedStreamQueue._admission_deadline(deadline=float("nan"), timeout_seconds=1)

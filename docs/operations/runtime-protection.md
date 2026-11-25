@@ -26,7 +26,7 @@ finally:
     lease.release()
 ```
 
-`deadline` 使用当前 event loop 的 monotonic 时钟，不是 wall-clock 时间。`lease.release()` 幂等；异步上下文管理器退出也调用同一方法。超时或取消发生在槽位交接前后时，实现会清理 waiter 或把已交接槽位交给下一名等待者。
+`deadline` 使用当前 event loop 的 monotonic 时钟，不是 wall-clock 时间；调用方的相对 timeout 只能缩短服务端配置上限，NaN/Infinity 直接拒绝。`lease.release()` 幂等；异步上下文管理器退出也调用同一方法。超时或取消发生在槽位交接前后时，实现会清理 waiter 或把已交接槽位交给下一名等待者。
 
 ### 2.2 流式背压
 
@@ -73,7 +73,7 @@ finally:
 
 quota units、limit 与数据库函数参数统一使用 PostgreSQL `bigint`，不由 Python 侧接受后再由 int4 驱动转换拒绝。
 
-同一窗口行使用 `SELECT FOR UPDATE` 串行化配额判定；可用量等于已提交 charge 加尚未到期的 active reservation。`reserve_quota` 在同一事务内恢复本 caller 的到期 reservation，把状态与 charge 原子转成 `outcome_unknown`。新 worker、进程重启或旧 owner 消失后看到的都是同一数据库事实。
+同一窗口行使用 `SELECT FOR UPDATE` 串行化配额判定；可用量等于已提交 charge 加尚未到期的 active reservation。replay 读取现存 request 时也锁行，必须等待并发 settle/release 提交后再决定是否拒绝终态 replay。`reserve_quota` 在同一事务内恢复本 caller 的到期 reservation，把状态与 charge 原子转成 `outcome_unknown`。新 worker、进程重启或旧 owner 消失后看到的都是同一数据库事实。
 
 运行角色要求：
 

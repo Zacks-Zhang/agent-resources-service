@@ -98,6 +98,41 @@ async def test_concurrent_duplicate_request_is_idempotent(
 
 
 @pytest.mark.asyncio
+async def test_replay_waits_for_concurrent_terminal_settlement(quota_factory) -> None:
+    key = _key()
+    command = QuotaCommand(key, uuid4(), 1, 2, 60, 30)
+    reservation = await _reserve(quota_factory, command)
+    assert reservation is not None
+    settle_started = asyncio.Event()
+    allow_commit = asyncio.Event()
+
+    async def settle_without_committing() -> None:
+        async with quota_factory() as session, session.begin():
+            await _set_scope(session, key)
+            await QuotaRepository(session).settle(reservation, QuotaOutcome.SUCCEEDED)
+            settle_started.set()
+            await allow_commit.wait()
+
+    async def replay() -> QuotaReservation | None:
+        async with quota_factory() as session, session.begin():
+            await _set_scope(session, key)
+            return await QuotaRepository(session).reserve(command)
+
+    settling = asyncio.create_task(settle_without_committing())
+    await settle_started.wait()
+    replaying = asyncio.create_task(replay())
+    try:
+        await asyncio.sleep(0.05)
+        completed_early = replaying.done()
+    finally:
+        allow_commit.set()
+        await settling
+    assert not completed_early
+    with pytest.raises(QuotaConflictError):
+        await replaying
+
+
+@pytest.mark.asyncio
 async def test_commit_is_idempotent_and_conflicts_fail_closed(quota_factory) -> None:
     key = _key()
     command = QuotaCommand(key, uuid4(), 1, 2, 60, 30)

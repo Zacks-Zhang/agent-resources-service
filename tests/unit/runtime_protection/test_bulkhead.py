@@ -158,3 +158,23 @@ async def test_returned_slot_skips_completed_successors() -> None:
     assert active.done()
     bulkhead._return_handed_slot(key(), state, active)
     assert bulkhead.stats(key()).in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_caller_timeout_cannot_extend_server_limit() -> None:
+    bulkhead = PartitionBulkhead(
+        BulkheadConfig(max_concurrency=1, max_waiters=1, wait_timeout_seconds=0.02)
+    )
+    held = await bulkhead.enter(key())
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(BackpressureError) as timeout:
+        await bulkhead.enter(key(), timeout_seconds=10)
+    assert timeout.value.reason is BackpressureReason.WAIT_TIMEOUT
+    maximum_elapsed = 0.2
+    assert loop.time() - started < maximum_elapsed
+    with pytest.raises(ValueError):
+        await bulkhead.enter(key(), timeout_seconds=float("inf"))
+    with pytest.raises(ValueError):
+        await bulkhead.enter(key(), deadline=float("nan"))
+    held.release()

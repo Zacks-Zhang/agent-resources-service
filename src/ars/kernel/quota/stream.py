@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 from collections import deque
 
 from .models import BackpressureError, BackpressureReason
 
 _MAX_ITEMS = 100_000
 _MAX_WAITERS = 100_000
+_MAX_WAIT_SECONDS = 30.0
 
 
 class BoundedStreamQueue[T]:
@@ -129,9 +131,25 @@ class BoundedStreamQueue[T]:
         *, deadline: float | None, timeout_seconds: float | None
     ) -> tuple[float, BackpressureReason]:
         loop = asyncio.get_running_loop()
-        wait_end = loop.time() + (30.0 if timeout_seconds is None else timeout_seconds)
-        if timeout_seconds is not None and timeout_seconds < 0:
-            raise ValueError("timeout_seconds must be non-negative")
+        now = loop.time()
+        if timeout_seconds is None:
+            timeout = _MAX_WAIT_SECONDS
+        elif (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds < 0
+        ):
+            raise ValueError("timeout_seconds must be finite and non-negative")
+        else:
+            timeout = min(_MAX_WAIT_SECONDS, timeout_seconds)
+        wait_end = now + timeout
+        if deadline is not None and (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(deadline)
+        ):
+            raise ValueError("deadline must be finite")
         if deadline is not None and deadline <= wait_end:
             return deadline, BackpressureReason.DEADLINE_EXCEEDED
         return wait_end, BackpressureReason.WAIT_TIMEOUT

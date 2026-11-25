@@ -193,7 +193,8 @@ BEGIN
     FROM kernel_quota.quota_reservations AS reservations
     WHERE reservations.tenant_id = p_tenant_id COLLATE "C"
       AND reservations.caller_id = p_caller_id COLLATE "C"
-      AND reservations.request_id = p_request_id;
+      AND reservations.request_id = p_request_id
+    FOR UPDATE;
     IF FOUND THEN
         IF v_existing.domain <> p_domain COLLATE "C"
             OR v_existing.units <> p_units

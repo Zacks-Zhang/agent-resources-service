@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -145,11 +146,22 @@ class PartitionBulkhead:
     ) -> tuple[float, bool]:
         timeout = self._config.wait_timeout_seconds
         if timeout_seconds is not None:
-            if timeout_seconds < 0:
-                raise ValueError("timeout_seconds must be non-negative")
-            timeout = timeout_seconds
+            if (
+                isinstance(timeout_seconds, bool)
+                or not isinstance(timeout_seconds, (int, float))
+                or not math.isfinite(timeout_seconds)
+                or timeout_seconds < 0
+            ):
+                raise ValueError("timeout_seconds must be finite and non-negative")
+            timeout = min(timeout, timeout_seconds)
         if deadline is None:
             return timeout, False
+        if (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(deadline)
+        ):
+            raise ValueError("deadline must be finite")
         remaining = deadline - now
         if remaining <= 0:
             raise BackpressureError(BackpressureReason.DEADLINE_EXCEEDED, retry_after_seconds=0)
