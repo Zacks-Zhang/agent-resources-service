@@ -79,6 +79,12 @@ npm run build
 npm run test:browser
 ```
 
+浏览器证据默认写入系统临时目录；若需保留 WP253 Review 截图，可显式指定任务证据目录：
+
+```bash
+WP253_EVIDENCE_DIR=/absolute/path/to/outputs npm run test:browser
+```
+
 npm run build 从同一 src/app/main.tsx 入口生成：
 
 - web/dist/standalone：独立 WebUI。

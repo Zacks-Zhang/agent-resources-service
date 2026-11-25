@@ -263,6 +263,71 @@ describe("write-only secret and redacted probe", () => {
     expect(screen.queryByText("plaintext-never-render")).not.toBeInTheDocument();
   });
 
+  it("clears the password DOM before a delayed write succeeds", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<SecretReference>();
+    const secret = "pending-secret-never-render";
+    render(
+      <SecretReferenceCard
+        initialReference={secretFixture}
+        canWrite
+        onWrite={() => pending.promise}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /写入新值/ }));
+    await user.type(screen.getByLabelText("新 secret 值"), secret);
+    await user.click(screen.getByRole("button", { name: "保存引用" }));
+
+    const input = screen.getByLabelText("新 secret 值") as HTMLInputElement;
+    expect(input.value).toBe("");
+    expect(document.body.textContent).not.toContain(secret);
+    expect(
+      [...document.querySelectorAll("input")].some(
+        (candidate) => candidate.value === secret,
+      ),
+    ).toBe(false);
+
+    await act(async () => {
+      pending.resolve({
+        ...secretFixture,
+        reference: "secret://tenant-lab/provider/success",
+        revision: 5,
+      });
+      await pending.promise;
+    });
+    expect(screen.queryByLabelText("新 secret 值")).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(secret);
+  });
+
+  it("does not restore the password after a delayed write fails", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<SecretReference>();
+    const secret = "failed-secret-never-render";
+    render(
+      <SecretReferenceCard
+        initialReference={secretFixture}
+        canWrite
+        onWrite={() => pending.promise}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /写入新值/ }));
+    await user.type(screen.getByLabelText("新 secret 值"), secret);
+    await user.click(screen.getByRole("button", { name: "保存引用" }));
+    expect(
+      (screen.getByLabelText("新 secret 值") as HTMLInputElement).value,
+    ).toBe("");
+
+    await act(async () => {
+      pending.reject(new Error("delayed failure"));
+      await pending.promise.catch(() => undefined);
+    });
+    expect(
+      (screen.getByLabelText("新 secret 值") as HTMLInputElement).value,
+    ).toBe("");
+    expect(document.body.textContent).not.toContain(secret);
+    expect(screen.getByText("delayed failure")).toBeInTheDocument();
+  });
+
   it("shows only a redacted allow-listed connection outcome", async () => {
     const user = userEvent.setup();
     render(

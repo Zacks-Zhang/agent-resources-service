@@ -140,6 +140,38 @@ export function assertTaskView(value: unknown): asserts value is TaskView {
   }
 }
 
+const rfc3339DateTime =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+function isValidDateTime(value: string): boolean {
+  const match = rfc3339DateTime.exec(value);
+  if (!match) {
+    return false;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const offsetHour = match[8] === undefined ? 0 : Number(match[8]);
+  const offsetMinute = match[9] === undefined ? 0 : Number(match[9]);
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+
+  return (
+    month >= 1 &&
+    month <= 12 &&
+    day >= 1 &&
+    day <= daysInMonth &&
+    hour <= 23 &&
+    minute <= 59 &&
+    second <= 59 &&
+    offsetHour <= 23 &&
+    offsetMinute <= 59 &&
+    Number.isFinite(Date.parse(value))
+  );
+}
+
 export function assertSecretReference(
   value: unknown,
 ): asserts value is SecretReference {
@@ -155,8 +187,12 @@ export function assertSecretReference(
 
   if (
     typeof value.reference !== "string" ||
+    value.reference.trim().length === 0 ||
     typeof value.updatedAt !== "string" ||
-    typeof value.revision !== "number"
+    !isValidDateTime(value.updatedAt) ||
+    typeof value.revision !== "number" ||
+    !Number.isSafeInteger(value.revision) ||
+    value.revision < 1
   ) {
     throw new Error("Secret write response did not return reference metadata");
   }

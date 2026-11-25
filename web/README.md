@@ -28,6 +28,10 @@ For a browser-only component verification, start Vite and open /harness.html. Th
     npm run build
     npm run test:browser
 
+The browser check writes screenshots to a temporary directory by default so a clean clone remains clean. To keep review evidence in an explicit location:
+
+    WP253_EVIDENCE_DIR=/absolute/path/to/outputs npm run test:browser
+
 npm run build creates both products and checks that their Vite manifests use the same src/app/main.tsx entry:
 
 - dist/standalone: independent WebUI, including index.html
@@ -40,7 +44,7 @@ npm run build creates both products and checks that their Vite manifests use the
 - Caller options and scopes come from the BFF session. Switching caller rebuilds the request context and sends X-ARS-Caller-Id; the server remains the final authorization boundary.
 - RFC 9457 application/problem+json responses become a typed problem object with safe fallbacks.
 - outcome_unknown is a distinct task state. Its reconciliation action does not automatically replay the original side effect.
-- Secret writes accept a value only for submission, clear it immediately, and render only reference metadata. Runtime guards reject plausible secret fields in responses.
+- Secret writes clear the password DOM and React state before awaiting the PUT; pending, success, and failure states never restore plaintext. Runtime guards reject unknown fields and enforce non-empty references, positive integer revisions, and RFC 3339 timestamps.
 - Connection tests accept only a redacted, allow-listed outcome. No raw provider message is rendered.
 - Browser controls can be hidden or disabled for usability, but they are never described as security enforcement.
 

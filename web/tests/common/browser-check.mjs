@@ -1,11 +1,14 @@
 import { spawn } from "node:child_process";
-import { mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { chromium } from "@playwright/test";
 
 const webRoot = resolve(import.meta.dirname, "../..");
-const workspaceRoot = resolve(webRoot, "../../..");
-const outputDir = resolve(workspaceRoot, "outputs");
+const requestedEvidenceDir = process.env.WP253_EVIDENCE_DIR?.trim();
+const outputDir = requestedEvidenceDir
+  ? resolve(requestedEvidenceDir)
+  : await mkdtemp(resolve(tmpdir(), "ars-u01-browser-"));
 const baseUrl = "http://127.0.0.1:4173";
 const server = spawn(
   process.platform === "win32" ? "npm.cmd" : "npm",

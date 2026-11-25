@@ -150,6 +150,27 @@ describe("scope and response safety", () => {
     }).toThrow(/non-allow-listed fields/);
   });
 
+  it.each([
+    { field: "empty reference", value: { ...secretFixture, reference: "" } },
+    { field: "whitespace reference", value: { ...secretFixture, reference: "  " } },
+    { field: "zero revision", value: { ...secretFixture, revision: 0 } },
+    { field: "fractional revision", value: { ...secretFixture, revision: 1.5 } },
+    {
+      field: "infinite revision",
+      value: { ...secretFixture, revision: Number.POSITIVE_INFINITY },
+    },
+    { field: "NaN revision", value: { ...secretFixture, revision: Number.NaN } },
+    { field: "invalid updatedAt", value: { ...secretFixture, updatedAt: "not-a-date" } },
+    {
+      field: "invalid calendar date",
+      value: { ...secretFixture, updatedAt: "2026-02-30T12:00:00Z" },
+    },
+  ])("rejects secret metadata with $field", ({ value }) => {
+    expect(() => assertSecretReference(value)).toThrow(
+      /did not return reference metadata/,
+    );
+  });
+
   it("accepts only allow-listed redacted connection results", () => {
     expect(() => {
       assertConnectionTestResult(connectionFixture);

@@ -14,7 +14,9 @@ import {
   Tag,
   Typography,
 } from "antd";
-import { useState } from "react";
+import type { InputRef } from "antd";
+import { useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type {
   ConnectionTestResult,
   SecretReference,
@@ -47,20 +49,27 @@ export function SecretReferenceCard({
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
+  const secretInput = useRef<InputRef>(null);
 
   async function submit() {
     if (!canWrite || !reference || value.length === 0) {
       return;
     }
-    setSaving(true);
-    setError(null);
-    try {
-      const next = await onWrite(value);
+    const submittedValue = value;
+    if (secretInput.current?.input) {
+      secretInput.current.input.value = "";
+      secretInput.current.input.blur();
+    }
+    flushSync(() => {
       setValue("");
+      setSaving(true);
+      setError(null);
+    });
+    try {
+      const next = await onWrite(submittedValue);
       setReference(next);
       setEditing(false);
     } catch (cause) {
-      setValue("");
       setError(
         cause instanceof Error ? cause.message : "secret 写入未完成，请先对账。",
       );
@@ -172,6 +181,7 @@ export function SecretReferenceCard({
             required
           >
             <Input.Password
+              ref={secretInput}
               aria-label="新 secret 值"
               autoComplete="new-password"
               value={value}

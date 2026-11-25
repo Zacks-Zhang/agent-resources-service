@@ -40,9 +40,11 @@ Feature: ARS React application shell
   Scenario: Write a secret without reading it back
     Given an operator can replace a secret reference
     When the operator submits a new value
-    Then the value is sent only in the write request
-    And the editor clears it and shows only the returned reference and update time
-    And the client rejects any response that contains a plausible secret field
+    Then the password field and React state are cleared before the write request settles
+    And pending, success, and failure states never restore the plaintext
+    And the value is sent only in the write request
+    And the editor shows only validated reference metadata
+    And the client rejects unknown fields and invalid reference, revision, or timestamp values
 
   Scenario: Show only a redacted connection test
     Given a secret reference has a connection test

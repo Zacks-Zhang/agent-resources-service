@@ -50,6 +50,8 @@ npm run test:browser
 
 `npm run build` 同时生成 standalone WebUI 与 Portal Module Federation remote，并对两个产物执行入口一致性和 HTTP smoke。`npm run test:browser` 使用真实 Vite server 检查桌面、移动、控制台、网络、溢出和重叠。
 
+浏览器截图默认写入系统临时目录，普通 clone 不产生未跟踪证据文件。需要长期保留时使用 `WP253_EVIDENCE_DIR=/absolute/path npm run test:browser` 指定显式目录。
+
 `uv run pytest` 同时运行分支覆盖率、Gherkin 场景和 import-linter 负向验证；`src` 的 statement 与 branch 覆盖率门槛均为 100%，实际数量随代码变化，PR 应记录本次真实结果而不是引用旧行数。依赖方向另由 `uv run lint-imports` 在正向配置上验证。
 
 夜间定时和手动工作流运行 `uv run mutmut run` 与 `uv run mutmut results`。变异测试不阻塞 PR，但需如实记录并人工审查存活变异体。
