@@ -33,9 +33,10 @@ Feature: Caller identity and primary authorization fence
     And the prior task remains inaccessible to the new context
 
   Scenario: Actor digests are stable across independent instances
-    Given equivalent signed identities verified by independent kernel instances
-    When verification timestamps, request identifiers, and token generation change
+    Given equivalent actor identities are evaluated by independent kernel processes
+    When verification timestamps, worker identities, and process hash seeds change
     Then the stable actor context digest is identical
+    And snapshot digests are identical across independent processes
     And only verification evidence changes
 
   Scenario: A stale fence fails closed before task lookup
@@ -51,6 +52,12 @@ Feature: Caller identity and primary authorization fence
     When the primary commits a key, session, or delegation revocation
     Then both instances reject the next protected operation before task lookup
     And revocation delivery is not required for the decision
+
+  Scenario: Direct session revocation rejects only the revoked session
+    Given two active sessions belong to different clients of one authenticated caller
+    When one session is directly revoked
+    Then the revoked session receives an authentication rejection
+    And the other session completes the protected operation
 
   Scenario: The second creation fence prevents a revoked upstream action
     Given task creation has committed an unused authorization binding

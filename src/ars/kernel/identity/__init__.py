@@ -11,7 +11,13 @@ from .facts import (
     SessionMode,
     SigningKeyFact,
 )
-from .jws import CompactEnvelope, key_fingerprint, preflight_compact, public_key_fingerprint
+from .jws import (
+    CompactEnvelope,
+    decode_compact_payload,
+    key_fingerprint,
+    preflight_compact,
+    public_key_fingerprint,
+)
 from .models import (
     HINT_OMITTED,
     ActorContext,
@@ -56,6 +62,7 @@ __all__ = [
     "VerificationReason",
     "VerifiedActor",
     "claims_from_mapping",
+    "decode_compact_payload",
     "key_fingerprint",
     "preflight_compact",
     "public_key_fingerprint",

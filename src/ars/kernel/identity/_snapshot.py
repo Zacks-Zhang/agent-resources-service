@@ -92,6 +92,11 @@ def _sort_scopes(fact: dict[str, object]) -> dict[str, object]:
     return fact
 
 
+def _require_scope(fact: Mapping[str, object], *, tenant_id: str, caller_id: str) -> None:
+    if fact.get("tenant_id") != tenant_id or fact.get("caller_id") != caller_id:
+        raise FenceUnavailable() from None
+
+
 def _normalize(payload: Mapping[str, object]) -> dict[str, object]:
     raw = _object(dict(payload))
     digest = raw.pop("snapshot_digest", None)
@@ -100,7 +105,11 @@ def _normalize(payload: Mapping[str, object]) -> dict[str, object]:
     if set(raw) != _TOP_KEYS:
         raise FenceUnavailable() from None
     result = dict(raw)
-    result["client"] = _sort_scopes(_object(raw["client"], _CLIENT_KEYS))
+    tenant_id = _text(raw["tenant_id"])
+    caller_id = _text(raw["caller_id"])
+    client = _sort_scopes(_object(raw["client"], _CLIENT_KEYS))
+    _require_scope(client, tenant_id=tenant_id, caller_id=caller_id)
+    result["client"] = client
     for name, sort_key in (
         ("clients", lambda item: item["client_id"]),
         ("issuer_scopes", lambda item: item["issuer"]),
@@ -112,11 +121,20 @@ def _normalize(payload: Mapping[str, object]) -> dict[str, object]:
         raw_values = raw[name]
         if not isinstance(raw_values, list):
             raise FenceUnavailable() from None
-        values = [_sort_scopes(_object(item)) for item in raw_values]
+        values = [
+            _sort_scopes(_object(item, _CLIENT_KEYS if name == "clients" else None))
+            for item in raw_values
+        ]
+        for item in values:
+            _require_scope(item, tenant_id=tenant_id, caller_id=caller_id)
         if name == "sessions":
             for item in values:
                 _object(item["session"], frozenset({"issuer", "id", "epoch"}))
         result[name] = sorted(values, key=sort_key)
+    clients = cast(list[dict[str, object]], result["clients"])
+    matching_clients = [item for item in clients if item["client_id"] == client["client_id"]]
+    if len(matching_clients) != 1 or matching_clients[0] != client:
+        raise FenceUnavailable() from None
     result["fence"] = _object(
         raw["fence"], frozenset({"fence_epoch", "last_revocation_id", "updated_at"})
     )
@@ -143,11 +161,12 @@ def _find(items: Sequence[Mapping[str, object]], **criteria: object) -> Mapping[
 def _facts(
     payload: Mapping[str, object], name: str, caller: AuthenticatedCaller
 ) -> list[dict[str, object]]:
-    return [
-        item
-        for item in (_object(value) for value in cast(list[object], payload[name]))
-        if item.get("tenant_id") == caller.tenant_id and item.get("caller_id") == caller.caller_id
-    ]
+    facts: list[dict[str, object]] = []
+    for value in cast(list[object], payload[name]):
+        item = _object(value)
+        _require_scope(item, tenant_id=caller.tenant_id, caller_id=caller.caller_id)
+        facts.append(item)
+    return facts
 
 
 def _require_usable(

@@ -24,8 +24,15 @@ from .gate_ports import (
     TaskAuthorizationUnavailable,
     TaskEntryRequest,
 )
-from .models import VerifiedActor
+from .models import ActorContext, ActorSource, VerifiedActor
 from .policies import PolicyUnavailable, VerifiedPolicySnapshot, require_policy
+from .primitives import (
+    Agent,
+    AuthenticatedCaller,
+    DelegationEntry,
+    EndUser,
+    SessionIdentity,
+)
 
 __all__ = ["TaskEntryAuthorizer"]
 
@@ -34,15 +41,88 @@ def _current_time(value: datetime | None) -> datetime:
     return aware_utc(datetime.now(UTC) if value is None else value, "now")
 
 
-def _check_authentication(requirement: FenceRequirement, now: datetime) -> None:
-    if (
-        requirement.caller.not_after <= now
-        or (
-            requirement.actor_context.actor_context_not_after is not None
-            and requirement.actor_context.actor_context_not_after <= now
+def _valid_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value.strip() == value and "\x00" not in value
+
+
+def _valid_digest(value: str, field: str) -> bool:
+    try:
+        ensure_digest(value, field)
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_context_shape(context: ActorContext, source: ActorSource) -> bool:
+    children_valid = (
+        isinstance(context.end_user, (EndUser, type(None)))
+        and isinstance(context.agent, (Agent, type(None)))
+        and isinstance(context.session, (SessionIdentity, type(None)))
+        and isinstance(context.delegation_chain, tuple)
+        and all(isinstance(entry, DelegationEntry) for entry in context.delegation_chain)
+    )
+    caller_only_valid = False
+    if source is ActorSource.CALLER_ONLY:
+        caller_only_valid = (
+            context.actor_issuer is None
+            and context.actor_subject is None
+            and context.end_user is None
+            and context.agent is None
+            and context.session is None
+            and not context.delegation_chain
+            and context.assertion_audience is None
+            and context.assertion_key_id is None
+            and context.assertion_key_fingerprint is None
+            and context.assertion_scope_digest is None
         )
-        or requirement.actor_context.authenticated_client_id != requirement.caller.client_id
-    ):
+        return children_valid and caller_only_valid
+    common = (
+        _valid_text(context.authenticated_client_id)
+        and _valid_text(context.actor_issuer)
+        and _valid_text(context.actor_subject)
+        and isinstance(context.session, SessionIdentity)
+        and isinstance(context.actor_context_not_after, datetime)
+        and _valid_text(context.assertion_audience)
+        and _valid_text(context.assertion_key_id)
+        and _valid_text(context.assertion_key_fingerprint)
+        and _valid_text(context.assertion_scope_digest)
+    )
+    digests_valid = _valid_digest(
+        context.assertion_key_fingerprint or "", "assertion_key_fingerprint"
+    ) and _valid_digest(context.assertion_scope_digest or "", "assertion_scope_digest")
+    if source is ActorSource.CALLER_ASSERTION:
+        context_valid = context.end_user is not None and context.agent is not None
+    elif source is ActorSource.ARS_DELEGATION_TOKEN:
+        context_valid = context.end_user is not None
+    else:
+        context_valid = context.end_user is not None and context.agent is not None
+    return children_valid and common and digests_valid and context_valid
+
+
+def _check_authentication(caller: object, context: object, now: datetime) -> None:
+    if not isinstance(caller, AuthenticatedCaller):
+        raise AuthenticationRequired()
+    if not isinstance(context, ActorContext):
+        raise AuthenticationRequired()
+    actor_not_after = context.actor_context_not_after
+    if actor_not_after is not None and not isinstance(actor_not_after, datetime):
+        raise AuthenticationRequired()
+    try:
+        actor_expired = (
+            actor_not_after is not None
+            and aware_utc(actor_not_after, "actor_context_not_after") <= now
+        )
+    except ValueError:
+        raise AuthenticationRequired() from None
+    if caller.not_after <= now or actor_expired:
+        raise AuthenticationRequired()
+    if context.authenticated_client_id != caller.client_id:
+        raise AuthenticationRequired()
+    try:
+        source = ActorSource(context.source)
+    except ValueError:
+        raise AuthenticationRequired() from None
+    if not _valid_context_shape(context, source):
         raise AuthenticationRequired()
 
 
@@ -73,8 +153,9 @@ class TaskEntryAuthorizer:
         current = _current_time(now)
         if not isinstance(actor, VerifiedActor):
             raise AuthenticationRequired()
-        _require_actor_scope(actor, request)
         caller = actor.authenticated_caller
+        _check_authentication(caller, actor.actor_context, current)
+        _require_actor_scope(actor, request)
         requirement = FenceRequirement(
             caller=caller,
             actor_context=actor.actor_context,
@@ -86,7 +167,6 @@ class TaskEntryAuthorizer:
             ),
             policy_observed_at=current,
         )
-        _check_authentication(requirement, current)
         fence = await self._read_initial_fence(requirement, current)
         require_policy(request, policy, current, caller.tenant_id, caller.caller_id)
 
@@ -129,7 +209,11 @@ class TaskEntryAuthorizer:
             raise TaskAuthorizationUnavailable()
         current = _current_time(now)
         requirement = decision._requirement
-        _check_authentication(requirement, current)
+        _check_authentication(
+            requirement.caller,
+            requirement.actor_context,
+            current,
+        )
         if not set(decision.request.effective_scopes) <= set(requirement.effective_scopes):
             raise PolicyUnavailable()
         refreshed = replace(

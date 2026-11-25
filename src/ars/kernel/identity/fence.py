@@ -42,8 +42,10 @@ def _decision_from_raw(
     if not isinstance(raw, dict):
         raise FenceUnavailable() from None
     try:
-        sealed = seal_snapshot_payload(cast(Mapping[str, object], raw))
-        return FenceDecision(snapshot_from_payload(sealed, requirement, now=now))
+        payload = cast(Mapping[str, object], raw)
+        if "snapshot_digest" not in payload:
+            payload = seal_snapshot_payload(payload)
+        return FenceDecision(snapshot_from_payload(payload, requirement, now=now))
     except (FenceRejected, FenceUnavailable):
         raise
     except (TypeError, ValueError):

@@ -62,6 +62,7 @@ TASK_REVISION = 7
 SECOND_EPOCH = 2
 CONFIRMED_TASK_REVISION = 2
 EXPECTED_OWNER_VARIANTS = 3
+HTTP_UNAUTHORIZED = 401
 
 
 def digest(label: str) -> str:
@@ -140,6 +141,26 @@ def actor(**options: Unpack[ActorOptions]) -> VerifiedActor:
         evidence=evidence,
         effective_scopes=(READ_SCOPE,),
     )
+
+
+def caller_only_actor() -> VerifiedActor:
+    verified_actor = actor()
+    context = ActorContext(
+        source=ActorSource.CALLER_ONLY,
+        actor_issuer=None,
+        actor_subject=None,
+        authenticated_client_id=verified_actor.authenticated_caller.client_id,
+        end_user=None,
+        agent=None,
+        session=None,
+        delegation_chain=(),
+        assertion_audience=None,
+        assertion_key_id=None,
+        assertion_key_fingerprint=None,
+        assertion_scope_digest=None,
+        actor_context_not_after=verified_actor.authenticated_caller.not_after,
+    )
+    return replace(verified_actor, actor_context=context)
 
 
 class PolicyOptions(TypedDict, total=False):
@@ -364,6 +385,151 @@ async def test_unverified_actor_type_is_rejected_before_fence_or_lookup() -> Non
         )
     assert fence.current_calls == []
     assert fence.second_calls == []
+    assert lookup.queries == []
+
+
+@pytest.mark.parametrize("expiry", ["caller", "actor_context"])
+@pytest.mark.asyncio
+async def test_expired_authentication_precedes_scope_escalation(expiry: str) -> None:
+    verified_actor = (
+        actor(caller_not_after=NOW) if expiry == "caller" else actor(actor_not_after=NOW)
+    )
+    escalated = replace(
+        request(),
+        effective_scopes=(READ_SCOPE, WRITE_SCOPE),
+    )
+    fence = FenceSpy()
+    lookup = LookupSpy(None)
+    upstream_calls = 0
+    with pytest.raises(AuthenticationRequired) as caught:
+        await authorize(
+            verified_actor,
+            policy(verified_actor, allowed_scopes=(READ_SCOPE, WRITE_SCOPE)),
+            escalated,
+            GateSpies(fence, lookup),
+        )
+    assert caught.value.status_code == HTTP_UNAUTHORIZED
+    assert fence.current_calls == []
+    assert fence.second_calls == []
+    assert lookup.queries == []
+    assert upstream_calls == 0
+
+
+@pytest.mark.parametrize(
+    "bad_context",
+    [
+        replace(actor().actor_context, assertion_key_id=None),
+        replace(actor().actor_context, assertion_key_fingerprint="not-a-digest"),
+        replace(actor().actor_context, source=ActorSource.CALLER_ONLY),
+        replace(actor().actor_context, source=cast(ActorSource, "UNKNOWN")),
+        replace(actor().actor_context, actor_context_not_after=cast(datetime, "invalid")),
+    ],
+)
+@pytest.mark.asyncio
+async def test_invalid_actor_context_shape_precedes_scope_escalation(
+    bad_context: ActorContext,
+) -> None:
+    invalid_actor = replace(actor(), actor_context=bad_context)
+    escalated = replace(
+        request(),
+        effective_scopes=(READ_SCOPE, WRITE_SCOPE),
+    )
+    fence = FenceSpy()
+    lookup = LookupSpy(None)
+    with pytest.raises(AuthenticationRequired) as caught:
+        await authorize(
+            invalid_actor,
+            policy(invalid_actor, allowed_scopes=(READ_SCOPE, WRITE_SCOPE)),
+            escalated,
+            GateSpies(fence, lookup),
+        )
+    assert caught.value.status_code == HTTP_UNAUTHORIZED
+    assert fence.current_calls == []
+    assert lookup.queries == []
+
+
+@pytest.mark.parametrize(
+    "malformed_actor",
+    [
+        replace(
+            actor(),
+            authenticated_caller=cast(AuthenticatedCaller, object()),
+        ),
+        replace(actor(), actor_context=cast(ActorContext, object())),
+        replace(
+            actor(),
+            actor_context=replace(
+                actor().actor_context,
+                authenticated_client_id="client-other",
+            ),
+        ),
+        replace(
+            actor(),
+            actor_context=replace(
+                actor().actor_context,
+                actor_context_not_after=datetime(2026, 11, 25, 8, 0),
+            ),
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_caller_context_and_client_failures_precede_scope_escalation(
+    malformed_actor: VerifiedActor,
+) -> None:
+    escalated = replace(
+        request(),
+        effective_scopes=(READ_SCOPE, WRITE_SCOPE),
+    )
+    fence = FenceSpy()
+    lookup = LookupSpy(None)
+    valid_policy = policy(actor(), allowed_scopes=(READ_SCOPE, WRITE_SCOPE))
+    with pytest.raises(AuthenticationRequired) as caught:
+        await authorize(
+            malformed_actor,
+            valid_policy,
+            escalated,
+            GateSpies(fence, lookup),
+        )
+    assert caught.value.status_code == HTTP_UNAUTHORIZED
+    assert fence.current_calls == []
+    assert lookup.queries == []
+
+
+@pytest.mark.parametrize(
+    "verified_actor",
+    [
+        caller_only_actor(),
+        replace(
+            actor(),
+            actor_context=replace(
+                actor().actor_context,
+                source=ActorSource.ARS_DELEGATION_TOKEN,
+            ),
+        ),
+        replace(
+            actor(),
+            actor_context=replace(
+                actor().actor_context,
+                source=ActorSource.SERVER_SESSION,
+            ),
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_structurally_valid_actor_sources_reach_the_fence(
+    verified_actor: VerifiedActor,
+) -> None:
+    fence = FenceSpy()
+    lookup = LookupSpy(None)
+    decision = await authorize(
+        verified_actor,
+        policy(verified_actor),
+        request(task_id=None),
+        GateSpies(fence, lookup),
+    )
+    assert len(fence.current_calls) == 1
+    assert fence.current_calls[0][0].actor_context.source is verified_actor.actor_context.source
+    assert decision.task_revision is None
     assert lookup.queries == []
 
 

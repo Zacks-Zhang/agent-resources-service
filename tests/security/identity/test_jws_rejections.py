@@ -66,7 +66,8 @@ def test_unknown_header_is_rejected() -> None:
         preflight_compact(token)
 
 
-def test_duplicate_json_member_is_rejected_after_valid_signature() -> None:
+@pytest.mark.asyncio
+async def test_duplicate_json_member_is_rejected_after_valid_signature() -> None:
     key = signing_key()
     duplicate = PAYLOAD.replace(
         '"jti":"sentinel-assertion-jti"',
@@ -79,8 +80,12 @@ def test_duplicate_json_member_is_rejected_after_valid_signature() -> None:
         key,
         algorithms={"EdDSA"},
     )
+    source = FactSource.valid(key)
     with pytest.raises(IdentityVerificationError):
-        preflight_compact(token)
+        await CallerActorVerifier(source).verify(
+            token, caller(), "ars://resource", "workspace-a", now=NOW
+        )
+    assert source.calls == ["key"]
 
 
 @pytest.mark.asyncio

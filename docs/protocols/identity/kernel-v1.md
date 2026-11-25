@@ -185,7 +185,8 @@ Redis、本地 epoch 或旧正向缓存替代。请求携带已认证 caller 及
 精确事实坐标；响应至少含 contract/schema version、tenant/caller、`fence_epoch`、
 `last_revocation_id`、`updated_at`、每个涉及事实的 revision/state/revoked_at 及
 `snapshot_digest`。原始 primary 查询结果若未携带 digest，adapter 只能对本次单 SQL 结果计算
-并注入 digest；公共解析入口必须拒绝缺失、格式错误或不匹配的 digest。
+并注入 digest；已携带的 digest 必须按完整 preimage 精确重算并比较，adapter 不得先丢弃再用
+重算值覆写。公共解析入口必须拒绝缺失、格式错误或不匹配的 digest。
 
 后端必须用一条 SQL 语句在一次数据库 statement snapshot 中同时读取 caller fence 行和全部
 目标事实，例如先 `VALUES/unnest` 精确坐标再 join/aggregate；不能先读 fence、再另发 SELECT
@@ -207,6 +208,12 @@ snapshot_digest = sha256: + lowercase_hex(
 事实、revoked 终态及重算后的 digest。响应无法形成可信快照（版本/digest/结构/终止状态不
 一致）时是 `task_authorization_unavailable`；快照可信且完整地证明所需事实已撤销时，是当前
 身份认证失败。两者都发生在 task 查询前。
+
+`client` 与 `clients[]` 不是两个可独立选择的授权来源。`client` 是当前请求 client 的权威副本，
+`clients[]` 中必须恰有一行具有同一 `client_id`，且该行与 `client` 的全部冻结字段完全相等；
+重复行、零行或任意字段不一致均使快照不可用。`clients[]` 可以含同 caller 的其他 client，
+但任一事实数组或 `client` 中不得出现不同 tenant/caller。解析器必须直接拒绝 foreign row，
+不能先过滤再继续使用剩余行。
 
 必需事实按 `ActorContext.source` 条件化：
 
@@ -233,6 +240,14 @@ session 和 delegation fact 还必须精确绑定 authenticated `client_id`；�
    全部回滚。
 4. 只有提交成功后才更新本地缓存或通知；事件丢失不能使旧 allow 复活，远端消费也不能替代
    primary 读取。
+
+撤销链必须可独立由快照证明闭合：`revocation_id` 和 `last_revocation_id` 必须是规范 UUID，
+`revocation_id` 唯一，`fence_epoch` 必须从 2 开始连续覆盖到当前 fence，最后一条记录必须是
+当前 epoch 且其 ID 等于 `last_revocation_id`。除轮换事件外，每条记录还必须与对应终态事实的
+tenant/caller、issuer、ID、revision、revocation revision 和 revoked_at 闭合。session 记录按
+嵌套 `session.issuer/session.id` 关联；直接 `SESSION_REVOKED` 与非轮换的 session 终态使用同一
+嵌套坐标，不能读取不存在的扁平 session 字段。`SESSION_ROTATED` 则关联旧 session ID，并要求
+该行 revision 已推进到撤销记录给出的 generation。
 
 受保护 Task 的入口顺序固定为：认证 caller → 验证 assertion 并得到精确事实坐标和 ActorContext
 → 在任何 task 查询前同步读取并校验 primary fence → 校验当前策略、必要 ACL/grant 和稳定 owner

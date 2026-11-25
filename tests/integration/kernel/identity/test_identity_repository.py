@@ -211,11 +211,37 @@ def _caller_only_payload() -> tuple[dict[str, object], FenceRequirement]:
             "updated_at": timestamp,
             "revoked_at": None,
         },
-        "clients": [],
+        "clients": [
+            {
+                "tenant_id": caller.tenant_id,
+                "caller_id": caller.caller_id,
+                "client_id": caller.client_id,
+                "scopes": [READ_SCOPE],
+                "scope_digest": scope_set_digest([READ_SCOPE]),
+                "state": "ACTIVE",
+                "revision": 1,
+                "revocation_revision": 0,
+                "created_at": timestamp,
+                "updated_at": timestamp,
+                "revoked_at": None,
+            }
+        ],
         "issuer_scopes": [],
         "signing_keys": [
-            {"issuer": "issuer-a", "key_id": "key-a", "caller_metadata": "kept"},
-            {"issuer": "issuer-z", "key_id": "key-z", "caller_metadata": "second"},
+            {
+                "tenant_id": caller.tenant_id,
+                "caller_id": caller.caller_id,
+                "issuer": "issuer-a",
+                "key_id": "key-a",
+                "caller_metadata": "kept",
+            },
+            {
+                "tenant_id": caller.tenant_id,
+                "caller_id": caller.caller_id,
+                "issuer": "issuer-z",
+                "key_id": "key-z",
+                "caller_metadata": "second",
+            },
         ],
         "sessions": [],
         "delegations": [],
@@ -690,13 +716,20 @@ async def test_fence_client_context_and_key_defenses(
             changed[name] = value
         else:
             changed[name] = value
+        changed_payload = deepcopy(raw)
+        changed_payload["client"] = changed
+        if name != "extra":
+            cast(list[dict[str, object]], changed_payload["clients"])[0] = deepcopy(changed)
         with pytest.raises(expected):
-            _snapshot({**raw, "client": changed}, requirement, now=now)
+            _snapshot(changed_payload, requirement, now=now)
     narrow = deepcopy(client)
     narrow["scopes"] = ["resources:other"]
     narrow["scope_digest"] = scope_set_digest(["resources:other"])
+    narrow_payload = deepcopy(raw)
+    narrow_payload["client"] = narrow
+    cast(list[dict[str, object]], narrow_payload["clients"])[0] = deepcopy(narrow)
     with pytest.raises(FenceRejected):
-        _snapshot({**raw, "client": narrow}, requirement, now=now)
+        _snapshot(narrow_payload, requirement, now=now)
 
     context = requirement.actor_context
     for changed in (
@@ -732,6 +765,77 @@ async def test_fence_client_context_and_key_defenses(
         )
         with pytest.raises(expected):
             _snapshot(changed, requirement, now=now)
+
+
+@pytest.mark.asyncio
+async def test_client_snapshot_has_one_authoritative_matching_row(
+    session_factory: async_sessionmaker[AsyncSession], identity_scope: IdentityScope
+) -> None:
+    seed = await seed_identity(session_factory, identity_scope)
+    raw = await _payload(session_factory, identity_scope)
+    requirement = _requirement(seed)
+
+    inconsistent = deepcopy(raw)
+    clients = cast(list[dict[str, object]], inconsistent["clients"])
+    clients[0]["state"] = "REVOKED"
+    clients[0]["revision"] = SECOND_REVISION
+    clients[0]["revocation_revision"] = SECOND_REVISION
+    clients[0]["revoked_at"] = datetime.now(UTC).isoformat()
+    with pytest.raises(FenceUnavailable):
+        _snapshot(inconsistent, requirement)
+
+    duplicate = deepcopy(raw)
+    duplicate_clients = cast(list[dict[str, object]], duplicate["clients"])
+    duplicate_clients.append(deepcopy(duplicate_clients[0]))
+    with pytest.raises(FenceUnavailable):
+        _snapshot(duplicate, requirement)
+
+
+@pytest.mark.asyncio
+async def test_any_foreign_identity_fact_makes_the_snapshot_unavailable(
+    session_factory: async_sessionmaker[AsyncSession], identity_scope: IdentityScope
+) -> None:
+    seed = await seed_identity(session_factory, identity_scope)
+    material = public_key("foreign-scope-key")
+    await register_successor_key(
+        session_factory,
+        seed,
+        key_id="foreign-scope-key",
+        public_material=material,
+        fingerprint=public_key_fingerprint(material),
+    )
+    async with identity_transaction(session_factory, identity_scope) as session:
+        await IdentityRepository(session).revoke_fact(
+            tenant_id=seed.scope.tenant_id,
+            caller_id=seed.scope.caller_id,
+            subject_kind=IdentityFactKind.SIGNING_KEY,
+            subject_issuer=seed.issuer,
+            subject_id="foreign-scope-key",
+            reason_code="KEY_RETIRED",
+            operation_id=operation_id(),
+            evidence_digest=digest("foreign-scope-key-revoked"),
+        )
+    raw = await _payload(session_factory, identity_scope)
+    requirement = _requirement(seed)
+
+    for name in (
+        "clients",
+        "issuer_scopes",
+        "signing_keys",
+        "sessions",
+        "delegations",
+        "revocations",
+    ):
+        changed = deepcopy(raw)
+        first = cast(list[dict[str, object]], changed[name])[0]
+        first["caller_id"] = "foreign-caller"
+        with pytest.raises(FenceUnavailable):
+            _snapshot(changed, requirement)
+
+    foreign_client = deepcopy(raw)
+    cast(dict[str, object], foreign_client["client"])["tenant_id"] = "foreign-tenant"
+    with pytest.raises(FenceUnavailable):
+        _snapshot(foreign_client, requirement)
 
 
 @pytest.mark.asyncio
@@ -801,6 +905,13 @@ async def test_fence_repository_failures_and_fence_order(
     cast(dict[str, object], arithmetic["fence"])["fence_epoch"] = False
     with pytest.raises(FenceUnavailable):
         fence_module._decision_from_raw(arithmetic, requirement, now=now)
+    sealed = seal_snapshot_payload(raw)
+    sealed_decision = fence_module._decision_from_raw(sealed, requirement, now=now)
+    assert sealed_decision.snapshot.snapshot_digest == sealed["snapshot_digest"]
+    bad_digest = deepcopy(sealed)
+    bad_digest["snapshot_digest"] = "sha256:" + "0" * 64
+    with pytest.raises(FenceUnavailable):
+        fence_module._decision_from_raw(bad_digest, requirement, now=now)
     async with session_factory() as unset_scope, unset_scope.begin():
         with pytest.raises(FenceUnavailable):
             await IdentityFenceRepository(unset_scope).get_current(requirement, now=now)
@@ -873,6 +984,12 @@ async def test_revocation_records_are_complete_and_closed_to_fence(
     cast(list[dict[str, object]], missing_record["revocations"]).pop()
     with pytest.raises(FenceUnavailable):
         _snapshot(missing_record, requirement)
+    invalid_uuid = deepcopy(raw)
+    invalid_record = cast(list[dict[str, object]], invalid_uuid["revocations"])[0]
+    invalid_record["revocation_id"] = "not-a-uuid"
+    cast(dict[str, object], invalid_uuid["fence"])["last_revocation_id"] = "not-a-uuid"
+    with pytest.raises(FenceUnavailable):
+        _snapshot(invalid_uuid, requirement)
     terminal_mismatch = deepcopy(raw)
     closure_key = next(
         item
@@ -1036,7 +1153,7 @@ async def test_signing_key_lookup_is_scoped_by_issuer_and_recomputes_fingerprint
             )
 
 
-def test_revocation_primitive_fail_closed_and_scope_filtered() -> None:
+def test_revocation_primitive_rejects_any_foreign_scope() -> None:
     _, requirement = _caller_only_payload()
     caller = requirement.caller
     with pytest.raises(ValueError):
@@ -1051,17 +1168,39 @@ def test_revocation_primitive_fail_closed_and_scope_filtered() -> None:
         revocation_module._facts({}, "revocations", caller)
     with pytest.raises(ValueError):
         revocation_module._facts({"revocations": [1]}, "revocations", caller)
-    scoped = revocation_module._facts(
-        {
-            "revocations": [
-                {"tenant_id": caller.tenant_id, "caller_id": caller.caller_id, "id": "own"},
-                {"tenant_id": caller.tenant_id, "caller_id": "other", "id": "foreign"},
-            ]
-        },
-        "revocations",
-        caller,
-    )
-    assert [item["id"] for item in scoped] == ["own"]
+    with pytest.raises(ValueError):
+        revocation_module._uuid(str(uuid4()).upper())
+    with pytest.raises(ValueError):
+        revocation_module._facts(
+            {
+                "revocations": [
+                    {
+                        "tenant_id": caller.tenant_id,
+                        "caller_id": caller.caller_id,
+                        "id": "own",
+                    },
+                    {
+                        "tenant_id": caller.tenant_id,
+                        "caller_id": "other",
+                        "id": "foreign",
+                    },
+                ]
+            },
+            "revocations",
+            caller,
+        )
+    with pytest.raises(ValueError):
+        revocation_module._validate_revoked_subject(
+            {"clients": []},
+            {
+                "subject_kind": "CALLER_CLIENT",
+                "subject_issuer": "issuer-other",
+                "subject_id": caller.client_id,
+                "fact_revision": SECOND_REVISION,
+                "reason_code": "CLIENT_DISABLED",
+            },
+            caller,
+        )
 
 
 @pytest.mark.asyncio
@@ -1157,3 +1296,10 @@ async def test_revocation_helper_accepts_scoped_client_terminal_record(
         "revocation_id"
     ]
     assert revocation_module.validate_revocation_chain(client_revoked, caller)[0] == FENCE_EPOCH_TWO
+
+    issuer_mismatch = deepcopy(client_revoked)
+    cast(list[dict[str, object]], issuer_mismatch["revocations"])[0]["subject_issuer"] = (
+        "other-client"
+    )
+    with pytest.raises(ValueError, match="invalid revocation chain"):
+        revocation_module.validate_revocation_chain(issuer_mismatch, caller)

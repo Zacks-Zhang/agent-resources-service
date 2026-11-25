@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
+from uuid import UUID
 
 from ._validation import aware_utc, ensure_digest, positive_integer
 from .primitives import AuthenticatedCaller
@@ -38,12 +39,21 @@ def _facts(
     for value in values:
         if not isinstance(value, dict):
             raise ValueError("invalid snapshot fact")
-        if (
-            value.get("tenant_id") == caller.tenant_id
-            and value.get("caller_id") == caller.caller_id
-        ):
-            result.append(dict(value))
+        if value.get("tenant_id") != caller.tenant_id or value.get("caller_id") != caller.caller_id:
+            raise ValueError("foreign snapshot fact")
+        result.append(dict(value))
     return result
+
+
+def _uuid(value: object) -> str:
+    text = _text(value)
+    try:
+        parsed = UUID(text)
+    except ValueError:
+        raise ValueError("invalid revocation UUID") from None
+    if str(parsed) != text:
+        raise ValueError("invalid revocation UUID")
+    return text
 
 
 def _find(items: list[dict[str, object]], **criteria: object) -> dict[str, object] | None:
@@ -64,7 +74,7 @@ def validate_revocation_chain(
     identifiers: set[str] = set()
     epochs: list[int] = []
     for revocation in revocations:
-        identifier = _text(revocation.get("revocation_id"))
+        identifier = _uuid(revocation.get("revocation_id"))
         if identifier in identifiers:
             raise ValueError("invalid revocation chain") from None
         identifiers.add(identifier)
@@ -93,8 +103,7 @@ def validate_revocation_chain(
         if last_id is not None or fence_epoch != 1:
             raise ValueError("invalid revocation chain") from None
         return fence_epoch, None
-    if not isinstance(last_id, str):
-        raise ValueError("invalid revocation chain") from None
+    last_id = _uuid(last_id)
     last = _find(revocations, revocation_id=last_id)
     if last is None or last.get("fence_epoch") != fence_epoch:
         raise ValueError("invalid revocation chain") from None
@@ -128,27 +137,33 @@ def _validate_revoked_subject(
         ):
             raise ValueError("invalid revocation chain") from None
         return
-    rows = {
-        "CALLER_CLIENT": (_facts(payload, "clients", caller), "client_id", subject),
-        "ISSUER_SCOPE": (_facts(payload, "issuer_scopes", caller), "issuer", subject),
-        "SIGNING_KEY": (_facts(payload, "signing_keys", caller), "key_id", subject),
-        "SESSION": (_facts(payload, "sessions", caller), "session_id", subject),
-        "DELEGATION": (_facts(payload, "delegations", caller), "grant_ref", subject),
-    }
-    try:
-        candidates, id_field, expected_id = rows[kind]
-    except KeyError:
+    if kind == "SESSION":
+        row = next(
+            (
+                candidate
+                for candidate in _facts(payload, "sessions", caller)
+                if _object(candidate["session"])["issuer"] == issuer
+                and _object(candidate["session"])["id"] == subject
+            ),
+            None,
+        )
+    else:
+        fact_specs = {
+            "CALLER_CLIENT": ("clients", "client_id"),
+            "ISSUER_SCOPE": ("issuer_scopes", "issuer"),
+            "SIGNING_KEY": ("signing_keys", "key_id"),
+            "DELEGATION": ("delegations", "grant_ref"),
+        }
+        try:
+            fact_name, id_field = fact_specs[kind]
+        except KeyError:
+            raise ValueError("invalid revocation chain") from None
+        criteria: dict[str, object] = {id_field: subject}
+        if kind in {"SIGNING_KEY", "DELEGATION"}:
+            criteria["issuer"] = issuer
+        row = _find(_facts(payload, fact_name, caller), **criteria)
+    if kind in {"CALLER_CLIENT", "ISSUER_SCOPE"} and issuer != subject:
         raise ValueError("invalid revocation chain") from None
-    criteria: dict[str, object] = {id_field: expected_id}
-    if kind in {"SIGNING_KEY", "DELEGATION", "SESSION"}:
-        criteria[
-            "issuer"
-            if kind == "DELEGATION"
-            else "session_issuer"
-            if kind == "SESSION"
-            else "issuer"
-        ] = issuer
-    row = _find(candidates, **criteria)
     if (
         row is None
         or row.get("state") != "REVOKED"
@@ -156,3 +171,4 @@ def _validate_revoked_subject(
         or row.get("revocation_revision") != revision
     ):
         raise ValueError("invalid revocation chain") from None
+    _time(row.get("revoked_at"))

@@ -30,6 +30,11 @@ def test_committed_revocation_overrides_local_views() -> None:
     pass
 
 
+@scenario(FEATURE, "Direct session revocation rejects only the revoked session")
+def test_direct_session_revocation_is_isolated() -> None:
+    pass
+
+
 @scenario(FEATURE, "The second creation fence prevents a revoked upstream action")
 def test_second_creation_fence_blocks_upstream() -> None:
     pass

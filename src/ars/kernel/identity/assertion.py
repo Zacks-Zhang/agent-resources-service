@@ -24,6 +24,7 @@ from .facts import (
 )
 from .jws import (
     CompactEnvelope,
+    decode_compact_payload,
     key_fingerprint,
     preflight_compact,
     validate_compact_signature,
@@ -112,7 +113,7 @@ class CallerActorVerifier:
         envelope = preflight_compact(assertion_jws)
         key = await self._key_fact(authenticated_caller, envelope)
         validate_compact_signature(assertion_jws, envelope, key, current)
-        claims = claims_from_mapping(envelope.claims)
+        claims = claims_from_mapping(decode_compact_payload(envelope))
         expires_at = _validate_claim_times(claims, current, self._max_clock_skew_seconds)
         self._validate_bindings(claims, key, authenticated_caller, audience, workspace_id)
         session, session_expiry = await self._verified_session(
@@ -142,11 +143,8 @@ class CallerActorVerifier:
     async def _key_fact(
         self, caller: AuthenticatedCaller, envelope: CompactEnvelope
     ) -> SigningKeyFact:
-        issuer = envelope.claims.get("iss")
-        if not isinstance(issuer, str) or not issuer:
-            raise IdentityVerificationError(VerificationReason.CLAIMS_INVALID)
         key = await _source_value(
-            self._source.get_signing_key(caller, issuer, envelope.header["kid"])
+            self._source.get_signing_key(caller, envelope.issuer, envelope.header["kid"])
         )
         if key is None:
             raise IdentityVerificationError(VerificationReason.KEY_MISSING)

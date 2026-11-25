@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import AsyncGenerator
+import os
+import subprocess
+import sys
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -41,6 +44,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+import ars.kernel.identity._revocations as revocation_module
 from ars.kernel.identity._validation import scope_set_digest
 from ars.kernel.identity.assertion import CallerActorVerifier
 from ars.kernel.identity.errors import IdentityVerificationError
@@ -79,6 +83,7 @@ from ars.kernel.identity.primitives import (
     EndUser,
     SessionIdentity,
 )
+from ars.kernel.identity.repository import IdentityFactKind, IdentityRepository
 
 ACTION = "mcp.task.get"
 RESOURCE = "task:feature-one"
@@ -95,10 +100,53 @@ EXPECTED_SIGNING_REJECTIONS = 3
 EXPECTED_BINDING_REJECTIONS = 14
 EXPECTED_INDEPENDENT_INSTANCES = 2
 SECRET_SENTINEL = "sentinel-assertion-token-private-key-value"
+PEER_CLIENT_ID = "client-two"
+PEER_SESSION_ID = "session-two"
+PEER_GRANT_REF = "grant-two"
 
 
 def _digest(label: str) -> str:
     return "sha256:" + hashlib.sha256(label.encode()).hexdigest()
+
+
+_DIGEST_PROBE = """
+import json
+import os
+import sys
+
+from ars.contracts.identity import (
+    actor_context_digest,
+    actor_verification_evidence_digest,
+)
+from ars.kernel.identity.fence import seal_snapshot_payload
+
+bundle = json.load(sys.stdin)
+print(json.dumps({
+    "actor": actor_context_digest(bundle["actor"]),
+    "evidence": actor_verification_evidence_digest(bundle["evidence"]),
+    "hash_seed": os.environ["PYTHONHASHSEED"],
+    "pid": os.getpid(),
+    "snapshot": seal_snapshot_payload(bundle["snapshot"])["snapshot_digest"],
+}, sort_keys=True))
+"""
+
+
+def _digest_probe(bundle: Mapping[str, object], hash_seed: str) -> dict[str, object]:
+    environment = os.environ.copy()
+    environment["PYTHONHASHSEED"] = hash_seed
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    completed = subprocess.run(
+        [sys.executable, "-c", _DIGEST_PROBE],
+        input=json.dumps(bundle),
+        capture_output=True,
+        check=True,
+        env=environment,
+        text=True,
+        timeout=30,
+    )
+    result = json.loads(completed.stdout)
+    assert isinstance(result, dict)
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +353,10 @@ class FeatureState:
     verification_errors: list[IdentityVerificationError] | None = None
     verification_calls: list[list[str]] | None = None
     verified_actors: list[VerifiedActor] | None = None
+    digest_probes: list[dict[str, object]] | None = None
+    revoked_session_error: Exception | None = None
+    remaining_decision: TaskAuthorizationDecision | None = None
+    peer_key_fingerprint: str | None = None
     remote_material_loads: int = 0
     atomic_snapshot: dict[str, object] | None = None
     atomic_failure: Exception | None = None
@@ -361,6 +413,8 @@ def _seed_state(
 class ActorOptions(TypedDict, total=False):
     key_id: str
     key_fingerprint: str
+    client_id: str
+    session_id: str
     session_epoch: str
     chain: tuple[DelegationEntry, ...]
     evidence_label: str
@@ -373,13 +427,15 @@ def _actor(
 ) -> VerifiedActor:
     key_id = options.get("key_id", "key-one")
     key_fingerprint = options.get("key_fingerprint", seed.key_fingerprint)
+    client_id = options.get("client_id", seed.client_id)
+    session_id = options.get("session_id", seed.session_id)
     session_epoch = options.get("session_epoch", "epoch-one")
     chain = options.get("chain", (_delegation(seed, seed.grant_ref),))
     evidence_label = options.get("evidence_label", "initial-verification")
     caller = AuthenticatedCaller(
         tenant_id=seed.scope.tenant_id,
         caller_id=seed.scope.caller_id,
-        client_id=seed.client_id,
+        client_id=client_id,
         scopes=(ADMIN_SCOPE, READ_SCOPE),
         credential_generation_digest=_digest("feature-credential-generation"),
         not_after=now + timedelta(hours=2),
@@ -388,10 +444,10 @@ def _actor(
         source=ActorSource.CALLER_ASSERTION,
         actor_issuer=seed.issuer,
         actor_subject="subject-one",
-        authenticated_client_id=seed.client_id,
+        authenticated_client_id=client_id,
         end_user=EndUser("https://users.example.test", "user-one"),
         agent=Agent("https://agents.example.test", AGENT_ID),
-        session=SessionIdentity(seed.session_issuer, seed.session_id, session_epoch),
+        session=SessionIdentity(seed.session_issuer, session_id, session_epoch),
         delegation_chain=chain,
         assertion_audience=AUDIENCE,
         assertion_key_id=key_id,
@@ -742,6 +798,205 @@ def direct_primary_read(feature_state: FeatureState) -> None:
     assert feature_state.event_deliveries == 0
     assert feature_state.errors is not None
     assert all(isinstance(error, AuthenticationRequired) for error in feature_state.errors)
+
+
+@given("two active sessions belong to different clients of one authenticated caller")
+def two_active_sessions_for_distinct_clients(
+    identity_postgres: IdentityPostgres,
+    identity_scope: IdentityScope,
+    feature_state: FeatureState,
+) -> None:
+    _seed_state(identity_postgres, identity_scope, feature_state)
+    assert feature_state.seed is not None
+    seed = feature_state.seed
+    material = public_key("peer-key")
+    fingerprint = public_key_fingerprint(material)
+    feature_state.peer_key_fingerprint = fingerprint
+
+    async def register_peer(factory: async_sessionmaker[AsyncSession]) -> None:
+        async with identity_transaction(factory, identity_scope) as session:
+            repository = IdentityRepository(session)
+            await repository.register_client(
+                tenant_id=seed.scope.tenant_id,
+                caller_id=seed.scope.caller_id,
+                client_id=PEER_CLIENT_ID,
+                scopes=[READ_SCOPE],
+                scope_digest=scope_set_digest([READ_SCOPE]),
+                operation_id=operation_id(),
+                evidence_digest=digest("peer-client"),
+            )
+            await repository.register_signing_key(
+                tenant_id=seed.scope.tenant_id,
+                caller_id=seed.scope.caller_id,
+                issuer=seed.issuer,
+                key_id="key-two",
+                public_key=material,
+                key_fingerprint=fingerprint,
+                allowed_client_ids=[PEER_CLIENT_ID],
+                allowed_audiences=[AUDIENCE],
+                allowed_workspaces=["workspace-one"],
+                allowed_end_user_issuers=["https://users.example.test"],
+                allowed_agent_ids=[AGENT_ID],
+                allowed_agent_scopes=[READ_SCOPE],
+                allowed_session_issuers=[seed.session_issuer],
+                session_mode=SessionMode.CALLER_ASSERTED,
+                not_before=seed.not_before,
+                not_after=seed.not_after,
+                operation_id=operation_id(),
+                evidence_digest=digest("peer-key"),
+            )
+            await repository.register_session(
+                tenant_id=seed.scope.tenant_id,
+                caller_id=seed.scope.caller_id,
+                session_issuer=seed.session_issuer,
+                session_id=PEER_SESSION_ID,
+                session_epoch="epoch-one",
+                client_id=PEER_CLIENT_ID,
+                signing_key_issuer=seed.issuer,
+                signing_key_id="key-two",
+                not_before=seed.not_before,
+                not_after=seed.not_after,
+                operation_id=operation_id(),
+                evidence_digest=digest("peer-session"),
+            )
+            await repository.register_delegation(
+                tenant_id=seed.scope.tenant_id,
+                caller_id=seed.scope.caller_id,
+                grant_ref=PEER_GRANT_REF,
+                issuer=seed.issuer,
+                subject="subject-one",
+                audience=AUDIENCE,
+                client_id=PEER_CLIENT_ID,
+                scopes=[READ_SCOPE],
+                scope_digest=scope_set_digest([READ_SCOPE]),
+                delegation_key_issuer=seed.issuer,
+                delegation_key_id="key-two",
+                delegation_key_fingerprint=fingerprint,
+                expires_at=seed.delegation_expires_at,
+                operation_id=operation_id(),
+                evidence_digest=digest("peer-delegation"),
+            )
+
+    async def setup() -> None:
+        async with _session_factory(identity_postgres) as factory:
+            await register_peer(factory)
+
+    asyncio.run(setup())
+
+
+@when("one session is directly revoked")
+def direct_session_revocation_commits(
+    identity_postgres: IdentityPostgres,
+    identity_scope: IdentityScope,
+    feature_state: FeatureState,
+) -> None:
+    assert feature_state.seed is not None
+    seed = feature_state.seed
+
+    async def revoke() -> None:
+        async with (
+            _session_factory(identity_postgres) as factory,
+            identity_transaction(factory, identity_scope) as session,
+        ):
+            await IdentityRepository(session).revoke_fact(
+                tenant_id=seed.scope.tenant_id,
+                caller_id=seed.scope.caller_id,
+                subject_kind=IdentityFactKind.SESSION,
+                subject_issuer=seed.session_issuer,
+                subject_id=seed.session_id,
+                reason_code="SESSION_REVOKED",
+                operation_id=operation_id(),
+                evidence_digest=digest("direct-session-revocation"),
+            )
+
+    asyncio.run(revoke())
+
+
+@then("the revoked session receives an authentication rejection")
+def revoked_session_is_authentication_failure(
+    identity_postgres: IdentityPostgres,
+    identity_scope: IdentityScope,
+    feature_state: FeatureState,
+) -> None:
+    assert feature_state.seed is not None and feature_state.now is not None
+    actor = _actor(feature_state.seed, feature_state.now)
+    caller = actor.authenticated_caller
+
+    async def assert_chain_closed() -> None:
+        async with _session_factory(identity_postgres) as factory:
+            raw = await get_snapshot(factory, identity_scope)
+        revocation_module.validate_revocation_chain(raw, caller)
+
+    asyncio.run(assert_chain_closed())
+    policy = _policy(actor, observed_at=feature_state.now - timedelta(seconds=1))
+    lookup = CountingLookup(None)
+    _, error = asyncio.run(
+        _authorize_on_new_connection(
+            identity_postgres,
+            AuthorizationInputs(
+                scope=identity_scope,
+                actor=actor,
+                policy=policy,
+                request=_create_request(),
+                lookup=lookup,
+                now=feature_state.now,
+            ),
+        )
+    )
+    assert isinstance(error, AuthenticationRequired)
+    assert error.status_code == HTTP_UNAUTHORIZED
+    assert lookup.calls == 0
+    feature_state.revoked_session_error = error
+
+
+@then("the other session completes the protected operation")
+def peer_session_remains_usable(
+    identity_postgres: IdentityPostgres,
+    identity_scope: IdentityScope,
+    feature_state: FeatureState,
+) -> None:
+    assert (
+        feature_state.seed is not None
+        and feature_state.now is not None
+        and feature_state.peer_key_fingerprint is not None
+        and isinstance(feature_state.revoked_session_error, AuthenticationRequired)
+    )
+    seed = feature_state.seed
+    peer = _actor(
+        seed,
+        feature_state.now,
+        key_id="key-two",
+        key_fingerprint=feature_state.peer_key_fingerprint,
+        client_id=PEER_CLIENT_ID,
+        session_id=PEER_SESSION_ID,
+        chain=(_delegation(seed, PEER_GRANT_REF),),
+    )
+    policy = _policy(peer, observed_at=feature_state.now - timedelta(seconds=1))
+    lookup = CountingLookup(None)
+
+    async def authorize_and_confirm() -> TaskAuthorizationDecision:
+        async with (
+            _session_factory(identity_postgres) as factory,
+            identity_transaction(factory, identity_scope) as session,
+        ):
+            authorizer = TaskEntryAuthorizer(
+                lookup,
+                IdentityFenceRepository(session, factory),
+            )
+            decision = await authorizer.authorize(
+                peer,
+                policy,
+                _create_request(),
+                now=feature_state.now,
+            )
+            return await authorizer.confirm_before_send(
+                decision,
+                policy,
+                now=feature_state.now,
+            )
+
+    feature_state.remaining_decision = asyncio.run(authorize_and_confirm())
+    assert lookup.calls == 0
 
 
 @given("task creation has committed an unused authorization binding")
@@ -1336,7 +1591,7 @@ def binding_mismatches_stop_before_lookup(feature_state: FeatureState) -> None:
     assert feature_state.lookup_counts == [0]
 
 
-@given("equivalent signed identities verified by independent kernel instances")
+@given("equivalent actor identities are evaluated by independent kernel processes")
 def equivalent_signed_identities(
     identity_postgres: IdentityPostgres,
     identity_scope: IdentityScope,
@@ -1351,30 +1606,54 @@ def equivalent_signed_identities(
     )
 
 
-@when("verification timestamps, request identifiers, and token generation change")
-def independent_instance_evidence_changes(feature_state: FeatureState) -> None:
-    assert feature_state.signed is not None and feature_state.now is not None
-    fixture = feature_state.signed
-    second_claims = deepcopy(fixture.claims)
-    second_claims["jti"] = "sentinel-independent-instance-two"
-    first = asyncio.run(
-        _verify_signed(
-            fixture,
-            BddFactSource.from_fixture(fixture),
-            fixture.token(),
-            feature_state.now,
-            "request-instance-a",
-        )
+@when("verification timestamps, worker identities, and process hash seeds change")
+def independent_instance_evidence_changes(
+    identity_postgres: IdentityPostgres,
+    identity_scope: IdentityScope,
+    feature_state: FeatureState,
+) -> None:
+    assert (
+        feature_state.seed is not None
+        and feature_state.now is not None
+        and feature_state.signed is not None
     )
-    second = asyncio.run(
-        _verify_signed(
-            fixture,
-            BddFactSource.from_fixture(fixture),
-            fixture.token(second_claims),
-            feature_state.now + timedelta(seconds=1),
-            "request-instance-b",
-        )
+    seed = feature_state.seed
+    first = _actor(seed, feature_state.now, evidence_label="request-instance-a")
+    second = _actor(seed, feature_state.now, evidence_label="request-instance-b")
+    first = replace(
+        first,
+        evidence=replace(first.evidence, instance_id="proc-seed-1"),
     )
+    second = replace(
+        second,
+        evidence=replace(second.evidence, instance_id="proc-seed-98765"),
+    )
+
+    async def snapshot_payload() -> dict[str, object]:
+        async with _session_factory(identity_postgres) as factory:
+            return await get_snapshot(factory, identity_scope)
+
+    snapshot = asyncio.run(snapshot_payload())
+    probes = [
+        _digest_probe(
+            {
+                "actor": first.actor_context.to_mapping(),
+                "evidence": first.evidence.to_mapping(),
+                "snapshot": snapshot,
+            },
+            "1",
+        ),
+        _digest_probe(
+            {
+                "actor": second.actor_context.to_mapping(),
+                "evidence": second.evidence.to_mapping(),
+                "snapshot": snapshot,
+            },
+            "98765",
+        ),
+    ]
+    assert probes[0]["pid"] != probes[1]["pid"]
+    feature_state.digest_probes = probes
     feature_state.verified_actors = [first, second]
     feature_state.verification_errors = []
 
@@ -1389,6 +1668,17 @@ def stable_actor_digest_matches(feature_state: FeatureState) -> None:
         feature_state.verified_actors[0].actor_context_digest
         == feature_state.verified_actors[1].actor_context_digest
     )
+    assert feature_state.digest_probes is not None
+    assert feature_state.digest_probes[0]["actor"] == feature_state.digest_probes[1]["actor"]
+
+
+@then("snapshot digests are identical across independent processes")
+def stable_snapshot_digest_matches(feature_state: FeatureState) -> None:
+    assert feature_state.digest_probes is not None
+    first, second = feature_state.digest_probes
+    assert first["pid"] != second["pid"]
+    assert first["hash_seed"] != second["hash_seed"]
+    assert first["snapshot"] == second["snapshot"]
 
 
 @then("only verification evidence changes")
@@ -1397,6 +1687,8 @@ def only_evidence_digest_changes(feature_state: FeatureState) -> None:
     first, second = feature_state.verified_actors
     assert first.evidence_digest != second.evidence_digest
     assert first.actor_context == second.actor_context
+    assert feature_state.digest_probes is not None
+    assert feature_state.digest_probes[0]["evidence"] != feature_state.digest_probes[1]["evidence"]
 
 
 async def _audit_count(

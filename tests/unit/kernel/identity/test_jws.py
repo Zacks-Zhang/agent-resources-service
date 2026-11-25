@@ -13,8 +13,11 @@ from ars.kernel.identity import (
     preflight_compact,
 )
 from ars.kernel.identity.jws import (
+    CompactEnvelope,
+    _extract_issuer,
     _strict_header,
     _strict_json,
+    decode_compact_payload,
     key_fingerprint,
     validate_compact_signature,
 )
@@ -78,8 +81,55 @@ def test_signature_reparse_failure_is_stable() -> None:
     key = jwk.generate_key("OKP", "Ed25519", {"kid": "key-1"})
     fact = _fact(key)
     token = jws.serialize_compact(
-        {"alg": "EdDSA", "kid": "key-1", "typ": "JWT"}, "{}", key, algorithms={"EdDSA"}
+        {"alg": "EdDSA", "kid": "key-1", "typ": "JWT"},
+        '{"iss":"issuer-a"}',
+        key,
+        algorithms={"EdDSA"},
     )
     envelope = preflight_compact(token)
     with pytest.raises(IdentityVerificationError):
         validate_compact_signature("\u6f22", envelope, fact, NOW)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"[]",
+        b"{}",
+        b'{"iss":7}',
+        b'{"iss":"a","iss":"b"}',
+        b'{"iss":"a" "x":"b"}',
+    ],
+)
+def test_targeted_issuer_rejects_invalid_shapes(payload: bytes) -> None:
+    with pytest.raises(IdentityVerificationError):
+        _extract_issuer(payload)
+
+
+@pytest.mark.parametrize(
+    "payload", [b'{"iss":"a"}x', b"\xff", b'{"iss"}', b'{1:"a"}', b'{"x":NaN,"iss":"a"}']
+)
+def test_targeted_issuer_rejects_malformed_tokens(payload: bytes) -> None:
+    with pytest.raises(IdentityVerificationError):
+        _extract_issuer(payload)
+
+
+def test_targeted_issuer_ignores_nested_decoy() -> None:
+    payload = b' { "nested":{"iss":"wrong"}, "iss":"right", "scope":["x"] } '
+    assert _extract_issuer(payload) == "right"
+
+
+def test_full_decode_rejects_duplicate_member() -> None:
+    envelope = CompactEnvelope(
+        header={"alg": "EdDSA", "kid": "key-1", "typ": "JWT"},
+        issuer="issuer-a",
+        payload=b'{"iss":"issuer-a","scope":["x"],"scope":["y"]}',
+    )
+    assert "scope" not in repr(envelope)
+    with pytest.raises(IdentityVerificationError):
+        decode_compact_payload(envelope)
+
+
+def test_preflight_rejects_malformed_compact() -> None:
+    with pytest.raises(IdentityVerificationError):
+        preflight_compact("not-a-compact-jws")
