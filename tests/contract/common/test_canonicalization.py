@@ -127,6 +127,37 @@ def test_scalar_serialization(value: object, expected: bytes) -> None:
 
 
 @pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (295147905179352830000, b"295147905179352830000"),
+        (295147905179352825856, b"295147905179352830000"),
+        (-295147905179352830000, b"-295147905179352830000"),
+        (-295147905179352825856, b"-295147905179352830000"),
+    ],
+)
+def test_integer_matches_exact_or_canonical_binary64_decimal(value: int, expected: bytes) -> None:
+    assert canonical_bytes(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        2**53 + 1,
+        2**53 + 3,
+        -(2**53) - 1,
+        -(2**53) - 3,
+        295147905179352825855,
+        295147905179352830001,
+        -295147905179352825855,
+        -295147905179352830001,
+    ],
+)
+def test_rejects_third_lossy_integer_decimal(value: int) -> None:
+    with pytest.raises(ValueError, match="integer"):
+        canonical_bytes(value)
+
+
+@pytest.mark.parametrize(
     "value",
     [float("nan"), float("inf"), float("-inf"), {"nested": [float("nan")]}],
 )

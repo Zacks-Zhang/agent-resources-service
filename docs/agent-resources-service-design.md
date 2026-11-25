@@ -1467,7 +1467,13 @@ erDiagram
 7. **任务执行权**：任务消息只是唤醒，worker 必须从数据库读取任务并原子 acquire lease；lease 包含 `owner、epoch、expires_at`，renew 与完成都校验 owner 和 epoch，旧 owner 的所有数据库写入带 fencing 条件。不在行锁内调用外部 provider；先提交状态与 epoch，再做网络调用，最终按 epoch 写结果。
 8. **不确定性**：超过 max attempt 进入 DLQ 和人工对账；对“已发出但未确认”的外部副作用，不因为消息重投就再次调用。消费者 commit 后未 ack 会重投，此时由 seq/inbox 忽略，不重复业务副作用。
 
+任务恢复使用统一的未对账 attempt 查询，而不是只读直接前驱。`PREPARED`、`SEND_AUTHORIZED` 总是未闭合；`OUTCOME_UNKNOWN` 在未对账或异常出现在非 unknown task 时保持阻断。`recover_attempt` 在 task 行锁内跨无行空洞选择最早未闭合 attempt；一旦 task 进入 `outcome_unknown`，recover 只能返回唯一 unknown 的幂等结果，不能恢复另一笔并形成多个 unknown。零个或多个 unknown 的损坏状态均失败关闭；resolve 必须找到唯一 unknown，较早 pending 未处理时拒绝对账；即使相同 Resolution 已保存，也必须先重验唯一 unknown 和 earlier-pending 完整性，通过后才幂等返回原证据，较晚 pending 不会被一次全局 resolved_at 批量关闭。CANCELLED 的响应丢失重试只读取本次 acquire 恢复周期内的记录，并在选择新的 pending 前返回同一结果，不把已闭合历史当作新恢复结果；处理下一笔 PREPARED 必须通过后续 acquire 开启新恢复周期。prepare、authorize、complete attempt 与 direct complete 均不得绕过其他 pending。原任务无论 resolution 为 SUCCEEDED、FAILED 或 CANCELLED，对账后都不得重新 acquire、prepare、authorize、complete 或再次发送，resolution/evidence/provider/resolved_at 不得被 acquire 清空；需要重试时必须使用独立新任务或人工显式命令，该接口不属于 F05。数据库函数与 repository 共用这些不变量，空 acquire、直接 SQL、多个未知事实和真实行锁等待后的 recover/prepare 竞赛都失败关闭且完整回滚。
+
 cloud webhook 与事件流使用同一算法，`consumer_name` 由稳定 cloud 部署身份与 subscription ID 组成，不能随进程重启或实例切换改变；同部署的多个 cloud 实例共享持久游标。cloud 在 gap 时通过上述所属域 replay API 补取，不能直接访问 ARS 数据库；只有事件已应用或已持久 park 且恢复任务已登记时才返回 webhook 2xx，否则返回可重试非 2xx。ARS 重投沿用 event ID，cloud 的游标确保 `seq=2 -> seq=1`、重复和跨实例重投不会把 task 从 succeeded 回退为 running。
+
+replay 的 batch 与空 batch 后的 aggregate head 必须在同一条 SQL 语句的同一快照读取。READ COMMITTED 下，正常并发 append 可以在调用之间提交，健康 tail 和首事件不得因此被误判为 retention 缺口；无并发时未知首事件仍返回空页，真实 retention 缺失仍为 ResyncRequiredError，未来 cursor 和未知非空后缀仍为 ReplayIntegrityError，不能依赖调用方提高隔离级别或重试掩盖快照问题。
+
+任务 acquire 与 renew 的 lease_seconds 在 SQL 入口必须是非 NULL 整数且范围为 1..3600，NULL 与越界值统一以 22023 拒绝并完整回滚。成功时 `expires_at=min(clock_timestamp()+lease_seconds, deadline_at)`，无 deadline 时仅受 lease 时长约束；有未来 deadline 也不能让 NULL 间接延长到 deadline，不能依赖后续 CHECK 的 23514 作为输入校验。正常到期后新 owner 才可接管，旧 owner 仍受 owner/epoch/fencing 阻断。
 
 任务与审计的中央只读投影允许晚于领域提交，API 必须返回各 stream 的 `last_applied_seq` 与投影延迟；执行、取消、对账和权限判断始终回源所属域，不能读取陈旧投影后直接修改状态。
 
@@ -1487,6 +1493,23 @@ sequenceDiagram
     N->>C: 重复/迟到 seq=1
     C->>C: 1 <= last_applied_seq，ack 但不回退
 ```
+
+#### 7.3.1 StoredEvent canonical payload 与数据库内 JCS（用户决策 A）
+
+事件日志采用用户选择 A：**PostgreSQL 必须在写入时独立执行并验证完整 RFC 8785 JSON Canonicalization Scheme（JCS）**。`EventDraft`/`StoredEvent` 的 Python 模型、SQLAlchemy repository 和任何直接 SQL writer 都服从同一数据库约束。`SECURITY DEFINER` 只是权限属性，不是 canonical 证明；受信 writer、调用方声明的 `payload_hash`、普通 `jsonb::text` 及其哈希都不能替代数据库验证，也不得改选受信 writer 或外部 canonicalization 服务来规避这一边界。
+
+- `domain_events` 持久记录只保存原始 JSON 文本 `payload_source`、精确 canonical 字节 `payload_jcs`（UTF-8 bytea）和 `payload_hash`，不保存 `payload jsonb` 或 `jsonb_typeof` 约束。数据库用通用 source 递归下降解析器替代 `IS JSON WITH UNIQUE KEYS`、正则整数扫描及 `canonical(jsonb)`：入口将 source 转为 bytea，以 0 起始偏移执行完整 JSON 词法解析、根 object 校验和完整消费，在同一个数字入口完成原始整数精度检查与 binary64 canonicalization，并要求 `payload_jcs` 等于 source 重算字节、`payload_hash = 'sha256:' || lower(encode(sha256(payload_jcs), 'hex'))`。合法 source A 搭配另一语义 B 的 JCS 及 B 的自洽 hash 仍必须失败。普通、转义、嵌套、NUL 和代理对解码后同名的键都拒绝；不同对象中的同名键及 NFC/NFD 键仍是不同键。Python replay 继续从 source 解码并以 `object_pairs_hook` 检查唯一键，再验证 canonical 字节和 hash，不依赖数据库 JSONB 投影。
+- 字符串 token 的解码 UTF-8 和对象键排序用 UTF-16BE 均使用 **bytea**，不能进入会拒绝 NUL 的 PostgreSQL `text/jsonb` 中间表示。对象按键的 UTF-16BE code unit 序列排序，再以解码 UTF-8 bytea 比较相邻键拒绝重复；不能使用数据库 collation、Unicode code point 或 UTF-8 顺序替代。解码语义中的实际 NUL 输出 ASCII `\u0000`，字面六字符 `\u0000` 输出 `\\u0000`，对应键和值均为不同字节和 SHA-256。U+0001..001F 使用 RFC 8785 短转义或小写 `\u00xx`，引号、反斜杠和 solidus 按 JCS 处理；合法 surrogate pair 合并为 Unicode 标量，lone surrogate、未转义控制字符和非法 Unicode 均拒绝。其他 Unicode 原样保留，不做额外 NFC/NFD 规范化。字符串内部空白保留，结构空白全部消除，数组顺序保留，对象和数组可嵌套。`business_state` 仍是 aggregate head 的独立 JSONB 投影，不在本次 StoredEvent payload 的完整 Unicode 闭合声明内。
+- parser 的字符串 chunk、数组元素、对象键/成员和排序结果使用 PostgreSQL expanded-array append，最终由 `array_to_string` 物化；对象先按 UTF-16BE 顺序检查相邻解码键去重，再生成 canonical 成员。PostgreSQL 16.15 的 `array_append` 与索引赋值都进入 expanded-array `array_set_element`，不能把 append 描述成已复现的逐次整体复制。R-F05C 独立交错测量证明索引赋值没有渐近收益，且 200k/500k array、160k NUL、多 escape 存在一致常数回退，因此用户选择 A 精确恢复 a05d92c 的 append parser，不保留无收益索引赋值或兼容层。性能结论必须来自同一实例交错中位数和增长曲线，不能预设所有输入都会提速或出现二次增长。
+- 数字必须实现 ECMA-262 binary64 的最短十进制词法，而不是 PostgreSQL `float8::text` 或 JSONB numeric 的词法。数据库按 1..17 个有效位枚举 prefix 及其 ±1 候选，以 binary64 往返筛选，再按有效位数量、与精确值的距离、偶数规则和较小候选顺序选择。对原始整数 token `t` 及其 binary64 值 `f`，SQL `numeric` 与 Python `Decimal` 同步要求 `N(t)=E(f) OR N(t)=D(C(f))`：`N(t)` 是原始任意精度整数值，`E(f)` 是 `float8send` 分解得到的 binary64 精确整数值，`D(C(f))` 是 ECMAScript 最短输出的任意精度十进制值。因此 `295147905179352825856` 与 canonical 最短整数 `295147905179352830000` 及各自负值均可接受，`9007199254740993` 和相邻第三类有损整数仍拒绝。禁止以 float 相等或删除精度检查替代该双条件。每个数字 token 至多 `17 × 3 = 51` 个候选，搜索有明确上界。`1e23` 必须输出 `1e+23`，`-0` 输出 `0`，并正确处理 2^53 附近整数、溢出整数、最小/最大有限值、subnormal 及十进制/指数阈值。非有限值、无效数字和第三类有损整数均拒绝。Activity 733 的 4125 值实验是回归下限，不得以浮点等价代替 canonical 词法相等。
+- 事件写入触发器在同一完整 stream key 的 aggregate head 行上执行 `FOR UPDATE`。INSERT 必须同时满足 `NEW.aggregate_seq = COALESCE(MAX(domain_events.aggregate_seq),0)+1 = head.last_event_seq`，连续性检查不把 UPDATE 的当前行计入历史 MAX。即使 writer 自填 head/event=100，也不能从空流或已有 event1 的流跳号提交；等待行锁的合法写者只能依次追加 1、2。head、event、outbox 与审计任一失败都回滚整个事务。
+- `consumer_inbox` 的 `SECURITY INVOKER BEFORE INSERT` 触发器按 `(tenant_id,caller_id,event_id)` 读取源 `domain_events`，在调用方 RLS 下逐项比对 `domain、aggregate_id、aggregate_seq、event_type、occurred_at、schema_version、trace_id、payload_hash`。不存在、跨 caller 或任一字段不一致都在 inbox INSERT 当场失败，同事务的 inbox、conflict 和 cursor 不得部分提交；合法直接 SQL inbox、正常 deliver 和重复投递保持原有语义。
+- `event_type`、`schema_version`、`trace_id` 与事件标识同样由数据库约束。非 canonical payload、payload/digest 不匹配、非法元数据以及关联到这些无效事件的审计均零写入；合法事件的 repository、直接 SQL writer、replay、审计触发器和 `for_event` 必须共享完全相同的 canonical/digest 语义。inbox、outbox 和审计复制路径不得重新解释 payload 或 hash。
+- 原始 `payload_source` 输入上限为 1 MiB，canonical 字节 `payload_jcs` 上限同为 1 MiB，JCS 递归深度上限为 64；数字 token 还受上述 51 候选上界限制。超限、无效 UTF-16/代理项、数据库异常或任何一步验证失败都回滚整个业务/event/outbox/audit 事务，不留下部分序号、发布或审计事实；执行必须有界，不能以未限制递归、数字候选搜索或超大 payload 造成不可控耗时。
+
+验收使用 RFC 8785/ECMA-262 官方向量与独立 golden 实现，覆盖 Unicode、NUL/全部控制字符、字面转义、surrogate pair、NFC/NFD、emoji 键序、数字表示、嵌套/排序/空白、Activity 733 的 4125 值及扩展随机/边界集合；不能只验证 `{}` 或用被测实现生成自己的期望值。直接 SQL 和 repository 两条路径都要证明合法值可重放，交叉 source/JCS/hash、不匹配 hash、非法 Unicode 和重复键均无法提交，且 head/event/outbox/inbox/cursor/gap/conflict/audit 无部分写入。性能验收覆盖 500k flat array、40k object、普通大 payload、NUL-dense、多 escape、全控制字符、大量长键和 depth64，每项必须保持精确 JCS/hash 和 10 秒 deadline，报告中位数、范围及测量波动，不能以未实测推断有界执行或把单次结果当成稳定优化幅度。head 锁测试必须先提交合法 event1/head1，event2 持锁后由第二连接追加 event3，并以 `pg_stat_activity` 的 `wait_event_type=Lock、wait_event=transactionid` 证明真实等待，再验证严格 seq=1/2/3、outbox=3 和 source/JCS/hash；不得用 gather 顺序或耗时推断代替锁等待证据。
+
+可见工作区只有测试 Compose、仓库克隆与审查探针，未发现独立生产 consumer 或持久部署资产；但没有生产资产清单，不能据此宣称已核实 `0001` 未部署。本 PR 按已接受方案在合并前原位修订 `0001`；若发现任何持久环境已应用，必须停止原位修改，新增 `0002` 并预检全部历史和仓外 `domain_events.payload` consumer。未来已部署环境新增或升级该协议时，必须先 expand 增加可回滚表示、完成既有数据 canonical 回填与全量验证，再在旧 writer/reader 全部退出后 contract 删除 JSONB；缺少原始 `payload_source` 或重复键信息的历史行不得从 JSONB 猜回，必须进入显式对账。新增合法最短整数与旧 reader 不兼容，部署前必须 drain 并 roll-forward。接受首条含 NUL 事件后不得回滚到要求 JSONB 物化的旧 writer/schema，默认 roll-forward 或使用能够保留 source/JCS/hash 的备份恢复；禁止删除约束、吞异常或降低 `payload_hash` 语义。
 
 ### 7.4 缓存一致性
 

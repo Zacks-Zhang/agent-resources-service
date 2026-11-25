@@ -11,3 +11,13 @@
 
 - 初始化 FastAPI 服务骨架，提供 `GET /health` 健康检查。
 - 添加 MIT 许可证。
+- 增加本地持久任务内核，支持 owner/epoch fencing 的 acquire、renew、完成和失败恢复；旧 owner 晚写被拒绝，已授权外部调用的消失 worker 只能进入对账，不能盲目重发。
+- 增加事件 outbox/inbox、重复投递去重、缺口持久化与 replay，业务事件、发布记录、消费投影和游标在本地事务内一致提交。
+- 为 StoredEvent 增加数据库内 RFC 8785/JCS 规范化与 SHA-256 校验，以原始 JSON source 的递归解析器统一 repository 和直接 SQL writer，移除事件 JSONB 物化依赖，阻止交叉 source/canonical/digest 及不可重放事件提交。
+- 为事件 payload 增加 NUL、全部控制字符、surrogate pair、NFC/NFD、ECMAScript 数字、递归深度和 canonical 字节大小的有界处理；解码字符串与 UTF-16BE 键排序使用 bytea，并保持合法 replay 与 caller 隔离。
+- 在独立性能复核后回退无收益的 parser 索引赋值，保留 PostgreSQL expanded-array append 与全部 JSON/JCS 语义；强化大事件 head 锁竞争测试，要求数据库观察到 `Lock/transactionid` 后严格完成 event1、2、3 及对应 outbox 和 digest 校验。
+- 修复 replay 在 READ COMMITTED 下跨语句读取 batch/head 造成的健康 tail 与首事件误报 resync，统一为同一 SQL 快照；修复 acquire/renew 接受 NULL lease_seconds 的入口缺口，统一 22023 并保持 deadline 上限和完整回滚。
+- 修复 acquire 空洞造成的恢复绕过：恢复按最早未对账 attempt 跨空洞推进，prepare/authorize/complete/direct complete 统一阻断旧未闭合事实；唯一 unknown 才能对账，多 unknown 失败关闭，相同 Resolution 返回前也重验 earlier-pending，同 lease 的 CANCELLED/unknown 响应丢失重试保持幂等，原任务对账后无论结果都保留证据且不再自动执行，显式重试接口留待后续任务。
+- 在数据库内强制事件流 `seq=MAX(history)+1=head`、JSON 对象唯一键及 inbox 对源事件的完整事实比对，阻止直接 SQL 跳号、折叠重复键或伪造消费证据。
+- 增加本地审计记录，使用受控字段和 digest 关联任务、事件、caller 与 revision，避免持久化自由文本 secret，并拒绝伪造关联。
+- 为任务、事件和审计提供各自独立的迁移 history，启用 `FORCE ROW LEVEL SECURITY`、caller 隔离和最小权限应用账号。
