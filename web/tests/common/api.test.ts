@@ -141,6 +141,15 @@ describe("scope and response safety", () => {
     }).toThrow(/forbidden secret material field: value/);
   });
 
+  it("rejects secret write response fields outside the metadata allow-list", () => {
+    expect(() => {
+      assertSecretReference({
+        ...secretFixture,
+        secretValue: "must-never-return",
+      });
+    }).toThrow(/non-allow-listed fields/);
+  });
+
   it("accepts only allow-listed redacted connection results", () => {
     expect(() => {
       assertConnectionTestResult(connectionFixture);

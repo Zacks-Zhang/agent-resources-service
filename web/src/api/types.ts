@@ -144,8 +144,16 @@ export function assertSecretReference(
   value: unknown,
 ): asserts value is SecretReference {
   assertNoSecretMaterial(value, "Secret write");
+  if (!isRecord(value)) {
+    throw new Error("Secret write response was not an object");
+  }
+
+  const allowedKeys = new Set(["reference", "updatedAt", "revision"]);
+  if (Object.keys(value).some((key) => !allowedKeys.has(key))) {
+    throw new Error("Secret write response contained non-allow-listed fields");
+  }
+
   if (
-    !isRecord(value) ||
     typeof value.reference !== "string" ||
     typeof value.updatedAt !== "string" ||
     typeof value.revision !== "number"
