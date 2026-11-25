@@ -6,37 +6,116 @@ const root = resolve(import.meta.dirname, "../..");
 const standaloneDir = resolve(root, "dist/standalone");
 const portalDir = resolve(root, "dist/portal");
 
-async function entryFrom(manifestPath) {
-  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-  const entry = Object.values(manifest).find(
-    (item) => item.isEntry && item.src.endsWith(".html"),
+const mainEntryMarker = "Missing application root";
+const appEntryMarker = "清楚掌握当前请求是谁";
+
+async function readManifest(directory) {
+  return JSON.parse(
+    await readFile(resolve(directory, ".vite/manifest.json"), "utf8"),
   );
-  if (!entry) {
-    throw new Error("No application entry in " + manifestPath);
+}
+
+function assertManifestEntry(manifest, key, label) {
+  const entry = manifest[key];
+  if (!entry?.isEntry) {
+    throw new Error(`${label} manifest did not declare ${key} as an entry`);
   }
   return entry;
 }
 
-const standaloneEntry = await entryFrom(
-  resolve(standaloneDir, ".vite/manifest.json"),
-);
-const portalEntry = await entryFrom(resolve(portalDir, ".vite/manifest.json"));
-const portalManifest = JSON.parse(
-  await readFile(resolve(portalDir, ".vite/manifest.json"), "utf8"),
-);
-
-if (standaloneEntry.src !== portalEntry.src) {
-  throw new Error(
-    "Delivery builds do not share the application entry: " +
-      standaloneEntry.src +
-      " != " +
-      portalEntry.src,
-  );
+function collectBundleFiles(manifest, key, visited = new Set()) {
+  if (visited.has(key)) {
+    return visited;
+  }
+  visited.add(key);
+  const item = manifest[key];
+  if (!item) {
+    throw new Error(`Manifest entry ${key} is missing`);
+  }
+  for (const imported of item.imports ?? []) {
+    collectBundleFiles(manifest, imported, visited);
+  }
+  return visited;
 }
 
-if (!portalManifest["App.tsx"]?.isEntry) {
-  throw new Error("Portal manifest did not expose App.tsx");
+async function bundleText(directory, manifest, entryKey) {
+  const files = [...collectBundleFiles(manifest, entryKey)]
+    .map((key) => manifest[key]?.file)
+    .filter((file) => typeof file === "string" && file.endsWith(".js"));
+  if (files.length === 0) {
+    throw new Error(`${entryKey} did not resolve to a JavaScript bundle`);
+  }
+  return (
+    await Promise.all(
+      files.map(async (file) => {
+        const path = resolve(directory, file);
+        if (!path.startsWith(directory)) {
+          throw new Error(`${entryKey} referenced a path outside its product`);
+        }
+        return readFile(path, "utf8");
+      }),
+    )
+  ).join("\n");
 }
+
+function assertSharedApplicationMarkers(label, source) {
+  for (const [marker, description] of [
+    [mainEntryMarker, "src/main.tsx"],
+    [appEntryMarker, "App component"],
+  ]) {
+    if (!source.includes(marker)) {
+      throw new Error(`${label} bundle did not include the shared ${description}`);
+    }
+  }
+}
+
+function assertPortalAppExposure(manifest, remoteEntrySource) {
+  assertManifestEntry(manifest, "App.tsx", "Portal");
+  if (!remoteEntrySource.includes('"./App"')) {
+    throw new Error("Portal remoteEntry did not expose ./App");
+  }
+}
+
+function expectFailure(label, callback) {
+  try {
+    callback();
+  } catch {
+    return;
+  }
+  throw new Error(`Negative control unexpectedly passed: ${label}`);
+}
+
+const standaloneManifest = await readManifest(standaloneDir);
+const portalManifest = await readManifest(portalDir);
+const standaloneEntry = assertManifestEntry(
+  standaloneManifest,
+  "index.html",
+  "Standalone",
+);
+const portalEntry = assertManifestEntry(portalManifest, "index.html", "Portal");
+const standaloneSource = await bundleText(
+  standaloneDir,
+  standaloneManifest,
+  "index.html",
+);
+const portalSource = await bundleText(portalDir, portalManifest, "index.html");
+assertSharedApplicationMarkers("Standalone", standaloneSource);
+assertSharedApplicationMarkers("Portal", portalSource);
+
+const portalRemoteEntrySource = await readFile(
+  resolve(portalDir, "remoteEntry.js"),
+  "utf8",
+);
+assertPortalAppExposure(portalManifest, portalRemoteEntrySource);
+
+expectFailure("bundle without shared markers", () => {
+  assertSharedApplicationMarkers("Negative", "");
+});
+const portalWithoutAppEntry = structuredClone(portalManifest);
+delete portalWithoutAppEntry["App.tsx"];
+expectFailure("portal without App exposure", () => {
+  assertPortalAppExposure(portalWithoutAppEntry, portalRemoteEntrySource);
+});
 
 await access(resolve(standaloneDir, "index.html"));
 await access(resolve(portalDir, "index.html"));
@@ -111,6 +190,9 @@ await smokeStaticProduct(standaloneDir, "standalone");
 await smokeStaticProduct(portalDir, "portal", ["/remoteEntry.js"]);
 
 process.stdout.write(
-  standaloneEntry.src +
-    "\nstandalone: index only + HTTP smoke\nportal: index + remoteEntry.js + HTTP smoke\n",
+  `${standaloneEntry.src} → ${standaloneEntry.file}\n` +
+    "standalone: shared main/App markers + index only + HTTP smoke\n" +
+    `${portalEntry.src} → ${portalEntry.file}\n` +
+    "portal: shared main/App markers + ./App exposure + index + remoteEntry.js + HTTP smoke\n" +
+    "negative controls: 2 failed as expected\n",
 );
