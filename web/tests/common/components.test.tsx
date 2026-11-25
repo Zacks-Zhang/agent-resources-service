@@ -241,16 +241,23 @@ describe("write-only secret and redacted probe", () => {
   it("does not start a secret write while a connection test is pending", async () => {
     const user = userEvent.setup();
     const pending = deferred<ConnectionTestResult>();
+    const onWrite = vi.fn(async () => secretFixture);
     render(
       <SecretReferenceCard
         initialReference={secretFixture}
         canWrite
-        onWrite={async () => secretFixture}
+        onWrite={onWrite}
         onTestConnection={() => pending.promise}
       />,
     );
+    await user.click(screen.getByRole("button", { name: /写入新值/ }));
+    const secretInput = screen.getByLabelText("新 secret 值");
+    await user.type(secretInput, "blocked-during-probe");
     await user.click(screen.getByRole("button", { name: /测试连接/ }));
-    expect(screen.getByRole("button", { name: /写入新值/ })).toBeDisabled();
+    const saveButton = screen.getByRole("button", { name: "保存引用" });
+    expect(saveButton).toBeDisabled();
+    fireEvent.submit(secretInput.closest("form") as HTMLFormElement);
+    expect(onWrite).not.toHaveBeenCalled();
 
     await act(async () => {
       pending.resolve({

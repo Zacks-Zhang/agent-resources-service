@@ -208,7 +208,7 @@ export function SecretReferenceCard({
               type="primary"
               htmlType="submit"
               loading={saving}
-              disabled={value.length === 0}
+              disabled={testing || value.length === 0}
             >
               保存引用
             </Button>

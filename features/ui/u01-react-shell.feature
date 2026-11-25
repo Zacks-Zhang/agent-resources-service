@@ -47,6 +47,7 @@ Feature: ARS React application shell
     And a previous connection-test result is invalidated when a new write starts
     And connection testing is disabled while the write is pending
     And a write cannot start while a connection test is pending
+    And the form save control is disabled while a connection test is pending
     And the original editor remains mounted to show success, error, or unknown outcome
     And running a connection test does not clear an unknown-write warning
     And caller switching is restored after the write settles
