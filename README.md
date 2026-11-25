@@ -7,7 +7,6 @@
 ## 当前能力
 
 - `GET /health`：返回服务健康状态。
-
 - 同一 React 应用可作为独立 WebUI 或 Portal remote 构建，并展示权限、RFC 9457 错误、任务对账和只写 secret 的公共组件。
 
 ## 环境要求
@@ -46,9 +45,11 @@ curl http://127.0.0.1:8000/health
 
 安装并启动 Web 开发服务器：
 
-    cd web
-    npm ci
-    npm run dev
+```bash
+cd web
+npm ci
+npm run dev
+```
 
 Web 应用的浏览器会话必须由 Foundation OIDC SSO 与同源 ARS BFF 建立。开发服务器默认请求 /api/v1/ui/session；BFF 负责返回用户有权使用的 caller 与 scope，并在后续接口中重新授权。浏览器不会把 Portal postMessage 中的 tenant/caller 当作身份事实。
 
@@ -69,12 +70,14 @@ uv build
 
 Web 端质量门禁与双构建：
 
-    cd web
-    npm run lint
-    npm run typecheck
-    npm run test
-    npm run build
-    npm run test:browser
+```bash
+cd web
+npm run lint
+npm run typecheck
+npm run test
+npm run build
+npm run test:browser
+```
 
 npm run build 从同一 src/app/main.tsx 入口生成：
 
