@@ -42,6 +42,9 @@ Feature: ARS React application shell
     When the operator submits a new value
     Then the password field and React state are cleared before the write request settles
     And pending, success, and failure states never restore the plaintext
+    And caller switching is disabled while the write is pending
+    And the original editor remains mounted to show success, error, or unknown outcome
+    And caller switching is restored after the write settles
     And the value is sent only in the write request
     And the editor shows only validated reference metadata
     And the client rejects unknown fields and invalid reference, revision, or timestamp values

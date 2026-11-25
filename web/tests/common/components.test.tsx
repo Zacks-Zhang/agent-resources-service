@@ -328,6 +328,95 @@ describe("write-only secret and redacted probe", () => {
     expect(screen.getByText("delayed failure")).toBeInTheDocument();
   });
 
+  it("locks caller switching until a delayed secret write succeeds", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<SecretReference>();
+    const delayedServices: AppServices = {
+      loadSession: async () => sessionFixture,
+      createApi(caller) {
+        const api = fixtureApi(caller.callerId);
+        return {
+          ...api,
+          writeSecret: () => pending.promise,
+        };
+      },
+    };
+    render(<App services={delayedServices} demo={demoFixture} />);
+    await screen.findByRole("heading", {
+      name: platformCaller.callerId,
+      level: 3,
+    });
+
+    await user.click(screen.getByRole("button", { name: /写入新值/ }));
+    await user.type(screen.getByLabelText("新 secret 值"), "write-pending-value");
+    await user.click(screen.getByRole("button", { name: "保存引用" }));
+
+    expect(
+      screen.getByRole("combobox", { name: "当前 caller" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByText("凭据写入进行中；完成后才能切换 caller。"),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      pending.resolve({
+        ...secretFixture,
+        reference: "secret://tenant-lab/provider/completed",
+        revision: 6,
+      });
+      await pending.promise;
+    });
+
+    expect(
+      screen.getByText("secret://tenant-lab/provider/completed"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("凭据写入进行中；完成后才能切换 caller。"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("combobox", { name: "当前 caller" }),
+    ).toBeEnabled();
+  });
+
+  it("keeps an unknown secret outcome visible and unlocks caller switching", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<SecretReference>();
+    const delayedServices: AppServices = {
+      loadSession: async () => sessionFixture,
+      createApi(caller) {
+        const api = fixtureApi(caller.callerId);
+        return {
+          ...api,
+          writeSecret: () => pending.promise,
+        };
+      },
+    };
+    render(<App services={delayedServices} demo={demoFixture} />);
+    await screen.findByRole("heading", {
+      name: platformCaller.callerId,
+      level: 3,
+    });
+
+    await user.click(screen.getByRole("button", { name: /写入新值/ }));
+    await user.type(screen.getByLabelText("新 secret 值"), "unknown-write-value");
+    await user.click(screen.getByRole("button", { name: "保存引用" }));
+    expect(
+      screen.getByRole("combobox", { name: "当前 caller" }),
+    ).toBeDisabled();
+
+    await act(async () => {
+      pending.reject(new ApiTransportError("PUT", new Error("offline")));
+      await pending.promise.catch(() => undefined);
+    });
+
+    expect(
+      screen.getByText("请求结果未知。请先对账，不要重试写操作。"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("combobox", { name: "当前 caller" }),
+    ).toBeEnabled();
+  });
+
   it("shows only a redacted allow-listed connection outcome", async () => {
     const user = userEvent.setup();
     render(

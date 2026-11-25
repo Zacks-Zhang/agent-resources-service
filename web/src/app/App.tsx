@@ -192,6 +192,7 @@ export function App({ services, demo }: AppProps) {
   const [secretReference, setSecretReference] = useState<SecretReference | undefined>(
     demo?.secretReference,
   );
+  const [secretWritePending, setSecretWritePending] = useState(false);
   const callerEpoch = useRef(0);
   const requestSequence = useRef(0);
   const taskAbortController = useRef<AbortController | null>(null);
@@ -243,7 +244,7 @@ export function App({ services, demo }: AppProps) {
   }, [activeCaller, services]);
 
   function switchCaller(callerId: string) {
-    if (!ready) {
+    if (!ready || secretWritePending) {
       return;
     }
     const caller = ready.session.callers.find(
@@ -354,11 +355,16 @@ export function App({ services, demo }: AppProps) {
       throw new Error("必须选择已有 secret reference；U01 不创建占位引用。");
     }
     const issuedEpoch = callerEpoch.current;
-    const next = await api.writeSecret(reference, value);
-    if (callerEpoch.current === issuedEpoch) {
-      setSecretReference(next);
+    setSecretWritePending(true);
+    try {
+      const next = await api.writeSecret(reference, value);
+      if (callerEpoch.current === issuedEpoch) {
+        setSecretReference(next);
+      }
+      return next;
+    } finally {
+      setSecretWritePending(false);
     }
-    return next;
   }
 
   const nav = (
@@ -510,11 +516,29 @@ export function App({ services, demo }: AppProps) {
                 />
               ) : null}
 
-              <CallerSwitcher
-                callers={session.callers}
-                value={activeCallerId}
-                onChange={switchCaller}
-              />
+              <fieldset
+                disabled={secretWritePending}
+                aria-busy={secretWritePending}
+                aria-label="Caller 切换"
+                className="caller-switch-fieldset"
+                style={{
+                  border: 0,
+                  margin: 0,
+                  minWidth: 0,
+                  padding: 0,
+                }}
+              >
+                <CallerSwitcher
+                  callers={session.callers}
+                  value={activeCallerId}
+                  onChange={switchCaller}
+                />
+              </fieldset>
+              {secretWritePending ? (
+                <Typography.Text type="secondary">
+                  凭据写入进行中；完成后才能切换 caller。
+                </Typography.Text>
+              ) : null}
 
               <section className="request-scope" aria-label="请求 scope">
                 <div>
