@@ -126,7 +126,10 @@ class BoundedStreamQueue[T]:
             )
             raise BackpressureError(reason) from error
         except asyncio.CancelledError:
+            handed_off = waiter.done() and not waiter.cancelled()
             self._remove_waiter(waiters, waiter)
+            if handed_off:
+                self._wake_one(waiters)
             raise
 
     @staticmethod

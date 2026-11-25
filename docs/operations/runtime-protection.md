@@ -107,7 +107,7 @@ finally:
 
 tenant、caller、resource、request、URL、用户、文档标题、prompt 和任意正文都不能作为 label。高基数关联使用 trace 或受控摘要，但不得把可逆编码后的敏感值写入可观测系统。
 
-关键指标包括请求/结果、in-flight、queue depth、waiters、rejection、lease loss 和 dropped observation。OTLP/log sink 不可用时，本地只保留有界观测缓冲；超过上限增加 dropped 计数，绝不阻塞或失败资源调用。
+关键指标包括请求/结果、in-flight、queue depth、waiters、rejection、lease loss 和 dropped observation。metric 与 log 使用彼此独立的本地有界缓冲；任一 sink 不可用时，另一类观测仍可继续，超过各自上限只增加 dropped 计数，绝不阻塞或失败资源调用。
 
 日志只由受控 event、level、同一组枚举 label、计数和受控 `error_code` 组成。`SafeObservability.safe_error()` 根据异常类别映射错误码，不保留原始异常 message。
 

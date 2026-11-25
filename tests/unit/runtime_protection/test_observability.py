@@ -184,3 +184,29 @@ def test_bounded_buffer_drops_without_raising_then_can_recover() -> None:
 
     with pytest.raises(ValueError):
         SafeObservability(metrics, logs, max_buffer=0)
+
+
+def test_failing_sink_does_not_block_healthy_sink() -> None:
+    metrics = Metrics()
+    logs = Logs(fail=True)
+    safe = SafeObservability(metrics, logs, max_buffer=1)
+    assert not safe.record_log(LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels()))
+    assert safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels()))
+    assert len(metrics.samples) == 1
+    assert safe.buffer_size == 1
+
+    logs.fail = False
+    safe.flush()
+    assert len(logs.records) == 1
+    assert safe.buffer_size == 0
+
+    metrics.fail = True
+    safe.record_log(LogRecord(LogEvent.REQUEST_FINISHED, LogLevel.INFO, labels()))
+    expected_records = 2
+    assert len(logs.records) == expected_records
+    assert safe.buffer_size == 0
+    assert not safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels()))
+    metrics.fail = False
+    safe.flush()
+    assert safe.buffer_size == 0
+    assert len(metrics.samples) == expected_records

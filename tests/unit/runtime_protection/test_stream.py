@@ -139,3 +139,33 @@ async def test_waiter_wake_skips_cancelled_futures() -> None:
     all_waiters = deque[asyncio.Future[None]]([canceled, loop.create_future()])
     BoundedStreamQueue._wake_all(all_waiters)
     assert not all_waiters
+
+
+@pytest.mark.asyncio
+async def test_cancelled_woken_producers_hand_capacity_to_successor() -> None:
+    queue = BoundedStreamQueue[int](max_items=1, max_waiters=2)
+    queue.put_nowait(1)
+    first = asyncio.create_task(queue.put(2))
+    second = asyncio.create_task(queue.put(3))
+    await asyncio.sleep(0)
+    assert queue.get_nowait() == 1
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await asyncio.wait_for(second, timeout=1)
+    third = 3
+    assert queue.get_nowait() == third
+
+
+@pytest.mark.asyncio
+async def test_cancelled_woken_consumers_hand_item_to_successor() -> None:
+    queue = BoundedStreamQueue[int](max_items=1, max_waiters=2)
+    first = asyncio.create_task(queue.get())
+    second = asyncio.create_task(queue.get())
+    await asyncio.sleep(0)
+    queue.put_nowait(7)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    seventh = 7
+    assert await asyncio.wait_for(second, timeout=1) == seventh
