@@ -446,7 +446,7 @@ def _actor(
         actor_subject="subject-one",
         authenticated_client_id=client_id,
         end_user=EndUser("https://users.example.test", "user-one"),
-        agent=Agent("https://agents.example.test", AGENT_ID),
+        agent=Agent(seed.issuer, AGENT_ID),
         session=SessionIdentity(seed.session_issuer, session_id, session_epoch),
         delegation_chain=chain,
         assertion_audience=AUDIENCE,

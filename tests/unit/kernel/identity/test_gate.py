@@ -72,15 +72,31 @@ def digest(label: str) -> str:
 def delegation(
     *,
     grant_ref: str = "grant-one",
+    issuer: str = "https://actor.example.test",
+    subject: str = "subject-one",
     scope_digest: str | None = None,
 ) -> DelegationEntry:
     return DelegationEntry(
         grant_ref=grant_ref,
-        issuer="https://actor.example.test",
-        subject="subject-one",
+        issuer=issuer,
+        subject=subject,
         audience="https://ars.example.test",
         scope_digest=scope_digest or scope_set_digest([READ_SCOPE]),
         expires_at=NOW + timedelta(hours=1),
+    )
+
+
+def continuous_chain() -> tuple[DelegationEntry, ...]:
+    return (
+        delegation(
+            grant_ref="grant-one",
+            subject="subject-middle",
+        ),
+        delegation(
+            grant_ref="grant-two",
+            issuer="subject-middle",
+            subject="subject-final",
+        ),
     )
 
 
@@ -89,6 +105,8 @@ class ActorOptions(TypedDict, total=False):
     key_fingerprint: str | None
     session_epoch: str
     chain: tuple[DelegationEntry, ...] | None
+    actor_subject: str
+    agent_issuer: str
     caller_not_after: datetime
     actor_not_after: datetime | None
 
@@ -98,6 +116,8 @@ def actor(**options: Unpack[ActorOptions]) -> VerifiedActor:
     key_fingerprint = options.get("key_fingerprint")
     session_epoch = options.get("session_epoch", "epoch-one")
     chain = options.get("chain")
+    actor_subject = options.get("actor_subject", "subject-one")
+    agent_issuer = options.get("agent_issuer", "https://actor.example.test")
     caller_not_after = options.get("caller_not_after", NOW + timedelta(hours=1))
     actor_not_after = options.get("actor_not_after", NOW + timedelta(minutes=30))
     caller = AuthenticatedCaller(
@@ -111,10 +131,10 @@ def actor(**options: Unpack[ActorOptions]) -> VerifiedActor:
     context = ActorContext(
         source=ActorSource.CALLER_ASSERTION,
         actor_issuer="https://actor.example.test",
-        actor_subject="subject-one",
+        actor_subject=actor_subject,
         authenticated_client_id=CLIENT_ID,
         end_user=EndUser("https://users.example.test", "user-one"),
-        agent=Agent("https://agents.example.test", "agent-one"),
+        agent=Agent(agent_issuer, "agent-one"),
         session=SessionIdentity("https://sessions.example.test", "session-one", session_epoch),
         delegation_chain=chain if chain is not None else (delegation(),),
         assertion_audience="https://ars.example.test",
@@ -496,9 +516,99 @@ async def test_caller_context_and_client_failures_precede_scope_escalation(
 
 
 @pytest.mark.parametrize(
+    "invalid_actor",
+    [
+        actor(agent_issuer="https://other-agent-issuer.example"),
+        replace(
+            actor(),
+            actor_context=replace(actor().actor_context, agent=None),
+        ),
+        replace(
+            actor(),
+            actor_context=replace(
+                actor().actor_context,
+                source=ActorSource.ARS_DELEGATION_TOKEN,
+                agent=None,
+            ),
+        ),
+        actor(
+            actor_subject="subject-final",
+            chain=(
+                replace(continuous_chain()[0], issuer="https://other-issuer.example"),
+                continuous_chain()[1],
+            ),
+        ),
+        actor(
+            actor_subject="subject-final",
+            chain=(
+                continuous_chain()[0],
+                replace(continuous_chain()[1], issuer="subject-disconnected"),
+            ),
+        ),
+        actor(
+            actor_subject="subject-final",
+            chain=(
+                continuous_chain()[0],
+                replace(continuous_chain()[1], subject="subject-other"),
+            ),
+        ),
+        actor(
+            actor_subject="subject-final",
+            chain=(
+                replace(continuous_chain()[0], grant_ref="duplicate-grant"),
+                replace(continuous_chain()[1], grant_ref="duplicate-grant"),
+            ),
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_actor_bound_semantics_precede_scope_fence_and_lookup(
+    invalid_actor: VerifiedActor,
+) -> None:
+    escalated = replace(request(), effective_scopes=(READ_SCOPE, WRITE_SCOPE))
+    fence = FenceSpy()
+    lookup = LookupSpy(None)
+    upstream_calls = 0
+    with pytest.raises(AuthenticationRequired) as caught:
+        await authorize(
+            invalid_actor,
+            policy(actor(), allowed_scopes=(READ_SCOPE, WRITE_SCOPE)),
+            escalated,
+            GateSpies(fence, lookup),
+        )
+    assert caught.value.status_code == HTTP_UNAUTHORIZED
+    assert fence.current_calls == []
+    assert fence.second_calls == []
+    assert lookup.queries == []
+    assert upstream_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_continuous_actor_delegation_chain_reaches_the_fence() -> None:
+    legal_actor = actor(
+        actor_subject="subject-final",
+        chain=continuous_chain(),
+    )
+    fence = FenceSpy()
+    lookup = LookupSpy(None)
+    decision = await authorize(
+        legal_actor,
+        policy(legal_actor),
+        request(task_id=None),
+        GateSpies(fence, lookup),
+    )
+    assert decision.task_revision is None
+    assert len(fence.current_calls) == 1
+    requirement = fence.current_calls[0][0]
+    assert requirement.actor_context.delegation_chain == continuous_chain()
+    assert lookup.queries == []
+
+
+@pytest.mark.parametrize(
     "verified_actor",
     [
         caller_only_actor(),
+        actor(chain=()),
         replace(
             actor(),
             actor_context=replace(

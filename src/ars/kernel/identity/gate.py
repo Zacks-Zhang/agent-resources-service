@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import pairwise
 
 from ._validation import aware_utc, ensure_digest, scope_set_digest
 from .fence import (
@@ -51,6 +52,33 @@ def _valid_digest(value: str, field: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _valid_delegation_chain(context: ActorContext) -> bool:
+    if not context.delegation_chain:
+        return True
+    if context.delegation_chain[0].issuer != context.actor_issuer:
+        return False
+    if context.delegation_chain[-1].subject != context.actor_subject:
+        return False
+    if len({entry.grant_ref for entry in context.delegation_chain}) != len(
+        context.delegation_chain
+    ):
+        return False
+    return all(
+        previous.subject == current.issuer
+        for previous, current in pairwise(context.delegation_chain)
+    )
+
+
+def _valid_context_semantics(context: ActorContext, source: ActorSource) -> bool:
+    if source is ActorSource.CALLER_ONLY:
+        return True
+    if context.agent is None:
+        return False
+    if source is ActorSource.CALLER_ASSERTION and context.agent.issuer != context.actor_issuer:
+        return False
+    return _valid_delegation_chain(context)
 
 
 def _valid_context_shape(context: ActorContext, source: ActorSource) -> bool:
@@ -122,7 +150,7 @@ def _check_authentication(caller: object, context: object, now: datetime) -> Non
         source = ActorSource(context.source)
     except ValueError:
         raise AuthenticationRequired() from None
-    if not _valid_context_shape(context, source):
+    if not _valid_context_shape(context, source) or not _valid_context_semantics(context, source):
         raise AuthenticationRequired()
 
 
