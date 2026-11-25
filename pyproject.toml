@@ -7,6 +7,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "asyncpg>=0.30.0,<1.0.0",
     "fastapi>=0.115.0,<1.0.0",
+    "joserfc==1.8.0",
     "sqlalchemy[asyncio]>=2.0.0,<3.0.0",
     "uvicorn>=0.32.0,<1.0.0",
 ]
