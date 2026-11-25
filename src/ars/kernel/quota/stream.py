@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections import deque
+
+from .models import BackpressureError, BackpressureReason
+
+_MAX_ITEMS = 100_000
+_MAX_WAITERS = 100_000
+
+
+class BoundedStreamQueue[T]:
+    """A bounded item buffer whose producer and consumer waiter sets are explicit."""
+
+    def __init__(self, *, max_items: int, max_waiters: int) -> None:
+        if not 1 <= max_items <= _MAX_ITEMS:
+            raise ValueError("max_items must be between 1 and 100000")
+        if not 0 <= max_waiters <= _MAX_WAITERS:
+            raise ValueError("max_waiters must be between 0 and 100000")
+        self._max_items = max_items
+        self._max_waiters = max_waiters
+        self._items: deque[T] = deque()
+        self._put_waiters: deque[asyncio.Future[None]] = deque()
+        self._get_waiters: deque[asyncio.Future[None]] = deque()
+        self._closed = False
+        self._cancelled = False
+
+    @property
+    def size(self) -> int:
+        return len(self._items)
+
+    @property
+    def waiter_count(self) -> int:
+        return len(self._put_waiters) + len(self._get_waiters)
+
+    def put_nowait(self, item: T) -> None:
+        if self._closed or self._cancelled:
+            raise BackpressureError(BackpressureReason.CLOSED)
+        if len(self._items) >= self._max_items:
+            raise BackpressureError(BackpressureReason.QUEUE_FULL, retry_after_seconds=0)
+        self._items.append(item)
+        self._wake_one(self._get_waiters)
+
+    async def put(
+        self,
+        item: T,
+        *,
+        deadline: float | None = None,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        while True:
+            if self._closed or self._cancelled:
+                raise BackpressureError(BackpressureReason.CLOSED)
+            if len(self._items) < self._max_items:
+                self.put_nowait(item)
+                return
+            await self._wait_for_capacity(
+                self._put_waiters, deadline=deadline, timeout_seconds=timeout_seconds
+            )
+
+    def get_nowait(self) -> T:
+        if not self._items:
+            if self._closed or self._cancelled:
+                raise BackpressureError(BackpressureReason.CLOSED)
+            raise BackpressureError(BackpressureReason.QUEUE_EMPTY, retry_after_seconds=0)
+        item = self._items.popleft()
+        self._wake_one(self._put_waiters)
+        return item
+
+    async def get(
+        self, *, deadline: float | None = None, timeout_seconds: float | None = None
+    ) -> T:
+        while True:
+            if self._items:
+                return self.get_nowait()
+            if self._closed or self._cancelled:
+                raise BackpressureError(BackpressureReason.CLOSED)
+            await self._wait_for_capacity(
+                self._get_waiters, deadline=deadline, timeout_seconds=timeout_seconds
+            )
+
+    def close(self) -> None:
+        self._closed = True
+        self._wake_all(self._put_waiters)
+        self._wake_all(self._get_waiters)
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        self._closed = True
+        self._items.clear()
+        self._wake_all(self._put_waiters)
+        self._wake_all(self._get_waiters)
+
+    async def _wait_for_capacity(
+        self,
+        waiters: deque[asyncio.Future[None]],
+        *,
+        deadline: float | None,
+        timeout_seconds: float | None,
+    ) -> None:
+        if len(waiters) >= self._max_waiters:
+            raise BackpressureError(BackpressureReason.WAITERS_FULL, retry_after_seconds=0)
+        loop = asyncio.get_running_loop()
+        timeout = 30.0 if timeout_seconds is None else timeout_seconds
+        if timeout < 0:
+            raise ValueError("timeout_seconds must be non-negative")
+        deadline_limited = False
+        if deadline is not None:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise BackpressureError(BackpressureReason.DEADLINE_EXCEEDED, retry_after_seconds=0)
+            if remaining <= timeout:
+                timeout = remaining
+                deadline_limited = True
+        waiter = loop.create_future()
+        waiters.append(waiter)
+        try:
+            await asyncio.wait_for(waiter, timeout=timeout)
+        except TimeoutError as error:
+            self._remove_waiter(waiters, waiter)
+            reason = (
+                BackpressureReason.DEADLINE_EXCEEDED
+                if deadline_limited
+                else BackpressureReason.WAIT_TIMEOUT
+            )
+            raise BackpressureError(reason) from error
+        except asyncio.CancelledError:
+            self._remove_waiter(waiters, waiter)
+            raise
+
+    @staticmethod
+    def _remove_waiter(waiters: deque[asyncio.Future[None]], waiter: asyncio.Future[None]) -> None:
+        if not waiter.done():
+            waiter.cancel()
+        with contextlib.suppress(ValueError):
+            waiters.remove(waiter)
+
+    @staticmethod
+    def _wake_one(waiters: deque[asyncio.Future[None]]) -> None:
+        while waiters:
+            waiter = waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                return
+
+    @staticmethod
+    def _wake_all(waiters: deque[asyncio.Future[None]]) -> None:
+        while waiters:
+            waiter = waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)

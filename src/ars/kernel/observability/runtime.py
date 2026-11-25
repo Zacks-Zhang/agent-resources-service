@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from typing import Protocol
+
+from .models import (
+    LogRecord,
+    MetricLabels,
+    MetricName,
+    MetricSample,
+    RuntimeResult,
+    SafeError,
+    SafeErrorCode,
+)
+
+Observation = MetricSample | LogRecord
+_MAX_BUFFER = 100_000
+
+
+class MetricSink(Protocol):
+    def write(self, sample: MetricSample) -> None: ...
+
+
+class LogSink(Protocol):
+    def write(self, record: LogRecord) -> None: ...
+
+
+_ERROR_CLASSES: tuple[tuple[type[BaseException], SafeErrorCode, bool, RuntimeResult], ...] = (
+    (asyncio.CancelledError, SafeErrorCode.REQUEST_CANCELLED, False, RuntimeResult.CANCELLED),
+    (TimeoutError, SafeErrorCode.REQUEST_TIMEOUT, True, RuntimeResult.FAILED),
+    (PermissionError, SafeErrorCode.ACCESS_DENIED, False, RuntimeResult.REJECTED),
+    (ValueError, SafeErrorCode.INVALID_INPUT, False, RuntimeResult.REJECTED),
+    (ConnectionError, SafeErrorCode.DEPENDENCY_UNAVAILABLE, True, RuntimeResult.OUTCOME_UNKNOWN),
+)
+
+
+class SafeObservability:
+    """Allowlist-only observations with a bounded, non-blocking local buffer."""
+
+    def __init__(self, metrics: MetricSink, logs: LogSink, *, max_buffer: int = 256) -> None:
+        if not 1 <= max_buffer <= _MAX_BUFFER:
+            raise ValueError("max_buffer must be between 1 and 100000")
+        self._metrics = metrics
+        self._logs = logs
+        self._max_buffer = max_buffer
+        self._buffer: deque[Observation] = deque()
+        self._dropped = 0
+
+    @property
+    def dropped_count(self) -> int:
+        return self._dropped
+
+    @property
+    def buffer_size(self) -> int:
+        return len(self._buffer)
+
+    def record_metric(self, sample: MetricSample) -> bool:
+        return self._enqueue(sample)
+
+    def record_log(self, record: LogRecord) -> bool:
+        return self._enqueue(record)
+
+    def flush(self) -> None:
+        self._flush()
+
+    def record_result(self, labels: MetricLabels, *, count: int = 1) -> bool:
+        return self.record_metric(
+            MetricSample(name=MetricName.OUTCOMES, value=count, labels=labels)
+        )
+
+    @staticmethod
+    def safe_error(error: BaseException) -> SafeError:
+        for error_type, code, retryable, result in _ERROR_CLASSES:
+            if isinstance(error, error_type):
+                return SafeError(code=code, retryable=retryable, result=result)
+        return SafeError(
+            code=SafeErrorCode.INTERNAL_ERROR,
+            retryable=False,
+            result=RuntimeResult.OUTCOME_UNKNOWN,
+        )
+
+    def _enqueue(self, observation: Observation) -> bool:
+        if not isinstance(observation, (MetricSample, LogRecord)):
+            raise TypeError("observations must use controlled types")
+        if len(self._buffer) >= self._max_buffer:
+            self._dropped += 1
+            return False
+        self._buffer.append(observation)
+        self._flush()
+        return not self._buffer
+
+    def _flush(self) -> None:
+        while self._buffer:
+            observation = self._buffer[0]
+            try:
+                if isinstance(observation, MetricSample):
+                    self._metrics.write(observation)
+                else:
+                    self._logs.write(observation)
+            except Exception:
+                return
+            self._buffer.popleft()

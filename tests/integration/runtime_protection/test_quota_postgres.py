@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+import asyncio
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ars.kernel.quota import (
+    PartitionKey,
+    QuotaCommand,
+    QuotaConflictError,
+    QuotaOutcome,
+    QuotaRepository,
+    QuotaReservation,
+    QuotaState,
+)
+
+
+def _key() -> PartitionKey:
+    suffix = uuid4().hex
+    return PartitionKey(f"tenant-{suffix}", f"caller-{suffix}", "model")
+
+
+async def _set_scope(session: AsyncSession, key: PartitionKey) -> None:
+    await session.execute(
+        text("SELECT set_config('app.tenant_id', :value, true)"), {"value": key.tenant_id}
+    )
+    await session.execute(
+        text("SELECT set_config('app.caller_id', :value, true)"), {"value": key.caller_id}
+    )
+
+
+async def _reserve(
+    factory: async_sessionmaker[AsyncSession], command: QuotaCommand
+) -> QuotaReservation | None:
+    async with factory() as session, session.begin():
+        await _set_scope(session, command.partition)
+        return await QuotaRepository(session).reserve(command)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_workers_share_one_authoritative_window(quota_factory) -> None:
+    key = _key()
+    commands = [QuotaCommand(key, uuid4(), 1, 7, 60, 30) for _ in range(32)]
+    results = await asyncio.gather(*(_reserve(quota_factory, item) for item in commands))
+    expected_winners = 7
+    assert sum(result is not None for result in results) == expected_winners
+
+
+@pytest.mark.asyncio
+async def test_concurrent_duplicate_request_is_idempotent(
+    quota_factory, quota_admin_factory
+) -> None:
+    key = _key()
+    command = QuotaCommand(key, uuid4(), 1, 2, 60, 30)
+    workers = 16
+    results = await asyncio.gather(*(_reserve(quota_factory, command) for _ in range(workers)))
+    assert all(result is not None for result in results)
+    assert {result.request_id for result in results if result is not None} == {command.request_id}
+    async with quota_admin_factory() as session, session.begin():
+        await _set_scope(session, key)
+        count = await session.scalar(
+            text(
+                "SELECT count(*) FROM kernel_quota.quota_reservations "
+                "WHERE tenant_id = :tenant_id AND caller_id = :caller_id"
+            ),
+            {"tenant_id": key.tenant_id, "caller_id": key.caller_id},
+        )
+    expected_count = 1
+    assert count == expected_count
+
+
+@pytest.mark.asyncio
+async def test_commit_is_idempotent_and_conflicts_fail_closed(quota_factory) -> None:
+    key = _key()
+    command = QuotaCommand(key, uuid4(), 1, 2, 60, 30)
+    reservation = await _reserve(quota_factory, command)
+    assert reservation is not None
+
+    async with quota_factory() as session, session.begin():
+        await _set_scope(session, key)
+        repository = QuotaRepository(session)
+        first = await repository.settle(reservation, QuotaOutcome.SUCCEEDED)
+        second = await repository.settle(reservation, QuotaOutcome.SUCCEEDED)
+        replayed = await repository.reserve(command)
+        assert first.state is QuotaState.COMMITTED
+        assert second.state is QuotaState.COMMITTED
+        assert replayed is not None
+        assert replayed.state is QuotaState.COMMITTED
+
+    conflicting = QuotaCommand(key, command.request_id, 2, 2, 60, 30)
+    with pytest.raises(QuotaConflictError):
+        await _reserve(quota_factory, conflicting)
+
+
+@pytest.mark.asyncio
+async def test_release_is_idempotent_and_restores_capacity(quota_factory) -> None:
+    key = _key()
+    first = QuotaCommand(key, uuid4(), 1, 1, 60, 30)
+    reservation = await _reserve(quota_factory, first)
+    assert reservation is not None
+    async with quota_factory() as session, session.begin():
+        await _set_scope(session, key)
+        repository = QuotaRepository(session)
+        released = await repository.release(reservation)
+        replayed = await repository.release(reservation)
+        assert released.state is QuotaState.RELEASED
+        assert replayed.state is QuotaState.RELEASED
+
+    second = QuotaCommand(key, uuid4(), 1, 1, 60, 30)
+    assert await _reserve(quota_factory, second) is not None
+
+
+@pytest.mark.asyncio
+async def test_outcome_unknown_is_billable_and_not_success(quota_factory) -> None:
+    key = _key()
+    command = QuotaCommand(key, uuid4(), 1, 1, 60, 30)
+    reservation = await _reserve(quota_factory, command)
+    assert reservation is not None
+    async with quota_factory() as session, session.begin():
+        await _set_scope(session, key)
+        settled = await QuotaRepository(session).settle(reservation, QuotaOutcome.OUTCOME_UNKNOWN)
+        assert settled.state is QuotaState.OUTCOME_UNKNOWN
+        assert settled.outcome is QuotaOutcome.OUTCOME_UNKNOWN
+
+    assert await _reserve(quota_factory, QuotaCommand(key, uuid4(), 1, 1, 60, 30)) is None
+
+
+@pytest.mark.asyncio
+async def test_scope_mismatch_and_direct_table_access_fail_closed(quota_factory) -> None:
+    key = _key()
+    command = QuotaCommand(key, uuid4(), 1, 1, 60, 30)
+    async with quota_factory() as session, session.begin():
+        await _set_scope(session, PartitionKey("other-tenant", "other-caller", "model"))
+        with pytest.raises(QuotaConflictError):
+            await QuotaRepository(session).reserve(command)
+
+    async with quota_factory() as session:
+        with pytest.raises(DBAPIError):
+            await session.execute(text("SELECT * FROM kernel_quota.quota_charges"))

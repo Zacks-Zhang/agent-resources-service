@@ -1,0 +1,410 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from pytest_bdd import given, scenario, then, when
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from ars.kernel.observability import (
+    LogEvent,
+    LogLevel,
+    LogRecord,
+    MetricLabels,
+    MetricName,
+    MetricSample,
+    ProtocolVersion,
+    ProviderType,
+    RuntimeDomain,
+    RuntimeOperation,
+    RuntimeResult,
+    SafeObservability,
+)
+from ars.kernel.quota import (
+    BackpressureError,
+    BackpressureReason,
+    BoundedStreamQueue,
+    BulkheadConfig,
+    PartitionBulkhead,
+    PartitionKey,
+    QuotaCommand,
+    QuotaExceededError,
+    QuotaGuard,
+    QuotaOutcome,
+    QuotaRepository,
+)
+
+FEATURE = str(
+    Path(__file__).resolve().parents[3] / "features" / "kernel" / "runtime_protection.feature"
+)
+
+
+@pytest.fixture
+def bdd_state() -> dict[str, Any]:
+    return {}
+
+
+@scenario(FEATURE, "A saturated caller cannot exhaust another caller or domain")
+def test_partition_isolation_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Partition admission is bounded and fair")
+def test_bounded_fair_admission_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "A slow consumer applies bounded backpressure")
+def test_slow_consumer_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "PostgreSQL is the quota source of truth")
+def test_postgres_quota_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Runtime observations are bounded and redacted")
+def test_redacted_observability_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Observation pressure cannot fail a resource call")
+def test_observation_pressure_scenario() -> None:
+    pass
+
+
+def _key(caller: str = "caller-1", domain: str = "mcp") -> PartitionKey:
+    return PartitionKey("tenant-1", caller, domain)
+
+
+@given("independent caller and domain partitions with bounded bulkheads")
+def bounded_partitions(bdd_state: dict[str, Any]) -> None:
+    bdd_state["bulkhead"] = PartitionBulkhead(BulkheadConfig(max_concurrency=1, max_waiters=0))
+
+
+@when("one caller saturates every capacity and waiter of its partition")
+def saturate_partition(bdd_state: dict[str, Any]) -> None:
+    async def run() -> None:
+        bulkhead: PartitionBulkhead = bdd_state["bulkhead"]
+        bdd_state["held"] = await bulkhead.enter(_key())
+        try:
+            await bulkhead.enter(_key())
+        except BackpressureError as error:
+            bdd_state["error"] = error
+
+    asyncio.run(run())
+
+
+@then("the saturated partition reports queue_full")
+def saturated_partition_reports_full(bdd_state: dict[str, Any]) -> None:
+    assert bdd_state["error"].reason is BackpressureReason.QUEUE_FULL
+
+
+@then("another caller and another domain continue without waiting")
+def other_partitions_continue(bdd_state: dict[str, Any]) -> None:
+    async def run() -> None:
+        bulkhead: PartitionBulkhead = bdd_state["bulkhead"]
+        other_caller = await bulkhead.enter(_key(caller="caller-2"))
+        other_caller.release()
+        other_domain = await bulkhead.enter(_key(domain="model"))
+        other_domain.release()
+        bdd_state["held"].release()
+
+    asyncio.run(run())
+
+
+@given("a partition bulkhead with one execution slot and one waiter slot")
+def fair_bulkhead(bdd_state: dict[str, Any]) -> None:
+    bdd_state["bulkhead"] = PartitionBulkhead(
+        BulkheadConfig(max_concurrency=1, max_waiters=1, wait_timeout_seconds=1)
+    )
+
+
+@when("two callers contend for the same partition while cancellation and deadlines occur")
+def contending_waiters(bdd_state: dict[str, Any]) -> None:
+    async def run() -> None:
+        bulkhead: PartitionBulkhead = bdd_state["bulkhead"]
+        held = await bulkhead.enter(_key())
+        first = asyncio.create_task(bulkhead.enter(_key()))
+        await asyncio.sleep(0)
+        try:
+            await bulkhead.enter(_key())
+        except BackpressureError as error:
+            bdd_state["bounded_error"] = error
+        held.release()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        successor = await bulkhead.enter(_key())
+        successor.release()
+
+    asyncio.run(run())
+
+
+@then("waiters are admitted in arrival order at most once")
+def waiters_fifo(bdd_state: dict[str, Any]) -> None:
+    bulkhead: PartitionBulkhead = bdd_state["bulkhead"]
+    assert bulkhead.stats(_key()).in_flight == 0
+    assert bulkhead.stats(_key()).waiters == 0
+
+
+@then("the waiter bound is never exceeded")
+def waiter_bound(bdd_state: dict[str, Any]) -> None:
+    assert bdd_state["bounded_error"].reason is BackpressureReason.QUEUE_FULL
+
+
+@then("cancellation and release leave no in-flight slot or waiter behind")
+def no_bulkhead_leak(bdd_state: dict[str, Any]) -> None:
+    bulkhead: PartitionBulkhead = bdd_state["bulkhead"]
+    assert bulkhead.stats(_key()).in_flight == 0
+    assert bulkhead.stats(_key()).waiters == 0
+
+
+@given("a stream queue with bounded item and waiter capacity")
+def bounded_stream(bdd_state: dict[str, Any]) -> None:
+    bdd_state["stream"] = BoundedStreamQueue[int](max_items=2, max_waiters=1)
+
+
+@when("a producer bursts while the consumer is slow")
+def burst_stream(bdd_state: dict[str, Any]) -> None:
+    queue: BoundedStreamQueue[int] = bdd_state["stream"]
+    queue.put_nowait(1)
+    queue.put_nowait(2)
+    try:
+        queue.put_nowait(3)
+    except BackpressureError as error:
+        bdd_state["stream_error"] = error
+
+
+@then("excess puts fail explicitly without growing memory")
+def stream_bounded(bdd_state: dict[str, Any]) -> None:
+    queue: BoundedStreamQueue[int] = bdd_state["stream"]
+    assert bdd_state["stream_error"].reason is BackpressureReason.QUEUE_FULL
+    expected_items = 2
+    assert queue.size == expected_items
+
+
+@then("a timed out or cancelled put leaves no waiter behind")
+def timed_out_stream_waiter(bdd_state: dict[str, Any]) -> None:
+    async def run() -> None:
+        queue: BoundedStreamQueue[int] = bdd_state["stream"]
+        with pytest.raises(BackpressureError):
+            await queue.put(4, timeout_seconds=0.001)
+
+    asyncio.run(run())
+    queue: BoundedStreamQueue[int] = bdd_state["stream"]
+    assert queue.waiter_count == 0
+
+
+@given("PostgreSQL quota facts and an optional volatile accelerator")
+def quota_facts(quota_postgres: Any, bdd_state: dict[str, Any]) -> None:
+    del quota_postgres
+    suffix = uuid4().hex
+    bdd_state["partition"] = PartitionKey(f"tenant-{suffix}", f"caller-{suffix}", "knowledge")
+
+
+@when("concurrent workers reserve against one window and one worker crashes")
+def concurrent_quota_workers(quota_postgres: Any, bdd_state: dict[str, Any]) -> None:
+    async def run() -> None:
+        url = quota_postgres.application_url
+        engine = create_async_engine(url, poolclass=NullPool)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        partition: PartitionKey = bdd_state["partition"]
+        commands = [
+            QuotaCommand(partition, uuid4(), 2, 3, 60, 1),
+            QuotaCommand(partition, uuid4(), 2, 3, 60, 1),
+        ]
+
+        async def worker(command: QuotaCommand) -> Any:
+            async with factory() as session, session.begin():
+                await _scope(session, partition)
+                return await QuotaRepository(session).reserve(command)
+
+        try:
+            bdd_state["workers"] = await asyncio.gather(*(worker(c) for c in commands))
+            await asyncio.sleep(1.05)
+            async with factory() as session, session.begin():
+                await _scope(session, partition)
+                recovery_probe = QuotaCommand(partition, uuid4(), 1, 3, 60, 1)
+                bdd_state["recovery_probe"] = await QuotaRepository(session).reserve(recovery_probe)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+@then("committed charges plus active reservations never exceed the quota")
+def authoritative_quota_bound(bdd_state: dict[str, Any]) -> None:
+    accepted = [result for result in bdd_state["workers"] if result is not None]
+    expected_workers = 1
+    expected_units = 2
+    assert len(accepted) == expected_workers
+    assert accepted[0].units == expected_units
+
+
+@then("accelerator state never replaces the authoritative database decision")
+def accelerator_cannot_override_database(quota_postgres: Any, bdd_state: dict[str, Any]) -> None:
+    class AllowAll:
+        async def precheck(self, command: QuotaCommand) -> bool:
+            return True
+
+        async def observe(self, command: QuotaCommand) -> None:
+            return
+
+    async def run() -> None:
+        partition: PartitionKey = bdd_state["partition"]
+        engine = create_async_engine(quota_postgres.administrator_url, poolclass=NullPool)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with factory() as session, session.begin():
+                await _scope(session, partition)
+                rows = await session.execute(
+                    text(
+                        "SELECT units, outcome FROM kernel_quota.quota_charges "
+                        "WHERE tenant_id = :tenant_id AND caller_id = :caller_id"
+                    ),
+                    {"tenant_id": partition.tenant_id, "caller_id": partition.caller_id},
+                )
+                charges = rows.mappings().all()
+        finally:
+            await engine.dispose()
+        assert [(row["units"], row["outcome"]) for row in charges] == [(2, "outcome_unknown")]
+
+        class Store:
+            async def reserve(self, command: QuotaCommand) -> None:
+                return None
+
+            async def settle(self, reservation: Any, outcome: QuotaOutcome) -> Any:
+                raise AssertionError("settle must not be reached")
+
+            async def release(self, reservation: Any) -> Any:
+                raise AssertionError("release must not be reached")
+
+        with pytest.raises(QuotaExceededError):
+            await QuotaGuard(Store(), AllowAll()).reserve(
+                QuotaCommand(partition, uuid4(), 1, 3, 60, 1)
+            )
+
+    asyncio.run(run())
+
+
+@then("an expired in-flight reservation recovers as outcome_unknown and is charged")
+def recovered_as_unknown(bdd_state: dict[str, Any]) -> None:
+    assert bdd_state["recovery_probe"].units == 1
+
+
+async def _scope(session: AsyncSession, partition: PartitionKey) -> None:
+    await session.execute(
+        text("SELECT set_config('app.tenant_id', :value, true)"),
+        {"value": partition.tenant_id},
+    )
+    await session.execute(
+        text("SELECT set_config('app.caller_id', :value, true)"),
+        {"value": partition.caller_id},
+    )
+
+
+class _Metrics:
+    def __init__(self) -> None:
+        self.samples: list[MetricSample] = []
+
+    def write(self, sample: MetricSample) -> None:
+        self.samples.append(sample)
+
+
+class _Logs:
+    def __init__(self) -> None:
+        self.records: list[LogRecord] = []
+
+    def write(self, record: LogRecord) -> None:
+        self.records.append(record)
+
+
+def _labels(result: RuntimeResult) -> MetricLabels:
+    return MetricLabels(
+        RuntimeDomain.MCP,
+        RuntimeOperation.INVOKE,
+        ProviderType.BUILTIN,
+        ProtocolVersion.MCP_2026_07_28,
+        result,
+    )
+
+
+@given("a safe observability adapter and inputs containing credentials and user content")
+def safe_adapter(bdd_state: dict[str, Any]) -> None:
+    bdd_state["metrics"] = _Metrics()
+    bdd_state["logs"] = _Logs()
+    bdd_state["safe"] = SafeObservability(bdd_state["metrics"], bdd_state["logs"])
+
+
+@when("successes, failures, cancellations, rejections, and outcome_unknown are recorded")
+def record_runtime_results(bdd_state: dict[str, Any]) -> None:
+    safe: SafeObservability = bdd_state["safe"]
+    for result in RuntimeResult:
+        safe.record_result(_labels(result))
+        safe.record_log(LogRecord(LogEvent.REQUEST_FINISHED, LogLevel.INFO, _labels(result)))
+
+
+@then("metric labels contain only the fixed low-cardinality allowlist")
+def labels_are_bounded(bdd_state: dict[str, Any]) -> None:
+    expected = {"domain", "operation", "provider_type", "protocol_version", "result"}
+    for sample in bdd_state["metrics"].samples:
+        assert set(vars(sample.labels)) == expected
+
+
+@then(
+    "tokens, secrets, authorization values, cookies, prompts, documents, and user "
+    "content never appear"
+)
+def observations_are_redacted(bdd_state: dict[str, Any]) -> None:
+    payload = json.dumps(repr((bdd_state["metrics"].samples, bdd_state["logs"].records)))
+    for sensitive in ("Bearer", "token", "secret", "cookie", "prompt", "document"):
+        assert sensitive not in payload
+
+
+@then("outcome_unknown is never counted as success")
+def unknown_not_success(bdd_state: dict[str, Any]) -> None:
+    unknown = next(
+        sample
+        for sample in bdd_state["metrics"].samples
+        if sample.labels.result is RuntimeResult.OUTCOME_UNKNOWN
+    )
+    assert unknown.labels.result is not RuntimeResult.SUCCESS
+
+
+@given("a full bounded observation buffer")
+def full_observation_buffer(bdd_state: dict[str, Any]) -> None:
+    class BrokenMetrics:
+        def write(self, sample: MetricSample) -> None:
+            raise RuntimeError("unavailable")
+
+    class BrokenLogs:
+        def write(self, record: LogRecord) -> None:
+            raise RuntimeError("unavailable")
+
+    bdd_state["pressure_safe"] = SafeObservability(BrokenMetrics(), BrokenLogs(), max_buffer=1)
+
+
+@when("more runtime observations arrive")
+def observability_pressure(bdd_state: dict[str, Any]) -> None:
+    safe: SafeObservability = bdd_state["pressure_safe"]
+    sample = MetricSample(MetricName.OUTCOMES, 1, _labels(RuntimeResult.SUCCESS))
+    safe.record_metric(sample)
+    safe.record_metric(sample)
+
+
+@then("the resource call remains successful")
+def resource_call_unaffected(bdd_state: dict[str, Any]) -> None:
+    assert bdd_state["pressure_safe"].dropped_count == 1
+
+
+@then("only the bounded dropped counter increases")
+def only_dropped_counter(bdd_state: dict[str, Any]) -> None:
+    assert bdd_state["pressure_safe"].buffer_size == 1

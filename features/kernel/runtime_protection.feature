@@ -1,0 +1,39 @@
+Feature: Partitioned runtime protection
+  Scenario: A saturated caller cannot exhaust another caller or domain
+    Given independent caller and domain partitions with bounded bulkheads
+    When one caller saturates every capacity and waiter of its partition
+    Then the saturated partition reports queue_full
+    And another caller and another domain continue without waiting
+
+  Scenario: Partition admission is bounded and fair
+    Given a partition bulkhead with one execution slot and one waiter slot
+    When two callers contend for the same partition while cancellation and deadlines occur
+    Then waiters are admitted in arrival order at most once
+    And the waiter bound is never exceeded
+    And cancellation and release leave no in-flight slot or waiter behind
+
+  Scenario: A slow consumer applies bounded backpressure
+    Given a stream queue with bounded item and waiter capacity
+    When a producer bursts while the consumer is slow
+    Then excess puts fail explicitly without growing memory
+    And a timed out or cancelled put leaves no waiter behind
+
+  Scenario: PostgreSQL is the quota source of truth
+    Given PostgreSQL quota facts and an optional volatile accelerator
+    When concurrent workers reserve against one window and one worker crashes
+    Then committed charges plus active reservations never exceed the quota
+    And accelerator state never replaces the authoritative database decision
+    And an expired in-flight reservation recovers as outcome_unknown and is charged
+
+  Scenario: Runtime observations are bounded and redacted
+    Given a safe observability adapter and inputs containing credentials and user content
+    When successes, failures, cancellations, rejections, and outcome_unknown are recorded
+    Then metric labels contain only the fixed low-cardinality allowlist
+    And tokens, secrets, authorization values, cookies, prompts, documents, and user content never appear
+    And outcome_unknown is never counted as success
+
+  Scenario: Observation pressure cannot fail a resource call
+    Given a full bounded observation buffer
+    When more runtime observations arrive
+    Then the resource call remains successful
+    And only the bounded dropped counter increases
