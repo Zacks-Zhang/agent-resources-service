@@ -78,7 +78,9 @@ async def _bootstrap_quota(
         await connection.execute(
             f"GRANT CONNECT ON DATABASE {database} TO kernel_quota_migrator, kernel_quota_app"
         )
-        await connection.execute("CREATE SCHEMA kernel_quota AUTHORIZATION kernel_quota_migrator")
+        await connection.execute(
+            "CREATE SCHEMA IF NOT EXISTS kernel_quota AUTHORIZATION kernel_quota_migrator"
+        )
         await connection.execute("REVOKE ALL ON SCHEMA kernel_quota FROM PUBLIC")
     finally:
         await connection.close()

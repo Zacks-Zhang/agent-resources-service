@@ -119,6 +119,7 @@ class BoundedStreamQueue[T]:
             await asyncio.wait_for(waiter, timeout=timeout)
         except TimeoutError as error:
             self._remove_waiter(waiters, waiter)
+            self._rehand_wakeup(waiters, waiter)
             reason = (
                 BackpressureReason.DEADLINE_EXCEEDED
                 if deadline_limited
@@ -126,10 +127,8 @@ class BoundedStreamQueue[T]:
             )
             raise BackpressureError(reason) from error
         except asyncio.CancelledError:
-            handed_off = waiter.done() and not waiter.cancelled()
             self._remove_waiter(waiters, waiter)
-            if handed_off:
-                self._wake_one(waiters)
+            self._rehand_wakeup(waiters, waiter)
             raise
 
     @staticmethod
@@ -138,6 +137,11 @@ class BoundedStreamQueue[T]:
             waiter.cancel()
         with contextlib.suppress(ValueError):
             waiters.remove(waiter)
+
+    @staticmethod
+    def _rehand_wakeup(waiters: deque[asyncio.Future[None]], waiter: asyncio.Future[None]) -> None:
+        if waiter.done() and not waiter.cancelled():
+            BoundedStreamQueue._wake_one(waiters)
 
     @staticmethod
     def _wake_one(waiters: deque[asyncio.Future[None]]) -> None:

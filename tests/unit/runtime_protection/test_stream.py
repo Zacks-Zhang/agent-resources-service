@@ -169,3 +169,13 @@ async def test_cancelled_woken_consumers_hand_item_to_successor() -> None:
         await first
     seventh = 7
     assert await asyncio.wait_for(second, timeout=1) == seventh
+
+
+@pytest.mark.asyncio
+async def test_timed_out_woken_waiter_hands_off_to_successor() -> None:
+    loop = asyncio.get_running_loop()
+    resolved = loop.create_future()
+    resolved.set_result(None)
+    successor = loop.create_future()
+    BoundedStreamQueue._rehand_wakeup(deque([successor]), resolved)
+    assert successor.done()
