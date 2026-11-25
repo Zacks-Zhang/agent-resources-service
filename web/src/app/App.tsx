@@ -193,6 +193,7 @@ export function App({ services, demo }: AppProps) {
     demo?.secretReference,
   );
   const [secretWritePending, setSecretWritePending] = useState(false);
+  const secretWritePendingRef = useRef(false);
   const callerEpoch = useRef(0);
   const requestSequence = useRef(0);
   const taskAbortController = useRef<AbortController | null>(null);
@@ -244,7 +245,7 @@ export function App({ services, demo }: AppProps) {
   }, [activeCaller, services]);
 
   function switchCaller(callerId: string) {
-    if (!ready || secretWritePending) {
+    if (!ready || secretWritePendingRef.current) {
       return;
     }
     const caller = ready.session.callers.find(
@@ -355,6 +356,7 @@ export function App({ services, demo }: AppProps) {
       throw new Error("必须选择已有 secret reference；U01 不创建占位引用。");
     }
     const issuedEpoch = callerEpoch.current;
+    secretWritePendingRef.current = true;
     setSecretWritePending(true);
     try {
       const next = await api.writeSecret(reference, value);
@@ -363,6 +365,7 @@ export function App({ services, demo }: AppProps) {
       }
       return next;
     } finally {
+      secretWritePendingRef.current = false;
       setSecretWritePending(false);
     }
   }

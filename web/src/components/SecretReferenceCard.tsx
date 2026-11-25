@@ -54,7 +54,13 @@ export function SecretReferenceCard({
   const secretInput = useRef<InputRef>(null);
 
   async function submit() {
-    if (saving || !canWrite || !reference || value.length === 0) {
+    if (
+      saving ||
+      testing ||
+      !canWrite ||
+      !reference ||
+      value.length === 0
+    ) {
       return;
     }
     const submittedValue = value;
@@ -83,7 +89,7 @@ export function SecretReferenceCard({
   }
 
   async function probe() {
-    if (saving || !onTestConnection) {
+    if (saving || testing || !onTestConnection) {
       return;
     }
     setTesting(true);
@@ -152,7 +158,7 @@ export function SecretReferenceCard({
               setEditing(true);
               setValue("");
             }}
-            disabled={saving || !reference}
+            disabled={saving || testing || !reference}
           >
             写入新值
           </Button>
@@ -160,7 +166,7 @@ export function SecretReferenceCard({
             icon={<ApiOutlined />}
             loading={testing}
             onClick={probe}
-            disabled={saving || !reference || !onTestConnection}
+            disabled={saving || testing || !reference || !onTestConnection}
           >
             测试连接
           </Button>

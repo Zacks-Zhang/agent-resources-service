@@ -2,7 +2,12 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ApiTransportError } from "../../src/api/problem";
-import type { CommonApi, SecretReference, TaskView } from "../../src/api/types";
+import type {
+  CommonApi,
+  ConnectionTestResult,
+  SecretReference,
+  TaskView,
+} from "../../src/api/types";
 import App from "../../src/app/App";
 import type { AppServices } from "../../src/app/services";
 import { PermissionNotice } from "../../src/components/PermissionNotice";
@@ -231,6 +236,33 @@ describe("write-only secret and redacted probe", () => {
     expect(
       screen.getByText("请先选择已有 secret reference；U01 不创建占位引用。"),
     ).toBeInTheDocument();
+  });
+
+  it("does not start a secret write while a connection test is pending", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<ConnectionTestResult>();
+    render(
+      <SecretReferenceCard
+        initialReference={secretFixture}
+        canWrite
+        onWrite={async () => secretFixture}
+        onTestConnection={() => pending.promise}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /测试连接/ }));
+    expect(screen.getByRole("button", { name: /写入新值/ })).toBeDisabled();
+
+    await act(async () => {
+      pending.resolve({
+        redacted: true,
+        outcome: "succeeded",
+        provider: "fixture-provider",
+        checkedAt: "2026-11-23T15:21:00Z",
+        requestId: "req-probe",
+      });
+      await pending.promise;
+    });
+    expect(screen.getByRole("button", { name: /写入新值/ })).toBeEnabled();
   });
 
   it("clears the submitted value and returns only reference metadata", async () => {
