@@ -30,7 +30,7 @@ import {
   Tag,
   Typography,
 } from "antd";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiTransportError,
   ProblemDetailsError,
@@ -192,6 +192,9 @@ export function App({ services, demo }: AppProps) {
   const [secretReference, setSecretReference] = useState<SecretReference | undefined>(
     demo?.secretReference,
   );
+  const callerEpoch = useRef(0);
+  const requestSequence = useRef(0);
+  const taskAbortController = useRef<AbortController | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -222,6 +225,9 @@ export function App({ services, demo }: AppProps) {
       });
     return () => {
       cancelled = true;
+      callerEpoch.current += 1;
+      requestSequence.current += 1;
+      taskAbortController.current?.abort();
     };
   }, [services]);
 
@@ -246,6 +252,12 @@ export function App({ services, demo }: AppProps) {
     if (!caller) {
       return;
     }
+    callerEpoch.current += 1;
+    requestSequence.current += 1;
+    taskAbortController.current?.abort();
+    taskAbortController.current = null;
+    setTaskLoading(false);
+    setReconciling(false);
     setActiveCallerId(callerId);
     setLoadState({
       kind: "ready",
@@ -261,14 +273,40 @@ export function App({ services, demo }: AppProps) {
     if (!api || taskId.trim().length === 0) {
       return;
     }
+    const requestApi = api;
+    const issuedEpoch = callerEpoch.current;
+    const requestId = ++requestSequence.current;
+    taskAbortController.current?.abort();
+    const controller = new AbortController();
+    taskAbortController.current = controller;
+    setReconciling(false);
     setTaskLoading(true);
     setTaskError(null);
     try {
-      setTask(await api.getTask(taskId.trim()));
+      const next = await requestApi.getTask(taskId.trim(), controller.signal);
+      if (
+        requestSequence.current !== requestId ||
+        callerEpoch.current !== issuedEpoch
+      ) {
+        return;
+      }
+      setTask(next);
     } catch (error) {
+      if (
+        controller.signal.aborted ||
+        requestSequence.current !== requestId ||
+        callerEpoch.current !== issuedEpoch
+      ) {
+        return;
+      }
       setTaskError(messageFor(error));
     } finally {
-      setTaskLoading(false);
+      if (requestSequence.current === requestId) {
+        setTaskLoading(false);
+        if (taskAbortController.current === controller) {
+          taskAbortController.current = null;
+        }
+      }
     }
   }
 
@@ -276,26 +314,50 @@ export function App({ services, demo }: AppProps) {
     if (!api || !task) {
       return;
     }
+    const requestApi = api;
+    const issuedTask = task;
+    const issuedEpoch = callerEpoch.current;
+    const requestId = ++requestSequence.current;
+    taskAbortController.current?.abort();
+    taskAbortController.current = null;
+    setTaskLoading(false);
     setReconciling(true);
     setTaskError(null);
     try {
-      setTask(await api.reconcileTask(task.id));
+      const next = await requestApi.reconcileTask(issuedTask.id);
+      if (
+        requestSequence.current === requestId &&
+        callerEpoch.current === issuedEpoch
+      ) {
+        setTask(next);
+      }
     } catch (error) {
-      setTaskError(messageFor(error));
+      if (
+        requestSequence.current === requestId &&
+        callerEpoch.current === issuedEpoch
+      ) {
+        setTaskError(messageFor(error));
+      }
     } finally {
-      setReconciling(false);
+      if (
+        requestSequence.current === requestId &&
+        callerEpoch.current === issuedEpoch
+      ) {
+        setReconciling(false);
+      }
     }
   }
 
   async function writeSecret(value: string) {
-    if (!api) {
-      throw new Error("当前没有可用的 BFF API 上下文");
+    const reference = secretReference?.reference;
+    if (!api || !reference) {
+      throw new Error("必须选择已有 secret reference；U01 不创建占位引用。");
     }
-    const next = await api.writeSecret(
-      secretReference?.reference ?? "secret://new-reference",
-      value,
-    );
-    setSecretReference(next);
+    const issuedEpoch = callerEpoch.current;
+    const next = await api.writeSecret(reference, value);
+    if (callerEpoch.current === issuedEpoch) {
+      setSecretReference(next);
+    }
     return next;
   }
 
@@ -532,12 +594,9 @@ export function App({ services, demo }: AppProps) {
                   onTestConnection={
                     demo?.connectionTest
                       ? async () => demo.connectionTest
-                      : api
+                      : api && secretReference
                         ? () =>
-                            api.testSecretConnection(
-                              secretReference?.reference ??
-                                "secret://new-reference",
-                            )
+                            api.testSecretConnection(secretReference.reference)
                         : undefined
                   }
                 />

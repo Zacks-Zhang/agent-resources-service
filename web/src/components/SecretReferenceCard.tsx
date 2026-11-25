@@ -49,7 +49,7 @@ export function SecretReferenceCard({
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
 
   async function submit() {
-    if (!canWrite || value.length === 0) {
+    if (!canWrite || !reference || value.length === 0) {
       return;
     }
     setSaving(true);
@@ -126,11 +126,16 @@ export function SecretReferenceCard({
         <Space wrap>
           <Button
             icon={<EditOutlined />}
+            title={
+              reference
+                ? "替换已有 reference 的 secret"
+                : "U01 只编辑已有 reference；新建由 U04 提供"
+            }
             onClick={() => {
               setEditing(true);
               setValue("");
             }}
-            disabled={saving}
+            disabled={saving || !reference}
           >
             写入新值
           </Button>
@@ -150,6 +155,14 @@ export function SecretReferenceCard({
           title="当前 caller 没有 secret 写入范围；服务端仍是最终授权边界。"
         />
       )}
+
+      {canWrite && !reference ? (
+        <Alert
+          type="info"
+          showIcon
+          title="请先选择已有 secret reference；U01 不创建占位引用。"
+        />
+      ) : null}
 
       {editing ? (
         <Form layout="vertical" onFinish={submit} className="secret-form">

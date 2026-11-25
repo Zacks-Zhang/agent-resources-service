@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ApiTransportError } from "../../src/api/problem";
@@ -10,6 +10,7 @@ import { ProblemPanel } from "../../src/components/ProblemPanel";
 import { SecretReferenceCard } from "../../src/components/SecretReferenceCard";
 import { TaskStatusCard } from "../../src/components/TaskStatusCard";
 import {
+  demoFixture,
   docsCaller,
   platformCaller,
   problemFixture,
@@ -17,6 +18,16 @@ import {
   sessionFixture,
   unknownTaskFixture,
 } from "./fixtures";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
 
 function fixtureApi(callerId: string): CommonApi {
   const caller =
@@ -98,6 +109,71 @@ describe("application identity boundary", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("Secret 写入 不可用")).toBeInTheDocument();
   });
+
+  it("discards a task response issued by the previous caller", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<TaskView>();
+    const delayedServices: AppServices = {
+      loadSession: async () => sessionFixture,
+      createApi(caller) {
+        const api = fixtureApi(caller.callerId);
+        return {
+          ...api,
+          getTask: () => pending.promise,
+        };
+      },
+    };
+    render(<App services={delayedServices} />);
+    await screen.findByRole("heading", {
+      name: platformCaller.callerId,
+      level: 3,
+    });
+
+    await user.type(screen.getByLabelText("任务 ID"), "task-old-caller");
+    await user.click(screen.getByRole("button", { name: /查\s*询/ }));
+    await user.click(screen.getByRole("combobox", { name: "当前 caller" }));
+    await user.click(screen.getByText(docsCaller.displayName));
+
+    await act(async () => {
+      pending.resolve({ ...unknownTaskFixture, id: "task-old-caller" });
+      await pending.promise;
+    });
+
+    expect(screen.queryByText("task-old-caller")).not.toBeInTheDocument();
+    expect(screen.getByText("尚未选择任务")).toBeInTheDocument();
+  });
+
+  it("discards reconciliation results issued by the previous caller", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<TaskView>();
+    const delayedServices: AppServices = {
+      loadSession: async () => sessionFixture,
+      createApi(caller) {
+        const api = fixtureApi(caller.callerId);
+        return {
+          ...api,
+          reconcileTask: () => pending.promise,
+        };
+      },
+    };
+    render(<App services={delayedServices} demo={demoFixture} />);
+    await screen.findByRole("heading", {
+      name: platformCaller.callerId,
+      level: 3,
+    });
+
+    await user.click(screen.getByRole("button", { name: "开始对账" }));
+    await user.click(screen.getByRole("combobox", { name: "当前 caller" }));
+    await user.click(screen.getByText(docsCaller.displayName));
+
+    await act(async () => {
+      pending.resolve({ ...unknownTaskFixture, status: "running" });
+      await pending.promise;
+    });
+
+    expect(screen.queryByText("运行中")).not.toBeInTheDocument();
+    expect(screen.getByText("尚未选择任务")).toBeInTheDocument();
+  });
 });
 
 describe("shared authorization and problem components", () => {
@@ -147,6 +223,16 @@ describe("task unknown outcome", () => {
 });
 
 describe("write-only secret and redacted probe", () => {
+  it("does not submit without a concrete secret reference", () => {
+    render(
+      <SecretReferenceCard canWrite onWrite={async () => secretFixture} />,
+    );
+    expect(screen.getByRole("button", { name: /写入新值/ })).toBeDisabled();
+    expect(
+      screen.getByText("请先选择已有 secret reference；U01 不创建占位引用。"),
+    ).toBeInTheDocument();
+  });
+
   it("clears the submitted value and returns only reference metadata", async () => {
     const user = userEvent.setup();
     const onWrite = vi.fn(async () => ({
