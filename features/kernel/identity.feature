@@ -59,6 +59,12 @@ Feature: Caller identity and primary authorization fence
     Then the revoked session receives an authentication rejection
     And the other session completes the protected operation
 
+  Scenario: Session rotation coordinates containing @ remain unambiguous
+    Given a current session whose id and epoch contain @
+    When that session rotates to a new epoch
+    Then the prior session receives an authentication rejection
+    And the new session completes the protected operation
+
   Scenario: The second creation fence prevents a revoked upstream action
     Given task creation has committed an unused authorization binding
     When a revocation commits before the final creation fence

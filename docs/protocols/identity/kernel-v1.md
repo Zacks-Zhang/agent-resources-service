@@ -246,8 +246,13 @@ session 和 delegation fact 还必须精确绑定 authenticated `client_id`；�
 当前 epoch 且其 ID 等于 `last_revocation_id`。除轮换事件外，每条记录还必须与对应终态事实的
 tenant/caller、issuer、ID、revision、revocation revision 和 revoked_at 闭合。session 记录按
 嵌套 `session.issuer/session.id` 关联；直接 `SESSION_REVOKED` 与非轮换的 session 终态使用同一
-嵌套坐标，不能读取不存在的扁平 session 字段。`SESSION_ROTATED` 则关联旧 session ID，并要求
-该行 revision 已推进到撤销记录给出的 generation。
+嵌套坐标，不能读取不存在的扁平 session 字段。`SESSION_ROTATED` 必须从独立
+`session_id/session_epoch` 列读取旧 generation，并要求 `subject_id == session_id`；不得从任一
+字段按 `@` 等分隔符拆解。因此 session id 和 epoch 都可以合法包含 `@`。数据库只对轮换记录使用
+`(tenant, caller, subject_kind, subject_issuer, session_id, session_epoch)` 唯一索引，非轮换记录
+使用原有 subject 坐标唯一索引。校验时按嵌套 `session.issuer/session.id` 找到当前行，并要求其
+revision 已推进到撤销记录的 generation。请求旧 epoch 时直接映射为认证失败；当前新 epoch 仍可
+通过首次和独立连接上的第二次 fence。
 
 受保护 Task 的入口顺序固定为：认证 caller → 验证 assertion 并得到精确事实坐标和 ActorContext
 → 在任何 task 查询前同步读取并校验 primary fence → 校验当前策略、必要 ACL/grant 和稳定 owner

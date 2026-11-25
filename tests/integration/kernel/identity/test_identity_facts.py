@@ -248,7 +248,38 @@ async def test_key_and_delegation_rotation_preserve_owner_but_session_epoch_fenc
     assert session["revision"] == SECOND_REVISION
     assert snapshot["fence"]["fence_epoch"] == SECOND_REVISION
     assert snapshot["revocations"][0]["reason_code"] == "SESSION_ROTATED"
-    assert snapshot["revocations"][0]["subject_id"] == "session-one@epoch-one"
+    assert snapshot["revocations"][0]["subject_id"] == "session-one"
+    assert snapshot["revocations"][0]["session_id"] == "session-one"
+    assert snapshot["revocations"][0]["session_epoch"] == "epoch-one"
+
+
+@pytest.mark.asyncio
+async def test_session_rotation_revocation_requires_explicit_coordinates(
+    session_factory: async_sessionmaker[AsyncSession],
+    administrator_engine: AsyncEngine,
+    identity_scope: IdentityScope,
+) -> None:
+    seed = await seed_identity(session_factory, identity_scope)
+    async with administrator_engine.begin() as connection:
+        with pytest.raises(DBAPIError) as missing_coordinates:
+            await connection.execute(
+                text(
+                    "INSERT INTO identity.caller_revocations ("
+                    "tenant_id, caller_id, subject_kind, subject_issuer, subject_id, "
+                    "fact_revision, fence_epoch, reason_code, evidence_digest"
+                    ") VALUES ("
+                    ":tenant_id, :caller_id, 'SESSION', :session_issuer, :session_id, "
+                    "2, 2, 'SESSION_ROTATED', :evidence_digest)"
+                ),
+                {
+                    "tenant_id": seed.scope.tenant_id,
+                    "caller_id": seed.scope.caller_id,
+                    "session_issuer": seed.session_issuer,
+                    "session_id": seed.session_id,
+                    "evidence_digest": digest("rotation-without-coordinates"),
+                },
+            )
+    assert sqlstate(missing_coordinates.value) == "23514"
 
 
 @pytest.mark.asyncio

@@ -35,6 +35,11 @@ def test_direct_session_revocation_is_isolated() -> None:
     pass
 
 
+@scenario(FEATURE, "Session rotation coordinates containing @ remain unambiguous")
+def test_session_rotation_coordinates_are_unambiguous() -> None:
+    pass
+
+
 @scenario(FEATURE, "The second creation fence prevents a revoked upstream action")
 def test_second_creation_fence_blocks_upstream() -> None:
     pass

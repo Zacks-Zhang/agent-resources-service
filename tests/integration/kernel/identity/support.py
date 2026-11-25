@@ -387,6 +387,7 @@ async def rotate_session(
     *,
     epoch: str,
     key_id: str = "key-one",
+    session_id: str | None = None,
 ) -> int:
     now = datetime.now(UTC)
     async with identity_transaction(factory, seed.scope) as session:
@@ -401,7 +402,7 @@ async def rotate_session(
                 "tenant_id": seed.scope.tenant_id,
                 "caller_id": seed.scope.caller_id,
                 "session_issuer": seed.session_issuer,
-                "session_id": seed.session_id,
+                "session_id": session_id or seed.session_id,
                 "epoch": epoch,
                 "client_id": seed.client_id,
                 "issuer": seed.issuer,

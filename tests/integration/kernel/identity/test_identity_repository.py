@@ -1203,19 +1203,7 @@ def test_revocation_primitive_rejects_any_foreign_scope() -> None:
         )
 
 
-@pytest.mark.asyncio
-async def test_revocation_helper_rejects_malformed_chains_and_scope_leaks(
-    session_factory: async_sessionmaker[AsyncSession], identity_scope: IdentityScope
-) -> None:
-    seed = await seed_identity(session_factory, identity_scope)
-    await rotate_session(session_factory, seed, epoch="epoch-two")
-    raw = await _payload(session_factory, identity_scope)
-    caller = _caller(seed)
-    assert revocation_module.validate_revocation_chain(raw, caller) == (
-        FENCE_EPOCH_TWO,
-        cast(list[dict[str, object]], raw["revocations"])[0]["revocation_id"],
-    )
-
+def _chain_revocation_mutations(raw: dict[str, object]) -> list[dict[str, object]]:
     original = cast(list[dict[str, object]], deepcopy(raw["revocations"]))[0]
     record = cast(dict[str, object], deepcopy(raw["fence"]))
     mutations: list[dict[str, object]] = []
@@ -1238,22 +1226,59 @@ async def test_revocation_helper_rejects_malformed_chains_and_scope_leaks(
     missing_last_record = deepcopy(raw)
     cast(dict[str, object], missing_last_record["fence"])["last_revocation_id"] = str(uuid4())
     mutations.append(missing_last_record)
-    unknown_kind = deepcopy(raw)
-    unknown_record = cast(list[dict[str, object]], unknown_kind["revocations"])[0]
-    unknown_record["subject_kind"] = "UNKNOWN"
-    unknown_record["reason_code"] = "ADMIN_REVOKE"
-    mutations.append(unknown_kind)
-    malformed_rotation = deepcopy(raw)
-    rotation = cast(list[dict[str, object]], malformed_rotation["revocations"])[0]
-    rotation["subject_id"] = "missing-epoch-separator"
-    mutations.append(malformed_rotation)
-    missing_session = deepcopy(raw)
-    missing_session["sessions"] = []
-    mutations.append(missing_session)
     no_records = deepcopy(raw)
     no_records["revocations"] = []
     cast(dict[str, object], no_records["fence"])["fence_epoch"] = 1
     mutations.append(no_records)
+    return mutations
+
+
+def _subject_revocation_mutations(raw: dict[str, object]) -> list[dict[str, object]]:
+    mutations: list[dict[str, object]] = []
+    unknown_kind = deepcopy(raw)
+    unknown_record = cast(list[dict[str, object]], unknown_kind["revocations"])[0]
+    unknown_record["subject_kind"] = "UNKNOWN"
+    unknown_record["reason_code"] = "ADMIN_REVOKE"
+    unknown_record["session_id"] = None
+    unknown_record["session_epoch"] = None
+    mutations.append(unknown_kind)
+    wrong_rotation_kind = deepcopy(raw)
+    cast(list[dict[str, object]], wrong_rotation_kind["revocations"])[0]["subject_kind"] = (
+        "SIGNING_KEY"
+    )
+    mutations.append(wrong_rotation_kind)
+    rotation_metadata_on_nonrotation = deepcopy(raw)
+    cast(list[dict[str, object]], rotation_metadata_on_nonrotation["revocations"])[0][
+        "reason_code"
+    ] = "ADMIN_REVOKE"
+    mutations.append(rotation_metadata_on_nonrotation)
+    malformed_rotation = deepcopy(raw)
+    rotation = cast(list[dict[str, object]], malformed_rotation["revocations"])[0]
+    rotation["session_epoch"] = ""
+    mutations.append(malformed_rotation)
+    mismatched_rotation_subject = deepcopy(raw)
+    rotation_subject = cast(list[dict[str, object]], mismatched_rotation_subject["revocations"])[0]
+    rotation_subject["subject_id"] = "other-session"
+    mutations.append(mismatched_rotation_subject)
+    missing_session = deepcopy(raw)
+    missing_session["sessions"] = []
+    mutations.append(missing_session)
+    return mutations
+
+
+@pytest.mark.asyncio
+async def test_revocation_helper_rejects_malformed_chains_and_scope_leaks(
+    session_factory: async_sessionmaker[AsyncSession], identity_scope: IdentityScope
+) -> None:
+    seed = await seed_identity(session_factory, identity_scope)
+    await rotate_session(session_factory, seed, epoch="epoch-two")
+    raw = await _payload(session_factory, identity_scope)
+    caller = _caller(seed)
+    assert revocation_module.validate_revocation_chain(raw, caller) == (
+        FENCE_EPOCH_TWO,
+        cast(list[dict[str, object]], raw["revocations"])[0]["revocation_id"],
+    )
+    mutations = _chain_revocation_mutations(raw) + _subject_revocation_mutations(raw)
 
     for changed in mutations:
         payload = deepcopy(raw)
@@ -1289,6 +1314,8 @@ async def test_revocation_helper_accepts_scoped_client_terminal_record(
             "subject_id": CLIENT_ID,
             "reason_code": "CLIENT_DISABLED",
             "fact_revision": 2,
+            "session_id": None,
+            "session_epoch": None,
         }
     )
     client_revoked["revocations"] = [client_record]

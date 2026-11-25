@@ -103,6 +103,9 @@ SECRET_SENTINEL = "sentinel-assertion-token-private-key-value"
 PEER_CLIENT_ID = "client-two"
 PEER_SESSION_ID = "session-two"
 PEER_GRANT_REF = "grant-two"
+ROTATION_SESSION_ID = "session@id"
+ROTATED_SESSION_EPOCH = "a@b"
+NEXT_SESSION_EPOCH = "c@d"
 
 
 def _digest(label: str) -> str:
@@ -356,6 +359,8 @@ class FeatureState:
     digest_probes: list[dict[str, object]] | None = None
     revoked_session_error: Exception | None = None
     remaining_decision: TaskAuthorizationDecision | None = None
+    rotated_session_error: Exception | None = None
+    rotated_session_decision: TaskAuthorizationDecision | None = None
     peer_key_fingerprint: str | None = None
     remote_material_loads: int = 0
     atomic_snapshot: dict[str, object] | None = None
@@ -996,6 +1001,159 @@ def peer_session_remains_usable(
             )
 
     feature_state.remaining_decision = asyncio.run(authorize_and_confirm())
+    assert lookup.calls == 0
+
+
+@given("a current session whose id and epoch contain @")
+def active_session_with_at_signs(
+    identity_postgres: IdentityPostgres,
+    identity_scope: IdentityScope,
+    feature_state: FeatureState,
+) -> None:
+    _seed_state(identity_postgres, identity_scope, feature_state)
+    assert feature_state.seed is not None
+    seed = feature_state.seed
+
+    async def register() -> None:
+        async with (
+            _session_factory(identity_postgres) as factory,
+            identity_transaction(factory, identity_scope) as session,
+        ):
+            await IdentityRepository(session).register_session(
+                tenant_id=seed.scope.tenant_id,
+                caller_id=seed.scope.caller_id,
+                session_issuer=seed.session_issuer,
+                session_id=ROTATION_SESSION_ID,
+                session_epoch=ROTATED_SESSION_EPOCH,
+                client_id=seed.client_id,
+                signing_key_issuer=seed.issuer,
+                signing_key_id="key-one",
+                not_before=seed.not_before,
+                not_after=seed.not_after,
+                operation_id=operation_id(),
+                evidence_digest=digest("session-with-at-signs"),
+            )
+
+    asyncio.run(register())
+
+
+@when("that session rotates to a new epoch")
+def session_with_at_signs_rotates(
+    identity_postgres: IdentityPostgres,
+    feature_state: FeatureState,
+) -> None:
+    assert feature_state.seed is not None
+    seed = feature_state.seed
+
+    async def rotate() -> None:
+        async with _session_factory(identity_postgres) as factory:
+            await rotate_session(
+                factory,
+                seed,
+                session_id=ROTATION_SESSION_ID,
+                epoch=NEXT_SESSION_EPOCH,
+            )
+
+    asyncio.run(rotate())
+
+
+@then("the prior session receives an authentication rejection")
+def prior_rotated_session_is_rejected(
+    identity_postgres: IdentityPostgres,
+    identity_scope: IdentityScope,
+    feature_state: FeatureState,
+) -> None:
+    assert feature_state.seed is not None and feature_state.now is not None
+    seed = feature_state.seed
+
+    async def snapshot() -> dict[str, object]:
+        async with _session_factory(identity_postgres) as factory:
+            return await get_snapshot(factory, identity_scope)
+
+    payload = asyncio.run(snapshot())
+    records = cast(list[dict[str, object]], payload["revocations"])
+    rotation = next(record for record in records if record["reason_code"] == "SESSION_ROTATED")
+    assert rotation["subject_id"] == ROTATION_SESSION_ID
+    assert rotation["session_id"] == ROTATION_SESSION_ID
+    assert rotation["session_epoch"] == ROTATED_SESSION_EPOCH
+    sessions = cast(list[dict[str, object]], payload["sessions"])
+    stable = next(
+        row
+        for row in sessions
+        if cast(dict[str, object], row["session"])["id"] == ROTATION_SESSION_ID
+    )
+    assert cast(dict[str, object], stable["session"])["epoch"] == NEXT_SESSION_EPOCH
+
+    actor = _actor(
+        seed,
+        feature_state.now,
+        session_id=ROTATION_SESSION_ID,
+        session_epoch=ROTATED_SESSION_EPOCH,
+    )
+    policy = _policy(actor, observed_at=feature_state.now - timedelta(seconds=1))
+    lookup = CountingLookup(None)
+    _, error = asyncio.run(
+        _authorize_on_new_connection(
+            identity_postgres,
+            AuthorizationInputs(
+                scope=identity_scope,
+                actor=actor,
+                policy=policy,
+                request=_create_request(),
+                lookup=lookup,
+                now=feature_state.now,
+            ),
+        )
+    )
+    assert isinstance(error, AuthenticationRequired)
+    assert error.status_code == HTTP_UNAUTHORIZED
+    assert lookup.calls == 0
+    feature_state.rotated_session_error = error
+
+
+@then("the new session completes the protected operation")
+def new_rotated_session_is_usable(
+    identity_postgres: IdentityPostgres,
+    identity_scope: IdentityScope,
+    feature_state: FeatureState,
+) -> None:
+    assert (
+        feature_state.seed is not None
+        and feature_state.now is not None
+        and isinstance(feature_state.rotated_session_error, AuthenticationRequired)
+    )
+    seed = feature_state.seed
+    actor = _actor(
+        seed,
+        feature_state.now,
+        session_id=ROTATION_SESSION_ID,
+        session_epoch=NEXT_SESSION_EPOCH,
+    )
+    policy = _policy(actor, observed_at=feature_state.now - timedelta(seconds=1))
+    lookup = CountingLookup(None)
+
+    async def authorize_and_confirm() -> TaskAuthorizationDecision:
+        async with (
+            _session_factory(identity_postgres) as factory,
+            identity_transaction(factory, identity_scope) as session,
+        ):
+            authorizer = TaskEntryAuthorizer(
+                lookup,
+                IdentityFenceRepository(session, factory),
+            )
+            decision = await authorizer.authorize(
+                actor,
+                policy,
+                _create_request(),
+                now=feature_state.now,
+            )
+            return await authorizer.confirm_before_send(
+                decision,
+                policy,
+                now=feature_state.now,
+            )
+
+    feature_state.rotated_session_decision = asyncio.run(authorize_and_confirm())
     assert lookup.calls == 0
 
 

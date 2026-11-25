@@ -126,6 +126,41 @@ async def test_all_identity_tables_force_rls_and_use_c_collation(
 
 
 @pytest.mark.asyncio
+async def test_session_rotation_revocations_have_explicit_coordinates(
+    administrator_engine: AsyncEngine,
+) -> None:
+    async with administrator_engine.connect() as connection:
+        columns = await connection.execute(
+            text(
+                "SELECT column_name, data_type, is_nullable "
+                "FROM information_schema.columns "
+                "WHERE table_schema = 'identity' AND table_name = 'caller_revocations' "
+                "AND column_name IN ('session_id', 'session_epoch') "
+                "ORDER BY column_name"
+            )
+        )
+        indexes = await connection.execute(
+            text(
+                "SELECT indexname, indexdef FROM pg_indexes "
+                "WHERE schemaname = 'identity' AND tablename = 'caller_revocations' "
+                "AND indexname IN ("
+                "'caller_revocations_non_rotation_unique', "
+                "'caller_revocations_rotation_unique') ORDER BY indexname"
+            )
+        )
+    assert columns.all() == [
+        ("session_epoch", "text", "YES"),
+        ("session_id", "text", "YES"),
+    ]
+    index_rows = indexes.all()
+    assert [row[0] for row in index_rows] == [
+        "caller_revocations_non_rotation_unique",
+        "caller_revocations_rotation_unique",
+    ]
+    assert all("WHERE" in row[1] for row in index_rows)
+
+
+@pytest.mark.asyncio
 async def test_application_role_has_only_minimal_function_access(
     administrator_engine: AsyncEngine,
 ) -> None:

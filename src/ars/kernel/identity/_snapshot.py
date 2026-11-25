@@ -19,7 +19,7 @@ from ._models import (
     FenceSnapshot,
     FenceUnavailable,
 )
-from ._revocations import validate_revocation_chain
+from ._revocations import session_was_rotated, validate_revocation_chain
 from ._validation import (
     aware_utc,
     positive_integer,
@@ -329,6 +329,8 @@ def _required(
             "epoch": session_identity.epoch,
         },
     )
+    if session is None and session_was_rotated(payload, caller, session_identity):
+        raise FenceRejected() from None
     if key is None or issuer is None or session is None:
         raise FenceUnavailable() from None
     _validate_selected_key(

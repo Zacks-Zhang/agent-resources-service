@@ -324,6 +324,12 @@ CREATE TABLE identity.caller_revocations (
     subject_id text COLLATE "C" NOT NULL CHECK (
         identity.is_scope_identifier(subject_id, 320)
     ),
+    session_id text COLLATE "C" CHECK (
+        session_id IS NULL OR identity.is_scope_identifier(session_id, 255)
+    ),
+    session_epoch text COLLATE "C" CHECK (
+        session_epoch IS NULL OR identity.is_scope_identifier(session_epoch, 255)
+    ),
     fact_revision bigint NOT NULL CHECK (fact_revision > 0),
     fence_epoch bigint NOT NULL CHECK (fence_epoch > 0),
     reason_code text COLLATE "C" NOT NULL CHECK (reason_code IN (
@@ -333,11 +339,32 @@ CREATE TABLE identity.caller_revocations (
     evidence_digest text COLLATE "C" NOT NULL CHECK (identity.is_digest(evidence_digest)),
     revoked_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (revocation_id),
-    UNIQUE (tenant_id, caller_id, subject_kind, subject_issuer, subject_id),
     UNIQUE (tenant_id, caller_id, revocation_id),
+    CHECK (
+        reason_code = 'SESSION_ROTATED'
+            AND subject_kind = 'SESSION'
+            AND session_id IS NOT NULL
+            AND session_epoch IS NOT NULL
+            AND subject_id = session_id
+        OR reason_code <> 'SESSION_ROTATED'
+            AND session_id IS NULL
+            AND session_epoch IS NULL
+    ),
     FOREIGN KEY (tenant_id, caller_id)
         REFERENCES identity.caller_task_authorization_fences (tenant_id, caller_id)
 );
+
+CREATE UNIQUE INDEX caller_revocations_non_rotation_unique
+    ON identity.caller_revocations (
+        tenant_id, caller_id, subject_kind, subject_issuer, subject_id
+    )
+    WHERE reason_code <> 'SESSION_ROTATED';
+
+CREATE UNIQUE INDEX caller_revocations_rotation_unique
+    ON identity.caller_revocations (
+        tenant_id, caller_id, subject_kind, subject_issuer, session_id, session_epoch
+    )
+    WHERE reason_code = 'SESSION_ROTATED';
 
 CREATE TABLE identity.identity_security_audit (
     audit_id uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
@@ -974,10 +1001,11 @@ BEGIN
     v_new_epoch := v_fence.fence_epoch + 1;
     INSERT INTO identity.caller_revocations (
         tenant_id, caller_id, subject_kind, subject_issuer, subject_id,
+        session_id, session_epoch,
         fact_revision, fence_epoch, reason_code, evidence_digest
     ) VALUES (
         p_tenant_id, p_caller_id, 'SESSION', p_session_issuer,
-        p_session_id || '@' || v_session.session_epoch,
+        p_session_id, p_session_id, v_session.session_epoch,
         v_new_revision, v_new_epoch, 'SESSION_ROTATED', p_evidence_digest
     ) RETURNING revocation_id INTO v_revocation_id;
     UPDATE identity.caller_actor_sessions

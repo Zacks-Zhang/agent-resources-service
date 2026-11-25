@@ -5,7 +5,7 @@ from datetime import datetime
 from uuid import UUID
 
 from ._validation import aware_utc, ensure_digest, positive_integer
-from .primitives import AuthenticatedCaller
+from .primitives import AuthenticatedCaller, SessionIdentity
 
 
 def _object(value: object, keys: frozenset[str] | None = None) -> dict[str, object]:
@@ -43,6 +43,21 @@ def _facts(
             raise ValueError("foreign snapshot fact")
         result.append(dict(value))
     return result
+
+
+def session_was_rotated(
+    payload: Mapping[str, object],
+    caller: AuthenticatedCaller,
+    session: SessionIdentity,
+) -> bool:
+    return any(
+        revocation.get("subject_kind") == "SESSION"
+        and revocation.get("reason_code") == "SESSION_ROTATED"
+        and revocation.get("subject_issuer") == session.issuer
+        and revocation.get("session_id") == session.id
+        and revocation.get("session_epoch") == session.epoch
+        for revocation in _facts(payload, "revocations", caller)
+    )
 
 
 def _uuid(value: object) -> str:
@@ -110,6 +125,37 @@ def validate_revocation_chain(
     return fence_epoch, last_id
 
 
+def _validate_session_rotation(
+    payload: Mapping[str, object],
+    revocation: Mapping[str, object],
+    caller: AuthenticatedCaller,
+) -> None:
+    kind = _text(revocation.get("subject_kind"))
+    issuer = _text(revocation.get("subject_issuer"))
+    subject = _text(revocation.get("subject_id"))
+    revision = positive_integer(revocation.get("fact_revision"), "fact_revision", allow_zero=False)
+    if kind != "SESSION":
+        raise ValueError("invalid revocation chain") from None
+    session_id = _text(revocation.get("session_id"))
+    _text(revocation.get("session_epoch"))
+    if subject != session_id:
+        raise ValueError("invalid revocation chain") from None
+    row = next(
+        (
+            candidate
+            for candidate in _facts(payload, "sessions", caller)
+            if _object(candidate["session"])["issuer"] == issuer
+            and _object(candidate["session"])["id"] == session_id
+        ),
+        None,
+    )
+    if (
+        row is None
+        or positive_integer(row.get("revision"), "session revision", allow_zero=False) < revision
+    ):
+        raise ValueError("invalid revocation chain") from None
+
+
 def _validate_revoked_subject(
     payload: Mapping[str, object], revocation: Mapping[str, object], caller: AuthenticatedCaller
 ) -> None:
@@ -117,26 +163,12 @@ def _validate_revoked_subject(
     issuer = _text(revocation.get("subject_issuer"))
     subject = _text(revocation.get("subject_id"))
     revision = positive_integer(revocation.get("fact_revision"), "fact_revision", allow_zero=False)
-    if _text(revocation.get("reason_code")) == "SESSION_ROTATED":
-        if kind != "SESSION" or "@" not in subject:
-            raise ValueError("invalid revocation chain") from None
-        session_id = subject.rsplit("@", 1)[0]
-        row = next(
-            (
-                candidate
-                for candidate in _facts(payload, "sessions", caller)
-                if _object(candidate["session"])["issuer"] == issuer
-                and _object(candidate["session"])["id"] == session_id
-            ),
-            None,
-        )
-        if (
-            row is None
-            or positive_integer(row.get("revision"), "session revision", allow_zero=False)
-            < revision
-        ):
-            raise ValueError("invalid revocation chain") from None
+    reason_code = _text(revocation.get("reason_code"))
+    if reason_code == "SESSION_ROTATED":
+        _validate_session_rotation(payload, revocation, caller)
         return
+    if revocation.get("session_id") is not None or revocation.get("session_epoch") is not None:
+        raise ValueError("invalid revocation chain") from None
     if kind == "SESSION":
         row = next(
             (
