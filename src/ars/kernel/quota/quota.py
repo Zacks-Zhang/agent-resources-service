@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Protocol, cast
@@ -132,8 +133,13 @@ class QuotaGuard:
         *,
         accelerator_timeout_seconds: float = 0.05,
     ) -> None:
-        if accelerator_timeout_seconds <= 0:
-            raise ValueError("accelerator_timeout_seconds must be positive")
+        if (
+            isinstance(accelerator_timeout_seconds, bool)
+            or not isinstance(accelerator_timeout_seconds, (int, float))
+            or not math.isfinite(accelerator_timeout_seconds)
+            or accelerator_timeout_seconds <= 0
+        ):
+            raise ValueError("accelerator_timeout_seconds must be finite and positive")
         self._store = store
         self._accelerator = accelerator
         self._accelerator_timeout = accelerator_timeout_seconds

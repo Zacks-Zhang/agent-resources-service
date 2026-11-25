@@ -109,6 +109,11 @@ class SafeObservability:
 
     def _enqueue[T: Observation](self, observation: T, buffer: deque[T]) -> bool:
         if len(buffer) >= self._max_buffer:
+            if isinstance(observation, MetricSample):
+                self._flush_metrics()
+            else:
+                self._flush_logs()
+        if len(buffer) >= self._max_buffer:
             self._dropped += 1
             return False
         buffer.append(observation)

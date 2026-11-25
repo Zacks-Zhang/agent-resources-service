@@ -34,7 +34,7 @@ finally:
 
 ### 2.3 配额
 
-`QuotaGuard.reserve()` 先执行有 50ms 默认上限的易失预检查，再在 caller 事务中调用 `QuotaRepository.reserve()`。事务成功提交前不能向调用方报告已获得配额。执行结束后必须显式选择：
+`QuotaGuard.reserve()` 先执行有 50ms 默认上限的易失预检查，再在 caller 事务中调用 `QuotaRepository.reserve()`。预检查 timeout 必须是有限正数；事务成功提交前不能向调用方报告已获得配额。执行结束后必须显式选择：
 
 | 结果 | 数据库动作 | 最终 charge |
 |---|---|---|
@@ -109,7 +109,7 @@ quota units、limit 与数据库函数参数统一使用 PostgreSQL `bigint`，�
 
 tenant、caller、resource、request、URL、用户、文档标题、prompt 和任意正文都不能作为 label。高基数关联使用 trace 或受控摘要，但不得把可逆编码后的敏感值写入可观测系统。
 
-关键指标包括请求/结果、in-flight、queue depth、waiters、rejection、lease loss 和 dropped observation。metric 与 log 使用彼此独立的本地有界缓冲；任一 sink 不可用时，另一类观测仍可继续，超过各自上限只增加 dropped 计数，绝不阻塞或失败资源调用。
+关键指标包括请求/结果、in-flight、queue depth、waiters、rejection、lease loss 和 dropped observation。metric 与 log 使用彼此独立的本地有界缓冲；任一 sink 不可用时，另一类观测仍可继续。缓冲满时下一次观测先尝试排空旧数据，sink 恢复后自动继续；仍无法写入时才增加 dropped 计数，绝不阻塞或失败资源调用。
 
 日志只由受控 event、level、同一组枚举 label、计数和受控 `error_code` 组成。`SafeObservability.safe_error()` 根据异常类别映射错误码，不保留原始异常 message；舱壁/ACL 类拒绝映射为 `rejected`，配额超限映射为可重试的 `rate_limited`，冲突映射为不可重试的 `conflict`，数据库不可用映射为 `dependency_unavailable + outcome_unknown`。
 

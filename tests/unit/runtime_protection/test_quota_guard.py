@@ -119,6 +119,9 @@ async def test_database_rejection_and_invalid_timeout() -> None:
         await QuotaGuard(Store(None)).reserve(cmd)
     with pytest.raises(ValueError):
         QuotaGuard(Store(None), accelerator_timeout_seconds=0)
+    for timeout in (float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            QuotaGuard(Store(None), accelerator_timeout_seconds=timeout)
 
 
 @pytest.mark.asyncio

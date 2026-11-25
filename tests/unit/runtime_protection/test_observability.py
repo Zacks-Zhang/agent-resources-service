@@ -242,3 +242,24 @@ def test_failing_sink_does_not_block_healthy_sink() -> None:
     safe.flush()
     assert safe.buffer_size == 0
     assert len(metrics.samples) == expected_records
+
+
+def test_full_buffer_retries_before_dropping_after_sink_recovers() -> None:
+    metrics = Metrics(fail=True)
+    logs = Logs()
+    safe = SafeObservability(metrics, logs, max_buffer=1)
+    first = MetricSample(MetricName.REQUESTS, 1, labels())
+    second = MetricSample(MetricName.OUTCOMES, 1, labels())
+    assert not safe.record_metric(first)
+    metrics.fail = False
+    assert safe.record_metric(second)
+    assert metrics.samples == [first, second]
+    assert safe.dropped_count == 0
+
+    log_first = LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels())
+    log_second = LogRecord(LogEvent.REQUEST_FINISHED, LogLevel.INFO, labels())
+    logs.fail = True
+    assert not safe.record_log(log_first)
+    logs.fail = False
+    assert safe.record_log(log_second)
+    assert logs.records == [log_first, log_second]
