@@ -348,6 +348,10 @@ describe("write-only secret and redacted probe", () => {
       level: 3,
     });
 
+    await user.click(screen.getByRole("button", { name: /测试连接/ }));
+    expect(
+      await screen.findByText("连接成功（结果已脱敏）"),
+    ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /写入新值/ }));
     await user.type(screen.getByLabelText("新 secret 值"), "write-pending-value");
     await user.click(screen.getByRole("button", { name: "保存引用" }));
@@ -359,6 +363,10 @@ describe("write-only secret and redacted probe", () => {
       "新 secret 值",
     ) as HTMLInputElement;
     expect(secretInput).toBeDisabled();
+    expect(
+      screen.queryByText("连接成功（结果已脱敏）"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /测试连接/ })).toBeDisabled();
     fireEvent.submit(secretInput.closest("form") as HTMLFormElement);
     expect(writeSecret).toHaveBeenCalledOnce();
     expect(

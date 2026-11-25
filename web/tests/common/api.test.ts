@@ -184,6 +184,15 @@ describe("scope and response safety", () => {
     }).toThrow(/Connection test contract violation/);
   });
 
+  it("accepts provider identifiers allowed by the checked-in OpenAPI contract", () => {
+    expect(() =>
+      assertConnectionTestResult({
+        ...connectionFixture,
+        provider: "provider-".padEnd(81, "x"),
+      }),
+    ).not.toThrow();
+  });
+
   it("classifies an invalid successful secret payload as a contract problem", async () => {
     const { fetcher } = captureRequests(
       () =>

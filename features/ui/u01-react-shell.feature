@@ -44,6 +44,8 @@ Feature: ARS React application shell
     And pending, success, and failure states never restore the plaintext
     And caller switching is disabled while the write is pending
     And the password field and form cannot start a duplicate write
+    And a previous connection-test result is invalidated when a new write starts
+    And connection testing is disabled while the write is pending
     And the original editor remains mounted to show success, error, or unknown outcome
     And running a connection test does not clear an unknown-write warning
     And caller switching is restored after the write settles

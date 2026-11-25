@@ -66,6 +66,8 @@ export function SecretReferenceCard({
       setValue("");
       setSaving(true);
       setWriteError(null);
+      setTestResult(null);
+      setProbeError(null);
     });
     try {
       const next = await onWrite(submittedValue);
@@ -81,7 +83,7 @@ export function SecretReferenceCard({
   }
 
   async function probe() {
-    if (!onTestConnection) {
+    if (saving || !onTestConnection) {
       return;
     }
     setTesting(true);
@@ -158,7 +160,7 @@ export function SecretReferenceCard({
             icon={<ApiOutlined />}
             loading={testing}
             onClick={probe}
-            disabled={!reference || !onTestConnection}
+            disabled={saving || !reference || !onTestConnection}
           >
             测试连接
           </Button>

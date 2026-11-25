@@ -270,7 +270,6 @@ export function assertConnectionTestResult(
     !outcomes.has(value.outcome) ||
     typeof value.provider !== "string" ||
     value.provider.length === 0 ||
-    value.provider.length > 80 ||
     typeof value.checkedAt !== "string" ||
     typeof value.requestId !== "string" ||
     value.requestId.length === 0
