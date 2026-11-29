@@ -669,6 +669,10 @@ def _create_initial_decision(
     state.task_record = _task_record(state.actor, state.now)
 
 
+EXPECTED_MALFORMED_PAYLOADS = 3
+EXPECTED_UNICODE_REJECTIONS = 2
+
+
 @given("an authenticated caller and an unavailable, incomplete, or inconsistent primary fence")
 def revoked_primary_fence(
     identity_postgres: IdentityPostgres,
@@ -1787,7 +1791,8 @@ def no_remote_key_material(feature_state: FeatureState) -> None:
 
 
 @then(
-    "malformed or deeply nested unauthenticated payloads fail before key lookup "
+    "malformed, deeply nested, or non-finite numeric "
+    "unauthenticated payloads fail before key lookup "
     "without reflecting raw identifiers"
 )
 def malformed_payloads_do_not_reach_key_lookup(feature_state: FeatureState) -> None:
@@ -1797,6 +1802,7 @@ def malformed_payloads_do_not_reach_key_lookup(feature_state: FeatureState) -> N
     payloads = (
         f'{{"jti":"{SECRET_SENTINEL}",',
         f'{{"jti":"{SECRET_SENTINEL}","nested":' + "[" * 2000 + "null" + "]" * 2000 + "}",
+        f'{{"jti":"{SECRET_SENTINEL}","overflow":1e9999}}',
     )
     errors: list[IdentityVerificationError] = []
     calls: list[list[str]] = []
@@ -1817,8 +1823,8 @@ def malformed_payloads_do_not_reach_key_lookup(feature_state: FeatureState) -> N
             errors.append(error)
             surfaces.extend(_exception_surfaces(error))
         calls.append(source.calls)
-    assert calls == [[], []]
-    assert len(errors) == EXPECTED_TWO_REJECTIONS
+    assert calls == [[], [], []]
+    assert len(errors) == EXPECTED_MALFORMED_PAYLOADS
     assert all(error.code == "invalid_identity" for error in errors)
     assert all(SECRET_SENTINEL not in surface for surface in surfaces)
 
@@ -1847,7 +1853,7 @@ def signed_unicode_failures_stop_before_digest(feature_state: FeatureState) -> N
             errors.append(error)
         calls.append(source.calls)
     assert calls == [["key"], ["key"]]
-    assert len(errors) == EXPECTED_TWO_REJECTIONS
+    assert len(errors) == EXPECTED_UNICODE_REJECTIONS
     assert all(error.code == "invalid_identity" for error in errors)
 
 

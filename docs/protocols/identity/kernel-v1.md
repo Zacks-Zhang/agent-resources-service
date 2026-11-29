@@ -42,11 +42,13 @@ JSON 对象，但仅在签名验证成功后按 F02 `caller-actor-assertion.sche
 未受保护 header 和超过三段表示也不属于 v1。
 
 JSON 解析必须得到单一对象，拒绝重复成员、非对象根、尾随数据和实现无法无损表示的数值。
+除 `NaN/Infinity` 字面量外，合法 JSON 指数形式若转换为二进制浮点后溢出（例如 `1e9999`）
+也必须在 key lookup 前拒绝；不得等待签到后 claims parser 或摘要处理。
 `iss` 和 header `kid` 可以充当注册 key 的查找坐标，但验签前出现的所有 claims 都只是不可信
 选择输入，不能用于 caller、tenant、workspace、scope、session、delegation 或审计结论。
 
 在 signing-key lookup 前，验证器先对 payload 做一次有界、duplicate-aware 的结构校验，以拒绝
-非法 UTF-8、尾随内容、深嵌套、非对象根和其他解析错误，然后丢弃未认证对象，只保留唯一字符串
+非法 UTF-8、尾随内容、深嵌套、非对象根、非有限/溢出数字和其他解析错误，然后丢弃未认证对象，只保留唯一字符串
 `iss` 作为查询坐标。验签成功后必须再次按同一严格规则解码完整 claims，再进入 schema、
 Unicode 和授权处理。解析异常统一映射为固定的 `claims_invalid`，不得保留
 `JSONDecodeError.doc`、原始 payload、jti、JOSE 原文或其它异常 cause/context。

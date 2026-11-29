@@ -4,6 +4,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from math import isfinite
 from typing import Any
 
 from joserfc import jwk, jws
@@ -38,6 +39,13 @@ def _reject_constant(_: str) -> object:
     raise ValueError("non-finite JSON number")
 
 
+def _finite_float(value: str) -> float:
+    parsed = float(value)
+    if not isfinite(parsed):
+        raise ValueError("non-finite JSON number")
+    return parsed
+
+
 def _strict_json(value: bytes) -> dict[str, object]:
     failure: IdentityVerificationError | None = None
     parsed: object = None
@@ -46,6 +54,7 @@ def _strict_json(value: bytes) -> dict[str, object]:
             value,
             object_pairs_hook=_pairs_no_duplicates,
             parse_constant=_reject_constant,
+            parse_float=_finite_float,
         )
     except (IndexError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         failure = IdentityVerificationError(VerificationReason.CLAIMS_INVALID)
@@ -113,7 +122,12 @@ def preflight_compact(assertion: str) -> CompactEnvelope:
 
 def _public_key_value(public_key: str) -> jwk.Key:
     try:
-        value: Any = json.loads(public_key, object_pairs_hook=_pairs_no_duplicates)
+        value: Any = json.loads(
+            public_key,
+            object_pairs_hook=_pairs_no_duplicates,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
         if (
             not isinstance(value, dict)
             or set(value) != {"crv", "kty", "x"}
@@ -168,7 +182,7 @@ def _extract_issuer(value: bytes) -> str:
     failure: IdentityVerificationError | None = None
     try:
         payload = value.decode("utf-8")
-        decoder = json.JSONDecoder(parse_constant=_reject_constant)
+        decoder = json.JSONDecoder(parse_constant=_reject_constant, parse_float=_finite_float)
         index = _skip_whitespace(payload, 0)
         if payload[index] != "{":
             raise ValueError("payload is not an object")

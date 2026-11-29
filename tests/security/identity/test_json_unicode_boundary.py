@@ -124,3 +124,21 @@ async def test_evidence_hashing_failure_is_converted(monkeypatch: pytest.MonkeyP
     assert caught.value.reason == "claims_invalid"
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
+
+
+async def test_signed_overflow_number_rejected_before_key_lookup() -> None:
+    key = signing_key()
+    source = FactSource.valid(key)
+    payload = json.dumps(claims(), separators=(",", ":"), sort_keys=True)
+    payload = payload[:-1] + ',"overflow":1e9999}'
+    header = {"alg": "EdDSA", "kid": "key-1", "typ": "JWT"}
+    token = jws.serialize_compact(header, payload, key, algorithms={"EdDSA"})
+    with pytest.raises(IdentityVerificationError) as caught:
+        await CallerActorVerifier(source).verify(
+            token, caller(), "ars://resource", "workspace-a", now=NOW
+        )
+    assert caught.value.reason == "claims_invalid"
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert "sentinel-assertion-jti" not in repr(caught.value)
+    assert source.calls == []

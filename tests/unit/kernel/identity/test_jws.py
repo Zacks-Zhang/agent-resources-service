@@ -1,4 +1,5 @@
 import json
+import math
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -15,6 +16,7 @@ from ars.kernel.identity import (
 from ars.kernel.identity.jws import (
     CompactEnvelope,
     _extract_issuer,
+    _finite_float,
     _strict_header,
     _strict_json,
     decode_compact_payload,
@@ -133,3 +135,14 @@ def test_full_decode_rejects_duplicate_member() -> None:
 def test_preflight_rejects_malformed_compact() -> None:
     with pytest.raises(IdentityVerificationError):
         preflight_compact("not-a-compact-jws")
+
+
+def test_finite_float_rejects_overflow() -> None:
+    assert math.isfinite(_finite_float("1.5"))
+    with pytest.raises(ValueError):
+        _finite_float("1e9999")
+
+
+def test_targeted_issuer_rejects_overflow_number() -> None:
+    with pytest.raises(IdentityVerificationError):
+        _extract_issuer(b'{"iss":"issuer-a","overflow":1e9999}')
