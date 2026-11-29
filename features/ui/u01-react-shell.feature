@@ -63,6 +63,7 @@ Feature: ARS React application shell
     And the form save control is disabled while a connection test is pending
     And the original editor remains mounted to show success, error, or unknown outcome
     And a 5xx secret write response remains outcome_unknown
+    And a contract-invalid 2xx secret write response remains outcome_unknown
     And a native AbortError during the PUT remains outcome_unknown in the UI
     And an unknown secret write cannot be submitted again before a caller or session remount
     And running a connection test does not clear an unknown-write warning

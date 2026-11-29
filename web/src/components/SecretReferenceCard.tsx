@@ -17,7 +17,7 @@ import {
 import type { InputRef } from "antd";
 import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { isApiTransportError } from "../api/problem";
+import { isApiTransportError, isProblemDetailsError } from "../api/problem";
 import type {
   ConnectionTestResult,
   SecretReference,
@@ -84,7 +84,8 @@ export function SecretReferenceCard({
       setEditing(false);
     } catch (cause) {
       const unknown =
-        isApiTransportError(cause) && cause.outcomeUnknown === true;
+        (isApiTransportError(cause) && cause.outcomeUnknown === true) ||
+        (isProblemDetailsError(cause) && cause.outcomeUnknown === true);
       if (unknown) {
         setWriteOutcomeUnknown(true);
         setEditing(false);

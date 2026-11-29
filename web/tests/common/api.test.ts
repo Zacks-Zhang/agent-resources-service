@@ -327,7 +327,7 @@ describe("scope and response safety", () => {
     ).rejects.toBeInstanceOf(ProblemDetailsError);
   });
 
-  it("classifies an invalid successful secret payload as a contract problem", async () => {
+  it("classifies an invalid successful secret payload as an unknown contract problem", async () => {
     const { fetcher } = captureRequests(
       () =>
         new Response(JSON.stringify({ ...secretFixture, revision: 0 }), {
@@ -337,9 +337,46 @@ describe("scope and response safety", () => {
     );
     const client = new ArsApiClient(platformCaller, { fetcher });
 
-    await expect(
-      client.writeSecret(secretFixture.reference, "write-only-value"),
-    ).rejects.toBeInstanceOf(ProblemDetailsError);
+    const error = await client
+      .writeSecret(secretFixture.reference, "write-only-value")
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ProblemDetailsError);
+    expect((error as ProblemDetailsError).outcomeUnknown).toBe(true);
+  });
+
+  it("classifies an empty successful secret response as unknown", async () => {
+    const { fetcher } = captureRequests(() => new Response(null, { status: 204 }));
+    const client = new ArsApiClient(platformCaller, { fetcher });
+
+    const error = await client
+      .writeSecret(secretFixture.reference, "write-only-value")
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ProblemDetailsError);
+    expect((error as ProblemDetailsError).outcomeUnknown).toBe(true);
+  });
+
+  it("keeps definite secret write errors outside the unknown path", async () => {
+    const { fetcher } = captureRequests(
+      () =>
+        new Response(
+          JSON.stringify({
+            type: "about:blank",
+            title: "Forbidden",
+            status: 403,
+          }),
+          {
+            status: 403,
+            headers: { "content-type": "application/problem+json" },
+          },
+        ),
+    );
+    const client = new ArsApiClient(platformCaller, { fetcher });
+
+    const error = await client
+      .writeSecret(secretFixture.reference, "write-only-value")
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ProblemDetailsError);
+    expect((error as ProblemDetailsError).outcomeUnknown).toBe(false);
   });
 
   it("classifies a secret write 5xx as an unknown outcome", async () => {

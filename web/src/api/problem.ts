@@ -47,11 +47,13 @@ export function parseProblemDetails(
 
 export class ProblemDetailsError extends Error {
   readonly problem: ProblemDetails;
+  readonly outcomeUnknown: boolean;
 
-  constructor(problem: ProblemDetails) {
+  constructor(problem: ProblemDetails, outcomeUnknown = false) {
     super(problem.title);
     this.name = "ProblemDetailsError";
     this.problem = problem;
+    this.outcomeUnknown = outcomeUnknown;
   }
 }
 

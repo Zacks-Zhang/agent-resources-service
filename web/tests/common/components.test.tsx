@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { ApiTransportError } from "../../src/api/problem";
+import { ApiTransportError, ProblemDetailsError } from "../../src/api/problem";
 import type {
   CommonApi,
   ConnectionTestResult,
@@ -530,6 +530,37 @@ describe("write-only secret and redacted probe", () => {
     expect(
       screen.getByText("请求结果未知。请先对账，不要重试写操作。"),
     ).toBeInTheDocument();
+  });
+
+  it("blocks retry when a successful secret response violates its contract", async () => {
+    const user = userEvent.setup();
+    const delayedServices: AppServices = {
+      loadSession: async () => sessionFixture,
+      createApi(caller) {
+        const api = fixtureApi(caller.callerId);
+        return {
+          ...api,
+          writeSecret: async () => {
+            throw new ProblemDetailsError(problemFixture, true);
+          },
+        };
+      },
+    };
+    render(<App services={delayedServices} demo={demoFixture} />);
+    await screen.findByRole("heading", {
+      name: platformCaller.callerId,
+      level: 3,
+    });
+
+    await user.click(screen.getByRole("button", { name: /写入新值/ }));
+    await user.type(screen.getByLabelText("新 secret 值"), "contract-drift-value");
+    await user.click(screen.getByRole("button", { name: "保存引用" }));
+
+    expect(
+      await screen.findByText("写入结果未知，已禁止再次提交。"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /写入新值/ })).toBeDisabled();
+    expect(screen.queryByLabelText("新 secret 值")).not.toBeInTheDocument();
   });
 
   it("shows unknown feedback for a native secret PUT AbortError", async () => {
