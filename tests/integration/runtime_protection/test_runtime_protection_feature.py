@@ -109,7 +109,7 @@ def test_observer_close_fence_scenario() -> None:
 
 @scenario(
     FEATURE,
-    "Operations runbook starts PostgreSQL before integration and waits for readiness",
+    "Runbook starts PostgreSQL before integration",
 )
 def test_operations_runbook_startup_order_scenario() -> None:
     pass
@@ -117,7 +117,7 @@ def test_operations_runbook_startup_order_scenario() -> None:
 
 @scenario(
     FEATURE,
-    "Migration runbook documents container and host network namespaces",
+    "Runbook documents migration network namespaces",
 )
 def test_migration_runbook_scenario() -> None:
     pass
@@ -885,68 +885,50 @@ def closed_guard_fails_closed(bdd_state: dict[str, Any]) -> None:
     asyncio.run(reserve_after_close())
 
 
-def _read_operations_runbook(bdd_state: dict[str, Any]) -> None:
+def _read_runbook(bdd_state: dict[str, Any]) -> None:
     path = Path(__file__).resolve().parents[3] / "docs" / "operations" / "runtime-protection.md"
     bdd_state["runbook"] = path.read_text(encoding="utf-8")
 
 
-def _bash_blocks(runbook: str) -> list[tuple[int, str]]:
-    fence = "```"
-    return [
-        (match.start(), match.group(1))
-        for match in re.finditer(rf"{fence}bash\n(.*?){fence}", runbook, flags=re.DOTALL)
-    ]
+def _bash_blocks(runbook: str) -> list[str]:
+    return re.findall(r"```bash\n(.*?)```", runbook, flags=re.DOTALL)
 
 
-@given("the operations runbook has an executable clean-environment sequence")
-def executable_operations_runbook(bdd_state: dict[str, Any]) -> None:
-    _read_operations_runbook(bdd_state)
+@given("the runtime-protection runbook")
+def runtime_protection_runbook(bdd_state: dict[str, Any]) -> None:
+    _read_runbook(bdd_state)
 
 
 @when("its commands are inspected as a static documentation contract")
 def inspect_startup_commands(bdd_state: dict[str, Any]) -> None:
-    bdd_state["bash_blocks"] = _bash_blocks(bdd_state["runbook"])
+    bdd_state["blocks"] = _bash_blocks(bdd_state["runbook"])
 
 
 @then("PostgreSQL starts before the first integration command")
 def postgres_starts_before_integration(bdd_state: dict[str, Any]) -> None:
-    blocks = bdd_state["bash_blocks"]
-    postgres_start = next(
-        position
-        for position, block in blocks
-        if "docker run --detach --name ars-f08-postgres" in block
-    )
-    first_integration = next(
-        position
-        for position, block in blocks
-        if "uv run pytest tests/integration/runtime_protection" in block
-    )
-    assert postgres_start < first_integration
+    runbook = bdd_state["runbook"]
+    startup = runbook.index("docker run --detach --name ars-f08-postgres")
+    integration = runbook.index("uv run pytest tests/integration/runtime_protection")
+    assert startup < integration
 
 
 @then("readiness uses a bounded retry loop that fails with diagnostics")
 def readiness_waits_with_bound(bdd_state: dict[str, Any]) -> None:
-    readiness = next(
-        block
-        for _, block in bdd_state["bash_blocks"]
-        if "docker run --detach --name ars-f08-postgres" in block
+    readiness = next(block for block in bdd_state["blocks"] if "docker run --detach" in block)
+    required = (
+        "for attempt in {1..30}; do",
+        "pg_isready",
+        "sleep 1",
+        "docker inspect",
+        "docker logs --tail 50",
+        "exit 1",
     )
-    assert "for attempt in {1..30}; do" in readiness
-    assert "pg_isready" in readiness
-    assert "sleep 1" in readiness
-    assert "docker inspect" in readiness
-    assert "docker logs --tail 50" in readiness
-    assert "exit 1" in readiness
-
-
-@given("the operations runbook contains container and host migration commands")
-def operations_runbook(bdd_state: dict[str, Any]) -> None:
-    _read_operations_runbook(bdd_state)
+    assert all(marker in readiness for marker in required)
 
 
 @when("the migration examples are inspected as static documentation")
 def parse_migration_commands(bdd_state: dict[str, Any]) -> None:
-    blocks = [block for _, block in _bash_blocks(bdd_state["runbook"])]
+    blocks = _bash_blocks(bdd_state["runbook"])
     bdd_state["container_migration"] = next(
         block
         for block in blocks
@@ -961,18 +943,18 @@ def parse_migration_commands(bdd_state: dict[str, Any]) -> None:
 
 @then("container examples target container port 5432")
 def container_migration_port(bdd_state: dict[str, Any]) -> None:
-    container_command = bdd_state["container_migration"]
-    assert "@127.0.0.1:5432/" in container_command
-    assert "${ARS_TEST_PORT}" not in container_command
-    assert "-- docker exec -i ars-f08-postgres psql" in container_command
+    command = bdd_state["container_migration"]
+    assert "@127.0.0.1:5432/" in command
+    assert "${ARS_TEST_PORT}" not in command
+    assert "-- docker exec -i ars-f08-postgres psql" in command
 
 
 @then("host examples use the mapped host port")
 def host_migration_port(bdd_state: dict[str, Any]) -> None:
-    host_command = bdd_state["host_migration"]
-    assert "${ARS_TEST_PORT}" in host_command
-    assert "-- psql" in host_command
-    assert "docker exec" not in host_command
+    command = bdd_state["host_migration"]
+    assert "${ARS_TEST_PORT}" in command
+    assert "-- psql" in command
+    assert "docker exec" not in command
 
 
 @then("the runbook states the expected already-applied output")

@@ -66,14 +66,14 @@ Feature: Partitioned runtime protection
     Then the in-flight reserve cannot schedule an accelerator observer
     And observer flush converges and later reserves fail closed
 
-  Scenario: Operations runbook starts PostgreSQL before integration and waits for readiness
-    Given the operations runbook has an executable clean-environment sequence
+  Scenario: Runbook starts PostgreSQL before integration
+    Given the runtime-protection runbook
     When its commands are inspected as a static documentation contract
     Then PostgreSQL starts before the first integration command
     And readiness uses a bounded retry loop that fails with diagnostics
 
-  Scenario: Migration runbook documents container and host network namespaces
-    Given the operations runbook contains container and host migration commands
+  Scenario: Runbook documents migration network namespaces
+    Given the runtime-protection runbook
     When the migration examples are inspected as static documentation
     Then container examples target container port 5432
     And host examples use the mapped host port

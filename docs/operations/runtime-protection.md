@@ -237,29 +237,7 @@ docker exec ars-f08-postgres createdb -U postgres "${ARS_TEST_DB}"
 uv run pytest tests/integration/runtime_protection -q -o addopts=''
 ```
 
-随后在重置后的数据库上再次执行容器 migration：
-
-```bash
-uv run python -m migrations._runner \
-  --domain kernel_quota \
-  --directory migrations/kernel/quota \
-  --phase expand \
-  --database-url "postgresql://kernel_quota_migrator:${POSTGRES_PASSWORD}@127.0.0.1:5432/${ARS_TEST_DB}" \
-  -- docker exec -i ars-f08-postgres psql
-```
-
-再执行宿主 migration：
-
-```bash
-uv run python -m migrations._runner \
-  --domain kernel_quota \
-  --directory migrations/kernel/quota \
-  --phase expand \
-  --database-url "postgresql://kernel_quota_migrator:${POSTGRES_PASSWORD}@127.0.0.1:${ARS_TEST_PORT}/${ARS_TEST_DB}" \
-  -- psql
-```
-
-预期重置后的 integration 退出 0，并在空库再次完成首次 migration；随后容器与宿主重复 migration 均退出 0，stdout 均包含 `kernel_quota: expand revision 1 already applied`。
+重置完成后，按上文原顺序再次执行 container migration 和 host migration 命令。重置后的 integration 与两条 migration 均预期退出 0，两条 migration 均输出 `kernel_quota: expand revision 1 already applied`。
 
 ### 8.5 完整门禁
 
