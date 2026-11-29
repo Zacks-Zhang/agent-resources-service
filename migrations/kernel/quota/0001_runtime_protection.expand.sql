@@ -72,6 +72,8 @@ CREATE INDEX quota_charges_window_idx
     ON kernel_quota.quota_charges (
         tenant_id, caller_id, domain, window_seconds, window_start
     );
+CREATE INDEX quota_windows_partition_latest_idx
+    ON kernel_quota.quota_windows (tenant_id, caller_id, domain, window_start DESC);
 
 ALTER TABLE kernel_quota.quota_windows ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kernel_quota.quota_windows FORCE ROW LEVEL SECURITY;
@@ -169,6 +171,8 @@ CREATE FUNCTION kernel_quota.reserve_quota(
 ) LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $function$
 DECLARE
     v_existing kernel_quota.quota_reservations%ROWTYPE;
+    v_latest_window_start timestamptz;
+    v_latest_window_seconds integer;
     v_window_start timestamptz;
     v_limit bigint;
     v_used bigint;
@@ -220,16 +224,19 @@ BEGIN
     v_window_start := to_timestamp(
         floor(extract(epoch FROM v_now) / p_window_seconds) * p_window_seconds
     );
-    PERFORM 1 FROM kernel_quota.quota_windows AS windows
+    SELECT windows.window_start, windows.window_seconds
+    INTO v_latest_window_start, v_latest_window_seconds
+    FROM kernel_quota.quota_windows AS windows
     WHERE windows.tenant_id = p_tenant_id COLLATE "C"
       AND windows.caller_id = p_caller_id COLLATE "C"
       AND windows.domain = p_domain COLLATE "C"
-      AND windows.window_seconds <> p_window_seconds
-      AND windows.window_start < v_window_start + make_interval(secs => p_window_seconds)
-      AND windows.window_start + make_interval(secs => windows.window_seconds)
-          > v_window_start
+    ORDER BY windows.window_start DESC
     LIMIT 1;
-    IF FOUND THEN
+    IF FOUND
+        AND v_latest_window_seconds <> p_window_seconds
+        AND v_latest_window_start < v_window_start + make_interval(secs => p_window_seconds)
+        AND v_latest_window_start + make_interval(secs => v_latest_window_seconds)
+            > v_window_start THEN
         RAISE EXCEPTION 'quota window length is already active for this partition'
             USING ERRCODE = 'Q0002';
     END IF;

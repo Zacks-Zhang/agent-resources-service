@@ -73,7 +73,7 @@ finally:
 
 quota units、limit 与数据库函数参数统一使用 PostgreSQL `bigint`，不由 Python 侧接受后再由 int4 驱动转换拒绝。
 
-同一分区的 reserve 先取得分区 advisory lock，再以窗口行 `SELECT FOR UPDATE` 串行化配额判定；任何候选时间段与既有不同 `window_seconds` 序列重叠时都必须拒绝，不能用新粒度创建一份从零开始的并行额度。可用量等于已提交 charge 加尚未到期的 active reservation。replay 读取现存 request 时也锁行，必须等待并发 settle/release 提交后再决定是否拒绝终态 replay。reservation 时间戳在所有可能阻塞的锁等待结束后重新取得，避免新租约一创建就过期。`reserve_quota` 在同一事务内恢复本 caller 的到期 reservation，把状态与 charge 原子转成 `outcome_unknown`。新 worker、进程重启或旧 owner 消失后看到的都是同一数据库事实。
+同一分区的 reserve 先取得分区 advisory lock，再以窗口行 `SELECT FOR UPDATE` 串行化配额判定；任何候选时间段与最近一次不同 `window_seconds` 准入窗口重叠时都必须拒绝，不能用新粒度创建一份从零开始的并行额度。最近窗口通过 `(tenant_id, caller_id, domain, window_start DESC)` 索引读取，历史窗口不进入准入热路径；历史账单所需的窗口保留/归档属于生产数据库运维，不能用破坏 charge 外键的直接删除代替。可用量等于已提交 charge 加尚未到期的 active reservation。replay 读取现存 request 时也锁行，必须等待并发 settle/release 提交后再决定是否拒绝终态 replay。reservation 时间戳在所有可能阻塞的锁等待结束后重新取得，避免新租约一创建就过期。`reserve_quota` 在同一事务内恢复本 caller 的到期 reservation，把状态与 charge 原子转成 `outcome_unknown`。新 worker、进程重启或旧 owner 消失后看到的都是同一数据库事实。
 
 运行角色要求：
 

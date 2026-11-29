@@ -163,6 +163,30 @@ async def test_new_series_cannot_overlap_recent_finer_window(quota_factory) -> N
 
 
 @pytest.mark.asyncio
+async def test_latest_window_policy_lookup_uses_partition_index(
+    quota_admin_factory,
+) -> None:
+    key = _key()
+    async with quota_admin_factory() as session, session.begin():
+        await _set_scope(session, key)
+        await session.execute(text("SET LOCAL enable_seqscan = off"))
+        plan_rows = await session.execute(
+            text(
+                """EXPLAIN
+                SELECT window_start, window_seconds
+                FROM kernel_quota.quota_windows
+                WHERE tenant_id = :tenant_id AND caller_id = :caller_id
+                  AND domain = :domain
+                ORDER BY window_start DESC
+                LIMIT 1"""
+            ),
+            {"tenant_id": key.tenant_id, "caller_id": key.caller_id, "domain": key.domain},
+        )
+        plan = "\n".join(str(row[0]) for row in plan_rows)
+    assert "quota_windows_partition_latest_idx" in str(plan)
+
+
+@pytest.mark.asyncio
 async def test_reservation_time_starts_after_partition_lock_wait(quota_factory) -> None:
     key = _key()
     holder_started = asyncio.Event()
