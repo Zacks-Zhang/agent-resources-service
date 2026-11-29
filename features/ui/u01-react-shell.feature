@@ -89,7 +89,9 @@ Feature: ARS React application shell
     When the test completes
     Then the UI accepts only a redacted result with an allow-listed outcome
     And the checkedAt value must be a complete RFC 3339 calendar date-time
-    And lowercase t/z, leap second 60, and arbitrary fractional precision are accepted
+    And lowercase t/z and arbitrary fractional precision are accepted
+    And leap second 60 is accepted only when its offset converts to UTC 23:59:60
+    And a non-leap-second :60 value is a contract problem for task, secret metadata, and connection-test timestamps
     And empty, date-only, timezone-free, hour-24, invalid-calendar, and non-string values become contract problems rather than success
     And it never renders provider credentials or token material
     And a transport failure is not described as an unknown secret write

@@ -4,6 +4,7 @@ import { ApiTransportError, ProblemDetailsError } from "../../src/api/problem";
 import {
   assertConnectionTestResult,
   assertSecretReference,
+  assertTaskView,
   requestScopeForCaller,
   type TaskStatus,
 } from "../../src/api/types";
@@ -183,6 +184,58 @@ describe("OpenAPI client request scope", () => {
     );
     const client = new ArsApiClient(platformCaller, { fetcher });
     await expect(client.getTask("task-1")).resolves.toEqual(value);
+  });
+
+  const dateTimeCallsites = [
+    {
+      callsite: "Task.updatedAt",
+      assert: (value: string) =>
+        assertTaskView({ ...unknownTaskFixture, updatedAt: value }),
+    },
+    {
+      callsite: "SecretReference.updatedAt",
+      assert: (value: string) =>
+        assertSecretReference({ ...secretFixture, updatedAt: value }),
+    },
+    {
+      callsite: "ConnectionTestResult.checkedAt",
+      assert: (value: string) =>
+        assertConnectionTestResult({ ...connectionFixture, checkedAt: value }),
+    },
+  ] as const;
+
+  const validLeapSeconds = [
+    "1990-12-31T23:59:60Z",
+    "1990-12-31t23:59:60.12345678901234567890z",
+    "1991-01-01T00:59:60+01:00",
+    "1991-01-01T13:59:60+14:00",
+    "1990-12-31T22:59:60-01:00",
+    "1990-12-31T11:59:60-12:00",
+  ] as const;
+
+  const invalidLeapSeconds = [
+    "1990-12-31T12:00:60Z",
+    "1990-12-31T23:58:60Z",
+    "1990-12-31T23:59:60+00:01",
+    "1990-12-31T23:59:60+01:00",
+    "1991-01-01T00:00:60-00:01",
+    "1991-01-01T23:59:60+14:00",
+  ] as const;
+
+  it.each(
+    dateTimeCallsites.flatMap(({ callsite, assert }) =>
+      validLeapSeconds.map((value) => ({ callsite, assert, value })),
+    ),
+  )("accepts $callsite leap second $value", ({ assert, value }) => {
+    expect(() => assert(value)).not.toThrow();
+  });
+
+  it.each(
+    dateTimeCallsites.flatMap(({ callsite, assert }) =>
+      invalidLeapSeconds.map((value) => ({ callsite, assert, value })),
+    ),
+  )("rejects $callsite non-UTC-23:59:60 value $value", ({ assert, value }) => {
+    expect(() => assert(value)).toThrow();
   });
 
   const frozenTaskStatuses: readonly TaskStatus[] = [

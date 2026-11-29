@@ -211,6 +211,13 @@ function isValidDateTime(value: string): boolean {
   const second = Number(match[6]);
   const offsetHour = match[8] === undefined ? 0 : Number(match[8]);
   const offsetMinute = match[9] === undefined ? 0 : Number(match[9]);
+  const offsetSign = match[7] === "-" ? -1 : 1;
+  const utcMinuteOfDay =
+    (hour * 60 +
+      minute -
+      offsetSign * (offsetHour * 60 + offsetMinute) +
+      24 * 60) %
+    (24 * 60);
 
   return (
     month >= 1 &&
@@ -220,6 +227,7 @@ function isValidDateTime(value: string): boolean {
     hour <= 23 &&
     minute <= 59 &&
     second <= 60 &&
+    (second !== 60 || utcMinuteOfDay === 23 * 60 + 59) &&
     offsetHour <= 23 &&
     offsetMinute <= 59
   );
