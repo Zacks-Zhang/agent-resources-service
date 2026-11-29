@@ -394,6 +394,12 @@ def test_idle_workers_snapshot_properties_and_shutdown() -> None:
     assert safe.shutdown(1)
 
 
+def test_empty_worker_exits_only_after_pending_is_drained() -> None:
+    assert not SafeObservability._empty_queue_should_exit(True, 1)
+    assert not SafeObservability._empty_queue_should_exit(False, 0)
+    assert SafeObservability._empty_queue_should_exit(True, 0)
+
+
 def test_observation_kind_is_fixed_enum() -> None:
     assert ObservationKind.METRIC.value == "metric"
     assert ObservationKind.LOG.value == "log"

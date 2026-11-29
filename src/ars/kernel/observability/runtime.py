@@ -216,7 +216,11 @@ class SafeObservability:
             try:
                 sample = self._metric_queue.get(timeout=_POLL_SECONDS)
             except queue.Empty:
-                if self._stop.is_set():
+                with self._condition:
+                    should_exit = self._empty_queue_should_exit(
+                        self._stop.is_set(), self._pending_metrics
+                    )
+                if should_exit:
                     return
                 continue
             with self._condition:
@@ -237,7 +241,11 @@ class SafeObservability:
             try:
                 record = self._log_queue.get(timeout=_POLL_SECONDS)
             except queue.Empty:
-                if self._stop.is_set():
+                with self._condition:
+                    should_exit = self._empty_queue_should_exit(
+                        self._stop.is_set(), self._pending_logs
+                    )
+                if should_exit:
                     return
                 continue
             with self._condition:
@@ -271,3 +279,7 @@ class SafeObservability:
         ):
             raise ValueError(f"{name} must be finite and non-negative")
         return float(value)
+
+    @staticmethod
+    def _empty_queue_should_exit(stop_requested: bool, pending: int) -> bool:
+        return stop_requested and pending == 0
