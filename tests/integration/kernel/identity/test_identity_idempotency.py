@@ -8,6 +8,7 @@ from integration.kernel.identity.support import (
     ADMIN_SCOPE,
     READ_SCOPE,
     SECOND_REVISION,
+    THIRD_REVISION,
     Seed,
     digest,
     operation_id,
@@ -312,4 +313,50 @@ async def test_revocation_binds_reason_and_evidence(
             "revoke_identity_fact",
             params | {"reason_code": "KEY_RETIRED"},
         )
+    assert await _database_state(administrator_engine, identity_scope) == unchanged
+
+
+@pytest.mark.asyncio
+async def test_revocation_replay_returns_original_audit_fence_epoch(
+    session_factory: async_sessionmaker[AsyncSession],
+    administrator_engine: AsyncEngine,
+    identity_scope: IdentityScope,
+) -> None:
+    seed = await seed_identity(session_factory, identity_scope)
+    successor = public_key("revocation-replay-key")
+    await register_successor_key(
+        session_factory,
+        seed,
+        key_id="key-two",
+        public_material=successor,
+        fingerprint=public_key_fingerprint(successor),
+    )
+    first: dict[str, object] = {
+        "tenant_id": seed.scope.tenant_id,
+        "caller_id": seed.scope.caller_id,
+        "subject_kind": IdentityFactKind.SIGNING_KEY,
+        "subject_issuer": seed.issuer,
+        "subject_id": "key-one",
+        "reason_code": "KEY_COMPROMISE",
+        "operation_id": operation_id(),
+        "evidence_digest": digest("revoke-key-one-replay"),
+    }
+    second = first | {
+        "subject_id": "key-two",
+        "operation_id": operation_id(),
+        "evidence_digest": digest("revoke-key-two-replay"),
+    }
+    assert (
+        await _call_command(session_factory, identity_scope, "revoke_identity_fact", dict(first))
+        == SECOND_REVISION
+    )
+    assert (
+        await _call_command(session_factory, identity_scope, "revoke_identity_fact", dict(second))
+        == THIRD_REVISION
+    )
+    unchanged = await _database_state(administrator_engine, identity_scope)
+    assert (
+        await _call_command(session_factory, identity_scope, "revoke_identity_fact", dict(first))
+        == SECOND_REVISION
+    )
     assert await _database_state(administrator_engine, identity_scope) == unchanged

@@ -327,7 +327,7 @@ def _required(
             "epoch": session_identity.epoch,
         },
     )
-    if session is None and session_was_rotated(payload, caller, session_identity):
+    if session_was_rotated(payload, caller, session_identity):
         raise FenceRejected() from None
     if key is None or issuer is None or session is None:
         raise FenceUnavailable() from None

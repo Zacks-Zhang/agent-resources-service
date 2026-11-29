@@ -1090,6 +1090,18 @@ BEGIN
     FOR UPDATE;
     IF NOT FOUND OR v_session.state = 'REVOKED'
         OR (v_session.session_epoch COLLATE "C") = (p_session_epoch COLLATE "C")
+        OR EXISTS (
+            SELECT 1
+            FROM identity.caller_revocations revocation
+            WHERE revocation.tenant_id = p_tenant_id COLLATE "C"
+                AND revocation.caller_id = p_caller_id COLLATE "C"
+                AND revocation.subject_kind = 'SESSION'
+                AND revocation.reason_code = 'SESSION_ROTATED'
+                AND revocation.subject_issuer = p_session_issuer COLLATE "C"
+                AND revocation.subject_id = p_session_id COLLATE "C"
+                AND revocation.session_id = p_session_id COLLATE "C"
+                AND revocation.session_epoch = p_session_epoch COLLATE "C"
+        )
         OR (v_session.client_id COLLATE "C") <> (p_client_id COLLATE "C")
         OR NOT EXISTS (
             SELECT 1 FROM identity.caller_actor_signing_keys
@@ -1350,6 +1362,7 @@ DECLARE
     v_new_epoch bigint;
     v_change_digest text;
     v_revoked_at timestamptz;
+    v_replay_epoch bigint;
 BEGIN
     PERFORM identity.assert_scope(p_tenant_id, p_caller_id);
     v_fence := identity.lock_caller_fence(p_tenant_id, p_caller_id);
@@ -1367,7 +1380,17 @@ BEGIN
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REVOKED',
         p_subject_kind, p_subject_issuer, p_subject_id, v_change_digest
     );
-    IF v_replay IS NOT NULL THEN RETURN v_fence.fence_epoch; END IF;
+    IF v_replay IS NOT NULL THEN
+        SELECT fence_epoch INTO v_replay_epoch
+        FROM identity.identity_security_audit
+        WHERE tenant_id = p_tenant_id COLLATE "C"
+            AND caller_id = p_caller_id COLLATE "C"
+            AND operation_id = p_operation_id;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'identity operation conflict' USING ERRCODE = 'T1002';
+        END IF;
+        RETURN v_replay_epoch;
+    END IF;
     IF NOT identity.is_digest(p_evidence_digest)
         OR p_reason_code NOT IN (
             'CLIENT_DISABLED', 'ISSUER_SCOPE_REMOVED', 'KEY_COMPROMISE', 'KEY_RETIRED',

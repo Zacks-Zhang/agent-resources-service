@@ -133,7 +133,7 @@ fence 再检。非 Task 资源可使用设计允许且未超过 60 秒的已验�
 | 事实 | v1 状态与轮换规则 |
 | --- | --- |
 | `CallerActorSigningKey` | F02 的 `ACTIVE/RETIRING/REVOKED`。`ACTIVE` 与在有效期内的 `RETIRING` 可验签；`REVOKED` 立即且永久拒绝，`revocation_revision` 为正。新 key 必须是新行，不能原地替换公钥或复活旧 key。 |
-| session | 内部事实使用 `ACTIVE/RETIRING/REVOKED`、追加写 revision 和显式有效期；只有当前、未撤销且未过期的事实可参与 allow。session id/epoch 变化形成新 owner；显式撤销是终态。 |
+| session | 内部事实使用 `ACTIVE/RETIRING/REVOKED`、追加写 revision 和显式有效期；只有当前、未撤销且未过期的事实可参与 allow。session id/epoch 变化形成新 owner；显式撤销是终态。同一 session 的目标 epoch 一旦出现在 `SESSION_ROTATED` 历史中便永久不可复用，不能通过 E1→E2→E1 复活旧 owner。 |
 | delegation grant/key | grant 本身和其当前验证 key 分版本记录并使用 `ACTIVE/RETIRING/REVOKED`；撤销为终态，不能恢复同一 revision。稳定 grant 的正常 key 轮换保留 grant_ref 和授权字段，故不改变 task owner；撤销当前验证 key 使其不得继续证明该 grant。 |
 | caller/client 与 issuer scope | 使用 `ACTIVE/REVOKED`、追加写 revision 和显式有效期；最小权限事实按 caller/actor issuer/scope 版本化。扩大范围是新的显式授权，不能由 token、key 或请求 hint 自报提升。 |
 
@@ -156,6 +156,8 @@ key/public material/fingerprint、allowlist/session mode、validity、delegation
 revocation reason 和 evidence digest。
 
 - 相同 `operation_id` 与完全相同 change 的重放返回原 revision，不写事实、revocation、fence 或 audit。
+  revocation 重放必须返回该 operation 原始 audit 行的 `fence_epoch`，不能返回调用时已经增长的当前
+  fence epoch。
 - 相同 `operation_id` 的任一语义变化返回 `T1002 identity operation conflict`，数据库与 audit
   保持调用前状态。
 - `operation_id` 只提供幂等协调，不是重放窗口之外的授权凭证，也不替代 subject revision 或 owner 校验。
@@ -289,7 +291,9 @@ tenant/caller、issuer、ID、revision、revocation revision 和 revoked_at 闭�
 `(tenant, caller, subject_kind, subject_issuer, session_id, session_epoch)` 唯一索引，非轮换记录
 使用原有 subject 坐标唯一索引。校验时按嵌套 `session.issuer/session.id` 找到当前行，并要求其
 revision 已推进到撤销记录的 generation。请求旧 epoch 时直接映射为认证失败；当前新 epoch 仍可
-通过首次和独立连接上的第二次 fence。
+通过首次和独立连接上的第二次 fence。数据库写入必须拒绝目标 epoch 是否已作为同一 session 的
+历史 `SESSION_ROTATED` generation；Python 二次防御即使快照已错误复活旧 epoch 行，也必须只依据
+历史 revocation 拒绝该 epoch。
 
 受保护 Task 的入口顺序固定为：认证 caller → 验证 assertion 并得到精确事实坐标和 ActorContext
 → 在任何 task 查询前同步读取并校验 primary fence → 校验当前策略、必要 ACL/grant 和稳定 owner
