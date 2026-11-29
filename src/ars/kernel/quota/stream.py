@@ -16,9 +16,17 @@ class BoundedStreamQueue[T]:
     """A bounded item buffer whose producer and consumer waiter sets are explicit."""
 
     def __init__(self, *, max_items: int, max_waiters: int) -> None:
-        if not 1 <= max_items <= _MAX_ITEMS:
+        if (
+            isinstance(max_items, bool)
+            or not isinstance(max_items, int)
+            or not 1 <= max_items <= _MAX_ITEMS
+        ):
             raise ValueError("max_items must be between 1 and 100000")
-        if not 0 <= max_waiters <= _MAX_WAITERS:
+        if (
+            isinstance(max_waiters, bool)
+            or not isinstance(max_waiters, int)
+            or not 0 <= max_waiters <= _MAX_WAITERS
+        ):
             raise ValueError("max_waiters must be between 0 and 100000")
         self._max_items = max_items
         self._max_waiters = max_waiters

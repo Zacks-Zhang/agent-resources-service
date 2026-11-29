@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from typing import cast
 
 import pytest
 
@@ -98,6 +99,9 @@ async def test_zero_waiter_capacity_rejects_without_allocation() -> None:
         await queue.put(2)
     assert error.value.reason is BackpressureReason.WAITERS_FULL
     for args in ((0, 0), (1, -1)):
+        with pytest.raises(ValueError):
+            BoundedStreamQueue[int](max_items=args[0], max_waiters=args[1])
+    for args in ((cast(int, True), 0), (cast(int, 1.5), 0), (1, cast(int, False))):
         with pytest.raises(ValueError):
             BoundedStreamQueue[int](max_items=args[0], max_waiters=args[1])
 
