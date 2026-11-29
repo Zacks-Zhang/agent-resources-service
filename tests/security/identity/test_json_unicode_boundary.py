@@ -1,9 +1,19 @@
+import base64
 import json
 from copy import deepcopy
+from dataclasses import replace
 from typing import Any
 
 import pytest
-from identity_security_support import NOW, FactSource, caller, claims, sign_claims, signing_key
+from identity_security_support import (
+    NOW,
+    FactSource,
+    caller,
+    claims,
+    key_fact,
+    sign_claims,
+    signing_key,
+)
 from joserfc import jws
 
 from ars.kernel.identity import CallerActorVerifier, IdentityVerificationError, _assertion_support
@@ -12,6 +22,33 @@ from ars.kernel.identity.claim_parser import claims_from_mapping
 pytestmark = pytest.mark.asyncio
 
 DEEP = b'{"iss":"issuer-a","x":' + b"[" * 20000 + b"0" + b"]" * 20000 + b"}"
+MARKER = "sentinel-json-document"
+DEEP_HEADER = (
+    '{"alg":"EdDSA","kid":"key-1","typ":"JWT","marker":"'
+    + MARKER
+    + '","nested":'
+    + "[" * 20000
+    + "null"
+    + "]" * 20000
+    + "}"
+)
+DEEP_JWK = (
+    '{"crv":"Ed25519","kty":"OKP","x":"AA","marker":"'
+    + MARKER
+    + '","nested":'
+    + "[" * 20000
+    + "null"
+    + "]" * 20000
+    + "}"
+)
+MALFORMED_JWK = '{"crv":"Ed25519","kty":"OKP","x":"AA","marker":"' + MARKER
+
+
+def _compact(header: bytes, payload: bytes) -> str:
+    def encoded(value: bytes) -> str:
+        return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+    return f"{encoded(header)}.{encoded(payload)}.A"
 
 
 @pytest.mark.parametrize("payload", [b"", b"\xff", b'{"iss":"issuer-a",}', b"[]", DEEP])
@@ -126,11 +163,16 @@ async def test_evidence_hashing_failure_is_converted(monkeypatch: pytest.MonkeyP
     assert caught.value.__context__ is None
 
 
-async def test_signed_overflow_number_rejected_before_key_lookup() -> None:
+@pytest.mark.parametrize(
+    "number",
+    ["1e-9999", "1.0000000000000000001", "1e9999"],
+    ids=["underflow", "precision-loss", "overflow"],
+)
+async def test_signed_unrepresentable_number_rejected_before_key_lookup(number: str) -> None:
     key = signing_key()
     source = FactSource.valid(key)
     payload = json.dumps(claims(), separators=(",", ":"), sort_keys=True)
-    payload = payload[:-1] + ',"overflow":1e9999}'
+    payload = payload[:-1] + f',"unrepresentable":{number}}}'
     header = {"alg": "EdDSA", "kid": "key-1", "typ": "JWT"}
     token = jws.serialize_compact(header, payload, key, algorithms={"EdDSA"})
     with pytest.raises(IdentityVerificationError) as caught:
@@ -141,4 +183,53 @@ async def test_signed_overflow_number_rejected_before_key_lookup() -> None:
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
     assert "sentinel-assertion-jti" not in repr(caught.value)
+    assert source.calls == []
+
+
+@pytest.mark.parametrize(
+    "public_key",
+    [DEEP_JWK, MALFORMED_JWK],
+    ids=["deep-20000", "malformed"],
+)
+async def test_malformed_jwk_document_has_no_exception_context(public_key: str) -> None:
+    key = signing_key()
+    source = FactSource.valid(key).changed(
+        signing_key=replace(key_fact(key), public_key=public_key)
+    )
+    with pytest.raises(IdentityVerificationError) as caught:
+        await CallerActorVerifier(source).verify(
+            sign_claims(key), caller(), "ars://resource", "workspace-a", now=NOW
+        )
+    assert caught.value.reason == "key_mismatch"
+    assert caught.value.args == ("identity verification failed",)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert MARKER not in str(caught.value)
+    assert MARKER not in repr(caught.value)
+    assert source.calls == ["key"]
+
+
+@pytest.mark.parametrize(
+    "header",
+    [('{"alg":"EdDSA","kid":"' + MARKER).encode(), DEEP_HEADER.encode()],
+    ids=["malformed", "deep-20000"],
+)
+async def test_malformed_header_document_has_no_exception_context(header: bytes) -> None:
+    key = signing_key()
+    source = FactSource.valid(key)
+    payload = json.dumps(claims(), separators=(",", ":"), sort_keys=True).encode()
+    with pytest.raises(IdentityVerificationError) as caught:
+        await CallerActorVerifier(source).verify(
+            _compact(header, payload),
+            caller(),
+            "ars://resource",
+            "workspace-a",
+            now=NOW,
+        )
+    assert caught.value.reason == "assertion_invalid"
+    assert caught.value.args == ("identity verification failed",)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert MARKER not in str(caught.value)
+    assert MARKER not in repr(caught.value)
     assert source.calls == []

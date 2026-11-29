@@ -42,13 +42,17 @@ JSON 对象，但仅在签名验证成功后按 F02 `caller-actor-assertion.sche
 未受保护 header 和超过三段表示也不属于 v1。
 
 JSON 解析必须得到单一对象，拒绝重复成员、非对象根、尾随数据和实现无法无损表示的数值。
-除 `NaN/Infinity` 字面量外，合法 JSON 指数形式若转换为二进制浮点后溢出（例如 `1e9999`）
-也必须在 key lookup 前拒绝；不得等待签到后 claims parser 或摘要处理。
+数字先按十进制 `Decimal` 原文解释，不先转换为二进制浮点。只有有限、非负、可直接无损转换为
+JCS 安全整数 `0..9007199254740991` 的整数或 Decimal 才可接受；例如 `1`、`1.0`、`1e3=1000`
+和 `0.0=0` 可接受。非有限字面量、超出安全整数范围、非整数、下溢到不可表示整数或发生精度
+截断的数值必须拒绝，例如 `1e9999`、`1e-9999` 和 `1.0000000000000000001`。这些失败必须在
+key lookup 前统一为 `claims_invalid`，不得等待签名后 claims parser 或摘要处理，也不得依赖
+binary64 的自动舍入、下溢或截断结果。
 `iss` 和 header `kid` 可以充当注册 key 的查找坐标，但验签前出现的所有 claims 都只是不可信
 选择输入，不能用于 caller、tenant、workspace、scope、session、delegation 或审计结论。
 
 在 signing-key lookup 前，验证器先对 payload 做一次有界、duplicate-aware 的结构校验，以拒绝
-非法 UTF-8、尾随内容、深嵌套、非对象根、非有限/溢出数字和其他解析错误，然后丢弃未认证对象，只保留唯一字符串
+非法 UTF-8、尾随内容、深嵌套、非对象根、非有限、溢出、下溢或不可无损表示数字和其他解析错误，然后丢弃未认证对象，只保留唯一字符串
 `iss` 作为查询坐标。验签成功后必须再次按同一严格规则解码完整 claims，再进入 schema、
 Unicode 和授权处理。解析异常统一映射为固定的 `claims_invalid`，不得保留
 `JSONDecodeError.doc`、原始 payload、jti、JOSE 原文或其它异常 cause/context。
@@ -64,6 +68,9 @@ public JWK 的 UTF-8 JSON 对象文本，且对象精确包含：
 
 不得包含私钥 `d`、证书链、`jku/x5u`、与登记列重复的 `kid/alg` 或其他成员。读取时严格解析，
 验证 `kty/crv`、`x` 的无填充 base64url 和 32 字节长度，再交给 `joserfc.jwk.import_key`。
+JWK 文本本身也受深度、数字和 UTF-8 边界约束；例如 20000 层嵌套或 malformed JWK 必须在
+public-key import 前失败。header、payload 或 JWK 的 malformed 文档不得通过异常 message、
+`args`、`__cause__` 或 `__context__` 反射原文、sentinel 或解析器 document。
 
 `assertion_key_fingerprint` 使用 RFC 7638 thumbprint：对上述三成员 JWK 按 RFC 7638 规范形式
 计算 SHA-256。thumbprint 本身是标准规定的 base64url digest；持久化和摘要输入采用 F02 的

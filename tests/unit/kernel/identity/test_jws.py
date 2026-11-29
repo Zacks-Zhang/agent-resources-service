@@ -1,5 +1,4 @@
 import json
-import math
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -16,7 +15,7 @@ from ars.kernel.identity import (
 from ars.kernel.identity.jws import (
     CompactEnvelope,
     _extract_issuer,
-    _finite_float,
+    _safe_json_number,
     _strict_header,
     _strict_json,
     decode_compact_payload,
@@ -25,6 +24,7 @@ from ars.kernel.identity.jws import (
 )
 
 NOW = datetime(2026, 11, 25, 3, 0, tzinfo=UTC)
+EXPECTED_THOUSAND = 1_000
 
 
 def _fact(key: jwk.OKPKey) -> SigningKeyFact:
@@ -122,10 +122,12 @@ def test_targeted_issuer_ignores_nested_decoy() -> None:
 
 
 def test_full_decode_rejects_duplicate_member() -> None:
+    payload = b'{"iss":"issuer-a","scope":["x"],"scope":["y"]}'
     envelope = CompactEnvelope(
         header={"alg": "EdDSA", "kid": "key-1", "typ": "JWT"},
         issuer="issuer-a",
-        payload=b'{"iss":"issuer-a","scope":["x"],"scope":["y"]}',
+        payload=payload,
+        compact=jws.CompactSignature({"alg": "EdDSA", "kid": "key-1", "typ": "JWT"}, payload),
     )
     assert "scope" not in repr(envelope)
     with pytest.raises(IdentityVerificationError):
@@ -137,10 +139,28 @@ def test_preflight_rejects_malformed_compact() -> None:
         preflight_compact("not-a-compact-jws")
 
 
-def test_finite_float_rejects_overflow() -> None:
-    assert math.isfinite(_finite_float("1.5"))
+def test_safe_json_number_accepts_lossless_non_negative_integers() -> None:
+    assert _safe_json_number("1") == 1
+    assert _safe_json_number("1.0") == 1
+    assert _safe_json_number("1e3") == EXPECTED_THOUSAND
+    assert _safe_json_number("0.0") == 0
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1e9999",
+        "1e-9999",
+        "1.0000000000000000001",
+        "1e999999999999999999999999999999",
+        "1.5",
+        "-1",
+        "9007199254740992",
+    ],
+)
+def test_safe_json_number_rejects_lossy_or_unsafe_values(value: str) -> None:
     with pytest.raises(ValueError):
-        _finite_float("1e9999")
+        _safe_json_number(value)
 
 
 def test_targeted_issuer_rejects_overflow_number() -> None:

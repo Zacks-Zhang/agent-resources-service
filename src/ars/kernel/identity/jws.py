@@ -2,15 +2,17 @@
 
 import json
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
-from math import isfinite
+from decimal import Decimal, DecimalException
 from typing import Any
 
 from joserfc import jwk, jws
 from joserfc.errors import JoseError
 from joserfc.util import urlsafe_b64decode
 
+from ._validation import MAX_SAFE_INTEGER
 from .errors import IdentityVerificationError, VerificationReason
 from .facts import SigningKeyFact, lifecycle_is_usable
 
@@ -24,6 +26,7 @@ class CompactEnvelope:
     header: Mapping[str, str]
     issuer: str
     payload: bytes = field(repr=False)
+    compact: jws.CompactSignature = field(repr=False, compare=False)
 
 
 def _pairs_no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -39,11 +42,20 @@ def _reject_constant(_: str) -> object:
     raise ValueError("non-finite JSON number")
 
 
-def _finite_float(value: str) -> float:
-    parsed = float(value)
-    if not isfinite(parsed):
-        raise ValueError("non-finite JSON number")
-    return parsed
+def _safe_json_number(value: str) -> int:
+    parsed: Decimal | None = None
+    with suppress(DecimalException):
+        parsed = Decimal(value)
+    if parsed is None:
+        raise ValueError("JSON number is outside the Decimal range")
+    if (
+        not parsed.is_finite()
+        or parsed < 0
+        or parsed > MAX_SAFE_INTEGER
+        or parsed != parsed.to_integral_value()
+    ):
+        raise ValueError("JSON number is not a safe non-negative integer")
+    return int(parsed)
 
 
 def _strict_json(value: bytes) -> dict[str, object]:
@@ -54,7 +66,8 @@ def _strict_json(value: bytes) -> dict[str, object]:
             value,
             object_pairs_hook=_pairs_no_duplicates,
             parse_constant=_reject_constant,
-            parse_float=_finite_float,
+            parse_float=_safe_json_number,
+            parse_int=_safe_json_number,
         )
     except (IndexError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         failure = IdentityVerificationError(VerificationReason.CLAIMS_INVALID)
@@ -79,17 +92,26 @@ def _expect(value: str, index: int, expected: str) -> int:
 
 
 def _strict_header(value: bytes) -> dict[str, object]:
+    failure: IdentityVerificationError | None = None
+    result: dict[str, object] | None = None
     try:
         decoded = urlsafe_b64decode(value)
-        return _strict_json(decoded)
+        result = _strict_json(decoded)
     except (TypeError, ValueError, IdentityVerificationError):
-        raise IdentityVerificationError(VerificationReason.HEADER_REJECTED) from None
+        failure = IdentityVerificationError(VerificationReason.HEADER_REJECTED)
+    if failure is not None:
+        raise failure from None
+    assert result is not None
+    return result
 
 
 def preflight_compact(assertion: str) -> CompactEnvelope:
     """Parse only; no claim from the envelope is trusted before signature validation."""
     if not isinstance(assertion, str) or not assertion:
         raise IdentityVerificationError(VerificationReason.ASSERTION_INVALID)
+    failure: IdentityVerificationError | None = None
+    compact: jws.CompactSignature | None = None
+    raw_header: dict[str, object] | None = None
     try:
         compact = jws.extract_compact(assertion.encode("ascii"), registry=_REGISTRY)
         raw_header = _strict_header(compact.segments["header"])
@@ -101,8 +123,10 @@ def preflight_compact(assertion: str) -> CompactEnvelope:
         ValueError,
         IdentityVerificationError,
     ):
-        raise IdentityVerificationError(VerificationReason.ASSERTION_INVALID) from None
-
+        failure = IdentityVerificationError(VerificationReason.ASSERTION_INVALID)
+    if failure is not None:
+        raise failure from None
+    assert compact is not None and raw_header is not None
     if set(raw_header) != _HEADER_MEMBERS:
         raise IdentityVerificationError(VerificationReason.HEADER_REJECTED)
     if (
@@ -116,17 +140,23 @@ def preflight_compact(assertion: str) -> CompactEnvelope:
     untrusted_claims = _strict_json(compact.payload)
     del untrusted_claims
     return CompactEnvelope(
-        header=header, issuer=_extract_issuer(compact.payload), payload=compact.payload
+        header=header,
+        issuer=_extract_issuer(compact.payload),
+        payload=compact.payload,
+        compact=compact,
     )
 
 
 def _public_key_value(public_key: str) -> jwk.Key:
+    failure: IdentityVerificationError | None = None
+    key: jwk.Key | None = None
     try:
         value: Any = json.loads(
             public_key,
             object_pairs_hook=_pairs_no_duplicates,
             parse_constant=_reject_constant,
-            parse_float=_finite_float,
+            parse_float=_safe_json_number,
+            parse_int=_safe_json_number,
         )
         if (
             not isinstance(value, dict)
@@ -136,8 +166,18 @@ def _public_key_value(public_key: str) -> jwk.Key:
         ):
             raise ValueError("public key is not Ed25519")
         key = jwk.import_key(value, "OKP")
-    except (json.JSONDecodeError, TypeError, ValueError, JoseError):
-        raise IdentityVerificationError(VerificationReason.KEY_MISMATCH) from None
+    except (
+        RecursionError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        JoseError,
+    ):
+        failure = IdentityVerificationError(VerificationReason.KEY_MISMATCH)
+    if failure is not None:
+        raise failure from None
+    assert key is not None
     return key
 
 
@@ -168,11 +208,16 @@ def validate_compact_signature(
     if envelope.header["kid"] != fact.key_id:
         raise IdentityVerificationError(VerificationReason.KEY_MISMATCH)
     public_key = _public_key(fact)
+    failure: IdentityVerificationError | None = None
+    valid = False
+    compact = envelope.compact
     try:
-        compact = jws.extract_compact(assertion.encode("ascii"), registry=_REGISTRY)
+        _ = assertion.encode("ascii")
         valid = jws.validate_compact(compact, public_key, registry=_REGISTRY)
     except (UnicodeEncodeError, JoseError, TypeError, ValueError, RecursionError):
-        raise IdentityVerificationError(VerificationReason.SIGNATURE_INVALID) from None
+        failure = IdentityVerificationError(VerificationReason.SIGNATURE_INVALID)
+    if failure is not None:
+        raise failure from None
     if not valid:
         raise IdentityVerificationError(VerificationReason.SIGNATURE_INVALID)
 
@@ -182,7 +227,11 @@ def _extract_issuer(value: bytes) -> str:
     failure: IdentityVerificationError | None = None
     try:
         payload = value.decode("utf-8")
-        decoder = json.JSONDecoder(parse_constant=_reject_constant, parse_float=_finite_float)
+        decoder = json.JSONDecoder(
+            parse_constant=_reject_constant,
+            parse_float=_safe_json_number,
+            parse_int=_safe_json_number,
+        )
         index = _skip_whitespace(payload, 0)
         if payload[index] != "{":
             raise ValueError("payload is not an object")

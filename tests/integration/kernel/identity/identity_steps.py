@@ -669,7 +669,7 @@ def _create_initial_decision(
     state.task_record = _task_record(state.actor, state.now)
 
 
-EXPECTED_MALFORMED_PAYLOADS = 3
+EXPECTED_MALFORMED_PAYLOADS = 5
 EXPECTED_UNICODE_REJECTIONS = 2
 
 
@@ -1791,7 +1791,7 @@ def no_remote_key_material(feature_state: FeatureState) -> None:
 
 
 @then(
-    "malformed, deeply nested, or non-finite numeric "
+    "malformed, deeply nested, non-finite, or not losslessly representable numeric "
     "unauthenticated payloads fail before key lookup "
     "without reflecting raw identifiers"
 )
@@ -1802,6 +1802,8 @@ def malformed_payloads_do_not_reach_key_lookup(feature_state: FeatureState) -> N
     payloads = (
         f'{{"jti":"{SECRET_SENTINEL}",',
         f'{{"jti":"{SECRET_SENTINEL}","nested":' + "[" * 2000 + "null" + "]" * 2000 + "}",
+        f'{{"jti":"{SECRET_SENTINEL}","underflow":1e-9999}}',
+        f'{{"jti":"{SECRET_SENTINEL}","precision":1.0000000000000000001}}',
         f'{{"jti":"{SECRET_SENTINEL}","overflow":1e9999}}',
     )
     errors: list[IdentityVerificationError] = []
@@ -1823,9 +1825,10 @@ def malformed_payloads_do_not_reach_key_lookup(feature_state: FeatureState) -> N
             errors.append(error)
             surfaces.extend(_exception_surfaces(error))
         calls.append(source.calls)
-    assert calls == [[], [], []]
+    assert calls == [[] for _ in payloads]
     assert len(errors) == EXPECTED_MALFORMED_PAYLOADS
     assert all(error.code == "invalid_identity" for error in errors)
+    assert all(error.reason == "claims_invalid" for error in errors)
     assert all(SECRET_SENTINEL not in surface for surface in surfaces)
 
 

@@ -14,7 +14,7 @@ Feature: Caller identity and primary authorization fence
     When the protected header or signed claims name an unregistered key or remote certificate location
     Then the assertion is rejected by the configured signature allowlist
     And no remote key material is loaded
-    And malformed, deeply nested, or non-finite numeric unauthenticated payloads fail before key lookup without reflecting raw identifiers
+    And malformed, deeply nested, non-finite, or not losslessly representable numeric unauthenticated payloads fail before key lookup without reflecting raw identifiers
     And signed non-NFC or lone-surrogate identifiers fail before identity digest
 
   Scenario: Client, session, delegation, and scope are bound end to end
