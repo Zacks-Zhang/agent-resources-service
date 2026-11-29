@@ -1,0 +1,261 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ARS U01 browser BFF API",
+    "version": "0.1.0",
+    "description": "Narrow U01 contract. Foundation SSO establishes the browser session; the BFF derives and rechecks caller authorization."
+  },
+  "paths": {
+    "/api/v1/ui/session": {
+      "get": {
+        "operationId": "getUiSession",
+        "responses": {
+          "200": {
+            "description": "Authenticated application context",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UiSessionContext" }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{taskId}": {
+      "get": {
+        "operationId": "getTask",
+        "parameters": [{ "$ref": "#/components/parameters/TaskId" }],
+        "responses": {
+          "200": {
+            "description": "Task status",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TaskView" }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{taskId}/reconcile": {
+      "post": {
+        "operationId": "reconcileTask",
+        "parameters": [{ "$ref": "#/components/parameters/TaskId" }],
+        "responses": {
+          "202": {
+            "description": "Reconciliation accepted",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TaskView" }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/secrets/{reference}": {
+      "put": {
+        "operationId": "writeSecret",
+        "parameters": [{ "$ref": "#/components/parameters/SecretReferencePath" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SecretWriteRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Write-only secret metadata",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SecretReference" }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/secrets/{reference}/connection-tests": {
+      "post": {
+        "operationId": "testSecretConnection",
+        "parameters": [{ "$ref": "#/components/parameters/SecretReferencePath" }],
+        "responses": {
+          "200": {
+            "description": "Allow-listed, redacted probe outcome",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ConnectionTestResult" }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "TaskId": {
+        "name": "taskId",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "minLength": 1 }
+      },
+      "SecretReferencePath": {
+        "name": "reference",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "minLength": 1 }
+      }
+    },
+    "responses": {
+      "Problem": {
+        "description": "RFC 9457 problem details",
+        "content": {
+          "application/problem+json": {
+            "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "UiSessionContext": {
+        "type": "object",
+        "required": ["actor", "tenantId", "callers", "activeCallerId"],
+        "properties": {
+          "actor": {
+            "type": "object",
+            "required": ["id", "displayName"],
+            "properties": {
+              "id": { "type": "string" },
+              "displayName": { "type": "string" }
+            }
+          },
+          "tenantId": { "type": "string" },
+          "activeCallerId": { "type": "string" },
+          "callers": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/CallerAccess" }
+          }
+        }
+      },
+      "CallerAccess": {
+        "type": "object",
+        "required": ["callerId", "displayName", "tenantId", "scopes"],
+        "properties": {
+          "callerId": { "type": "string", "minLength": 1 },
+          "displayName": { "type": "string", "minLength": 1 },
+          "tenantId": { "type": "string", "minLength": 1 },
+          "scopes": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "uniqueItems": true
+          }
+        }
+      },
+      "ProblemDetails": {
+        "type": "object",
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": { "type": "string" },
+          "title": { "type": "string" },
+          "status": { "type": "integer", "minimum": 400, "maximum": 599 },
+          "detail": { "type": "string" },
+          "instance": { "type": "string" },
+          "code": { "type": "string" },
+          "requestId": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "TaskView": {
+        "type": "object",
+        "required": ["id", "status", "updatedAt"],
+        "properties": {
+          "id": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "input_required",
+              "cancel_requested",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "outcome_unknown"
+            ]
+          },
+          "summary": { "type": "string" },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "requestId": { "type": "string" },
+          "revision": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "SecretWriteRequest": {
+        "type": "object",
+        "required": ["value"],
+        "properties": {
+          "value": { "type": "string", "minLength": 1 },
+          "description": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "SecretReference": {
+        "type": "object",
+        "required": ["reference", "updatedAt", "revision"],
+        "properties": {
+          "reference": { "type": "string", "minLength": 1 },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "revision": { "type": "integer", "minimum": 1 }
+        },
+        "additionalProperties": false
+      },
+      "ConnectionTestResult": {
+        "type": "object",
+        "required": ["redacted", "outcome", "provider", "checkedAt", "requestId"],
+        "properties": {
+          "redacted": { "const": true },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "succeeded",
+              "authentication_failed",
+              "unreachable",
+              "scope_rejected"
+            ]
+          },
+          "provider": { "type": "string", "minLength": 1 },
+          "checkedAt": { "type": "string", "format": "date-time" },
+          "requestId": { "type": "string", "minLength": 1 }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}
