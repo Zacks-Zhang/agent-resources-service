@@ -9,6 +9,7 @@ from integration.kernel.identity.runtime import (
 from integration.kernel.identity.support import (
     CLIENT_ID,
     FIRST_REVISION,
+    GRANT_REF,
     INITIAL_FENCE_EPOCH,
     SECOND_REVISION,
     SEED_AUDIT_COUNT,
@@ -127,11 +128,16 @@ async def test_snapshot_statement_observes_whole_pre_or_post_commit_revocation(
 
         assert await revoke_key_in_session(left, seed) == SECOND_REVISION
         before = await reader.scalar(
-            text("SELECT identity.get_current_snapshot(:tenant_id, :caller_id, :client_id)"),
+            text(
+                "SELECT identity.get_current_snapshot("
+                ":tenant_id, :caller_id, :client_id, "
+                "CAST(:delegation_grant_refs AS text[]))"
+            ),
             {
                 "tenant_id": identity_scope.tenant_id,
                 "caller_id": identity_scope.caller_id,
                 "client_id": CLIENT_ID,
+                "delegation_grant_refs": [GRANT_REF],
             },
         )
         assert before["signing_keys"][0]["state"] == "ACTIVE"
@@ -147,11 +153,16 @@ async def test_snapshot_statement_observes_whole_pre_or_post_commit_revocation(
 
     async with identity_transaction(session_factory, identity_scope) as reader:
         after = await reader.scalar(
-            text("SELECT identity.get_current_snapshot(:tenant_id, :caller_id, :client_id)"),
+            text(
+                "SELECT identity.get_current_snapshot("
+                ":tenant_id, :caller_id, :client_id, "
+                "CAST(:delegation_grant_refs AS text[]))"
+            ),
             {
                 "tenant_id": identity_scope.tenant_id,
                 "caller_id": identity_scope.caller_id,
                 "client_id": CLIENT_ID,
+                "delegation_grant_refs": [GRANT_REF],
             },
         )
     assert after["signing_keys"][0]["state"] == "REVOKED"

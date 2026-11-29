@@ -39,8 +39,8 @@ _DELEGATION_NAMES = {"grant_ref", "issuer", "subject", "audience", "scope_digest
 def _closed(value: object, names: set[str], reason: VerificationReason) -> dict[str, object]:
     try:
         item = mapping_value(value, "object")
-    except ValueError as error:
-        raise IdentityVerificationError(reason) from error
+    except ValueError:
+        raise IdentityVerificationError(reason) from None
     if set(item) != names:
         raise IdentityVerificationError(reason)
     return item
@@ -51,8 +51,8 @@ def _string(value: object, reason: VerificationReason) -> str:
         if not isinstance(value, str):
             raise ValueError("string required")
         return nonempty(value, "claim")
-    except ValueError as error:
-        raise IdentityVerificationError(reason) from error
+    except ValueError:
+        raise IdentityVerificationError(reason) from None
 
 
 def _strings(value: object, reason: VerificationReason) -> tuple[str, ...]:
@@ -60,8 +60,8 @@ def _strings(value: object, reason: VerificationReason) -> tuple[str, ...]:
         raise IdentityVerificationError(reason)
     try:
         return string_tuple((_string(item, reason) for item in value), "claim")
-    except ValueError as error:
-        raise IdentityVerificationError(reason) from error
+    except ValueError:
+        raise IdentityVerificationError(reason) from None
 
 
 def _end_user(value: object) -> EndUser:
@@ -104,11 +104,11 @@ def _delegation(value: object) -> DelegationEntry:
             scope_digest=_string(item["scope_digest"], VerificationReason.CLAIMS_INVALID),
             expires_at=expires_at,
         )
-    except ValueError as error:
-        raise IdentityVerificationError(VerificationReason.CLAIMS_INVALID) from error
+    except ValueError:
+        raise IdentityVerificationError(VerificationReason.CLAIMS_INVALID) from None
 
 
-def claims_from_mapping(value: Mapping[str, object]) -> CallerActorClaims:
+def _claims_from_mapping(value: Mapping[str, object]) -> CallerActorClaims:
     """Interpret a signature-verified JSON member set without accepting extensions."""
     if set(value) - _CLAIM_NAMES or not set(value) >= _REQUIRED_CLAIMS:
         raise IdentityVerificationError(VerificationReason.CLAIMS_INVALID)
@@ -137,5 +137,15 @@ def claims_from_mapping(value: Mapping[str, object]) -> CallerActorClaims:
             expires_at=expires_at,
             jti=_string(value["jti"], VerificationReason.CLAIMS_INVALID),
         )
-    except ValueError as error:
-        raise IdentityVerificationError(VerificationReason.CLAIMS_INVALID) from error
+    except ValueError:
+        raise IdentityVerificationError(VerificationReason.CLAIMS_INVALID) from None
+
+
+def claims_from_mapping(value: Mapping[str, object]) -> CallerActorClaims:
+    failure: IdentityVerificationError | None = None
+    try:
+        return _claims_from_mapping(value)
+    except (IndexError, KeyError, TypeError, ValueError, RecursionError, IdentityVerificationError):
+        failure = IdentityVerificationError(VerificationReason.CLAIMS_INVALID)
+    assert failure is not None
+    raise failure from None

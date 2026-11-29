@@ -70,6 +70,17 @@ RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path = '' AS $fu
     SELECT p_value IS NOT NULL AND (p_value COLLATE "C") ~ '^sha256:[0-9a-f]{64}$';
 $function$;
 
+CREATE FUNCTION identity.change_digest(p_change jsonb)
+RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE SET search_path = '' AS $function$
+    SELECT 'sha256:' || pg_catalog.lower(pg_catalog.encode(
+        pg_catalog.sha256(pg_catalog.convert_to(
+            'identity-change/v1' || p_change::text,
+            'UTF8'
+        )),
+        'hex'
+    ));
+$function$;
+
 CREATE FUNCTION identity.is_public_key_material(p_value text)
 RETURNS boolean LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE SET search_path = '' AS $function$
 DECLARE
@@ -387,6 +398,7 @@ CREATE TABLE identity.identity_security_audit (
     previous_revision bigint NOT NULL CHECK (previous_revision >= 0),
     new_revision bigint NOT NULL CHECK (new_revision > previous_revision),
     fence_epoch bigint NOT NULL CHECK (fence_epoch > 0),
+    change_digest text COLLATE "C" NOT NULL CHECK (identity.is_digest(change_digest)),
     evidence_digest text COLLATE "C" NOT NULL CHECK (identity.is_digest(evidence_digest)),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (audit_id),
@@ -481,7 +493,8 @@ CREATE FUNCTION identity.replayed_revision(
     p_event_kind text,
     p_subject_kind text,
     p_subject_issuer text,
-    p_subject_id text
+    p_subject_id text,
+    p_change_digest text
 ) RETURNS bigint LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $function$
 DECLARE
     v_event identity.identity_security_audit%ROWTYPE;
@@ -496,6 +509,7 @@ BEGIN
             OR (v_event.subject_kind COLLATE "C") <> (p_subject_kind COLLATE "C")
             OR (v_event.subject_issuer COLLATE "C") <> (p_subject_issuer COLLATE "C")
             OR (v_event.subject_id COLLATE "C") <> (p_subject_id COLLATE "C")
+            OR (v_event.change_digest COLLATE "C") <> (p_change_digest COLLATE "C")
         THEN
             RAISE EXCEPTION 'identity operation conflict' USING ERRCODE = 'T1002';
         END IF;
@@ -516,16 +530,18 @@ CREATE FUNCTION identity.append_audit(
     p_previous_revision bigint,
     p_new_revision bigint,
     p_fence_epoch bigint,
+    p_change_digest text,
     p_evidence_digest text
 ) RETURNS void LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $function$
 BEGIN
     INSERT INTO identity.identity_security_audit (
         tenant_id, caller_id, operation_id, event_kind, subject_kind, subject_issuer,
-        subject_id, previous_revision, new_revision, fence_epoch, evidence_digest
+        subject_id, previous_revision, new_revision, fence_epoch, change_digest,
+        evidence_digest
     ) VALUES (
         p_tenant_id, p_caller_id, p_operation_id, p_event_kind, p_subject_kind,
         p_subject_issuer, p_subject_id, p_previous_revision, p_new_revision,
-        p_fence_epoch, p_evidence_digest
+        p_fence_epoch, p_change_digest, p_evidence_digest
     );
 END
 $function$;
@@ -550,6 +566,25 @@ BEGIN
 END
 $function$;
 
+CREATE FUNCTION identity.lock_caller_fence(p_tenant_id text, p_caller_id text)
+RETURNS identity.caller_task_authorization_fences
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $function$
+DECLARE
+    v_fence identity.caller_task_authorization_fences%ROWTYPE;
+BEGIN
+    PERFORM identity.ensure_fence(p_tenant_id, p_caller_id);
+    SELECT * INTO v_fence
+    FROM identity.caller_task_authorization_fences
+    WHERE tenant_id = p_tenant_id COLLATE "C"
+        AND caller_id = p_caller_id COLLATE "C"
+    FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'identity authorization rejected' USING ERRCODE = 'T1001';
+    END IF;
+    RETURN v_fence;
+END
+$function$;
+
 CREATE FUNCTION identity.register_client(
     p_tenant_id text,
     p_caller_id text,
@@ -562,11 +597,22 @@ CREATE FUNCTION identity.register_client(
 DECLARE
     v_replay bigint;
     v_fence identity.caller_task_authorization_fences%ROWTYPE;
+    v_change_digest text;
 BEGIN
     PERFORM identity.assert_scope(p_tenant_id, p_caller_id);
+    v_fence := identity.lock_caller_fence(p_tenant_id, p_caller_id);
+    v_change_digest := identity.change_digest(pg_catalog.jsonb_build_object(
+        'operation', 'register_client',
+        'tenant_id', p_tenant_id,
+        'caller_id', p_caller_id,
+        'client_id', p_client_id,
+        'scopes', identity.canonical_scopes(p_scopes),
+        'scope_digest', p_scope_digest,
+        'evidence_digest', p_evidence_digest
+    ));
     v_replay := identity.replayed_revision(
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REGISTERED',
-        'CALLER_CLIENT', p_client_id, p_client_id
+        'CALLER_CLIENT', p_client_id, p_client_id, v_change_digest
     );
     IF v_replay IS NOT NULL THEN RETURN v_replay; END IF;
     IF NOT identity.are_valid_scopes(p_scopes) OR NOT identity.is_digest(p_scope_digest)
@@ -574,7 +620,6 @@ BEGIN
     THEN
         RAISE EXCEPTION 'identity registration rejected' USING ERRCODE = 'T1002';
     END IF;
-    v_fence := identity.ensure_fence(p_tenant_id, p_caller_id);
     INSERT INTO identity.caller_clients (
         tenant_id, caller_id, client_id, scopes, scope_digest
     ) VALUES (
@@ -584,7 +629,7 @@ BEGIN
     PERFORM identity.append_audit(
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REGISTERED',
         'CALLER_CLIENT', p_client_id, p_client_id, 0, 1,
-        v_fence.fence_epoch, p_evidence_digest
+        v_fence.fence_epoch, v_change_digest, p_evidence_digest
     );
     RETURN 1;
 END
@@ -604,11 +649,24 @@ CREATE FUNCTION identity.register_issuer_scope(
 DECLARE
     v_replay bigint;
     v_fence identity.caller_task_authorization_fences%ROWTYPE;
+    v_change_digest text;
 BEGIN
     PERFORM identity.assert_scope(p_tenant_id, p_caller_id);
+    v_fence := identity.lock_caller_fence(p_tenant_id, p_caller_id);
+    v_change_digest := identity.change_digest(pg_catalog.jsonb_build_object(
+        'operation', 'register_issuer_scope',
+        'tenant_id', p_tenant_id,
+        'caller_id', p_caller_id,
+        'issuer', p_issuer,
+        'scopes', identity.canonical_scopes(p_scopes),
+        'scope_digest', p_scope_digest,
+        'not_before', pg_catalog.to_jsonb(p_not_before AT TIME ZONE 'UTC'),
+        'not_after', pg_catalog.to_jsonb(p_not_after AT TIME ZONE 'UTC'),
+        'evidence_digest', p_evidence_digest
+    ));
     v_replay := identity.replayed_revision(
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REGISTERED',
-        'ISSUER_SCOPE', p_issuer, p_issuer
+        'ISSUER_SCOPE', p_issuer, p_issuer, v_change_digest
     );
     IF v_replay IS NOT NULL THEN RETURN v_replay; END IF;
     IF NOT identity.are_valid_scopes(p_scopes)
@@ -618,7 +676,6 @@ BEGIN
     THEN
         RAISE EXCEPTION 'identity registration rejected' USING ERRCODE = 'T1002';
     END IF;
-    v_fence := identity.ensure_fence(p_tenant_id, p_caller_id);
     INSERT INTO identity.caller_actor_issuer_scopes (
         tenant_id, caller_id, issuer, scopes, scope_digest, not_before, not_after
     ) VALUES (
@@ -628,7 +685,7 @@ BEGIN
     PERFORM identity.append_audit(
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REGISTERED',
         'ISSUER_SCOPE', p_issuer, p_issuer, 0, 1,
-        v_fence.fence_epoch, p_evidence_digest
+        v_fence.fence_epoch, v_change_digest, p_evidence_digest
     );
     RETURN 1;
 END
@@ -650,19 +707,26 @@ DECLARE
     v_issuer identity.caller_actor_issuer_scopes%ROWTYPE;
     v_fence identity.caller_task_authorization_fences%ROWTYPE;
     v_new_revision bigint;
+    v_change_digest text;
 BEGIN
     PERFORM identity.assert_scope(p_tenant_id, p_caller_id);
+    v_fence := identity.lock_caller_fence(p_tenant_id, p_caller_id);
+    v_change_digest := identity.change_digest(pg_catalog.jsonb_build_object(
+        'operation', 'rotate_issuer_scope',
+        'tenant_id', p_tenant_id,
+        'caller_id', p_caller_id,
+        'issuer', p_issuer,
+        'scopes', identity.canonical_scopes(p_scopes),
+        'scope_digest', p_scope_digest,
+        'not_before', pg_catalog.to_jsonb(p_not_before AT TIME ZONE 'UTC'),
+        'not_after', pg_catalog.to_jsonb(p_not_after AT TIME ZONE 'UTC'),
+        'evidence_digest', p_evidence_digest
+    ));
     v_replay := identity.replayed_revision(
         p_tenant_id, p_caller_id, p_operation_id, 'ISSUER_SCOPE_ROTATED',
-        'ISSUER_SCOPE', p_issuer, p_issuer
+        'ISSUER_SCOPE', p_issuer, p_issuer, v_change_digest
     );
     IF v_replay IS NOT NULL THEN RETURN v_replay; END IF;
-    v_fence := identity.ensure_fence(p_tenant_id, p_caller_id);
-    SELECT * INTO v_fence
-    FROM identity.caller_task_authorization_fences
-    WHERE tenant_id = p_tenant_id COLLATE "C"
-        AND caller_id = p_caller_id COLLATE "C"
-    FOR UPDATE;
     SELECT * INTO v_issuer
     FROM identity.caller_actor_issuer_scopes
     WHERE tenant_id = p_tenant_id COLLATE "C"
@@ -694,7 +758,7 @@ BEGIN
     PERFORM identity.append_audit(
         p_tenant_id, p_caller_id, p_operation_id, 'ISSUER_SCOPE_ROTATED',
         'ISSUER_SCOPE', p_issuer, p_issuer, v_issuer.revision,
-        v_new_revision, v_fence.fence_epoch, p_evidence_digest
+        v_new_revision, v_fence.fence_epoch, v_change_digest, p_evidence_digest
     );
     RETURN v_new_revision;
 END
@@ -727,14 +791,36 @@ DECLARE
     v_issuer_scopes text[];
     v_issuer_not_before timestamptz;
     v_issuer_not_after timestamptz;
+    v_change_digest text;
 BEGIN
     PERFORM identity.assert_scope(p_tenant_id, p_caller_id);
+    v_fence := identity.lock_caller_fence(p_tenant_id, p_caller_id);
+    v_change_digest := identity.change_digest(pg_catalog.jsonb_build_object(
+        'operation', 'register_signing_key',
+        'tenant_id', p_tenant_id,
+        'caller_id', p_caller_id,
+        'issuer', p_issuer,
+        'key_id', p_key_id,
+        'public_key', p_public_key,
+        'key_fingerprint', p_key_fingerprint,
+        'alg', p_alg,
+        'allowed_client_ids', identity.canonical_scopes(p_allowed_client_ids),
+        'allowed_audiences', identity.canonical_scopes(p_allowed_audiences),
+        'allowed_workspaces', identity.canonical_scopes(p_allowed_workspaces),
+        'allowed_end_user_issuers', identity.canonical_scopes(p_allowed_end_user_issuers),
+        'allowed_agent_ids', identity.canonical_scopes(p_allowed_agent_ids),
+        'allowed_agent_scopes', identity.canonical_scopes(p_allowed_agent_scopes),
+        'allowed_session_issuers', identity.canonical_scopes(p_allowed_session_issuers),
+        'session_mode', p_session_mode,
+        'not_before', pg_catalog.to_jsonb(p_not_before AT TIME ZONE 'UTC'),
+        'not_after', pg_catalog.to_jsonb(p_not_after AT TIME ZONE 'UTC'),
+        'evidence_digest', p_evidence_digest
+    ));
     v_replay := identity.replayed_revision(
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REGISTERED',
-        'SIGNING_KEY', p_issuer, p_key_id
+        'SIGNING_KEY', p_issuer, p_key_id, v_change_digest
     );
     IF v_replay IS NOT NULL THEN RETURN v_replay; END IF;
-    v_fence := identity.ensure_fence(p_tenant_id, p_caller_id);
     SELECT scopes, not_before, not_after
     INTO v_issuer_scopes, v_issuer_not_before, v_issuer_not_after
     FROM identity.caller_actor_issuer_scopes
@@ -801,7 +887,7 @@ BEGIN
     PERFORM identity.append_audit(
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REGISTERED',
         'SIGNING_KEY', p_issuer, p_key_id, 0, 1,
-        v_fence.fence_epoch, p_evidence_digest
+        v_fence.fence_epoch, v_change_digest, p_evidence_digest
     );
     RETURN 1;
 END
@@ -820,19 +906,23 @@ DECLARE
     v_key identity.caller_actor_signing_keys%ROWTYPE;
     v_fence identity.caller_task_authorization_fences%ROWTYPE;
     v_new_revision bigint;
+    v_change_digest text;
 BEGIN
     PERFORM identity.assert_scope(p_tenant_id, p_caller_id);
+    v_fence := identity.lock_caller_fence(p_tenant_id, p_caller_id);
+    v_change_digest := identity.change_digest(pg_catalog.jsonb_build_object(
+        'operation', 'retire_signing_key',
+        'tenant_id', p_tenant_id,
+        'caller_id', p_caller_id,
+        'issuer', p_issuer,
+        'key_id', p_key_id,
+        'evidence_digest', p_evidence_digest
+    ));
     v_replay := identity.replayed_revision(
         p_tenant_id, p_caller_id, p_operation_id, 'KEY_RETIRING',
-        'SIGNING_KEY', p_issuer, p_key_id
+        'SIGNING_KEY', p_issuer, p_key_id, v_change_digest
     );
     IF v_replay IS NOT NULL THEN RETURN v_replay; END IF;
-    v_fence := identity.ensure_fence(p_tenant_id, p_caller_id);
-    SELECT * INTO v_fence
-    FROM identity.caller_task_authorization_fences
-    WHERE tenant_id = p_tenant_id COLLATE "C"
-        AND caller_id = p_caller_id COLLATE "C"
-    FOR UPDATE;
     SELECT * INTO v_key
     FROM identity.caller_actor_signing_keys
     WHERE tenant_id = p_tenant_id COLLATE "C"
@@ -859,7 +949,7 @@ BEGIN
     PERFORM identity.append_audit(
         p_tenant_id, p_caller_id, p_operation_id, 'KEY_RETIRING',
         'SIGNING_KEY', p_issuer, p_key_id, v_key.revision, v_new_revision,
-        v_fence.fence_epoch, p_evidence_digest
+        v_fence.fence_epoch, v_change_digest, p_evidence_digest
     );
     RETURN v_new_revision;
 END
@@ -882,14 +972,29 @@ CREATE FUNCTION identity.register_session(
 DECLARE
     v_replay bigint;
     v_fence identity.caller_task_authorization_fences%ROWTYPE;
+    v_change_digest text;
 BEGIN
     PERFORM identity.assert_scope(p_tenant_id, p_caller_id);
+    v_fence := identity.lock_caller_fence(p_tenant_id, p_caller_id);
+    v_change_digest := identity.change_digest(pg_catalog.jsonb_build_object(
+        'operation', 'register_session',
+        'tenant_id', p_tenant_id,
+        'caller_id', p_caller_id,
+        'session_issuer', p_session_issuer,
+        'session_id', p_session_id,
+        'session_epoch', p_session_epoch,
+        'client_id', p_client_id,
+        'signing_key_issuer', p_signing_key_issuer,
+        'signing_key_id', p_signing_key_id,
+        'not_before', pg_catalog.to_jsonb(p_not_before AT TIME ZONE 'UTC'),
+        'not_after', pg_catalog.to_jsonb(p_not_after AT TIME ZONE 'UTC'),
+        'evidence_digest', p_evidence_digest
+    ));
     v_replay := identity.replayed_revision(
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REGISTERED',
-        'SESSION', p_session_issuer, p_session_id
+        'SESSION', p_session_issuer, p_session_id, v_change_digest
     );
     IF v_replay IS NOT NULL THEN RETURN v_replay; END IF;
-    v_fence := identity.ensure_fence(p_tenant_id, p_caller_id);
     IF NOT EXISTS (
         SELECT 1 FROM identity.caller_clients
         WHERE tenant_id = p_tenant_id COLLATE "C"
@@ -926,7 +1031,7 @@ BEGIN
     PERFORM identity.append_audit(
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REGISTERED',
         'SESSION', p_session_issuer, p_session_id, 0, 1,
-        v_fence.fence_epoch, p_evidence_digest
+        v_fence.fence_epoch, v_change_digest, p_evidence_digest
     );
     RETURN 1;
 END
@@ -953,19 +1058,29 @@ DECLARE
     v_new_revision bigint;
     v_revocation_id uuid;
     v_new_epoch bigint;
+    v_change_digest text;
 BEGIN
     PERFORM identity.assert_scope(p_tenant_id, p_caller_id);
+    v_fence := identity.lock_caller_fence(p_tenant_id, p_caller_id);
+    v_change_digest := identity.change_digest(pg_catalog.jsonb_build_object(
+        'operation', 'rotate_session',
+        'tenant_id', p_tenant_id,
+        'caller_id', p_caller_id,
+        'session_issuer', p_session_issuer,
+        'session_id', p_session_id,
+        'session_epoch', p_session_epoch,
+        'client_id', p_client_id,
+        'signing_key_issuer', p_signing_key_issuer,
+        'signing_key_id', p_signing_key_id,
+        'not_before', pg_catalog.to_jsonb(p_not_before AT TIME ZONE 'UTC'),
+        'not_after', pg_catalog.to_jsonb(p_not_after AT TIME ZONE 'UTC'),
+        'evidence_digest', p_evidence_digest
+    ));
     v_replay := identity.replayed_revision(
         p_tenant_id, p_caller_id, p_operation_id, 'SESSION_ROTATED',
-        'SESSION', p_session_issuer, p_session_id
+        'SESSION', p_session_issuer, p_session_id, v_change_digest
     );
     IF v_replay IS NOT NULL THEN RETURN v_replay; END IF;
-    v_fence := identity.ensure_fence(p_tenant_id, p_caller_id);
-    SELECT * INTO v_fence
-    FROM identity.caller_task_authorization_fences
-    WHERE tenant_id = p_tenant_id COLLATE "C"
-        AND caller_id = p_caller_id COLLATE "C"
-    FOR UPDATE;
     SELECT * INTO v_session
     FROM identity.caller_actor_sessions
     WHERE tenant_id = p_tenant_id COLLATE "C"
@@ -1029,7 +1144,7 @@ BEGIN
     PERFORM identity.append_audit(
         p_tenant_id, p_caller_id, p_operation_id, 'SESSION_ROTATED',
         'SESSION', p_session_issuer, p_session_id, v_session.revision,
-        v_new_revision, v_new_epoch, p_evidence_digest
+        v_new_revision, v_new_epoch, v_change_digest, p_evidence_digest
     );
     RETURN v_new_revision;
 END
@@ -1055,14 +1170,32 @@ CREATE FUNCTION identity.register_delegation(
 DECLARE
     v_replay bigint;
     v_fence identity.caller_task_authorization_fences%ROWTYPE;
+    v_change_digest text;
 BEGIN
     PERFORM identity.assert_scope(p_tenant_id, p_caller_id);
+    v_fence := identity.lock_caller_fence(p_tenant_id, p_caller_id);
+    v_change_digest := identity.change_digest(pg_catalog.jsonb_build_object(
+        'operation', 'register_delegation',
+        'tenant_id', p_tenant_id,
+        'caller_id', p_caller_id,
+        'grant_ref', p_grant_ref,
+        'issuer', p_issuer,
+        'subject', p_subject,
+        'audience', p_audience,
+        'client_id', p_client_id,
+        'scopes', identity.canonical_scopes(p_scopes),
+        'scope_digest', p_scope_digest,
+        'delegation_key_issuer', p_delegation_key_issuer,
+        'delegation_key_id', p_delegation_key_id,
+        'delegation_key_fingerprint', p_delegation_key_fingerprint,
+        'expires_at', pg_catalog.to_jsonb(p_expires_at AT TIME ZONE 'UTC'),
+        'evidence_digest', p_evidence_digest
+    ));
     v_replay := identity.replayed_revision(
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REGISTERED',
-        'DELEGATION', p_issuer, p_grant_ref
+        'DELEGATION', p_issuer, p_grant_ref, v_change_digest
     );
     IF v_replay IS NOT NULL THEN RETURN v_replay; END IF;
-    v_fence := identity.ensure_fence(p_tenant_id, p_caller_id);
     IF NOT identity.are_valid_scopes(p_scopes)
         OR NOT identity.is_digest(p_scope_digest)
         OR NOT identity.is_digest(p_delegation_key_fingerprint)
@@ -1113,7 +1246,7 @@ BEGIN
     PERFORM identity.append_audit(
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REGISTERED',
         'DELEGATION', p_issuer, p_grant_ref, 0, 1,
-        v_fence.fence_epoch, p_evidence_digest
+        v_fence.fence_epoch, v_change_digest, p_evidence_digest
     );
     RETURN 1;
 END
@@ -1134,19 +1267,25 @@ DECLARE
     v_delegation identity.caller_delegations%ROWTYPE;
     v_fence identity.caller_task_authorization_fences%ROWTYPE;
     v_new_revision bigint;
+    v_change_digest text;
 BEGIN
     PERFORM identity.assert_scope(p_tenant_id, p_caller_id);
+    v_fence := identity.lock_caller_fence(p_tenant_id, p_caller_id);
+    v_change_digest := identity.change_digest(pg_catalog.jsonb_build_object(
+        'operation', 'rotate_delegation_key',
+        'tenant_id', p_tenant_id,
+        'caller_id', p_caller_id,
+        'grant_ref', p_grant_ref,
+        'delegation_key_issuer', p_delegation_key_issuer,
+        'delegation_key_id', p_delegation_key_id,
+        'delegation_key_fingerprint', p_delegation_key_fingerprint,
+        'evidence_digest', p_evidence_digest
+    ));
     v_replay := identity.replayed_revision(
         p_tenant_id, p_caller_id, p_operation_id, 'DELEGATION_KEY_ROTATED',
-        'DELEGATION', p_delegation_key_issuer, p_grant_ref
+        'DELEGATION', p_delegation_key_issuer, p_grant_ref, v_change_digest
     );
     IF v_replay IS NOT NULL THEN RETURN v_replay; END IF;
-    v_fence := identity.ensure_fence(p_tenant_id, p_caller_id);
-    SELECT * INTO v_fence
-    FROM identity.caller_task_authorization_fences
-    WHERE tenant_id = p_tenant_id COLLATE "C"
-        AND caller_id = p_caller_id COLLATE "C"
-    FOR UPDATE;
     SELECT * INTO v_delegation
     FROM identity.caller_delegations
     WHERE tenant_id = p_tenant_id COLLATE "C"
@@ -1186,7 +1325,7 @@ BEGIN
         p_tenant_id, p_caller_id, p_operation_id, 'DELEGATION_KEY_ROTATED',
         'DELEGATION', p_delegation_key_issuer, p_grant_ref,
         v_delegation.revision, v_new_revision,
-        v_fence.fence_epoch, p_evidence_digest
+        v_fence.fence_epoch, v_change_digest, p_evidence_digest
     );
     RETURN v_new_revision;
 END
@@ -1209,19 +1348,25 @@ DECLARE
     v_revision bigint;
     v_revocation_id uuid;
     v_new_epoch bigint;
+    v_change_digest text;
 BEGIN
     PERFORM identity.assert_scope(p_tenant_id, p_caller_id);
+    v_fence := identity.lock_caller_fence(p_tenant_id, p_caller_id);
+    v_change_digest := identity.change_digest(pg_catalog.jsonb_build_object(
+        'operation', 'revoke_identity_fact',
+        'tenant_id', p_tenant_id,
+        'caller_id', p_caller_id,
+        'subject_kind', p_subject_kind,
+        'subject_issuer', p_subject_issuer,
+        'subject_id', p_subject_id,
+        'reason_code', p_reason_code,
+        'evidence_digest', p_evidence_digest
+    ));
     v_replay := identity.replayed_revision(
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REVOKED',
-        p_subject_kind, p_subject_issuer, p_subject_id
+        p_subject_kind, p_subject_issuer, p_subject_id, v_change_digest
     );
-    IF v_replay IS NOT NULL THEN
-        SELECT fence_epoch INTO v_new_epoch
-        FROM identity.caller_task_authorization_fences
-        WHERE tenant_id = p_tenant_id COLLATE "C"
-            AND caller_id = p_caller_id COLLATE "C";
-        RETURN v_new_epoch;
-    END IF;
+    IF v_replay IS NOT NULL THEN RETURN v_fence.fence_epoch; END IF;
     IF NOT identity.is_digest(p_evidence_digest)
         OR p_reason_code NOT IN (
             'CLIENT_DISABLED', 'ISSUER_SCOPE_REMOVED', 'KEY_COMPROMISE', 'KEY_RETIRED',
@@ -1230,15 +1375,6 @@ BEGIN
     THEN
         RAISE EXCEPTION 'identity revocation rejected' USING ERRCODE = 'T1002';
     END IF;
-    SELECT * INTO v_fence
-    FROM identity.caller_task_authorization_fences
-    WHERE tenant_id = p_tenant_id COLLATE "C"
-        AND caller_id = p_caller_id COLLATE "C"
-    FOR UPDATE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'identity authorization rejected' USING ERRCODE = 'T1001';
-    END IF;
-
     IF p_subject_kind = 'CALLER_CLIENT' THEN
         SELECT state, revision INTO v_state, v_revision
         FROM identity.caller_clients
@@ -1353,7 +1489,7 @@ BEGIN
     PERFORM identity.append_audit(
         p_tenant_id, p_caller_id, p_operation_id, 'FACT_REVOKED',
         p_subject_kind, p_subject_issuer, p_subject_id,
-        v_revision - 1, v_revision, v_new_epoch, p_evidence_digest
+        v_revision - 1, v_revision, v_new_epoch, v_change_digest, p_evidence_digest
     );
     RETURN v_new_epoch;
 END
@@ -1362,7 +1498,8 @@ $function$;
 CREATE FUNCTION identity.get_current_snapshot(
     p_tenant_id text,
     p_caller_id text,
-    p_client_id text
+    p_client_id text,
+    p_delegation_grant_refs text[]
 ) RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = '' AS $function$
 DECLARE
@@ -1465,7 +1602,10 @@ BEGIN
                 'revision', delegation.revision,
                 'revocation_revision', delegation.revocation_revision,
                 'revoked_at', delegation.revoked_at
-            ) ORDER BY delegation.grant_ref COLLATE "C")
+            ) ORDER BY pg_catalog.array_position(
+                p_delegation_grant_refs,
+                delegation.grant_ref
+            ))
             FROM identity.caller_delegations delegation
             JOIN identity.caller_actor_signing_keys signing_key
                 ON signing_key.tenant_id = delegation.tenant_id
@@ -1474,6 +1614,7 @@ BEGIN
                 AND signing_key.key_id = delegation.delegation_key_id
             WHERE delegation.tenant_id = fence.tenant_id
                 AND delegation.caller_id = fence.caller_id
+                AND delegation.grant_ref = ANY (p_delegation_grant_refs)
         ), '[]'::jsonb),
         'revocations', COALESCE((
             SELECT jsonb_agg(to_jsonb(revocation) ORDER BY
@@ -1780,4 +1921,5 @@ GRANT EXECUTE ON FUNCTION identity.rotate_delegation_key(
 GRANT EXECUTE ON FUNCTION identity.revoke_identity_fact(
     text, text, text, text, text, text, uuid, text
 ) TO identity_app;
-GRANT EXECUTE ON FUNCTION identity.get_current_snapshot(text, text, text) TO identity_app;
+GRANT EXECUTE ON FUNCTION identity.get_current_snapshot(text, text, text, text[])
+    TO identity_app;

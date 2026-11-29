@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
@@ -19,7 +19,12 @@ from ._models import (
     FenceSnapshot,
     FenceUnavailable,
 )
-from ._revocations import session_was_rotated, validate_revocation_chain
+from ._revocations import (
+    find_fact,
+    session_was_rotated,
+    validate_delegation_order,
+    validate_revocation_chain,
+)
 from ._validation import (
     aware_utc,
     positive_integer,
@@ -130,7 +135,7 @@ def _normalize(payload: Mapping[str, object]) -> dict[str, object]:
         if name == "sessions":
             for item in values:
                 _object(item["session"], frozenset({"issuer", "id", "epoch"}))
-        result[name] = sorted(values, key=sort_key)
+        result[name] = values if name == "delegations" else sorted(values, key=sort_key)
     clients = cast(list[dict[str, object]], result["clients"])
     matching_clients = [item for item in clients if item["client_id"] == client["client_id"]]
     if len(matching_clients) != 1 or matching_clients[0] != client:
@@ -149,13 +154,6 @@ def seal_snapshot_payload(payload: Mapping[str, object]) -> dict[str, object]:
     normalized = _normalize(payload)
     normalized["snapshot_digest"] = _snapshot_digest(normalized)
     return normalized
-
-
-def _find(items: Sequence[Mapping[str, object]], **criteria: object) -> Mapping[str, object] | None:
-    matches = [
-        item for item in items if all(item.get(key) == value for key, value in criteria.items())
-    ]
-    return matches[0] if len(matches) == 1 else None
 
 
 def _facts(
@@ -228,10 +226,8 @@ def _delegation_refs(
 ) -> tuple[str, ...]:
     refs: list[str] = []
     delegations = _facts(payload, "delegations", requirement.caller)
-    for entry in requirement.actor_context.delegation_chain:
-        grant = _find(delegations, grant_ref=entry.grant_ref)
-        if grant is None:
-            raise FenceUnavailable() from None
+    chain = requirement.actor_context.delegation_chain
+    for entry, grant in zip(chain, delegations, strict=True):
         try:
             verification_key_state = FactState(_text(grant["verification_key_state"]))
         except ValueError:
@@ -319,9 +315,9 @@ def _required(
     keys = _facts(payload, "signing_keys", caller)
     issuers = _facts(payload, "issuer_scopes", caller)
     sessions = _facts(payload, "sessions", caller)
-    key = _find(keys, issuer=context.actor_issuer, key_id=context.assertion_key_id)
-    issuer = _find(issuers, issuer=context.actor_issuer)
-    session = _find(
+    key = find_fact(keys, issuer=context.actor_issuer, key_id=context.assertion_key_id)
+    issuer = find_fact(issuers, issuer=context.actor_issuer)
+    session = find_fact(
         sessions,
         session={
             "issuer": session_identity.issuer,
@@ -376,6 +372,14 @@ def snapshot_from_payload(
         or _object(normalized["client"])["caller_id"] != caller.caller_id
         or _object(normalized["client"])["client_id"] != caller.client_id
     ):
+        raise FenceUnavailable() from None
+    try:
+        validate_delegation_order(
+            normalized,
+            caller,
+            requirement.actor_context.delegation_chain,
+        )
+    except ValueError:
         raise FenceUnavailable() from None
     required = _required(requirement, normalized, read_at)
     fence = cast(Mapping[str, object], normalized["fence"])

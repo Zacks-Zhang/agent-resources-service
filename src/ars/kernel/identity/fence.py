@@ -73,11 +73,18 @@ class IdentityFenceRepository:
     ) -> FenceDecision:
         try:
             value = await session.scalar(
-                text("SELECT identity.get_current_snapshot(:tenant_id, :caller_id, :client_id)"),
+                text(
+                    "SELECT identity.get_current_snapshot("
+                    ":tenant_id, :caller_id, :client_id, "
+                    "CAST(:delegation_grant_refs AS text[]))"
+                ),
                 {
                     "tenant_id": requirement.caller.tenant_id,
                     "caller_id": requirement.caller.caller_id,
                     "client_id": requirement.caller.client_id,
+                    "delegation_grant_refs": [
+                        entry.grant_ref for entry in requirement.actor_context.delegation_chain
+                    ],
                 },
             )
         except DBAPIError:

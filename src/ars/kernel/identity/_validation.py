@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import TypeVar, cast
+from unicodedata import normalize
 
 from ars.contracts.canonicalization import canonical_bytes
 
@@ -14,10 +15,20 @@ DIGEST_HEX_LENGTH = 64
 _UTC_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$")
 
 
+def strict_identity_text(value: str, field: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{field} is invalid") from None
+    if normalize("NFC", value) != value:
+        raise ValueError(f"{field} is not NFC")
+    return value
+
+
 def nonempty(value: str, field: str) -> str:
     if not isinstance(value, str) or not value or value.strip() != value or "\x00" in value:
         raise ValueError(f"{field} is invalid")
-    return value
+    return strict_identity_text(value, field)
 
 
 def string_tuple(

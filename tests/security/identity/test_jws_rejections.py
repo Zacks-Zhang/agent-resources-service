@@ -85,7 +85,7 @@ async def test_duplicate_json_member_is_rejected_after_valid_signature() -> None
         await CallerActorVerifier(source).verify(
             token, caller(), "ars://resource", "workspace-a", now=NOW
         )
-    assert source.calls == ["key"]
+    assert source.calls == []
 
 
 @pytest.mark.asyncio

@@ -257,7 +257,11 @@ class IdentityRepository(IdentityFactSource):
     ) -> DelegationFact | None:
         matches = [
             item
-            for item in await self._facts(caller, "delegation")
+            for item in await self._facts(
+                caller,
+                "delegation",
+                delegation_grant_refs=(entry.grant_ref,),
+            )
             if item.get("grant_ref") == entry.grant_ref
         ]
         return _fact(delegation_fact, matches[0]) if len(matches) == 1 else None
@@ -315,14 +319,24 @@ class IdentityRepository(IdentityFactSource):
             "revoke_identity_fact", params | {"subject_kind": subject_kind.value}
         )
 
-    async def _snapshot(self, caller: AuthenticatedCaller) -> Mapping[str, object]:
+    async def _snapshot(
+        self,
+        caller: AuthenticatedCaller,
+        *,
+        delegation_grant_refs: tuple[str, ...] = (),
+    ) -> Mapping[str, object]:
         try:
             value = await self._session.scalar(
-                text("SELECT identity.get_current_snapshot(:tenant_id, :caller_id, :client_id)"),
+                text(
+                    "SELECT identity.get_current_snapshot("
+                    ":tenant_id, :caller_id, :client_id, "
+                    "CAST(:delegation_grant_refs AS text[]))"
+                ),
                 {
                     "tenant_id": caller.tenant_id,
                     "caller_id": caller.caller_id,
                     "client_id": caller.client_id,
+                    "delegation_grant_refs": list(delegation_grant_refs),
                 },
             )
         except DBAPIError as exc:
@@ -330,9 +344,16 @@ class IdentityRepository(IdentityFactSource):
         return _scoped_snapshot(value, caller)
 
     async def _facts(
-        self, caller: AuthenticatedCaller, kind: str
+        self,
+        caller: AuthenticatedCaller,
+        kind: str,
+        *,
+        delegation_grant_refs: tuple[str, ...] = (),
     ) -> Sequence[Mapping[str, object]]:
-        snapshot = await self._snapshot(caller)
+        snapshot = await self._snapshot(
+            caller,
+            delegation_grant_refs=delegation_grant_refs,
+        )
         return tuple(
             _mapping(item, kind) for item in _sequence(snapshot.get(_FACT_QUERIES[kind]), kind)
         )

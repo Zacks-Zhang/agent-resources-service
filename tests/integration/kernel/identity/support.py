@@ -186,15 +186,23 @@ async def seed_identity(
 
 
 async def get_snapshot(
-    factory: async_sessionmaker[AsyncSession], scope: IdentityScope
+    factory: async_sessionmaker[AsyncSession],
+    scope: IdentityScope,
+    *,
+    delegation_grant_refs: tuple[str, ...] = (GRANT_REF,),
 ) -> dict[str, Any]:
     async with identity_transaction(factory, scope) as session:
         snapshot = await session.scalar(
-            text("SELECT identity.get_current_snapshot(:tenant_id, :caller_id, :client_id)"),
+            text(
+                "SELECT identity.get_current_snapshot("
+                ":tenant_id, :caller_id, :client_id, "
+                "CAST(:delegation_grant_refs AS text[]))"
+            ),
             {
                 "tenant_id": scope.tenant_id,
                 "caller_id": scope.caller_id,
                 "client_id": CLIENT_ID,
+                "delegation_grant_refs": list(delegation_grant_refs),
             },
         )
     assert isinstance(snapshot, dict)

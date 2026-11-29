@@ -14,11 +14,14 @@ Feature: Caller identity and primary authorization fence
     When the protected header or signed claims name an unregistered key or remote certificate location
     Then the assertion is rejected by the configured signature allowlist
     And no remote key material is loaded
+    And malformed or deeply nested unauthenticated payloads fail before key lookup without reflecting raw identifiers
+    And signed non-NFC or lone-surrogate identifiers fail before identity digest
 
   Scenario: Client, session, delegation, and scope are bound end to end
     Given an authenticated caller and a validly signed actor assertion
     When any client, tenant, workspace, end-user, agent, session epoch, delegation hop, or scope differs from trusted primary facts
     Then the request is rejected before task lookup
+    And two- and three-hop delegation snapshots preserve assertion order and per-hop correlation
 
   Scenario: Legal credential rotation preserves task ownership
     Given a task owner context with delegated authority
@@ -77,6 +80,7 @@ Feature: Caller identity and primary authorization fence
     When any revocation component or audit write fails
     Then the fact revision, revocation record, and fence epoch remain unchanged
     And no partial authorization is observable
+    And exact operation replay is non-mutating while changed semantics fail with T1002
 
   Scenario: Rejections never expose identity secrets
     Given assertions, access tokens, private keys, and raw token identifiers containing sentinel secrets

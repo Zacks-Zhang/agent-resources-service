@@ -14,6 +14,7 @@ from integration.kernel.identity.support import (
     AUDIENCE,
     CLIENT_ID,
     FIRST_REVISION,
+    GRANT_REF,
     READ_SCOPE,
     REVOKED_AUDIT_COUNT,
     SECOND_REVISION,
@@ -58,12 +59,15 @@ async def test_scope_argument_must_equal_trusted_transaction_context(
             async with session.begin_nested():
                 await session.scalar(
                     text(
-                        "SELECT identity.get_current_snapshot(:tenant_id, :caller_id, :client_id)"
+                        "SELECT identity.get_current_snapshot("
+                        ":tenant_id, :caller_id, :client_id, "
+                        "CAST(:delegation_grant_refs AS text[]))"
                     ),
                     {
                         "tenant_id": identity_scope.tenant_id,
                         "caller_id": identity_scope.caller_id,
                         "client_id": CLIENT_ID,
+                        "delegation_grant_refs": [],
                     },
                 )
     assert sqlstate(mismatch.value) == "T1001"
@@ -72,11 +76,16 @@ async def test_scope_argument_must_equal_trusted_transaction_context(
     async with session_factory() as session, session.begin():
         with pytest.raises(DBAPIError) as missing:
             await session.scalar(
-                text("SELECT identity.get_current_snapshot(:tenant_id, :caller_id, :client_id)"),
+                text(
+                    "SELECT identity.get_current_snapshot("
+                    ":tenant_id, :caller_id, :client_id, "
+                    "CAST(:delegation_grant_refs AS text[]))"
+                ),
                 {
                     "tenant_id": identity_scope.tenant_id,
                     "caller_id": identity_scope.caller_id,
                     "client_id": CLIENT_ID,
+                    "delegation_grant_refs": [],
                 },
             )
     assert sqlstate(missing.value) == "T1001"
@@ -168,11 +177,16 @@ async def test_snapshot_does_not_promote_a_self_reported_client_id(
     await seed_identity(session_factory, identity_scope)
     async with identity_transaction(session_factory, identity_scope) as session:
         snapshot = await session.scalar(
-            text("SELECT identity.get_current_snapshot(:tenant_id, :caller_id, :client_id)"),
+            text(
+                "SELECT identity.get_current_snapshot("
+                ":tenant_id, :caller_id, :client_id, "
+                "CAST(:delegation_grant_refs AS text[]))"
+            ),
             {
                 "tenant_id": identity_scope.tenant_id,
                 "caller_id": identity_scope.caller_id,
                 "client_id": "forged-client",
+                "delegation_grant_refs": [GRANT_REF],
             },
         )
     assert snapshot["requested_client_id"] == "forged-client"

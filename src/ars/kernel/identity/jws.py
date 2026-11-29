@@ -39,14 +39,18 @@ def _reject_constant(_: str) -> object:
 
 
 def _strict_json(value: bytes) -> dict[str, object]:
+    failure: IdentityVerificationError | None = None
+    parsed: object = None
     try:
         parsed = json.loads(
             value,
             object_pairs_hook=_pairs_no_duplicates,
             parse_constant=_reject_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
-        raise IdentityVerificationError(VerificationReason.CLAIMS_INVALID) from error
+    except (IndexError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        failure = IdentityVerificationError(VerificationReason.CLAIMS_INVALID)
+    if failure is not None:
+        raise failure from None
     if not isinstance(parsed, dict) or any(not isinstance(key, str) for key in parsed):
         raise IdentityVerificationError(VerificationReason.CLAIMS_INVALID)
     return parsed
@@ -69,8 +73,8 @@ def _strict_header(value: bytes) -> dict[str, object]:
     try:
         decoded = urlsafe_b64decode(value)
         return _strict_json(decoded)
-    except (TypeError, ValueError, IdentityVerificationError) as error:
-        raise IdentityVerificationError(VerificationReason.HEADER_REJECTED) from error
+    except (TypeError, ValueError, IdentityVerificationError):
+        raise IdentityVerificationError(VerificationReason.HEADER_REJECTED) from None
 
 
 def preflight_compact(assertion: str) -> CompactEnvelope:
@@ -87,8 +91,8 @@ def preflight_compact(assertion: str) -> CompactEnvelope:
         TypeError,
         ValueError,
         IdentityVerificationError,
-    ) as error:
-        raise IdentityVerificationError(VerificationReason.ASSERTION_INVALID) from error
+    ):
+        raise IdentityVerificationError(VerificationReason.ASSERTION_INVALID) from None
 
     if set(raw_header) != _HEADER_MEMBERS:
         raise IdentityVerificationError(VerificationReason.HEADER_REJECTED)
@@ -100,6 +104,8 @@ def preflight_compact(assertion: str) -> CompactEnvelope:
     ):
         raise IdentityVerificationError(VerificationReason.HEADER_REJECTED)
     header = {name: str(raw_header[name]) for name in _HEADER_MEMBERS}
+    untrusted_claims = _strict_json(compact.payload)
+    del untrusted_claims
     return CompactEnvelope(
         header=header, issuer=_extract_issuer(compact.payload), payload=compact.payload
     )
@@ -116,8 +122,8 @@ def _public_key_value(public_key: str) -> jwk.Key:
         ):
             raise ValueError("public key is not Ed25519")
         key = jwk.import_key(value, "OKP")
-    except (json.JSONDecodeError, TypeError, ValueError, JoseError) as error:
-        raise IdentityVerificationError(VerificationReason.KEY_MISMATCH) from error
+    except (json.JSONDecodeError, TypeError, ValueError, JoseError):
+        raise IdentityVerificationError(VerificationReason.KEY_MISMATCH) from None
     return key
 
 
@@ -151,14 +157,15 @@ def validate_compact_signature(
     try:
         compact = jws.extract_compact(assertion.encode("ascii"), registry=_REGISTRY)
         valid = jws.validate_compact(compact, public_key, registry=_REGISTRY)
-    except (UnicodeEncodeError, JoseError, TypeError, ValueError) as error:
-        raise IdentityVerificationError(VerificationReason.SIGNATURE_INVALID) from error
+    except (UnicodeEncodeError, JoseError, TypeError, ValueError, RecursionError):
+        raise IdentityVerificationError(VerificationReason.SIGNATURE_INVALID) from None
     if not valid:
         raise IdentityVerificationError(VerificationReason.SIGNATURE_INVALID)
 
 
 def _extract_issuer(value: bytes) -> str:
     """Extract only the top-level issuer selector without materializing claims."""
+    failure: IdentityVerificationError | None = None
     try:
         payload = value.decode("utf-8")
         decoder = json.JSONDecoder(parse_constant=_reject_constant)
@@ -185,8 +192,10 @@ def _extract_issuer(value: bytes) -> str:
         if index != len(payload) or issuer is None:
             raise ValueError("missing or trailing payload content")
         return issuer
-    except (IndexError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
-        raise IdentityVerificationError(VerificationReason.CLAIMS_INVALID) from error
+    except (IndexError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        failure = IdentityVerificationError(VerificationReason.CLAIMS_INVALID)
+    assert failure is not None
+    raise failure from None
 
 
 def decode_compact_payload(envelope: CompactEnvelope) -> dict[str, object]:

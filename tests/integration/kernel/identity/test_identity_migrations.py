@@ -161,6 +161,34 @@ async def test_session_rotation_revocations_have_explicit_coordinates(
 
 
 @pytest.mark.asyncio
+async def test_operation_audit_change_digest_is_required(
+    administrator_engine: AsyncEngine,
+) -> None:
+    async with administrator_engine.connect() as connection:
+        column = await connection.execute(
+            text(
+                "SELECT data_type, is_nullable FROM information_schema.columns "
+                "WHERE table_schema = 'identity' "
+                "AND table_name = 'identity_security_audit' "
+                "AND column_name = 'change_digest'"
+            )
+        )
+        constraint = await connection.scalar(
+            text(
+                "SELECT pg_get_constraintdef(constraint_row.oid) "
+                "FROM pg_constraint constraint_row "
+                "JOIN pg_class table_row ON table_row.oid = constraint_row.conrelid "
+                "WHERE table_row.relnamespace = 'identity'::regnamespace "
+                "AND table_row.relname = 'identity_security_audit' "
+                "AND pg_get_constraintdef(constraint_row.oid) "
+                "LIKE '%identity.is_digest(change_digest)%'"
+            )
+        )
+    assert column.one() == ("text", "NO")
+    assert isinstance(constraint, str) and "change_digest" in constraint
+
+
+@pytest.mark.asyncio
 async def test_application_role_has_only_minimal_function_access(
     administrator_engine: AsyncEngine,
 ) -> None:

@@ -132,13 +132,25 @@ class CallerActorVerifier:
         )
         self._validate_hints(selected_hints, claims, session.session)
         evidence = self._evidence(claims, current)
-        return VerifiedActor(
+        actor = VerifiedActor(
             authenticated_caller=authenticated_caller,
             workspace_id=workspace_id,
             actor_context=context,
             evidence=evidence,
             effective_scopes=claims.scope,
         )
+        failure: IdentityVerificationError | None = None
+        try:
+            _ = (
+                actor.actor_context_digest,
+                actor.evidence_digest,
+                actor.authorization_context_digest,
+            )
+        except (UnicodeEncodeError, ValueError):
+            failure = IdentityVerificationError(VerificationReason.CLAIMS_INVALID)
+        if failure is not None:
+            raise failure from None
+        return actor
 
     async def _key_fact(
         self, caller: AuthenticatedCaller, envelope: CompactEnvelope

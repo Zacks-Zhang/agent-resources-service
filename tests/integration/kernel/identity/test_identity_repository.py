@@ -19,6 +19,7 @@ from integration.kernel.identity.support import (
     AGENT_ID,
     AUDIENCE,
     CLIENT_ID,
+    GRANT_REF,
     READ_SCOPE,
     SESSION_ID,
     SESSION_ISSUER,
@@ -135,8 +136,17 @@ async def _payload(
 ) -> dict[str, object]:
     async with identity_transaction(factory, scope) as session:
         value = await session.scalar(
-            text("SELECT identity.get_current_snapshot(:tenant_id, :caller_id, :client_id)"),
-            {"tenant_id": scope.tenant_id, "caller_id": scope.caller_id, "client_id": CLIENT_ID},
+            text(
+                "SELECT identity.get_current_snapshot("
+                ":tenant_id, :caller_id, :client_id, "
+                "CAST(:delegation_grant_refs AS text[]))"
+            ),
+            {
+                "tenant_id": scope.tenant_id,
+                "caller_id": scope.caller_id,
+                "client_id": CLIENT_ID,
+                "delegation_grant_refs": [GRANT_REF],
+            },
         )
     assert isinstance(value, dict)
     return value

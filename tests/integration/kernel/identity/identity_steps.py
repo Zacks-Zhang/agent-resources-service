@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -56,7 +57,7 @@ from ars.kernel.identity.facts import (
     SessionMode,
     SigningKeyFact,
 )
-from ars.kernel.identity.fence import IdentityFenceRepository
+from ars.kernel.identity.fence import FenceDecision, FenceRequirement, IdentityFenceRepository
 from ars.kernel.identity.gate import TaskEntryAuthorizer
 from ars.kernel.identity.gate_ports import (
     AuthenticationRequired,
@@ -83,7 +84,11 @@ from ars.kernel.identity.primitives import (
     EndUser,
     SessionIdentity,
 )
-from ars.kernel.identity.repository import IdentityFactKind, IdentityRepository
+from ars.kernel.identity.repository import (
+    IdentityFactKind,
+    IdentityRepository,
+    delegation_fact,
+)
 
 ACTION = "mcp.task.get"
 RESOURCE = "task:feature-one"
@@ -99,6 +104,7 @@ EXPECTED_HINT_REJECTIONS = 4
 EXPECTED_SIGNING_REJECTIONS = 3
 EXPECTED_BINDING_REJECTIONS = 14
 EXPECTED_INDEPENDENT_INSTANCES = 2
+EXPECTED_TWO_REJECTIONS = 2
 SECRET_SENTINEL = "sentinel-assertion-token-private-key-value"
 PEER_CLIENT_ID = "client-two"
 PEER_SESSION_ID = "session-two"
@@ -184,15 +190,22 @@ class BddFactSource:
     delegation: DelegationFact | None
     issuer_scope: IssuerScopeFact | None
     calls: list[str]
+    extra_delegations: tuple[DelegationFact, ...] = ()
 
     @classmethod
-    def from_fixture(cls, fixture: SignedFixture) -> BddFactSource:
+    def from_fixture(
+        cls,
+        fixture: SignedFixture,
+        *,
+        extra_delegations: tuple[DelegationFact, ...] = (),
+    ) -> BddFactSource:
         return cls(
             signing_key=fixture.signing_key,
             session=fixture.session,
             delegation=fixture.delegation,
             issuer_scope=fixture.issuer_scope,
             calls=[],
+            extra_delegations=extra_delegations,
         )
 
     async def get_signing_key(
@@ -211,7 +224,12 @@ class BddFactSource:
         self, caller: AuthenticatedCaller, entry: DelegationEntry
     ) -> DelegationFact | None:
         self.calls.append("delegation")
-        return self.delegation
+        matches = [
+            fact
+            for fact in (self.delegation, *self.extra_delegations)
+            if fact is not None and fact.grant_ref == entry.grant_ref
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     async def get_issuer_scopes(
         self, caller: AuthenticatedCaller, issuer: str
@@ -488,6 +506,28 @@ def _delegation(seed: Seed, grant_ref: str) -> DelegationEntry:
         audience=AUDIENCE,
         scope_digest=scope_set_digest([READ_SCOPE]),
         expires_at=seed.delegation_expires_at,
+    )
+
+
+def _delegation_fact_for_entry(seed: Seed, entry: DelegationEntry) -> DelegationFact:
+    return DelegationFact(
+        tenant_id=seed.scope.tenant_id,
+        caller_id=seed.scope.caller_id,
+        client_id=seed.client_id,
+        grant_ref=entry.grant_ref,
+        issuer=entry.issuer,
+        subject=entry.subject,
+        audience=entry.audience,
+        scope_digest=entry.scope_digest,
+        allowed_scopes=(READ_SCOPE,),
+        expires_at=entry.expires_at,
+        verification_key_id="key-one",
+        verification_key_revision=1,
+        verification_key_state=FactState.ACTIVE,
+        verification_key_not_before=seed.not_before,
+        verification_key_not_after=seed.not_after,
+        state=FactState.ACTIVE,
+        revision=1,
     )
 
 
@@ -1413,6 +1453,75 @@ async def _register_second_delegation(
         )
 
 
+@dataclass(frozen=True, slots=True)
+class DelegationHop:
+    grant_ref: str
+    issuer: str
+    subject: str
+    audience: str
+    scope_digest: str
+    expires_at: datetime
+
+
+async def _register_delegation_hop(
+    factory: async_sessionmaker[AsyncSession],
+    scope: IdentityScope,
+    seed: Seed,
+    hop: DelegationHop,
+) -> None:
+    async with identity_transaction(factory, scope) as session:
+        repository = IdentityRepository(session)
+        if hop.issuer != seed.issuer:
+            await repository.register_issuer_scope(
+                tenant_id=seed.scope.tenant_id,
+                caller_id=seed.scope.caller_id,
+                issuer=hop.issuer,
+                scopes=[READ_SCOPE],
+                scope_digest=hop.scope_digest,
+                not_before=seed.not_before,
+                not_after=seed.not_after,
+                operation_id=operation_id(),
+                evidence_digest=digest(f"register-hop-issuer-{hop.issuer}"),
+            )
+            await repository.register_signing_key(
+                tenant_id=seed.scope.tenant_id,
+                caller_id=seed.scope.caller_id,
+                issuer=hop.issuer,
+                key_id="key-one",
+                public_key=seed.key_public_material,
+                key_fingerprint=seed.key_fingerprint,
+                allowed_client_ids=[seed.client_id],
+                allowed_audiences=[hop.audience],
+                allowed_workspaces=["workspace-one"],
+                allowed_end_user_issuers=["https://users.example.test"],
+                allowed_agent_ids=[AGENT_ID],
+                allowed_agent_scopes=[READ_SCOPE],
+                allowed_session_issuers=[seed.session_issuer],
+                session_mode=SessionMode.CALLER_ASSERTED,
+                not_before=seed.not_before,
+                not_after=seed.not_after,
+                operation_id=operation_id(),
+                evidence_digest=digest(f"register-hop-key-{hop.issuer}"),
+            )
+        await repository.register_delegation(
+            tenant_id=seed.scope.tenant_id,
+            caller_id=seed.scope.caller_id,
+            grant_ref=hop.grant_ref,
+            issuer=hop.issuer,
+            subject=hop.subject,
+            audience=hop.audience,
+            client_id=seed.client_id,
+            scopes=[READ_SCOPE],
+            scope_digest=hop.scope_digest,
+            delegation_key_issuer=hop.issuer,
+            delegation_key_id="key-one",
+            delegation_key_fingerprint=seed.key_fingerprint,
+            expires_at=hop.expires_at,
+            operation_id=operation_id(),
+            evidence_digest=digest(f"register-hop-{hop.grant_ref}"),
+        )
+
+
 @when("the stable session epoch or ordered delegation chain changes")
 def change_session_and_delegation(
     identity_postgres: IdentityPostgres,
@@ -1500,6 +1609,14 @@ async def _verify_signed(
         instance_id="feature-instance",
         request_id=request_id,
     ).verify(token, fixture.caller, AUDIENCE, "workspace-one", now=now)
+
+
+def _compact_token(header: Mapping[str, object], payload: str) -> str:
+    def encoded(value: bytes) -> str:
+        return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+    header_json = json.dumps(header, separators=(",", ":"), sort_keys=True).encode()
+    return f"{encoded(header_json)}.{encoded(payload.encode('utf-8'))}.A"
 
 
 def _mutated_claims(
@@ -1669,6 +1786,71 @@ def no_remote_key_material(feature_state: FeatureState) -> None:
     assert feature_state.verification_calls[1] == []
 
 
+@then(
+    "malformed or deeply nested unauthenticated payloads fail before key lookup "
+    "without reflecting raw identifiers"
+)
+def malformed_payloads_do_not_reach_key_lookup(feature_state: FeatureState) -> None:
+    assert feature_state.signed is not None and feature_state.now is not None
+    fixture = feature_state.signed
+    header = {"alg": "EdDSA", "kid": fixture.signing_key.key_id, "typ": "JWT"}
+    payloads = (
+        f'{{"jti":"{SECRET_SENTINEL}",',
+        f'{{"jti":"{SECRET_SENTINEL}","nested":' + "[" * 2000 + "null" + "]" * 2000 + "}",
+    )
+    errors: list[IdentityVerificationError] = []
+    calls: list[list[str]] = []
+    surfaces: list[str] = []
+    for payload in payloads:
+        source = BddFactSource.from_fixture(fixture)
+        try:
+            asyncio.run(
+                _verify_signed(
+                    fixture,
+                    source,
+                    _compact_token(header, payload),
+                    feature_state.now,
+                    "malformed-payload",
+                )
+            )
+        except IdentityVerificationError as error:
+            errors.append(error)
+            surfaces.extend(_exception_surfaces(error))
+        calls.append(source.calls)
+    assert calls == [[], []]
+    assert len(errors) == EXPECTED_TWO_REJECTIONS
+    assert all(error.code == "invalid_identity" for error in errors)
+    assert all(SECRET_SENTINEL not in surface for surface in surfaces)
+
+
+@then("signed non-NFC or lone-surrogate identifiers fail before identity digest")
+def signed_unicode_failures_stop_before_digest(feature_state: FeatureState) -> None:
+    assert feature_state.signed is not None and feature_state.now is not None
+    fixture = feature_state.signed
+    errors: list[IdentityVerificationError] = []
+    calls: list[list[str]] = []
+    for identifier in ("\ud800", "e\u0301"):
+        claims = deepcopy(fixture.claims)
+        claims["sub"] = identifier
+        source = BddFactSource.from_fixture(fixture)
+        try:
+            asyncio.run(
+                _verify_signed(
+                    fixture,
+                    source,
+                    fixture.token(claims),
+                    feature_state.now,
+                    "unicode-id",
+                )
+            )
+        except IdentityVerificationError as error:
+            errors.append(error)
+        calls.append(source.calls)
+    assert calls == [["key"], ["key"]]
+    assert len(errors) == EXPECTED_TWO_REJECTIONS
+    assert all(error.code == "invalid_identity" for error in errors)
+
+
 @given("an authenticated caller and a validly signed actor assertion")
 def validly_signed_actor(
     identity_postgres: IdentityPostgres,
@@ -1747,6 +1929,121 @@ def binding_mismatches_stop_before_lookup(feature_state: FeatureState) -> None:
     assert len(feature_state.verification_errors) == EXPECTED_BINDING_REJECTIONS
     assert all(error.code == "invalid_identity" for error in feature_state.verification_errors)
     assert feature_state.lookup_counts == [0]
+
+
+async def _multi_hop_snapshot(
+    runtime: IdentityPostgres,
+    scope: IdentityScope,
+    actor: VerifiedActor,
+    now: datetime,
+) -> FenceDecision:
+    async with (
+        _session_factory(runtime) as factory,
+        identity_transaction(factory, scope) as session,
+    ):
+        return await IdentityFenceRepository(session).get_current(
+            FenceRequirement(
+                caller=actor.authenticated_caller,
+                actor_context=actor.actor_context,
+                effective_scopes=actor.effective_scopes,
+                policy_revision="policy-feature-one",
+                policy_observed_at=now,
+            ),
+            now=now,
+        )
+
+
+@then("two- and three-hop delegation snapshots preserve assertion order and per-hop correlation")
+def multi_hop_snapshots_preserve_order(
+    identity_postgres: IdentityPostgres,
+    identity_scope: IdentityScope,
+    feature_state: FeatureState,
+) -> None:
+    assert (
+        feature_state.seed is not None
+        and feature_state.now is not None
+        and feature_state.signed is not None
+    )
+    seed = feature_state.seed
+    now = feature_state.now
+    fixture = feature_state.signed
+    first = _delegation(seed, seed.grant_ref)
+    second = DelegationEntry(
+        grant_ref="grant-z",
+        issuer=first.subject,
+        subject="subject-two",
+        audience=AUDIENCE,
+        scope_digest=scope_set_digest([READ_SCOPE]),
+        expires_at=seed.delegation_expires_at,
+    )
+    third = DelegationEntry(
+        grant_ref="grant-a",
+        issuer=second.subject,
+        subject="subject-three",
+        audience=AUDIENCE,
+        scope_digest=scope_set_digest([READ_SCOPE]),
+        expires_at=seed.delegation_expires_at,
+    )
+    hops = tuple(
+        DelegationHop(
+            grant_ref=entry.grant_ref,
+            issuer=entry.issuer,
+            subject=entry.subject,
+            audience=entry.audience,
+            scope_digest=entry.scope_digest,
+            expires_at=entry.expires_at,
+        )
+        for entry in (second, third)
+    )
+
+    async def register_hops() -> None:
+        async with _session_factory(identity_postgres) as factory:
+            for hop in hops:
+                await _register_delegation_hop(factory, identity_scope, seed, hop)
+
+    asyncio.run(register_hops())
+    for chain in ((first, second), (first, second, third)):
+        claims = deepcopy(fixture.claims)
+        claims["sub"] = chain[-1].subject
+        claims["delegation_chain"] = [entry.to_mapping() for entry in chain]
+        extra = tuple(_delegation_fact_for_entry(seed, entry) for entry in chain[1:])
+        source = BddFactSource.from_fixture(fixture, extra_delegations=extra)
+        asyncio.run(
+            _verify_signed(
+                fixture,
+                source,
+                fixture.token(claims),
+                now,
+                f"multi-hop-{len(chain)}",
+            )
+        )
+
+        snapshot_actor = _actor(
+            seed,
+            now,
+            actor_subject=chain[-1].subject,
+            chain=chain,
+        )
+        decision = asyncio.run(
+            _multi_hop_snapshot(identity_postgres, identity_scope, snapshot_actor, now)
+        )
+        required = tuple(
+            fact for fact in decision.snapshot.required_facts if fact.startswith("delegation:")
+        )
+        assert required == tuple(f"delegation:{entry.grant_ref}" for entry in chain)
+        payload_rows = decision.snapshot.payload["delegations"]
+        assert isinstance(payload_rows, list)
+        for entry in chain:
+            matches = [
+                row
+                for row in payload_rows
+                if isinstance(row, Mapping) and row.get("grant_ref") == entry.grant_ref
+            ]
+            assert len(matches) == 1
+            fact = delegation_fact(matches[0])
+            assert fact.matches(entry)
+            assert fact.client_id == snapshot_actor.authenticated_caller.client_id
+        assert source.calls.count("delegation") == len(chain)
 
 
 @given("equivalent actor identities are evaluated by independent kernel processes")
@@ -2018,6 +2315,71 @@ def no_partial_authorization(
     )
     assert error is None and decision is not None
     assert lookup.calls == 1
+
+
+async def _durable_identity_state(
+    runtime: IdentityPostgres,
+    scope: IdentityScope,
+) -> str:
+    async with _session_factory(runtime) as factory:
+        snapshot = await get_snapshot(factory, scope)
+    audit = await _audit_text(runtime, scope)
+    return json.dumps({"snapshot": snapshot, "audit": audit}, sort_keys=True)
+
+
+@then("exact operation replay is non-mutating while changed semantics fail with T1002")
+def operation_replay_is_exact(
+    identity_postgres: IdentityPostgres,
+    identity_scope: IdentityScope,
+    feature_state: FeatureState,
+) -> None:
+    assert feature_state.seed is not None and feature_state.now is not None
+    seed = feature_state.seed
+    operation = operation_id()
+    params: dict[str, object] = {
+        "tenant_id": seed.scope.tenant_id,
+        "caller_id": seed.scope.caller_id,
+        "session_issuer": seed.session_issuer,
+        "session_id": seed.session_id,
+        "session_epoch": "epoch-replay",
+        "client_id": seed.client_id,
+        "signing_key_issuer": seed.issuer,
+        "signing_key_id": "key-one",
+        "not_before": feature_state.now,
+        "not_after": feature_state.now + timedelta(hours=1),
+        "operation_id": operation,
+        "evidence_digest": digest("replay-operation"),
+    }
+    sql = text(
+        "SELECT identity.rotate_session("
+        ":tenant_id, :caller_id, :session_issuer, :session_id, :session_epoch, "
+        ":client_id, :signing_key_issuer, :signing_key_id, :not_before, :not_after, "
+        ":operation_id, :evidence_digest)"
+    )
+
+    async def run_operation(values: dict[str, object]) -> int:
+        async with (
+            _session_factory(identity_postgres) as factory,
+            identity_transaction(factory, identity_scope) as session,
+        ):
+            revision = await session.scalar(sql, values)
+        assert isinstance(revision, int)
+        return revision
+
+    first_revision = asyncio.run(run_operation(params))
+    committed = asyncio.run(_durable_identity_state(identity_postgres, identity_scope))
+    replay_revision = asyncio.run(run_operation(params))
+    assert replay_revision == first_revision
+    assert asyncio.run(_durable_identity_state(identity_postgres, identity_scope)) == committed
+
+    changed = params | {"evidence_digest": digest("replay-operation-changed")}
+    try:
+        asyncio.run(run_operation(changed))
+    except DBAPIError as error:
+        assert getattr(error.orig, "sqlstate", None) == "T1002"
+    else:
+        raise AssertionError("changed replay must fail with T1002")
+    assert asyncio.run(_durable_identity_state(identity_postgres, identity_scope)) == committed
 
 
 def _exception_surfaces(error: BaseException) -> list[str]:

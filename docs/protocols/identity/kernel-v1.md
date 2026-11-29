@@ -45,6 +45,12 @@ JSON 解析必须得到单一对象，拒绝重复成员、非对象根、尾随
 `iss` 和 header `kid` 可以充当注册 key 的查找坐标，但验签前出现的所有 claims 都只是不可信
 选择输入，不能用于 caller、tenant、workspace、scope、session、delegation 或审计结论。
 
+在 signing-key lookup 前，验证器先对 payload 做一次有界、duplicate-aware 的结构校验，以拒绝
+非法 UTF-8、尾随内容、深嵌套、非对象根和其他解析错误，然后丢弃未认证对象，只保留唯一字符串
+`iss` 作为查询坐标。验签成功后必须再次按同一严格规则解码完整 claims，再进入 schema、
+Unicode 和授权处理。解析异常统一映射为固定的 `claims_invalid`，不得保留
+`JSONDecodeError.doc`、原始 payload、jti、JOSE 原文或其它异常 cause/context。
+
 ## 注册公钥与指纹
 
 F02 `CallerActorSigningKey.public_key` 仍是一个字符串字段，不新增字段。F06 将该字符串定义为
@@ -68,12 +74,13 @@ public JWK 的 UTF-8 JSON 对象文本，且对象精确包含：
 1. 从已认证 caller 凭证派生唯一 `tenant_id、caller_id、authenticated_client_id` 和 caller
    scope。凭证缺失、无效、撤销，或 URI/请求 hint 试图改写该绑定，认证边界统一失败。
 2. 对原始 assertion 做有界、严格 compact 结构检查和解码；protected header 只允许前述精确
-   成员和值。不得先读取不安全 header、远端 JWKS 或请求内公钥。
+   成员和值；payload 必须先通过有界结构预验证，深嵌套和所有解析错误在 key lookup 前拒绝。
+   不得先读取远端 JWKS、请求内公钥或使用未验签 claims 做授权。
 3. 以 authenticated `(tenant_id, caller_id)` 加上未经验证的 `(iss, kid)` 只定位候选 key；
    候选必须唯一、同 caller、`alg=EdDSA`、公钥形状有效。把 claim 查找值视为不可信 selector，
    不得使用其中的 workspace、scope、session 或 delegation 做任何 allow 判断。
 4. 用 `joserfc` 的 compact JWS 路径和显式 `EdDSA` allowlist 对原始三段的准确字节验签；任一
-   签名失败均为断言认证失败。payload JSON 和 claims schema 在签名成功后才进入授权处理。
+   签名失败均为断言认证失败。完整 claims 的 schema 和授权语义在签名成功后才处理。
 5. 按 F02 assertion schema 做封闭校验，再精确比较签名后 `iss` 与 key 记录 issuer，并校验 key
    的 tenant/caller、状态、`not_before/not_after`、当前 client 和 audience 允许集合。
 6. 校验 `aud` 是当前 ARS endpoint 的唯一精确 audience，且 `caller_id、tenant_id` 与已认证
@@ -104,7 +111,10 @@ public JWK 的 UTF-8 JSON 对象文本，且对象精确包含：
     相等，该 grant 及其当前验证 key/revision 仍允许使用。不得改变顺序、补跳、合并跳或忽略
     未知跳。
 12. 仅在以上检查成功后，把 assertion 字段投影为 F02 `ActorContext`，计算稳定摘要与时点证据，
-    再执行 hint 一致性检查。该上下文是唯一可信结果；不能从请求 hint 另行拼装上下文。
+    再执行 hint 一致性检查。所有身份 ID、issuer/audience、scope、session、delegation 和 jti
+    必须可严格 UTF-8 编码且为 NFC，孤立 surrogate 和非规范文本在摘要前统一认证拒绝。该上下文
+    是唯一可信结果；不能从请求 hint 另行拼装上下文。验签器在返回前实际完成 actor、evidence
+    和 effective-authorization digest 计算，任何摘要异常不得逃逸为普通 `ValueError`。
 
 F06 的 `assertion_scope_digest` 是 F02 外部字段，不改变 schema：它使用现有 RFC8785
 canonicalization，对去重升序 scope 数组计算
@@ -132,6 +142,23 @@ revocation 只做单向终态迁移。任何会撤销 task 访问的 caller/clie
 session 或 delegation 变更都递增 caller 的 `fence_epoch`。正常 token 刷新、同 issuer/subject/scope
 的合法 key rotation、同 grant 的 key rotation 和无关 scope 更新不得被伪造成撤销，也不得因
 重新签发凭证而改变稳定 owner。
+
+## identity mutation 幂等
+
+每个身份事实注册、rotation、retirement 和 revocation 命令都携带 caller 作用域内的
+`operation_id`。主事实写事务必须先锁 caller primary fence，再按 `operation_id` 检查历史 audit；
+这样多 worker 对同一操作的并发提交也只有一个可观察写者。
+
+`identity_security_audit.change_digest` 使用
+`sha256("identity-change/v1" || canonical_json(change))`。`change` 必须覆盖实际生效的完整输入：
+tenant/caller、event 与 subject 坐标、scope 及 scope digest、client、session id/epoch、signing
+key/public material/fingerprint、allowlist/session mode、validity、delegation grant/key/expiry、
+revocation reason 和 evidence digest。
+
+- 相同 `operation_id` 与完全相同 change 的重放返回原 revision，不写事实、revocation、fence 或 audit。
+- 相同 `operation_id` 的任一语义变化返回 `T1002 identity operation conflict`，数据库与 audit
+  保持调用前状态。
+- `operation_id` 只提供幂等协调，不是重放窗口之外的授权凭证，也不替代 subject revision 或 owner 校验。
 
 ## hint 与 CALLER_ONLY
 
@@ -203,8 +230,9 @@ snapshot_digest = sha256: + lowercase_hex(
 ```
 
 `snapshot_preimage` 是除 `snapshot_digest` 外的完整安全字段。事实数组采用固定 kind 顺序；
-同一 kind 内由稳定引用排序，delegation 按 assertion chain 顺序；scope 等集合先按该事实的
-冻结表示排序，缺失和 null 不合并。caller 必须验证 tenant/caller、contract version、每个必需
+非 delegation 事实由稳定引用排序；delegation 必须按请求 ActorContext 的 grant_ref 顺序由 SQL
+`array_position` 返回，禁止按 grant_ref 字典序重排，Python 也不得再次排序。逐跳 correlation
+按同一索引比较。scope 等集合先按该事实的冻结表示排序，缺失和 null 不合并。caller 必须验证 tenant/caller、contract version、每个必需
 事实、revoked 终态及重算后的 digest。响应无法形成可信快照（版本/digest/结构/终止状态不
 一致）时是 `task_authorization_unavailable`；快照可信且完整地证明所需事实已撤销时，是当前
 身份认证失败。两者都发生在 task 查询前。
