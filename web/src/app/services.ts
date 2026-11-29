@@ -17,5 +17,5 @@ export interface U01DemoData {
   readonly problem: ProblemDetails;
   readonly task: TaskView;
   readonly secretReference: SecretReference;
-  readonly connectionTest: ConnectionTestResult;
+  readonly connectionTest?: ConnectionTestResult;
 }

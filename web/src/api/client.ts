@@ -65,7 +65,7 @@ export async function loadBffSession(
     ) {
       throw error;
     }
-    throw new ApiTransportError("GET", error);
+    throw new ApiTransportError(false, error);
   }
 }
 
@@ -93,7 +93,7 @@ export class ArsApiClient implements CommonApi {
       if (error instanceof ProblemDetailsError) {
         throw error;
       }
-      throw new ApiTransportError("GET", error);
+      throw new ApiTransportError(false, error);
     }
   }
 
@@ -115,7 +115,7 @@ export class ArsApiClient implements CommonApi {
       if (error instanceof ProblemDetailsError) {
         throw error;
       }
-      throw new ApiTransportError("POST", error);
+      throw new ApiTransportError(true, error);
     }
   }
 
@@ -142,7 +142,7 @@ export class ArsApiClient implements CommonApi {
       if (error instanceof ProblemDetailsError) {
         throw error;
       }
-      throw new ApiTransportError("PUT", error);
+      throw new ApiTransportError(true, error);
     }
   }
 
@@ -164,7 +164,11 @@ export class ArsApiClient implements CommonApi {
       if (error instanceof ProblemDetailsError) {
         throw error;
       }
-      throw new ApiTransportError("POST", error);
+      throw new ApiTransportError(
+        false,
+        error,
+        "连接测试未完成；未修改 secret 引用，可以重新测试。",
+      );
     }
   }
 }

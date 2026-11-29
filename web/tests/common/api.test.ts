@@ -107,17 +107,33 @@ describe("OpenAPI client request scope", () => {
     });
   });
 
-  it("marks non-GET transport failure as outcome unknown", async () => {
+  it("marks secret PUT transport failure as outcome unknown", async () => {
     const fetcher = vi.fn(async () => {
       throw new TypeError("connection dropped");
     }) as typeof fetch;
     const client = new ArsApiClient(platformCaller, { fetcher });
 
     const error = await client
-      .reconcileTask("task-shadow-42")
+      .writeSecret(secretFixture.reference, "write-only-value")
       .catch((cause: unknown) => cause);
     expect(error).toBeInstanceOf(ApiTransportError);
     expect((error as ApiTransportError).outcomeUnknown).toBe(true);
+  });
+
+  it("marks connection probe transport failure as a safe retry, not unknown", async () => {
+    const fetcher = vi.fn(async () => {
+      throw new TypeError("connection dropped");
+    }) as typeof fetch;
+    const client = new ArsApiClient(platformCaller, { fetcher });
+
+    const error = await client
+      .testSecretConnection(secretFixture.reference)
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ApiTransportError);
+    expect((error as ApiTransportError).outcomeUnknown).toBe(false);
+    expect((error as Error).message).toBe(
+      "连接测试未完成；未修改 secret 引用，可以重新测试。",
+    );
   });
 });
 
@@ -191,6 +207,38 @@ describe("scope and response safety", () => {
         provider: "provider-".padEnd(81, "x"),
       }),
     ).not.toThrow();
+  });
+
+  it.each([
+    { field: "missing checkedAt", value: { ...connectionFixture, checkedAt: undefined } },
+    { field: "empty checkedAt", value: { ...connectionFixture, checkedAt: "" } },
+    { field: "invalid checkedAt", value: { ...connectionFixture, checkedAt: "not-a-date" } },
+    {
+      field: "invalid calendar checkedAt",
+      value: { ...connectionFixture, checkedAt: "2026-02-30T12:00:00Z" },
+    },
+  ])("rejects connection test result with $field", ({ value }) => {
+    expect(() => assertConnectionTestResult(value)).toThrow(
+      /Connection test contract violation/,
+    );
+  });
+
+  it("classifies invalid checkedAt from a successful probe as a contract problem", async () => {
+    const { fetcher } = captureRequests(
+      () =>
+        new Response(
+          JSON.stringify({ ...connectionFixture, checkedAt: "not-a-date" }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+    );
+    const client = new ArsApiClient(platformCaller, { fetcher });
+
+    await expect(
+      client.testSecretConnection(secretFixture.reference),
+    ).rejects.toBeInstanceOf(ProblemDetailsError);
   });
 
   it("classifies an invalid successful secret payload as a contract problem", async () => {

@@ -47,8 +47,8 @@ npm run build creates both products and checks that their Vite manifests use the
 - Secret writes clear the password DOM and React state before awaiting the PUT; pending, success, and failure states never restore plaintext. Runtime guards reject unknown fields and enforce non-empty references, positive integer revisions, and RFC 3339 timestamps.
 - Caller switching is temporarily disabled while a secret PUT is pending. The original editor remains mounted so success, problem, and unknown-outcome feedback stays visible; switching is restored when the request settles.
 - Pending writes disable repeat submission and connection testing; a pending connection test also blocks writes. Starting a rewrite invalidates the previous probe result; connection-test state is independent from write errors, so a later probe cannot erase an unresolved unknown-write warning.
-- Connection tests accept only a redacted, allow-listed outcome. No raw provider message is rendered.
-- A connection-test transport failure is described as a retryable read-only probe that did not modify the secret reference; it is not presented as an unknown write.
+- Connection tests accept only a redacted, allow-listed outcome with a valid RFC 3339 `checkedAt`; invalid or missing timestamps are contract problems and never displayed as success. No raw provider message is rendered.
+- A connection-test transport failure has `outcomeUnknown=false` and is described as a retryable read-only probe that did not modify the secret reference. A secret PUT transport failure remains `outcomeUnknown=true`; classification is explicit business semantics rather than HTTP method.
 - Browser controls can be hidden or disabled for usability, but they are never described as security enforcement.
 
 ## OpenAPI types

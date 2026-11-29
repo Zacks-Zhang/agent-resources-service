@@ -59,8 +59,11 @@ Feature: ARS React application shell
     Given a secret reference has a connection test
     When the test completes
     Then the UI accepts only a redacted result with an allow-listed outcome
+    And the checkedAt value must be a valid RFC 3339 calendar date-time
+    And an invalid checkedAt becomes a contract problem rather than success
     And it never renders provider credentials or token material
     And a transport failure is not described as an unknown secret write
+    And a read-only probe transport failure remains safe to retry
 
   Scenario: Use one application for both delivery modes
     Given the same React entry is built for standalone WebUI and Portal remote

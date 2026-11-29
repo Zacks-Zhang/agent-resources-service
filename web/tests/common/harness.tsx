@@ -1,10 +1,13 @@
 import { createRoot } from "react-dom/client";
+import { ApiTransportError } from "../../src/api/problem";
 import type { CommonApi, SecretReference, TaskView } from "../../src/api/types";
+import { assertConnectionTestResult } from "../../src/api/types";
 import App from "../../src/app/App";
 import type { AppServices } from "../../src/app/services";
 import { demoFixture, sessionFixture } from "./fixtures";
 
 let task: TaskView = demoFixture.task;
+const scenario = new URLSearchParams(window.location.search).get("case");
 
 function createFixtureApi(callerId: string): CommonApi {
   const caller = sessionFixture.callers.find(
@@ -41,6 +44,24 @@ function createFixtureApi(callerId: string): CommonApi {
       };
     },
     async testSecretConnection() {
+      if (scenario === "invalid-checked-at") {
+        const invalid = {
+          ...demoFixture.connectionTest,
+          checkedAt: "not-a-date",
+        };
+        assertConnectionTestResult(invalid);
+        return invalid;
+      }
+      if (scenario === "probe-transport-error") {
+        throw new ApiTransportError(
+          false,
+          new Error("offline"),
+          "连接测试未完成；未修改 secret 引用，可以重新测试。",
+        );
+      }
+      if (!demoFixture.connectionTest) {
+        throw new Error("fixture connection result missing");
+      }
       return demoFixture.connectionTest;
     },
   };
@@ -60,4 +81,9 @@ if (!root) {
   throw new Error("Missing harness root");
 }
 
-createRoot(root).render(<App services={services} demo={demoFixture} />);
+const demo =
+  scenario === "invalid-checked-at" || scenario === "probe-transport-error"
+    ? { ...demoFixture, connectionTest: undefined }
+    : demoFixture;
+
+createRoot(root).render(<App services={services} demo={demo} />);

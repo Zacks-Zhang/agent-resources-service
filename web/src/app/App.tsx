@@ -423,6 +423,7 @@ export function App({ services, demo }: AppProps) {
   const session = loadState.session;
   const scopes = activeCaller?.scopes ?? [];
   const canWriteSecret = scopes.includes("secrets:write");
+  const demoConnectionTest = demo?.connectionTest;
 
   return (
     <ConfigProvider
@@ -619,8 +620,8 @@ export function App({ services, demo }: AppProps) {
                   canWrite={canWriteSecret}
                   onWrite={writeSecret}
                   onTestConnection={
-                    demo?.connectionTest
-                      ? async () => demo.connectionTest
+                    demoConnectionTest
+                      ? async () => demoConnectionTest
                       : api && secretReference
                         ? () =>
                             api.testSecretConnection(secretReference.reference)

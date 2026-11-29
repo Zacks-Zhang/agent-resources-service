@@ -186,6 +186,36 @@ try {
   await assertLayout(mobile, "mobile");
   assertClean("mobile", mobileErrors());
 
+  const diagnostics = await browser.newPage({
+    viewport: { width: 1024, height: 768 },
+  });
+  const diagnosticErrors = watchPage(diagnostics);
+  await diagnostics.goto(baseUrl + "/harness.html?case=invalid-checked-at", {
+    waitUntil: "networkidle",
+  });
+  await diagnostics.getByRole("button", { name: /测试连接/ }).click();
+  await diagnostics
+    .getByText("Connection test contract violation")
+    .waitFor();
+  if (
+    (await diagnostics.getByText("连接成功（结果已脱敏）").count()) !== 0
+  ) {
+    throw new Error("Invalid checkedAt was displayed as a successful probe");
+  }
+
+  await diagnostics.goto(
+    baseUrl + "/harness.html?case=probe-transport-error",
+    { waitUntil: "networkidle" },
+  );
+  await diagnostics.getByRole("button", { name: /测试连接/ }).click();
+  await diagnostics
+    .getByText("连接测试未完成；未修改 secret 引用，可以重新测试。")
+    .waitFor();
+  if ((await diagnostics.getByText(/请求结果未知/).count()) !== 0) {
+    throw new Error("Read-only probe was classified as an unknown write");
+  }
+  assertClean("diagnostics", diagnosticErrors());
+
   process.stdout.write(
     "browser-check PASS\n" +
       resolve(outputDir, "u01-desktop.png") +

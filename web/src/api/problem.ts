@@ -58,14 +58,19 @@ export class ProblemDetailsError extends Error {
 export class ApiTransportError extends Error {
   readonly outcomeUnknown: boolean;
 
-  constructor(method: string, cause: unknown) {
+  constructor(
+    outcomeUnknown: boolean,
+    cause: unknown,
+    message?: string,
+  ) {
     super(
-      method === "GET"
-        ? "无法连接 ARS BFF，请检查 Foundation 与会话。"
-        : "请求结果未知。请先对账，不要重试写操作。",
+      message ??
+        (outcomeUnknown
+          ? "请求结果未知。请先对账，不要重试写操作。"
+          : "无法连接 ARS BFF，请检查 Foundation 与会话。"),
     );
     this.name = "ApiTransportError";
-    this.outcomeUnknown = method !== "GET";
+    this.outcomeUnknown = outcomeUnknown;
     this.cause = cause;
   }
 }

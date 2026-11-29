@@ -8,6 +8,7 @@ import type {
   SecretReference,
   TaskView,
 } from "../../src/api/types";
+import { assertConnectionTestResult } from "../../src/api/types";
 import App from "../../src/app/App";
 import type { AppServices } from "../../src/app/services";
 import { PermissionNotice } from "../../src/components/PermissionNotice";
@@ -15,6 +16,7 @@ import { ProblemPanel } from "../../src/components/ProblemPanel";
 import { SecretReferenceCard } from "../../src/components/SecretReferenceCard";
 import { TaskStatusCard } from "../../src/components/TaskStatusCard";
 import {
+  connectionFixture,
   demoFixture,
   docsCaller,
   platformCaller,
@@ -84,7 +86,7 @@ describe("application identity boundary", () => {
     render(
       <App
         services={services(async () => {
-          throw new ApiTransportError("GET", new Error("offline"));
+          throw new ApiTransportError(false, new Error("offline"));
         })}
       />,
     );
@@ -460,7 +462,7 @@ describe("write-only secret and redacted probe", () => {
     ).toBeDisabled();
 
     await act(async () => {
-      pending.reject(new ApiTransportError("PUT", new Error("offline")));
+      pending.reject(new ApiTransportError(true, new Error("offline")));
       await pending.promise.catch(() => undefined);
     });
 
@@ -511,7 +513,7 @@ describe("write-only secret and redacted probe", () => {
         canWrite
         onWrite={async () => secretFixture}
         onTestConnection={async () => {
-          throw new ApiTransportError("POST", new Error("offline"));
+          throw new ApiTransportError(false, new Error("offline"));
         }}
       />,
     );
@@ -523,5 +525,31 @@ describe("write-only secret and redacted probe", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText(/不要重试写操作/)).not.toBeInTheDocument();
     expect(screen.queryByText(/请先对账/)).not.toBeInTheDocument();
+  });
+
+  it("does not show success for an invalid checkedAt date-time", async () => {
+    const user = userEvent.setup();
+    const invalid = {
+      ...connectionFixture,
+      checkedAt: "not-a-date",
+    };
+    render(
+      <SecretReferenceCard
+        initialReference={secretFixture}
+        canWrite
+        onWrite={async () => secretFixture}
+        onTestConnection={async () => {
+          assertConnectionTestResult(invalid);
+          return invalid;
+        }}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /测试连接/ }));
+    expect(
+      await screen.findByText("Connection test contract violation"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("连接成功（结果已脱敏）"),
+    ).not.toBeInTheDocument();
   });
 });

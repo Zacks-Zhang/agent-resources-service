@@ -271,6 +271,7 @@ export function assertConnectionTestResult(
     typeof value.provider !== "string" ||
     value.provider.length === 0 ||
     typeof value.checkedAt !== "string" ||
+    !isValidDateTime(value.checkedAt) ||
     typeof value.requestId !== "string" ||
     value.requestId.length === 0
   ) {
