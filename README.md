@@ -2,16 +2,18 @@
 
 基于 Python FastAPI 的 Agent 资源管理与网关项目，目标是统一管理 skill、MCP、知识库、本体库、记忆系统、模型等资源。
 
-> 当前处于初始化阶段，仅提供服务健康检查。上述各类资源的管理与网关能力均尚未实现。
+> 当前处于初始化阶段。服务端提供健康检查与已冻结的共享契约；Web 端提供 U01 应用壳与公共安全组件，各资源域的完整管理页面尚未实现。
 
 ## 当前能力
 
 - `GET /health`：返回服务健康状态。
+- 同一 React 应用可作为独立 WebUI 或 Portal remote 构建，并展示权限、RFC 9457 错误、完整冻结任务状态（含 `cancel_requested`）、任务对账和只写 secret 的公共组件；BFF session 的 caller scope 必须唯一，Portal 可分发样式全部限制在 `.app-shell` 前缀内，不修改宿主文档。
 
 ## 环境要求
 
 - Python 3.12（`.python-version` 固定为 `3.12.12`）
 - uv
+- Node.js 22.12+ 与 npm 11（Web 端）
 
 ## 安装
 
@@ -41,6 +43,16 @@ curl http://127.0.0.1:8000/health
 {"status":"ok"}
 ```
 
+安装并启动 Web 开发服务器：
+
+```bash
+cd web
+npm ci
+npm run dev
+```
+
+Web 应用的浏览器会话必须由 Foundation OIDC SSO 与同源 ARS BFF 建立。开发服务器默认请求 /api/v1/ui/session；BFF 负责返回用户有权使用的 caller 与 scope，并在后续接口中重新授权。浏览器不会把 Portal postMessage 中的 tenant/caller 当作身份事实。
+
 ## 本地开发、测试与构建
 
 ```bash
@@ -55,6 +67,34 @@ uv build
 ```
 
 测试包含分支覆盖率、健康检查 Gherkin 场景和依赖方向负向验证。覆盖率下限按本次实测基线设为 100%，不得在后续变更中通过下调门槛掩盖未覆盖代码。
+
+Web 端质量门禁与双构建：
+
+```bash
+cd web
+npm run lint
+npm run typecheck
+npm run test
+npm run build
+npm run test:browser
+```
+
+浏览器证据默认写入系统临时目录；若需保留 WP253 Review 截图，可显式指定任务证据目录：
+
+```bash
+WP253_EVIDENCE_DIR=/absolute/path/to/outputs npm run test:browser
+```
+
+npm run build 从同一 src/app/main.tsx 入口生成：
+
+- web/dist/standalone：独立 WebUI。
+- web/dist/portal：带锁版 Module Federation remoteEntry.js 的 Portal remote。
+
+`npm run test:browser` 会重建两个产物，从 production `main.tsx` standalone 入口和构建后 `remoteEntry.js` 的真实宿主入口在桌面 1440x900、移动 390x844 运行 Chromium，并验证宿主同名节点的 computed style 在远端加载、挂载和卸载前后不变。
+
+Portal 生产接入还要求 Foundation Manifest 的 entry、artifact digest、signature、required URN、Shell 版本范围与 API contract version 校验。真实 Foundation/Portal 宿主、后端 OpenAPI/RLS、生产部署与 provider、U02-U04 完整页面和人工 QA 仍未覆盖。
+
+Web 文档和部署边界详见 [web/README.md](web/README.md)。
 
 变异测试只在夜间定时或手动工作流中运行，不阻塞 PR；存活变异体需要人工审查：
 

@@ -8,12 +8,22 @@
 
 ## 本地开发
 
-环境要求为 Python 3.12 和 uv，`.python-version` 固定补丁版本。在项目根目录执行：
+服务端环境要求为 Python 3.12 和 uv，`.python-version` 固定补丁版本；Web 端要求 Node.js 22.12+ 和 npm 11。在项目根目录执行：
 
 ```bash
 uv sync --locked
 uv run uvicorn ars.main:app --reload
 ```
+
+Web 端依赖和开发服务器从 `web/` 目录启动：
+
+```bash
+cd web
+npm ci
+npm run dev
+```
+
+真实 Web 会话必须经 Foundation OIDC SSO 与同源 ARS BFF 建立；本地 Vite 不提供可冒充生产的身份或权限。
 
 提交前按变更范围执行并如实记录验证结果：
 
@@ -26,6 +36,21 @@ uv run python scripts/check_module_size.py src --max-lines 400
 uv run pytest
 uv build
 ```
+
+涉及 `web/` 的变更还必须执行：
+
+```bash
+cd web
+npm run lint
+npm run typecheck
+npm run test
+npm run build
+npm run test:browser
+```
+
+`npm run build` 同时生成 standalone WebUI 与 Portal Module Federation remote，并对两个产物执行入口一致性和 HTTP smoke。`npm run test:browser` 先重建 standalone/Portal，再从 production `main.tsx` 与构建后 `remoteEntry.js` 的真实宿主入口检查桌面、移动、连续任务查询、控制台、网络、溢出、重叠和宿主 CSS 隔离。
+
+浏览器截图默认写入系统临时目录，普通 clone 不产生未跟踪证据文件。需要长期保留时使用 `WP253_EVIDENCE_DIR=/absolute/path npm run test:browser` 指定显式目录。
 
 `uv run pytest` 同时运行分支覆盖率、Gherkin 场景和 import-linter 负向验证；`src` 的 statement 与 branch 覆盖率门槛均为 100%，实际数量随代码变化，PR 应记录本次真实结果而不是引用旧行数。依赖方向另由 `uv run lint-imports` 在正向配置上验证。
 

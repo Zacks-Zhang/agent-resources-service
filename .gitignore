@@ -12,3 +12,4 @@ mutants/
 dist/
 *.egg-info/
 .local-run/
+node_modules/
