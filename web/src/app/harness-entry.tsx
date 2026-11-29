@@ -1,0 +1,1 @@
+import "../../tests/common/harness";
