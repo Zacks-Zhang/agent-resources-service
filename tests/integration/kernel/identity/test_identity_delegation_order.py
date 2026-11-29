@@ -31,21 +31,8 @@ from ars.kernel.identity.fence import (
     seal_snapshot_payload,
     snapshot_from_payload,
 )
-from ars.kernel.identity.gate import TaskEntryAuthorizer
-from ars.kernel.identity.gate_ports import (
-    AuthenticationRequired,
-    TaskAuthorizationQuery,
-    TaskAuthorizationRecord,
-    TaskEntryRequest,
-)
 from ars.kernel.identity.jws import public_key_fingerprint
-from ars.kernel.identity.models import (
-    ActorContext,
-    ActorSource,
-    ActorVerificationEvidence,
-    VerifiedActor,
-)
-from ars.kernel.identity.policies import PolicyDecision, VerifiedPolicySnapshot
+from ars.kernel.identity.models import ActorContext, ActorSource
 from ars.kernel.identity.primitives import (
     Agent,
     AuthenticatedCaller,
@@ -63,12 +50,6 @@ CHAIN_ISSUERS = (
 )
 REVOKED_UNRELATED_REF = "grant-other-revoked"
 SECOND_REVOKED_UNRELATED_REF = "grant-first-revoked"
-ACTION = "mcp.task.get"
-RESOURCE = "task:delegation-order"
-DOMAIN = "mcp"
-PROVIDER_ID = "provider-delegation-order"
-PROVIDER_REVISION = "revision-one"
-HTTP_UNAUTHORIZED = 401
 
 
 async def _register_chain(
@@ -222,57 +203,26 @@ def _requirement(seed: Seed, chain: tuple[DelegationEntry, ...]) -> FenceRequire
     return FenceRequirement(caller, context, (READ_SCOPE,), "policy-chain", now)
 
 
-class _UnusedTaskLookup:
-    async def lookup(self, query: TaskAuthorizationQuery) -> TaskAuthorizationRecord | None:
-        raise AssertionError(f"task lookup must not run: {query}")
-
-
-def _gate_inputs(
-    seed: Seed,
-    chain: tuple[DelegationEntry, ...],
-    now: datetime,
-) -> tuple[VerifiedActor, VerifiedPolicySnapshot, TaskEntryRequest]:
-    requirement = _requirement(seed, chain)
-    actor = VerifiedActor(
-        authenticated_caller=requirement.caller,
-        workspace_id="workspace-one",
-        actor_context=requirement.actor_context,
-        evidence=ActorVerificationEvidence(
-            verified_at=now - timedelta(seconds=1),
-            observed_at=now - timedelta(seconds=2),
-            assertion_jti_digest=digest("delegation-order-jti"),
-            access_token_jti_digest=digest("delegation-order-token"),
-            introspection_observed_at=None,
-            introspection_fingerprint=None,
-            verification_library_version="joserfc-1.8.0",
-            instance_id="delegation-order-instance",
-            request_id="delegation-order-request",
+def _caller_only_requirement(seed: Seed) -> FenceRequirement:
+    caller_only = _requirement(seed, ())
+    return replace(
+        caller_only,
+        actor_context=ActorContext(
+            source=ActorSource.CALLER_ONLY,
+            actor_issuer=None,
+            actor_subject=None,
+            authenticated_client_id=seed.client_id,
+            end_user=None,
+            agent=None,
+            session=None,
+            delegation_chain=(),
+            assertion_audience=None,
+            assertion_key_id=None,
+            assertion_key_fingerprint=None,
+            assertion_scope_digest=None,
+            actor_context_not_after=caller_only.caller.not_after,
         ),
-        effective_scopes=(READ_SCOPE,),
     )
-    policy = VerifiedPolicySnapshot(
-        tenant_id=seed.scope.tenant_id,
-        caller_id=seed.scope.caller_id,
-        policy_revision="policy-chain",
-        observed_at=now - timedelta(seconds=1),
-        not_after=now + timedelta(minutes=5),
-        action=ACTION,
-        resource=RESOURCE,
-        allowed_scopes=(READ_SCOPE,),
-        decision=PolicyDecision.ALLOW,
-        verification_digest=digest("delegation-order-policy"),
-    )
-    request = TaskEntryRequest(
-        action=ACTION,
-        resource=RESOURCE,
-        effective_scopes=(READ_SCOPE,),
-        expected_policy_revision="policy-chain",
-        domain=DOMAIN,
-        provider_config_id=PROVIDER_ID,
-        provider_revision=PROVIDER_REVISION,
-        task_id=None,
-    )
-    return actor, policy, request
 
 
 async def _payload_in_chain_order(
@@ -295,6 +245,21 @@ async def _payload_in_chain_order(
         )
     assert isinstance(value, dict)
     return value
+
+
+async def _snapshot_with_one_revoked_unrelated_delegation(
+    session_factory: async_sessionmaker[AsyncSession],
+    identity_scope: IdentityScope,
+) -> tuple[Seed, tuple[DelegationEntry, ...], dict[str, object]]:
+    seed = await seed_identity(session_factory, identity_scope)
+    current_chain = await _register_chain(session_factory, seed, 1)
+    await _register_and_revoke_delegation(
+        session_factory,
+        seed,
+        REVOKED_UNRELATED_REF,
+    )
+    payload = await _payload_in_chain_order(session_factory, seed, current_chain)
+    return seed, current_chain, payload
 
 
 @pytest.mark.parametrize("size", [2, 3])
@@ -363,25 +328,7 @@ async def test_revoked_unrelated_delegation_does_not_break_other_fences(
         SECOND_REVOKED_UNRELATED_REF,
     )
 
-    caller_only = _requirement(seed, ())
-    caller_only = replace(
-        caller_only,
-        actor_context=ActorContext(
-            source=ActorSource.CALLER_ONLY,
-            actor_issuer=None,
-            actor_subject=None,
-            authenticated_client_id=seed.client_id,
-            end_user=None,
-            agent=None,
-            session=None,
-            delegation_chain=(),
-            assertion_audience=None,
-            assertion_key_id=None,
-            assertion_key_fingerprint=None,
-            assertion_scope_digest=None,
-            actor_context_not_after=caller_only.caller.not_after,
-        ),
-    )
+    caller_only = _caller_only_requirement(seed)
     async with identity_transaction(session_factory, seed.scope) as session:
         caller_only_decision = await IdentityFenceRepository(session).get_current(caller_only)
     assert caller_only_decision.snapshot.payload["delegations"] == []
@@ -412,21 +359,113 @@ async def test_revoked_unrelated_delegation_does_not_break_other_fences(
     ] == [current_chain[0].grant_ref]
 
     revoked_chain = (replace(current_chain[0], grant_ref=REVOKED_UNRELATED_REF),)
-    revoked_requirement = _requirement(seed, revoked_chain)
-    actor, policy, request = _gate_inputs(
-        seed,
-        revoked_chain,
-        revoked_requirement.policy_observed_at,
-    )
     async with identity_transaction(session_factory, seed.scope) as session:
-        with pytest.raises(AuthenticationRequired) as caught:
-            await TaskEntryAuthorizer(
-                _UnusedTaskLookup(),
-                IdentityFenceRepository(session),
-            ).authorize(
-                actor,
-                policy,
-                request,
-                now=revoked_requirement.policy_observed_at,
-            )
-    assert caught.value.status_code == HTTP_UNAUTHORIZED
+        with pytest.raises(FenceUnavailable):
+            await IdentityFenceRepository(session).get_current(_requirement(seed, revoked_chain))
+
+
+@pytest.mark.asyncio
+async def test_active_and_revoked_delegation_evidence_must_be_disjoint(
+    session_factory: async_sessionmaker[AsyncSession],
+    identity_scope: IdentityScope,
+) -> None:
+    seed, current_chain, payload = await _snapshot_with_one_revoked_unrelated_delegation(
+        session_factory,
+        identity_scope,
+    )
+    evidence = cast(list[dict[str, object]], deepcopy(payload["revoked_delegations"]))[0]
+    active = deepcopy(evidence)
+    active.update(
+        {
+            "state": "ACTIVE",
+            "revocation_revision": 0,
+            "revoked_at": None,
+        }
+    )
+    payload["delegations"] = [active]
+    revoked_chain = (replace(current_chain[0], grant_ref=REVOKED_UNRELATED_REF),)
+    with pytest.raises(FenceUnavailable):
+        snapshot_from_payload(
+            seal_snapshot_payload(payload),
+            _requirement(seed, revoked_chain),
+        )
+
+
+@pytest.mark.asyncio
+async def test_revoked_delegation_evidence_without_revocation_is_unavailable(
+    session_factory: async_sessionmaker[AsyncSession],
+    identity_scope: IdentityScope,
+) -> None:
+    seed, _, payload = await _snapshot_with_one_revoked_unrelated_delegation(
+        session_factory,
+        identity_scope,
+    )
+    payload["delegations"] = []
+    payload["revocations"] = []
+    payload["fence"] = {
+        "fence_epoch": 1,
+        "last_revocation_id": None,
+        "updated_at": cast(dict[str, object], payload["fence"])["updated_at"],
+    }
+    with pytest.raises(FenceUnavailable):
+        snapshot_from_payload(
+            seal_snapshot_payload(payload),
+            _caller_only_requirement(seed),
+        )
+
+
+@pytest.mark.asyncio
+async def test_delegation_revocation_without_evidence_is_unavailable(
+    session_factory: async_sessionmaker[AsyncSession],
+    identity_scope: IdentityScope,
+) -> None:
+    seed, _, payload = await _snapshot_with_one_revoked_unrelated_delegation(
+        session_factory,
+        identity_scope,
+    )
+    payload["delegations"] = []
+    payload["revoked_delegations"] = []
+    with pytest.raises(FenceUnavailable):
+        snapshot_from_payload(
+            seal_snapshot_payload(payload),
+            _caller_only_requirement(seed),
+        )
+
+
+@pytest.mark.asyncio
+async def test_delegation_revocation_evidence_fields_must_match_exactly(
+    session_factory: async_sessionmaker[AsyncSession],
+    identity_scope: IdentityScope,
+) -> None:
+    seed, current_chain, payload = await _snapshot_with_one_revoked_unrelated_delegation(
+        session_factory,
+        identity_scope,
+    )
+    assert current_chain
+    payload["delegations"] = []
+    requirement = _caller_only_requirement(seed)
+    for mutation in (
+        "fact_revision",
+        "revocation_revision",
+        "revoked_at",
+        "subject_issuer",
+        "subject_id",
+    ):
+        changed = deepcopy(payload)
+        evidence = cast(list[dict[str, object]], changed["revoked_delegations"])[0]
+        revocation = cast(list[dict[str, object]], changed["revocations"])[0]
+        if mutation == "fact_revision":
+            evidence["revision"] = cast(int, evidence["revision"]) + 1
+        elif mutation == "revocation_revision":
+            evidence["revocation_revision"] = cast(int, evidence["revocation_revision"]) + 1
+        elif mutation == "revoked_at":
+            evidence["revoked_at"] = (
+                datetime.fromisoformat(cast(str, evidence["revoked_at"]))
+                + timedelta(microseconds=1)
+            ).isoformat()
+        elif mutation == "subject_issuer":
+            revocation["subject_issuer"] = "https://other-issuer.example.test"
+        else:
+            revocation["subject_id"] = "other-grant"
+        with pytest.raises(FenceUnavailable):
+            snapshot_from_payload(seal_snapshot_payload(changed), requirement)

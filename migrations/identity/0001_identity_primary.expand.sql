@@ -1349,6 +1349,7 @@ DECLARE
     v_revocation_id uuid;
     v_new_epoch bigint;
     v_change_digest text;
+    v_revoked_at timestamptz;
 BEGIN
     PERFORM identity.assert_scope(p_tenant_id, p_caller_id);
     v_fence := identity.lock_caller_fence(p_tenant_id, p_caller_id);
@@ -1375,6 +1376,7 @@ BEGIN
     THEN
         RAISE EXCEPTION 'identity revocation rejected' USING ERRCODE = 'T1002';
     END IF;
+    v_revoked_at := clock_timestamp();
     IF p_subject_kind = 'CALLER_CLIENT' THEN
         SELECT state, revision INTO v_state, v_revision
         FROM identity.caller_clients
@@ -1429,16 +1431,16 @@ BEGIN
     v_new_epoch := v_fence.fence_epoch + 1;
     INSERT INTO identity.caller_revocations (
         tenant_id, caller_id, subject_kind, subject_issuer, subject_id,
-        fact_revision, fence_epoch, reason_code, evidence_digest
+        fact_revision, fence_epoch, reason_code, evidence_digest, revoked_at
     ) VALUES (
         p_tenant_id, p_caller_id, p_subject_kind, p_subject_issuer, p_subject_id,
-        v_revision, v_new_epoch, p_reason_code, p_evidence_digest
+        v_revision, v_new_epoch, p_reason_code, p_evidence_digest, v_revoked_at
     ) RETURNING revocation_id INTO v_revocation_id;
 
     IF p_subject_kind = 'CALLER_CLIENT' THEN
         UPDATE identity.caller_clients
         SET state = 'REVOKED', revision = v_revision,
-            revocation_revision = v_revision, revoked_at = clock_timestamp(),
+            revocation_revision = v_revision, revoked_at = v_revoked_at,
             updated_at = clock_timestamp()
         WHERE tenant_id = p_tenant_id COLLATE "C"
             AND caller_id = p_caller_id COLLATE "C"
@@ -1446,7 +1448,7 @@ BEGIN
     ELSIF p_subject_kind = 'ISSUER_SCOPE' THEN
         UPDATE identity.caller_actor_issuer_scopes
         SET state = 'REVOKED', revision = v_revision,
-            revocation_revision = v_revision, revoked_at = clock_timestamp(),
+            revocation_revision = v_revision, revoked_at = v_revoked_at,
             updated_at = clock_timestamp()
         WHERE tenant_id = p_tenant_id COLLATE "C"
             AND caller_id = p_caller_id COLLATE "C"
@@ -1454,7 +1456,7 @@ BEGIN
     ELSIF p_subject_kind = 'SIGNING_KEY' THEN
         UPDATE identity.caller_actor_signing_keys
         SET state = 'REVOKED', revision = v_revision,
-            revocation_revision = v_revision, revoked_at = clock_timestamp(),
+            revocation_revision = v_revision, revoked_at = v_revoked_at,
             updated_at = clock_timestamp()
         WHERE tenant_id = p_tenant_id COLLATE "C"
             AND caller_id = p_caller_id COLLATE "C"
@@ -1463,7 +1465,7 @@ BEGIN
     ELSIF p_subject_kind = 'SESSION' THEN
         UPDATE identity.caller_actor_sessions
         SET state = 'REVOKED', revision = v_revision,
-            revocation_revision = v_revision, revoked_at = clock_timestamp(),
+            revocation_revision = v_revision, revoked_at = v_revoked_at,
             updated_at = clock_timestamp()
         WHERE tenant_id = p_tenant_id COLLATE "C"
             AND caller_id = p_caller_id COLLATE "C"
@@ -1472,7 +1474,7 @@ BEGIN
     ELSE
         UPDATE identity.caller_delegations
         SET state = 'REVOKED', revision = v_revision,
-            revocation_revision = v_revision, revoked_at = clock_timestamp(),
+            revocation_revision = v_revision, revoked_at = v_revoked_at,
             updated_at = clock_timestamp()
         WHERE tenant_id = p_tenant_id COLLATE "C"
             AND caller_id = p_caller_id COLLATE "C"

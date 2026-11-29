@@ -106,6 +106,70 @@ def find_fact(
     return matches[0] if len(matches) == 1 else None
 
 
+def _delegation_keys(
+    facts: list[dict[str, object]],
+    *,
+    issuer_field: str,
+    id_field: str,
+) -> tuple[tuple[str, str], ...]:
+    return tuple((_text(fact.get(issuer_field)), _text(fact.get(id_field))) for fact in facts)
+
+
+def _validate_delegation_revocation_bijection(
+    payload: Mapping[str, object],
+    caller: AuthenticatedCaller,
+) -> None:
+    active = _facts(payload, "delegations", caller)
+    evidence = _facts(payload, "revoked_delegations", caller)
+    revocations = [
+        revocation
+        for revocation in _facts(payload, "revocations", caller)
+        if revocation.get("subject_kind") == "DELEGATION"
+    ]
+    active_keys = _delegation_keys(
+        active,
+        issuer_field="issuer",
+        id_field="grant_ref",
+    )
+    evidence_keys = _delegation_keys(
+        evidence,
+        issuer_field="issuer",
+        id_field="grant_ref",
+    )
+    revocation_keys = _delegation_keys(
+        revocations,
+        issuer_field="subject_issuer",
+        id_field="subject_id",
+    )
+    if (
+        len(active_keys) != len(set(active_keys))
+        or len(evidence_keys) != len(set(evidence_keys))
+        or len(revocation_keys) != len(set(revocation_keys))
+        or set(active_keys) & set(evidence_keys)
+        or set(evidence_keys) != set(revocation_keys)
+    ):
+        raise ValueError("invalid delegation revocation evidence") from None
+    evidence_by_key = dict(zip(evidence_keys, evidence, strict=True))
+    for key, revocation in zip(revocation_keys, revocations, strict=True):
+        row = evidence_by_key[key]
+        revision = positive_integer(
+            revocation.get("fact_revision"), "fact_revision", allow_zero=False
+        )
+        if (
+            row.get("state") != "REVOKED"
+            or positive_integer(row.get("revision"), "delegation revision", allow_zero=False)
+            != revision
+            or positive_integer(
+                row.get("revocation_revision"),
+                "delegation revocation revision",
+                allow_zero=False,
+            )
+            != revision
+            or _time(row.get("revoked_at")) != _time(revocation.get("revoked_at"))
+        ):
+            raise ValueError("invalid delegation revocation evidence") from None
+
+
 def validate_revocation_chain(
     payload: Mapping[str, object], caller: AuthenticatedCaller
 ) -> tuple[int, str | None]:
@@ -141,6 +205,7 @@ def validate_revocation_chain(
     expected_epochs = list(range(2, fence_epoch + 1))
     if sorted(epochs) != expected_epochs:
         raise ValueError("invalid revocation chain") from None
+    _validate_delegation_revocation_bijection(payload, caller)
     last_id = fence["last_revocation_id"]
     if not revocations:
         if last_id is not None or fence_epoch != 1:
