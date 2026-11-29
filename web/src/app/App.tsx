@@ -395,6 +395,7 @@ export function App({ services, demo }: AppProps) {
       </div>
       <Menu
         mode="inline"
+        theme="dark"
         defaultSelectedKeys={["overview"]}
         items={menuItems()}
         className="shell-menu"

@@ -515,6 +515,11 @@ describe("write-only secret and redacted probe", () => {
       screen.getByText("请求结果未知。请先对账，不要重试写操作。"),
     ).toBeInTheDocument();
     expect(
+      screen.getByText("写入结果未知，已禁止再次提交。"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /写入新值/ })).toBeDisabled();
+    expect(screen.queryByLabelText("新 secret 值")).not.toBeInTheDocument();
+    expect(
       screen.getByRole("combobox", { name: "当前 caller" }),
     ).toBeEnabled();
 

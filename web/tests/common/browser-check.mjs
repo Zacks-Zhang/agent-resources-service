@@ -453,6 +453,38 @@ async function assertLayout(page, label) {
     if (outside) {
       return `control extends outside viewport: ${outside.label} [${outside.rect.left}, ${outside.rect.right}]`;
     }
+    const parseColor = (value) => {
+      const match = value.match(/rgba?\(([^)]+)\)/);
+      if (!match) return null;
+      const parts = (match[1].match(/[0-9.]+/g) ?? []).map(Number);
+      return parts.length >= 3 ? parts.slice(0, 4) : null;
+    };
+    const luminance = ([red, green, blue]) => {
+      const channel = (value) => {
+        const normalized = value / 255;
+        return normalized <= 0.04045
+          ? normalized / 12.92
+          : ((normalized + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue);
+    };
+    const selected = root.querySelector(".shell-menu .ant-menu-item-selected");
+    if (!selected) return "missing selected menu item";
+    const selectedStyle = getComputedStyle(selected);
+    const foreground = parseColor(selectedStyle.color);
+    const background = parseColor(selectedStyle.backgroundColor);
+    if (!foreground || !background) {
+      return `cannot evaluate selected menu contrast: ${selectedStyle.color} / ${selectedStyle.backgroundColor}`;
+    }
+    const backgroundRgb = background.length === 4 && background[3] < 1
+      ? background.slice(0, 3).map((value) => value * background[3] + 255 * (1 - background[3]))
+      : background.slice(0, 3);
+    const bright = Math.max(luminance(foreground.slice(0, 3)), luminance(backgroundRgb));
+    const dark = Math.min(luminance(foreground.slice(0, 3)), luminance(backgroundRgb));
+    const contrast = (bright + 0.05) / (dark + 0.05);
+    if (contrast < 4.5) {
+      return `selected menu contrast ${contrast.toFixed(2)}: ${selectedStyle.color} on ${selectedStyle.backgroundColor}`;
+    }
     return null;
   });
   if (layoutProblem) {
@@ -536,8 +568,12 @@ async function assertPortalAbort(page) {
   await page
     .getByText("请求结果未知。请先对账，不要重试写操作。")
     .waitFor({ timeout: 5_000 });
+  await page.getByText("写入结果未知，已禁止再次提交。").waitFor();
   if ((await page.getByText("The operation was aborted.").count()) !== 0) {
     throw new Error("native AbortError was shown as a definite failure");
+  }
+  if (!(await page.getByRole("button", { name: /写入新值/ }).isDisabled())) {
+    throw new Error("secret retry remained enabled after an unknown outcome");
   }
   if (
     !(await page.getByRole("combobox", { name: "当前 caller" }).isEnabled())

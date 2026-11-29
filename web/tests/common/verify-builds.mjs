@@ -86,12 +86,24 @@ function expectFailure(label, callback) {
 }
 
 function cssSelectors(source) {
+  if (/@(import|charset|namespace)\b/i.test(source)) {
+    throw new Error("CSS isolation contract rejects document-level at-rules");
+  }
   const selectors = [];
+  const nestedAtRules = /^@(media|supports|layer|container|scope|starting-style)\b/i;
+  const declarationOnlyAtRules = /^@(keyframes|-webkit-keyframes|font-face|counter-style|property)\b/i;
   function walk(block) {
+    block = block.replace(/@layer\s+[^;{}]+;/gi, "");
     let cursor = 0;
     while (cursor < block.length) {
       const open = block.indexOf("{", cursor);
-      if (open < 0) return;
+      if (open < 0) {
+        const trailing = block.slice(cursor).trim();
+        if (trailing && !trailing.startsWith("/*")) {
+          throw new Error("CSS contains an unsupported block-less fragment");
+        }
+        return;
+      }
       let depth = 0;
       let close = -1;
       for (let index = open; index < block.length; index += 1) {
@@ -105,9 +117,13 @@ function cssSelectors(source) {
       if (close < 0) throw new Error("Unbalanced CSS");
       const header = block.slice(cursor, open).trim();
       const body = block.slice(open + 1, close);
-      if (header.startsWith("@media")) {
+      if (nestedAtRules.test(header)) {
         walk(body);
-      } else if (!header.startsWith("@")) {
+      } else if (declarationOnlyAtRules.test(header)) {
+        // These at-rules cannot introduce DOM selectors.
+      } else if (header.startsWith("@")) {
+        throw new Error(`CSS contains unsupported at-rule: ${header.split(/\s/)[0]}`);
+      } else {
         selectors.push(...header.split(",").map((selector) => selector.trim()));
       }
       cursor = close + 1;
@@ -188,6 +204,12 @@ expectFailure("portal without App exposure", () => {
 expectFailure("unscoped application selector", () => {
   assertScopedApplicationCss(".hero { display: grid; }", "negative");
 });
+expectFailure("@layer selector scope bypass", () => {
+  assertScopedApplicationCss("@layer base { :root { color: red; } }", "negative");
+});
+expectFailure("blockless CSS import", () => {
+  assertScopedApplicationCss('@import url("host.css"); .app-shell { color: red; }', "negative");
+});
 
 await access(resolve(standaloneDir, "index.html"));
 await access(resolve(portalDir, "index.html"));
@@ -267,5 +289,5 @@ process.stdout.write(
     `${portalEntry.src} → ${portalEntry.file}\n` +
     "portal: shared main/App markers + ./App exposure + index + remoteEntry.js + HTTP smoke\n" +
     `CSS scope: app.css ${applicationCssSelectorCount} selectors, Portal ${portalCssSelectorCount} selectors; 0 unscoped\n` +
-    "negative controls: 3 failed as expected\n",
+    "negative controls: 5 failed as expected\n",
 );

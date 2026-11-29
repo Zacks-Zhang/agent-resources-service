@@ -48,6 +48,7 @@ export function SecretReferenceCard({
   const [value, setValue] = useState("");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [writeOutcomeUnknown, setWriteOutcomeUnknown] = useState(false);
   const [writeError, setWriteError] = useState<string | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
@@ -57,6 +58,7 @@ export function SecretReferenceCard({
     if (
       saving ||
       testing ||
+      writeOutcomeUnknown ||
       !canWrite ||
       !reference ||
       value.length === 0
@@ -72,6 +74,7 @@ export function SecretReferenceCard({
       setValue("");
       setSaving(true);
       setWriteError(null);
+      setWriteOutcomeUnknown(false);
       setTestResult(null);
       setProbeError(null);
     });
@@ -80,6 +83,12 @@ export function SecretReferenceCard({
       setReference(next);
       setEditing(false);
     } catch (cause) {
+      const unknown =
+        isApiTransportError(cause) && cause.outcomeUnknown === true;
+      if (unknown) {
+        setWriteOutcomeUnknown(true);
+        setEditing(false);
+      }
       setWriteError(
         cause instanceof Error ? cause.message : "secret 写入未完成，请先对账。",
       );
@@ -158,7 +167,9 @@ export function SecretReferenceCard({
               setEditing(true);
               setValue("");
             }}
-            disabled={saving || testing || !reference}
+            disabled={
+              saving || testing || writeOutcomeUnknown || !reference
+            }
           >
             写入新值
           </Button>
@@ -198,7 +209,7 @@ export function SecretReferenceCard({
               ref={secretInput}
               aria-label="新 secret 值"
               autoComplete="new-password"
-              disabled={saving}
+              disabled={saving || writeOutcomeUnknown}
               value={value}
               onChange={(event) => setValue(event.target.value)}
             />
@@ -208,7 +219,9 @@ export function SecretReferenceCard({
               type="primary"
               htmlType="submit"
               loading={saving}
-              disabled={testing || value.length === 0}
+              disabled={
+                testing || writeOutcomeUnknown || value.length === 0
+              }
             >
               保存引用
             </Button>
@@ -238,6 +251,14 @@ export function SecretReferenceCard({
             " · request " +
             testResult.requestId
           }
+        />
+      ) : null}
+      {writeOutcomeUnknown ? (
+        <Alert
+          type="warning"
+          showIcon
+          title="写入结果未知，已禁止再次提交。"
+          description="请先完成对账；可切换 caller 或重新加载会话后继续。"
         />
       ) : null}
       {writeError ? <Alert type="error" showIcon title={writeError} /> : null}
