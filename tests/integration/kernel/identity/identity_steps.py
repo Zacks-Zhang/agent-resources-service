@@ -434,6 +434,7 @@ def _seed_state(
 
 
 class ActorOptions(TypedDict, total=False):
+    actor_subject: str
     key_id: str
     key_fingerprint: str
     client_id: str
@@ -453,6 +454,7 @@ def _actor(
     client_id = options.get("client_id", seed.client_id)
     session_id = options.get("session_id", seed.session_id)
     session_epoch = options.get("session_epoch", "epoch-one")
+    actor_subject = options.get("actor_subject", "subject-one")
     chain = options.get("chain", (_delegation(seed, seed.grant_ref),))
     evidence_label = options.get("evidence_label", "initial-verification")
     caller = AuthenticatedCaller(
@@ -466,7 +468,7 @@ def _actor(
     context = ActorContext(
         source=ActorSource.CALLER_ASSERTION,
         actor_issuer=seed.issuer,
-        actor_subject="subject-one",
+        actor_subject=actor_subject,
         authenticated_client_id=client_id,
         end_user=EndUser("https://users.example.test", "user-one"),
         agent=Agent(seed.issuer, AGENT_ID),
