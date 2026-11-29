@@ -136,12 +136,13 @@ tenant、caller、resource、request、URL、用户、文档标题、prompt 和�
 
 ## 8. 可复现验证与清理
 
-以下命令均从仓库根目录执行。成功预期为退出码 0，除非单独注明。
-
 ### 8.1 环境
 
+以下命令均从仓库根目录执行。成功预期为退出码 0，除非单独注明。
+
 - Python 3.12.12 + `uv`。
-- 全量 pytest 需要可用的 Docker daemon、Compose 和空闲本地端口。
+- Docker daemon 可用，`docker compose` 可运行，`ARS_TEST_PORT` 未被占用。
+- PostgreSQL 16 客户端 `psql` 可用；container migration 使用容器内 `psql`，host migration 使用宿主 `psql`。
 - 本机 PostgreSQL 直连测试使用 `ARS_RUNTIME_POSTGRES_URL`，值是管理员数据库 URL；fixture 会创建 `kernel_quota_migrator`/`kernel_quota_app`、schema 并运行 migration。
 - 示例变量：
 
@@ -152,21 +153,9 @@ export ARS_TEST_DB=ars_f08
 export ARS_RUNTIME_POSTGRES_URL="postgresql://postgres:${POSTGRES_PASSWORD}@127.0.0.1:${ARS_TEST_PORT}/${ARS_TEST_DB}"
 ```
 
-### 8.2 聚焦 unit 与运行时 integration
+### 8.2 启动隔离 PostgreSQL 并有界等待就绪
 
-```bash
-uv sync --locked
-uv run pytest tests/unit/runtime_protection -q -o addopts='' \
-  --cov=src/ars/kernel/quota --cov=src/ars/kernel/observability \
-  --cov-branch --cov-report=term-missing --cov-fail-under=100
-uv run pytest tests/integration/runtime_protection -q -o addopts=''
-```
-
-预期：unit 命令退出 0 且新源码 statement/branch coverage 为 100%；integration 命令退出 0。慢 sink 回归在 unit 中真实运行 250ms sink 和悬挂 sink；Gherkin 场景使用同一后台 dispatcher 调度路径。
-
-### 8.3 PostgreSQL 16 首次 migration 与重复 migration
-
-启动隔离实例：
+从空卷开始启动。`pg_isready` 放在最多 30 次、每次 1 秒的循环中；容器已经健康时命令退出 0，超时则输出容器状态和最近日志并退出 1。不能把一次瞬时探针当作成功。
 
 ```bash
 docker volume create ars-f08-postgres-data
@@ -177,8 +166,36 @@ docker run --detach --name ars-f08-postgres \
   --publish "127.0.0.1:${ARS_TEST_PORT}:5432" \
   --volume ars-f08-postgres-data:/var/lib/postgresql/data \
   postgres:16.15
-docker exec ars-f08-postgres pg_isready -U postgres -d "${ARS_TEST_DB}"
+for attempt in {1..30}; do
+  if docker exec ars-f08-postgres pg_isready -t 1 -U postgres -d "${ARS_TEST_DB}" >/dev/null; then
+    printf 'PostgreSQL ready after %s attempt(s)\n' "${attempt}"
+    break
+  fi
+  if (( attempt == 30 )); then
+    docker inspect --format 'container status={{.State.Status}}' ars-f08-postgres
+    docker logs --tail 50 ars-f08-postgres
+    exit 1
+  fi
+  sleep 1
+done
 ```
+
+预期：上述块退出 0，并输出 `PostgreSQL ready after N attempt(s)`。第二次独立冷启动需先在本文 8.6 清理，再从 8.2 重跑；两次都必须通过相同的有界等待。
+
+### 8.3 聚焦 unit
+
+数据库已就绪后先运行不需要连接 PostgreSQL 的 runtime-protection unit，并检查新增源码的 statement/branch coverage：
+
+```bash
+uv sync --locked
+uv run pytest tests/unit/runtime_protection -q -o addopts='' \
+  --cov=src/ars/kernel/quota --cov=src/ars/kernel/observability \
+  --cov-branch --cov-report=term-missing --cov-fail-under=100
+```
+
+预期退出 0，且新源码 statement/branch coverage 为 100%。慢 sink 回归在 unit 中真实运行 250ms sink 和悬挂 sink；Gherkin 场景使用同一后台 dispatcher 调度路径。
+
+### 8.4 PostgreSQL 首次 integration、重复 migration 与重置
 
 空库首次运行 integration 时，fixture 会执行首次 expand migration：
 
@@ -186,7 +203,7 @@ docker exec ars-f08-postgres pg_isready -U postgres -d "${ARS_TEST_DB}"
 uv run pytest tests/integration/runtime_protection -q -o addopts=''
 ```
 
-预期首次运行退出 0。显式重复同一 migration 应为 no-op：
+预期首次运行退出 0。随后先执行容器网络命名空间中的 migration no-op：
 
 ```bash
 uv run python -m migrations._runner \
@@ -197,9 +214,9 @@ uv run python -m migrations._runner \
   -- docker exec -i ars-f08-postgres psql
 ```
 
-这里的前缀是 `docker exec`，所以 psql 运行在容器网络命名空间，数据库端口必须是容器内的 5432；宿主机映射端口 `${ARS_TEST_PORT}` 只用于 pytest 的 `ARS_RUNTIME_POSTGRES_URL`。预期退出 0；stdout 包含 `kernel_quota: expand revision 1 already applied`。
+该命令中的 `psql` 运行在容器网络命名空间，所以数据库端口必须是容器内的 5432；它预期退出 0，stdout 包含 `kernel_quota: expand revision 1 already applied`。
 
-若明确使用宿主 `psql`，应去掉 `docker exec` 前缀并使用宿主映射端口：
+再执行宿主网络命名空间中的 migration no-op：
 
 ```bash
 uv run python -m migrations._runner \
@@ -210,7 +227,9 @@ uv run python -m migrations._runner \
   -- psql
 ```
 
-重置空库后应再次首次执行：
+该命令使用宿主映射端口 `${ARS_TEST_PORT}`；它预期退出 0，stdout 同样包含 `kernel_quota: expand revision 1 already applied`。
+
+重置空库后再次首次执行：
 
 ```bash
 docker exec ars-f08-postgres dropdb -U postgres --if-exists "${ARS_TEST_DB}"
@@ -218,7 +237,31 @@ docker exec ars-f08-postgres createdb -U postgres "${ARS_TEST_DB}"
 uv run pytest tests/integration/runtime_protection -q -o addopts=''
 ```
 
-### 8.4 完整门禁
+随后在重置后的数据库上再次执行容器 migration：
+
+```bash
+uv run python -m migrations._runner \
+  --domain kernel_quota \
+  --directory migrations/kernel/quota \
+  --phase expand \
+  --database-url "postgresql://kernel_quota_migrator:${POSTGRES_PASSWORD}@127.0.0.1:5432/${ARS_TEST_DB}" \
+  -- docker exec -i ars-f08-postgres psql
+```
+
+再执行宿主 migration：
+
+```bash
+uv run python -m migrations._runner \
+  --domain kernel_quota \
+  --directory migrations/kernel/quota \
+  --phase expand \
+  --database-url "postgresql://kernel_quota_migrator:${POSTGRES_PASSWORD}@127.0.0.1:${ARS_TEST_PORT}/${ARS_TEST_DB}" \
+  -- psql
+```
+
+预期重置后的 integration 退出 0，并在空库再次完成首次 migration；随后容器与宿主重复 migration 均退出 0，stdout 均包含 `kernel_quota: expand revision 1 already applied`。
+
+### 8.5 完整门禁
 
 ```bash
 uv run ruff check .
@@ -228,11 +271,12 @@ uv run lint-imports
 uv run python scripts/check_module_size.py src --max-lines 400
 uv run pytest
 uv build
+git diff --check
 ```
 
 全部预期退出 0。完整 pytest 同时运行 unit、contract、Gherkin、PostgreSQL/RLS 与多 worker 测试；CI 必须绑定最终 HEAD。
 
-### 8.5 容器、卷和端口清理
+### 8.6 容器、卷和端口清理
 
 ```bash
 docker rm --force ars-f08-postgres
@@ -242,7 +286,7 @@ docker volume ls --filter name='^ars-f08-postgres-data$' --format '{{.Name}}'
 lsof -nP -iTCP:"${ARS_TEST_PORT}" -sTCP:LISTEN
 ```
 
-前两条清理命令预期退出 0（或资源已不存在）。`docker ps`/`docker volume ls` 预期退出 0 且无输出。`lsof` 在端口无监听时通常退出 1，也是预期；若退出 0 并列出进程，必须先定位并停止残留监听。
+8.2 成功后首次执行时，前两条清理命令预期退出 0；资源已经不存在时 Docker 可能返回非 0，必须结合随后查询判断。`docker ps`/`docker volume ls` 预期退出 0 且无输出。`lsof` 在端口无监听时通常退出 1，也是预期；若退出 0 并列出进程，必须先定位并停止残留监听。
 
 ## 9. UNCOVERED
 
