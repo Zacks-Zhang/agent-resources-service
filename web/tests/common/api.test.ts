@@ -107,6 +107,61 @@ describe("OpenAPI client request scope", () => {
     });
   });
 
+  it.each([
+    {
+      field: "summary object",
+      value: { ...unknownTaskFixture, summary: { text: "unexpected" } },
+    },
+    {
+      field: "requestId number",
+      value: { ...unknownTaskFixture, requestId: 42 },
+    },
+    {
+      field: "fractional revision",
+      value: { ...unknownTaskFixture, revision: 1.5 },
+    },
+    {
+      field: "negative revision",
+      value: { ...unknownTaskFixture, revision: -1 },
+    },
+    {
+      field: "invalid updatedAt",
+      value: { ...unknownTaskFixture, updatedAt: "not-a-date" },
+    },
+    {
+      field: "invalid calendar updatedAt",
+      value: { ...unknownTaskFixture, updatedAt: "2026-02-30T12:00:00Z" },
+    },
+  ])("rejects a task with invalid $field", async ({ value }) => {
+    const { fetcher } = captureRequests(
+      () =>
+        new Response(JSON.stringify(value), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const client = new ArsApiClient(platformCaller, { fetcher });
+    await expect(client.getTask("task-1")).rejects.toBeInstanceOf(ProblemDetailsError);
+  });
+
+  it("accepts valid optional task fields including zero revision", async () => {
+    const value = {
+      ...unknownTaskFixture,
+      summary: "Awaiting reconciliation",
+      requestId: "req-task-1",
+      revision: 0,
+    };
+    const { fetcher } = captureRequests(
+      () =>
+        new Response(JSON.stringify(value), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const client = new ArsApiClient(platformCaller, { fetcher });
+    await expect(client.getTask("task-1")).resolves.toEqual(value);
+  });
+
   it("marks secret PUT transport failure as outcome unknown", async () => {
     const fetcher = vi.fn(async () => {
       throw new TypeError("connection dropped");

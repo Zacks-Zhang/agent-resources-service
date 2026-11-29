@@ -42,7 +42,7 @@ npm run build creates both products and checks that their Vite manifests use the
 ## Security behavior
 
 - Caller options and scopes come from the BFF session. Switching caller rebuilds the request context and sends X-ARS-Caller-Id; the server remains the final authorization boundary.
-- RFC 9457 application/problem+json responses become a typed problem object with safe fallbacks.
+- RFC 9457 application/problem+json responses become a typed problem object with safe fallbacks. Task views validate `updatedAt`, `summary`, `requestId`, and safe integer `revision` values before they reach React rendering.
 - outcome_unknown is a distinct task state. Its reconciliation action does not automatically replay the original side effect.
 - Secret writes clear the password DOM and React state before awaiting the PUT; pending, success, and failure states never restore plaintext. Runtime guards reject unknown fields and enforce non-empty references, positive integer revisions, and RFC 3339 timestamps.
 - Caller switching is temporarily disabled while a secret PUT is pending. The original editor remains mounted so success, problem, and unknown-outcome feedback stays visible; switching is restored when the request settles.

@@ -157,7 +157,14 @@ export function assertTaskView(value: unknown): asserts value is TaskView {
     typeof value.id !== "string" ||
     typeof value.status !== "string" ||
     !statuses.includes(value.status) ||
-    typeof value.updatedAt !== "string"
+    typeof value.updatedAt !== "string" ||
+    !isValidDateTime(value.updatedAt) ||
+    (value.summary !== undefined && typeof value.summary !== "string") ||
+    (value.requestId !== undefined && typeof value.requestId !== "string") ||
+    (value.revision !== undefined &&
+      (typeof value.revision !== "number" ||
+        !Number.isSafeInteger(value.revision) ||
+        value.revision < 0))
   ) {
     throw contractViolation(
       "Task response contract violation",

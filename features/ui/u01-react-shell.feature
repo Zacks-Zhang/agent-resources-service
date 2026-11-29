@@ -31,6 +31,12 @@ Feature: ARS React application shell
     Then it shows the safe title, status, detail, request ID, and remediation
     And a missing optional problem field does not expose an exception
 
+  Scenario: Reject malformed task data before rendering
+    Given the BFF returns an optional task field with the wrong type
+    When the task response is validated
+    Then the client rejects the payload as a contract problem
+    And the application never renders an invalid React child
+
   Scenario: Reconcile an unknown task outcome
     Given a task has status outcome_unknown
     When the common task card renders
