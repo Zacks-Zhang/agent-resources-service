@@ -174,7 +174,18 @@ export function assertTaskView(value: unknown): asserts value is TaskView {
 }
 
 const rfc3339DateTime =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+
+function isLeapYear(year: number): boolean {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) {
+    return isLeapYear(year) ? 29 : 28;
+  }
+  return [4, 6, 9, 11].includes(month) ? 30 : 31;
+}
 
 function isValidDateTime(value: string): boolean {
   const match = rfc3339DateTime.exec(value);
@@ -189,19 +200,17 @@ function isValidDateTime(value: string): boolean {
   const second = Number(match[6]);
   const offsetHour = match[8] === undefined ? 0 : Number(match[8]);
   const offsetMinute = match[9] === undefined ? 0 : Number(match[9]);
-  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
 
   return (
     month >= 1 &&
     month <= 12 &&
     day >= 1 &&
-    day <= daysInMonth &&
+    day <= daysInMonth(year, month) &&
     hour <= 23 &&
     minute <= 59 &&
-    second <= 59 &&
+    second <= 60 &&
     offsetHour <= 23 &&
-    offsetMinute <= 59 &&
-    Number.isFinite(Date.parse(value))
+    offsetMinute <= 59
   );
 }
 

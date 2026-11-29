@@ -48,7 +48,7 @@ npm run build
 npm run test:browser
 ```
 
-`npm run build` 同时生成 standalone WebUI 与 Portal Module Federation remote，并对两个产物执行入口一致性和 HTTP smoke。`npm run test:browser` 使用真实 Vite server 检查桌面、移动、控制台、网络、溢出和重叠。
+`npm run build` 同时生成 standalone WebUI 与 Portal Module Federation remote，并对两个产物执行入口一致性和 HTTP smoke。`npm run test:browser` 先重建 standalone/Portal，再从 production `main.tsx` 与构建后 `remoteEntry.js` 的真实宿主入口检查桌面、移动、连续任务查询、控制台、网络、溢出、重叠和宿主 CSS 隔离。
 
 浏览器截图默认写入系统临时目录，普通 clone 不产生未跟踪证据文件。需要长期保留时使用 `WP253_EVIDENCE_DIR=/absolute/path npm run test:browser` 指定显式目录。
 

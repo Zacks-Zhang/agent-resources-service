@@ -117,6 +117,39 @@ describe("application identity boundary", () => {
     expect(screen.getByText("Secret 写入 不可用")).toBeInTheDocument();
   });
 
+  it("completes a second sequential task query without a timeout", async () => {
+    const user = userEvent.setup();
+    let request = 0;
+    const queryServices: AppServices = {
+      loadSession: async () => sessionFixture,
+      createApi(caller) {
+        const api = fixtureApi(caller.callerId);
+        return {
+          ...api,
+          getTask: async () => {
+            request += 1;
+            return request === 1
+              ? unknownTaskFixture
+              : { ...unknownTaskFixture, status: "running", summary: "second query result" };
+          },
+        };
+      },
+    };
+    render(<App services={queryServices} />);
+    await screen.findByRole("heading", {
+      name: platformCaller.callerId,
+      level: 3,
+    });
+    await user.type(screen.getByLabelText("任务 ID"), "task-shadow-42");
+
+    await user.click(screen.getByRole("button", { name: /查\s*询/ }));
+    expect(await screen.findByText("结果未知")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /查\s*询/ }));
+    expect(await screen.findByText("运行中")).toBeInTheDocument();
+    expect(screen.getByText("second query result")).toBeInTheDocument();
+    expect(request).toBe(2);
+  });
+
   it("discards a task response issued by the previous caller", async () => {
     const user = userEvent.setup();
     const pending = deferred<TaskView>();
@@ -480,6 +513,41 @@ describe("write-only secret and redacted probe", () => {
     expect(
       screen.getByText("请求结果未知。请先对账，不要重试写操作。"),
     ).toBeInTheDocument();
+  });
+
+  it("shows unknown feedback for a native secret PUT AbortError", async () => {
+    const user = userEvent.setup();
+    const delayedServices: AppServices = {
+      loadSession: async () => sessionFixture,
+      createApi(caller) {
+        const api = fixtureApi(caller.callerId);
+        return {
+          ...api,
+          writeSecret: async () => {
+            throw new DOMException("The operation was aborted.", "AbortError");
+          },
+        };
+      },
+    };
+    render(<App services={delayedServices} demo={demoFixture} />);
+    await screen.findByRole("heading", {
+      name: platformCaller.callerId,
+      level: 3,
+    });
+
+    await user.click(screen.getByRole("button", { name: /写入新值/ }));
+    await user.type(screen.getByLabelText("新 secret 值"), "native-abort-value");
+    await user.click(screen.getByRole("button", { name: "保存引用" }));
+
+    expect(
+      await screen.findByText("请求结果未知。请先对账，不要重试写操作。"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("The operation was aborted."),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("combobox", { name: "当前 caller" }),
+    ).toBeEnabled();
   });
 
   it("shows only a redacted allow-listed connection outcome", async () => {

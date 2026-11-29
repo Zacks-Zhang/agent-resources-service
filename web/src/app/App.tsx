@@ -151,6 +151,15 @@ function problemFrom(error: unknown): ProblemDetails | null {
   return null;
 }
 
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    error.name === "AbortError"
+  );
+}
+
 function AppError({ error }: { readonly error: unknown }) {
   const problem = problemFrom(error);
   if (problem) {
@@ -364,6 +373,11 @@ export function App({ services, demo }: AppProps) {
         setSecretReference(next);
       }
       return next;
+    } catch (error) {
+      if (isAbortError(error)) {
+        throw new ApiTransportError(true, error);
+      }
+      throw error;
     } finally {
       secretWritePendingRef.current = false;
       setSecretWritePending(false);
@@ -458,6 +472,7 @@ export function App({ services, demo }: AppProps) {
           onClose={() => setMobileOpen(false)}
           size={280}
           className="mobile-drawer"
+          getContainer={false}
           styles={{ body: { padding: 0, background: "#12372f" } }}
           title={null}
         >

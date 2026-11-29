@@ -85,8 +85,74 @@ function expectFailure(label, callback) {
   throw new Error(`Negative control unexpectedly passed: ${label}`);
 }
 
+function cssSelectors(source) {
+  const selectors = [];
+  function walk(block) {
+    let cursor = 0;
+    while (cursor < block.length) {
+      const open = block.indexOf("{", cursor);
+      if (open < 0) return;
+      let depth = 0;
+      let close = -1;
+      for (let index = open; index < block.length; index += 1) {
+        if (block[index] === "{") depth += 1;
+        if (block[index] === "}") depth -= 1;
+        if (depth === 0) {
+          close = index;
+          break;
+        }
+      }
+      if (close < 0) throw new Error("Unbalanced CSS");
+      const header = block.slice(cursor, open).trim();
+      const body = block.slice(open + 1, close);
+      if (header.startsWith("@media")) {
+        walk(body);
+      } else if (!header.startsWith("@")) {
+        selectors.push(...header.split(",").map((selector) => selector.trim()));
+      }
+      cursor = close + 1;
+    }
+  }
+  walk(source);
+  return selectors;
+}
+
+function assertScopedApplicationCss(source, label) {
+  const unsafe = cssSelectors(source).filter(
+    (selector) =>
+      selector !== ".app-shell" &&
+      !selector.startsWith(".app-shell ") &&
+      selector !== "body.ars-standalone-body",
+  );
+  if (unsafe.length > 0) {
+    throw new Error(`${label} contains unscoped selectors: ${unsafe.join(", ")}`);
+  }
+  return cssSelectors(source).length;
+}
+
+const applicationCss = await readFile(
+  resolve(root, "src/app/app.css"),
+  "utf8",
+);
+const applicationCssSelectorCount = assertScopedApplicationCss(applicationCss, "app.css");
+
 const standaloneManifest = await readManifest(standaloneDir);
 const portalManifest = await readManifest(portalDir);
+const portalCssFiles = [
+  ...new Set(
+    Object.values(portalManifest).flatMap((entry) => entry.css ?? []),
+  ),
+];
+if (portalCssFiles.length === 0) {
+  throw new Error("Portal manifest did not reference any CSS");
+}
+let portalCssSelectorCount = 0;
+for (const cssFile of portalCssFiles) {
+  portalCssSelectorCount += assertScopedApplicationCss(
+    await readFile(resolve(portalDir, cssFile), "utf8"),
+    "Portal CSS " + cssFile,
+  );
+}
 const standaloneEntry = assertManifestEntry(
   standaloneManifest,
   "index.html",
@@ -115,6 +181,9 @@ const portalWithoutAppEntry = structuredClone(portalManifest);
 delete portalWithoutAppEntry["App.tsx"];
 expectFailure("portal without App exposure", () => {
   assertPortalAppExposure(portalWithoutAppEntry, portalRemoteEntrySource);
+});
+expectFailure("unscoped application selector", () => {
+  assertScopedApplicationCss(".hero { display: grid; }", "negative");
 });
 
 await access(resolve(standaloneDir, "index.html"));
@@ -194,5 +263,6 @@ process.stdout.write(
     "standalone: shared main/App markers + index only + HTTP smoke\n" +
     `${portalEntry.src} → ${portalEntry.file}\n` +
     "portal: shared main/App markers + ./App exposure + index + remoteEntry.js + HTTP smoke\n" +
-    "negative controls: 2 failed as expected\n",
+    `CSS scope: app.css ${applicationCssSelectorCount} selectors, Portal ${portalCssSelectorCount} selectors; 0 unscoped\n` +
+    "negative controls: 3 failed as expected\n",
 );

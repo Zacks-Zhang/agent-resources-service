@@ -42,6 +42,7 @@ Feature: ARS React application shell
     When the common task card renders
     Then it uses a dedicated unknown-outcome state
     And it offers a reconciliation action without automatically replaying the operation
+    And a second sequential task query completes independently of the first
 
   Scenario: Write a secret without reading it back
     Given an operator can replace a secret reference
@@ -56,6 +57,7 @@ Feature: ARS React application shell
     And the form save control is disabled while a connection test is pending
     And the original editor remains mounted to show success, error, or unknown outcome
     And a 5xx secret write response remains outcome_unknown
+    And a native AbortError during the PUT remains outcome_unknown in the UI
     And running a connection test does not clear an unknown-write warning
     And caller switching is restored after the write settles
     And the value is sent only in the write request
@@ -66,8 +68,9 @@ Feature: ARS React application shell
     Given a secret reference has a connection test
     When the test completes
     Then the UI accepts only a redacted result with an allow-listed outcome
-    And the checkedAt value must be a valid RFC 3339 calendar date-time
-    And an invalid checkedAt becomes a contract problem rather than success
+    And the checkedAt value must be a complete RFC 3339 calendar date-time
+    And lowercase t/z, leap second 60, and arbitrary fractional precision are accepted
+    And empty, date-only, timezone-free, hour-24, invalid-calendar, and non-string values become contract problems rather than success
     And it never renders provider credentials or token material
     And a transport failure is not described as an unknown secret write
     And a read-only probe transport failure remains safe to retry
@@ -77,4 +80,6 @@ Feature: ARS React application shell
     When both builds complete
     Then each manifest identifies the same application entry
     And only the Portal build publishes a locked-version Module Federation remoteEntry
-    And importing the Portal remote leaves host document styles unchanged
+    And every distributed application selector is confined below .app-shell
+    And a real host records unchanged computed styles before and after remote load, mount, and unmount
+    And Chromium enters through production main.tsx and the built remoteEntry in desktop and mobile viewports

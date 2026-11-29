@@ -162,6 +162,22 @@ describe("OpenAPI client request scope", () => {
     await expect(client.getTask("task-1")).resolves.toEqual(value);
   });
 
+  it("marks native secret PUT AbortError as outcome unknown", async () => {
+    const fetcher = vi.fn(async () => {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }) as typeof fetch;
+    const client = new ArsApiClient(platformCaller, { fetcher });
+
+    const error = await client
+      .writeSecret(secretFixture.reference, "write-only-value")
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ApiTransportError);
+    expect((error as ApiTransportError).outcomeUnknown).toBe(true);
+    expect((error as Error).message).toBe(
+      "请求结果未知。请先对账，不要重试写操作。",
+    );
+  });
+
   it("marks secret PUT transport failure as outcome unknown", async () => {
     const fetcher = vi.fn(async () => {
       throw new TypeError("connection dropped");
@@ -265,9 +281,24 @@ describe("scope and response safety", () => {
   });
 
   it.each([
+    "2026-11-23t15:21:00z",
+    "2026-12-31T23:59:60Z",
+    "2026-11-23T15:21:00.12345678901234567890Z",
+    "2026-11-23T15:21:00.12345678901234567890+08:00",
+  ])("accepts RFC 3339 checkedAt value %s", (checkedAt) => {
+    expect(() =>
+      assertConnectionTestResult({ ...connectionFixture, checkedAt }),
+    ).not.toThrow();
+  });
+
+  it.each([
     { field: "missing checkedAt", value: { ...connectionFixture, checkedAt: undefined } },
     { field: "empty checkedAt", value: { ...connectionFixture, checkedAt: "" } },
     { field: "invalid checkedAt", value: { ...connectionFixture, checkedAt: "not-a-date" } },
+    { field: "date only", value: { ...connectionFixture, checkedAt: "2026-11-23" } },
+    { field: "missing timezone", value: { ...connectionFixture, checkedAt: "2026-11-23T15:21:00" } },
+    { field: "24 hour", value: { ...connectionFixture, checkedAt: "2026-11-23T24:00:00Z" } },
+    { field: "wrong checkedAt type", value: { ...connectionFixture, checkedAt: 42 } },
     {
       field: "invalid calendar checkedAt",
       value: { ...connectionFixture, checkedAt: "2026-02-30T12:00:00Z" },

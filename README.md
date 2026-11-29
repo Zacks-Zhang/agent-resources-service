@@ -7,7 +7,7 @@
 ## 当前能力
 
 - `GET /health`：返回服务健康状态。
-- 同一 React 应用可作为独立 WebUI 或 Portal remote 构建，并展示权限、RFC 9457 错误、任务对账和只写 secret 的公共组件；Portal 样式限制在应用根，不修改宿主文档。
+- 同一 React 应用可作为独立 WebUI 或 Portal remote 构建，并展示权限、RFC 9457 错误、任务对账和只写 secret 的公共组件；Portal 可分发样式全部限制在 `.app-shell` 前缀内，不修改宿主文档。
 
 ## 环境要求
 
@@ -89,6 +89,8 @@ npm run build 从同一 src/app/main.tsx 入口生成：
 
 - web/dist/standalone：独立 WebUI。
 - web/dist/portal：带锁版 Module Federation remoteEntry.js 的 Portal remote。
+
+`npm run test:browser` 会重建两个产物，从 production `main.tsx` standalone 入口和构建后 `remoteEntry.js` 的真实宿主入口在桌面 1440x900、移动 390x844 运行 Chromium，并验证宿主同名节点的 computed style 在远端加载、挂载和卸载前后不变。
 
 Portal 生产接入还要求 Foundation Manifest 的 entry、artifact digest、signature、required URN、Shell 版本范围与 API contract version 校验。真实 Foundation/Portal 宿主、后端 OpenAPI/RLS、生产部署与 provider、U02-U04 完整页面和人工 QA 仍未覆盖。
 
