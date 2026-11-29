@@ -119,17 +119,28 @@ def _validate_delegation_revocation_bijection(
     payload: Mapping[str, object],
     caller: AuthenticatedCaller,
 ) -> None:
-    active = _facts(payload, "delegations", caller)
+    requested = _facts(payload, "delegations", caller)
     evidence = _facts(payload, "revoked_delegations", caller)
     revocations = [
         revocation
         for revocation in _facts(payload, "revocations", caller)
         if revocation.get("subject_kind") == "DELEGATION"
     ]
-    active_keys = _delegation_keys(
-        active,
+    requested_keys = _delegation_keys(
+        requested,
         issuer_field="issuer",
         id_field="grant_ref",
+    )
+    requested_states = tuple(_text(fact.get("state")) for fact in requested)
+    active_keys = tuple(
+        key
+        for key, state in zip(requested_keys, requested_states, strict=True)
+        if state in {"ACTIVE", "RETIRING"}
+    )
+    revoked_requested_keys = tuple(
+        key
+        for key, state in zip(requested_keys, requested_states, strict=True)
+        if state == "REVOKED"
     )
     evidence_keys = _delegation_keys(
         evidence,
@@ -142,14 +153,19 @@ def _validate_delegation_revocation_bijection(
         id_field="subject_id",
     )
     if (
-        len(active_keys) != len(set(active_keys))
+        any(state not in {"ACTIVE", "RETIRING", "REVOKED"} for state in requested_states)
+        or len(requested_keys) != len(set(requested_keys))
         or len(evidence_keys) != len(set(evidence_keys))
         or len(revocation_keys) != len(set(revocation_keys))
         or set(active_keys) & set(evidence_keys)
+        or not set(revoked_requested_keys) <= set(evidence_keys)
         or set(evidence_keys) != set(revocation_keys)
     ):
         raise ValueError("invalid delegation revocation evidence") from None
     evidence_by_key = dict(zip(evidence_keys, evidence, strict=True))
+    requested_by_key = dict(zip(requested_keys, requested, strict=True))
+    if any(requested_by_key[key] != evidence_by_key[key] for key in revoked_requested_keys):
+        raise ValueError("invalid delegation revocation evidence") from None
     for key, revocation in zip(revocation_keys, revocations, strict=True):
         row = evidence_by_key[key]
         revision = positive_integer(

@@ -234,10 +234,13 @@ snapshot_digest = sha256: + lowercase_hex(
 `array_position` 返回，禁止按 grant_ref 字典序重排，Python 也不得再次排序。逐跳 correlation
 按同一索引比较。当前链之外已撤销的 delegation 进入独立 `revoked_delegations` 闭合证据数组，
 按稳定 issuer/grant_ref 顺序返回；该数组只用于证明撤销链连续，不能进入当前授权上下文。
-`delegations` 与 `revoked_delegations` 必须键集合不相交；后者与该快照中的
+requested `delegations` 中 `ACTIVE/RETIRING` 事实必须与 `revoked_delegations` 键集合不相交；
+requested `REVOKED` 事实只允许与同键 evidence 重叠，且两份事实必须完全一致。未知 requested
+state 或缺少对应 evidence 均使 fence 不可用。`revoked_delegations` 与该快照中的
 `subject_kind=DELEGATION` revocations 必须一一对应，不允许重复、孤儿或额外行。每个键的
 `fact_revision`、事实 revision/revocation_revision、`revoked_at` 以及 subject issuer/id 必须
-精确相等，任一不一致都在 Task 查询前使 fence 不可用。
+精确相等，任一不一致都在 Task 查询前使 fence 不可用。通过该结构闭合后的 REVOKED requested
+delegation仍按已撤销认证失败处理，不得降级为可用性错误。
 scope 等集合先按该事实的冻结表示排序，缺失和 null 不合并。caller 必须验证 tenant/caller、contract version、每个必需
 事实、revoked 终态及重算后的 digest。响应无法形成可信快照（版本/digest/结构/终止状态不
 一致）时是 `task_authorization_unavailable`；快照可信且完整地证明所需事实已撤销时，是当前

@@ -31,8 +31,21 @@ from ars.kernel.identity.fence import (
     seal_snapshot_payload,
     snapshot_from_payload,
 )
+from ars.kernel.identity.gate import TaskEntryAuthorizer
+from ars.kernel.identity.gate_ports import (
+    AuthenticationRequired,
+    TaskAuthorizationQuery,
+    TaskAuthorizationRecord,
+    TaskEntryRequest,
+)
 from ars.kernel.identity.jws import public_key_fingerprint
-from ars.kernel.identity.models import ActorContext, ActorSource
+from ars.kernel.identity.models import (
+    ActorContext,
+    ActorSource,
+    ActorVerificationEvidence,
+    VerifiedActor,
+)
+from ars.kernel.identity.policies import PolicyDecision, VerifiedPolicySnapshot
 from ars.kernel.identity.primitives import (
     Agent,
     AuthenticatedCaller,
@@ -50,6 +63,12 @@ CHAIN_ISSUERS = (
 )
 REVOKED_UNRELATED_REF = "grant-other-revoked"
 SECOND_REVOKED_UNRELATED_REF = "grant-first-revoked"
+ACTION = "mcp.task.get"
+RESOURCE = "task:delegation-order"
+DOMAIN = "mcp"
+PROVIDER_ID = "provider-delegation-order"
+PROVIDER_REVISION = "revision-one"
+HTTP_UNAUTHORIZED = 401
 
 
 async def _register_chain(
@@ -225,6 +244,59 @@ def _caller_only_requirement(seed: Seed) -> FenceRequirement:
     )
 
 
+class _UnusedTaskLookup:
+    async def lookup(self, query: TaskAuthorizationQuery) -> TaskAuthorizationRecord | None:
+        raise AssertionError(f"task lookup must not run: {query}")
+
+
+def _gate_inputs(
+    seed: Seed,
+    chain: tuple[DelegationEntry, ...],
+    now: datetime,
+) -> tuple[VerifiedActor, VerifiedPolicySnapshot, TaskEntryRequest]:
+    requirement = _requirement(seed, chain)
+    actor = VerifiedActor(
+        authenticated_caller=requirement.caller,
+        workspace_id="workspace-one",
+        actor_context=requirement.actor_context,
+        evidence=ActorVerificationEvidence(
+            verified_at=now - timedelta(seconds=1),
+            observed_at=now - timedelta(seconds=2),
+            assertion_jti_digest=digest("delegation-order-jti"),
+            access_token_jti_digest=digest("delegation-order-token"),
+            introspection_observed_at=None,
+            introspection_fingerprint=None,
+            verification_library_version="joserfc-1.8.0",
+            instance_id="delegation-order-instance",
+            request_id="delegation-order-request",
+        ),
+        effective_scopes=(READ_SCOPE,),
+    )
+    policy = VerifiedPolicySnapshot(
+        tenant_id=seed.scope.tenant_id,
+        caller_id=seed.scope.caller_id,
+        policy_revision="policy-chain",
+        observed_at=now - timedelta(seconds=1),
+        not_after=now + timedelta(minutes=5),
+        action=ACTION,
+        resource=RESOURCE,
+        allowed_scopes=(READ_SCOPE,),
+        decision=PolicyDecision.ALLOW,
+        verification_digest=digest("delegation-order-policy"),
+    )
+    request = TaskEntryRequest(
+        action=ACTION,
+        resource=RESOURCE,
+        effective_scopes=(READ_SCOPE,),
+        expected_policy_revision="policy-chain",
+        domain=DOMAIN,
+        provider_config_id=PROVIDER_ID,
+        provider_revision=PROVIDER_REVISION,
+        task_id=None,
+    )
+    return actor, policy, request
+
+
 async def _payload_in_chain_order(
     session_factory: async_sessionmaker[AsyncSession],
     seed: Seed,
@@ -359,9 +431,24 @@ async def test_revoked_unrelated_delegation_does_not_break_other_fences(
     ] == [current_chain[0].grant_ref]
 
     revoked_chain = (replace(current_chain[0], grant_ref=REVOKED_UNRELATED_REF),)
+    revoked_requirement = _requirement(seed, revoked_chain)
+    actor, policy, request = _gate_inputs(
+        seed,
+        revoked_chain,
+        revoked_requirement.policy_observed_at,
+    )
     async with identity_transaction(session_factory, seed.scope) as session:
-        with pytest.raises(FenceUnavailable):
-            await IdentityFenceRepository(session).get_current(_requirement(seed, revoked_chain))
+        with pytest.raises(AuthenticationRequired) as caught:
+            await TaskEntryAuthorizer(
+                _UnusedTaskLookup(),
+                IdentityFenceRepository(session),
+            ).authorize(
+                actor,
+                policy,
+                request,
+                now=revoked_requirement.policy_observed_at,
+            )
+    assert caught.value.status_code == HTTP_UNAUTHORIZED
 
 
 @pytest.mark.asyncio
@@ -469,3 +556,37 @@ async def test_delegation_revocation_evidence_fields_must_match_exactly(
             revocation["subject_id"] = "other-grant"
         with pytest.raises(FenceUnavailable):
             snapshot_from_payload(seal_snapshot_payload(changed), requirement)
+
+
+@pytest.mark.asyncio
+async def test_requested_revoked_delegation_requires_valid_exact_evidence(
+    session_factory: async_sessionmaker[AsyncSession],
+    identity_scope: IdentityScope,
+) -> None:
+    seed, current_chain, payload = await _snapshot_with_one_revoked_unrelated_delegation(
+        session_factory,
+        identity_scope,
+    )
+    evidence = cast(list[dict[str, object]], deepcopy(payload["revoked_delegations"]))[0]
+    revoked_chain = (replace(current_chain[0], grant_ref=REVOKED_UNRELATED_REF),)
+    requirement = _requirement(seed, revoked_chain)
+
+    unknown_state = deepcopy(payload)
+    unknown = deepcopy(evidence)
+    unknown["state"] = "UNKNOWN"
+    unknown_state["delegations"] = [unknown]
+    with pytest.raises(FenceUnavailable):
+        snapshot_from_payload(seal_snapshot_payload(unknown_state), requirement)
+
+    missing_evidence = deepcopy(payload)
+    missing_evidence["delegations"] = [deepcopy(evidence)]
+    missing_evidence["revoked_delegations"] = []
+    with pytest.raises(FenceUnavailable):
+        snapshot_from_payload(seal_snapshot_payload(missing_evidence), requirement)
+
+    mismatched_requested = deepcopy(payload)
+    requested = deepcopy(evidence)
+    requested["revision"] = cast(int, requested["revision"]) + 1
+    mismatched_requested["delegations"] = [requested]
+    with pytest.raises(FenceUnavailable):
+        snapshot_from_payload(seal_snapshot_payload(mismatched_requested), requirement)
