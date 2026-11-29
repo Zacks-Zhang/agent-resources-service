@@ -204,6 +204,7 @@
               "queued",
               "running",
               "input_required",
+              "cancel_requested",
               "succeeded",
               "failed",
               "cancelled",

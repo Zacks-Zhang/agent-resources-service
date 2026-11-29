@@ -117,7 +117,7 @@ export interface components {
         TaskView: {
             id: string;
             /** @enum {string} */
-            status: "queued" | "running" | "input_required" | "succeeded" | "failed" | "cancelled" | "outcome_unknown";
+            status: "queued" | "running" | "input_required" | "cancel_requested" | "succeeded" | "failed" | "cancelled" | "outcome_unknown";
             summary?: string;
             /** Format: date-time */
             updatedAt: string;

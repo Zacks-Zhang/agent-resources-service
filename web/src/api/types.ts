@@ -109,7 +109,8 @@ export function assertSessionContext(
       !Array.isArray(caller.scopes) ||
       !caller.scopes.every(
         (scope) => typeof scope === "string" && scope.length > 0,
-      )
+      ) ||
+      new Set(caller.scopes).size !== caller.scopes.length
     ) {
       throw contractViolation(
         "Session contract violation",
@@ -134,6 +135,15 @@ export function assertSessionContext(
 }
 
 export function requestScopeForCaller(caller: CallerAccess): RequestScope {
+  if (
+    caller.scopes.some((scope) => scope.length === 0) ||
+    new Set(caller.scopes).size !== caller.scopes.length
+  ) {
+    throw contractViolation(
+      "Session contract violation",
+      "Caller access scopes must be non-empty and unique",
+    );
+  }
   return Object.freeze({
     callerId: caller.callerId,
     tenantId: caller.tenantId,
@@ -147,6 +157,7 @@ export function assertTaskView(value: unknown): asserts value is TaskView {
     "queued",
     "running",
     "input_required",
+    "cancel_requested",
     "succeeded",
     "failed",
     "cancelled",

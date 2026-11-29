@@ -43,6 +43,18 @@ Feature: ARS React application shell
     Then the client rejects the payload as a contract problem
     And the application never renders an invalid React child
 
+  Scenario: Recognize the complete frozen task status vocabulary
+    Given the BFF returns a task in any frozen status
+    When the application gets or reconciles that task
+    Then every status is accepted by the typed contract
+    And cancel_requested is visibly rendered as cancellation pending
+
+  Scenario: Reject duplicate caller scopes
+    Given the BFF repeats a scope in CallerAccess.scopes
+    When the session contract is validated
+    Then the client rejects the session as a contract problem
+    And caller controls are not rendered with duplicate scope keys
+
   Scenario: Reconcile an unknown task outcome
     Given a task has status outcome_unknown
     When the common task card renders

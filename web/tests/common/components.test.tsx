@@ -274,6 +274,39 @@ describe("task unknown outcome", () => {
   });
 });
 
+describe("frozen task status vocabulary", () => {
+  const statusCases = [
+    { status: "queued", label: "排队中" },
+    { status: "running", label: "运行中" },
+    { status: "input_required", label: "需要输入" },
+    { status: "cancel_requested", label: "取消已请求" },
+    { status: "succeeded", label: "已完成" },
+    { status: "failed", label: "已失败" },
+    { status: "cancelled", label: "已取消" },
+    { status: "outcome_unknown", label: "结果未知" },
+  ] as const satisfies ReadonlyArray<{
+    status: TaskView["status"];
+    label: string;
+  }>;
+
+  it.each(statusCases)("renders $status as $label", ({ status, label }) => {
+    render(
+      <TaskStatusCard task={{ ...unknownTaskFixture, status }} />,
+    );
+    expect(screen.getByText(label, { exact: true })).toBeInTheDocument();
+  });
+
+  it("rejects duplicate scopes before rendering caller controls", async () => {
+    const duplicateSession = structuredClone(sessionFixture);
+    duplicateSession.callers[0]!.scopes = ["tasks:read", "tasks:read"];
+    render(<App services={services(async () => duplicateSession)} />);
+
+    expect(await screen.findByLabelText("RFC 9457 错误")).toBeInTheDocument();
+    expect(screen.getByText("Session contract violation")).toBeInTheDocument();
+    expect(screen.queryByText("Platform Operations")).not.toBeInTheDocument();
+  });
+});
+
 describe("write-only secret and redacted probe", () => {
   it("does not submit without a concrete secret reference", () => {
     render(

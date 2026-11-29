@@ -40,6 +40,13 @@ const taskFixture = {
   revision: 7,
 };
 
+const cancelRequestedTaskFixture = {
+  ...taskFixture,
+  status: "cancel_requested",
+  summary: "已持久化取消请求，等待执行器确认。",
+  revision: 8,
+};
+
 const secretFixture = {
   reference: "secret://tenant-lab/provider/key",
   updatedAt: "2026-11-23T15:12:00Z",
@@ -130,7 +137,11 @@ async function startProductServer(
     ) {
       state.taskQueries += 1;
       const id = decodeURIComponent(url.pathname.split("/").at(-1));
-      json(response, 200, { ...taskFixture, id });
+      const task =
+        state.taskQueries % 2 === 1
+          ? taskFixture
+          : cancelRequestedTaskFixture;
+      json(response, 200, { ...task, id });
       return;
     }
     if (
@@ -276,7 +287,7 @@ function portalHostHtml(caseName, sharedMapPath) {
           const React = await resolveShared("react");
           const ReactDOM = await resolveShared("react-dom/client");
           const session = ${JSON.stringify(sessionFixture)};
-          const task = ${JSON.stringify(taskFixture)};
+          const task = ${JSON.stringify(cancelRequestedTaskFixture)};
           const secret = ${JSON.stringify(secretFixture)};
           const problem = ${JSON.stringify(problemFixture)};
           const demo = {
@@ -513,7 +524,8 @@ async function assertStandalone(page, label) {
         `${label} task query ${query} returned ${response.status()}`,
       );
     }
-    await page.getByText("结果未知", { exact: true }).waitFor({ timeout: 5_000 });
+    const expectedStatus = query === 1 ? "结果未知" : "取消已请求";
+    await page.getByText(expectedStatus, { exact: true }).waitFor({ timeout: 5_000 });
   }
   await page.waitForFunction(
     () => !document.querySelector("button.ant-btn-loading"),
@@ -531,6 +543,7 @@ async function assertStandalone(page, label) {
 
 async function assertPortalHost(page, label) {
   await page.locator("#root .app-shell").waitFor({ timeout: 15_000 });
+  await page.getByText("取消已请求", { exact: true }).waitFor();
   const state = await page.evaluate(() => window.__portalState);
   if (state.error) {
     throw new Error(`${label} Portal host failed: ${state.error}`);

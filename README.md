@@ -7,7 +7,7 @@
 ## 当前能力
 
 - `GET /health`：返回服务健康状态。
-- 同一 React 应用可作为独立 WebUI 或 Portal remote 构建，并展示权限、RFC 9457 错误、任务对账和只写 secret 的公共组件；Portal 可分发样式全部限制在 `.app-shell` 前缀内，不修改宿主文档。
+- 同一 React 应用可作为独立 WebUI 或 Portal remote 构建，并展示权限、RFC 9457 错误、完整冻结任务状态（含 `cancel_requested`）、任务对账和只写 secret 的公共组件；BFF session 的 caller scope 必须唯一，Portal 可分发样式全部限制在 `.app-shell` 前缀内，不修改宿主文档。
 
 ## 环境要求
 

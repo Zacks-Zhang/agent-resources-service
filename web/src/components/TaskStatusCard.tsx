@@ -1,5 +1,6 @@
 import {
   CheckCircleOutlined,
+  ClockCircleOutlined,
   CloseCircleOutlined,
   LoadingOutlined,
   QuestionCircleOutlined,
@@ -30,6 +31,11 @@ const statusMeta: Record<
     label: "需要输入",
     color: "gold",
     icon: <WarningOutlined />,
+  },
+  cancel_requested: {
+    label: "取消已请求",
+    color: "warning",
+    icon: <ClockCircleOutlined />,
   },
   succeeded: {
     label: "已完成",

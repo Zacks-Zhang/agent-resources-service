@@ -5,6 +5,7 @@ import {
   assertConnectionTestResult,
   assertSecretReference,
   requestScopeForCaller,
+  type TaskStatus,
 } from "../../src/api/types";
 import {
   connectionFixture,
@@ -75,6 +76,28 @@ describe("OpenAPI client request scope", () => {
     expect(requests[1]?.headers.get("X-ARS-Caller-Id")).toBe(
       docsCaller.callerId,
     );
+  });
+
+  it("rejects duplicate scopes in the server session", async () => {
+    const duplicateScopes = structuredClone(sessionFixture);
+    duplicateScopes.callers[0]!.scopes = ["tasks:read", "tasks:read"];
+    const { fetcher } = captureRequests(
+      () =>
+        new Response(JSON.stringify(duplicateScopes), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    await expect(loadBffSession({ fetcher })).rejects.toMatchObject({
+      problem: { title: "Session contract violation", status: 502 },
+    });
+    expect(() =>
+      requestScopeForCaller({
+        ...platformCaller,
+        scopes: ["tasks:read", "tasks:read"],
+      }),
+    ).toThrow(/Session contract violation/);
   });
 
   it("maps RFC 9457 responses to a typed problem error", async () => {
@@ -161,6 +184,36 @@ describe("OpenAPI client request scope", () => {
     const client = new ArsApiClient(platformCaller, { fetcher });
     await expect(client.getTask("task-1")).resolves.toEqual(value);
   });
+
+  const frozenTaskStatuses: readonly TaskStatus[] = [
+    "queued",
+    "running",
+    "input_required",
+    "cancel_requested",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "outcome_unknown",
+  ];
+
+  it.each(frozenTaskStatuses)(
+    "accepts frozen task status %s for getTask and reconcileTask",
+    async (status) => {
+      const value = { ...unknownTaskFixture, status };
+      const { fetcher, requests } = captureRequests(
+        () =>
+          new Response(JSON.stringify(value), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      );
+      const client = new ArsApiClient(platformCaller, { fetcher });
+
+      await expect(client.getTask("task-1")).resolves.toEqual(value);
+      await expect(client.reconcileTask("task-1")).resolves.toEqual(value);
+      expect(requests).toHaveLength(2);
+    },
+  );
 
   it("marks native secret PUT AbortError as outcome unknown", async () => {
     const fetcher = vi.fn(async () => {

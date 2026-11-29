@@ -37,6 +37,7 @@ import {
   isApiTransportError,
   isProblemDetailsError,
 } from "../api/problem";
+import { assertSessionContext } from "../api/types";
 import type {
   CommonApi,
   ProblemDetails,
@@ -212,6 +213,7 @@ export function App({ services, demo }: AppProps) {
     void services
       .loadSession()
       .then((session) => {
+        assertSessionContext(session);
         if (cancelled) {
           return;
         }
