@@ -1616,6 +1616,39 @@ BEGIN
                 AND delegation.caller_id = fence.caller_id
                 AND delegation.grant_ref = ANY (p_delegation_grant_refs)
         ), '[]'::jsonb),
+        'revoked_delegations', COALESCE((
+            SELECT jsonb_agg(jsonb_build_object(
+                'tenant_id', delegation.tenant_id,
+                'caller_id', delegation.caller_id,
+                'grant_ref', delegation.grant_ref,
+                'issuer', delegation.issuer,
+                'subject', delegation.subject,
+                'audience', delegation.audience,
+                'client_id', delegation.client_id,
+                'scope_digest', delegation.scope_digest,
+                'allowed_scopes', delegation.scopes,
+                'expires_at', delegation.expires_at,
+                'verification_key_id', delegation.delegation_key_id,
+                'verification_key_fingerprint', signing_key.key_fingerprint,
+                'verification_key_revision', signing_key.revision,
+                'verification_key_state', signing_key.state,
+                'verification_key_not_before', signing_key.not_before,
+                'verification_key_not_after', signing_key.not_after,
+                'state', delegation.state,
+                'revision', delegation.revision,
+                'revocation_revision', delegation.revocation_revision,
+                'revoked_at', delegation.revoked_at
+            ) ORDER BY delegation.grant_ref COLLATE "C")
+            FROM identity.caller_delegations delegation
+            JOIN identity.caller_actor_signing_keys signing_key
+                ON signing_key.tenant_id = delegation.tenant_id
+                AND signing_key.caller_id = delegation.caller_id
+                AND signing_key.issuer = delegation.delegation_key_issuer
+                AND signing_key.key_id = delegation.delegation_key_id
+            WHERE delegation.tenant_id = fence.tenant_id
+                AND delegation.caller_id = fence.caller_id
+                AND delegation.state = 'REVOKED'
+        ), '[]'::jsonb),
         'revocations', COALESCE((
             SELECT jsonb_agg(to_jsonb(revocation) ORDER BY
                 revocation.fence_epoch, revocation.revocation_id)

@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from uuid import UUID
 
+from ._models import FenceUnavailable
 from ._validation import aware_utc, ensure_digest, positive_integer
 from .primitives import AuthenticatedCaller, DelegationEntry, SessionIdentity
 
@@ -27,6 +28,20 @@ def _time(value: object) -> datetime:
         return aware_utc(datetime.fromisoformat(value.replace("Z", "+00:00")), "revocation")
     except ValueError as error:
         raise ValueError("invalid snapshot time") from error
+
+
+def require_snapshot_scope(fact: Mapping[str, object], *, tenant_id: str, caller_id: str) -> None:
+    if fact.get("tenant_id") != tenant_id or fact.get("caller_id") != caller_id:
+        raise FenceUnavailable() from None
+
+
+def normalize_revoked_delegations(
+    values: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    keys = [(item.get("issuer"), item.get("grant_ref")) for item in values]
+    if len(keys) != len(set(keys)) or any(item.get("state") != "REVOKED" for item in values):
+        raise FenceUnavailable() from None
+    return sorted(values, key=lambda item: (item["issuer"], item["grant_ref"]))
 
 
 def _facts(
@@ -197,7 +212,7 @@ def _validate_revoked_subject(
             "CALLER_CLIENT": ("clients", "client_id"),
             "ISSUER_SCOPE": ("issuer_scopes", "issuer"),
             "SIGNING_KEY": ("signing_keys", "key_id"),
-            "DELEGATION": ("delegations", "grant_ref"),
+            "DELEGATION": ("revoked_delegations", "grant_ref"),
         }
         try:
             fact_name, id_field = fact_specs[kind]

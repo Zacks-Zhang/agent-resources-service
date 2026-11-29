@@ -31,8 +31,21 @@ from ars.kernel.identity.fence import (
     seal_snapshot_payload,
     snapshot_from_payload,
 )
+from ars.kernel.identity.gate import TaskEntryAuthorizer
+from ars.kernel.identity.gate_ports import (
+    AuthenticationRequired,
+    TaskAuthorizationQuery,
+    TaskAuthorizationRecord,
+    TaskEntryRequest,
+)
 from ars.kernel.identity.jws import public_key_fingerprint
-from ars.kernel.identity.models import ActorContext, ActorSource
+from ars.kernel.identity.models import (
+    ActorContext,
+    ActorSource,
+    ActorVerificationEvidence,
+    VerifiedActor,
+)
+from ars.kernel.identity.policies import PolicyDecision, VerifiedPolicySnapshot
 from ars.kernel.identity.primitives import (
     Agent,
     AuthenticatedCaller,
@@ -40,7 +53,7 @@ from ars.kernel.identity.primitives import (
     EndUser,
     SessionIdentity,
 )
-from ars.kernel.identity.repository import IdentityRepository
+from ars.kernel.identity.repository import IdentityFactKind, IdentityRepository
 
 CHAIN_REFS = ("grant-z", "grant-m", "grant-a")
 CHAIN_ISSUERS = (
@@ -48,6 +61,14 @@ CHAIN_ISSUERS = (
     "https://delegation-two.example.test",
     "https://delegation-three.example.test",
 )
+REVOKED_UNRELATED_REF = "grant-other-revoked"
+SECOND_REVOKED_UNRELATED_REF = "grant-first-revoked"
+ACTION = "mcp.task.get"
+RESOURCE = "task:delegation-order"
+DOMAIN = "mcp"
+PROVIDER_ID = "provider-delegation-order"
+PROVIDER_REVISION = "revision-one"
+HTTP_UNAUTHORIZED = 401
 
 
 async def _register_chain(
@@ -133,6 +154,42 @@ async def _register_chain(
     return tuple(entries)
 
 
+async def _register_and_revoke_delegation(
+    session_factory: async_sessionmaker[AsyncSession],
+    seed: Seed,
+    grant_ref: str,
+) -> None:
+    async with identity_transaction(session_factory, seed.scope) as session:
+        repository = IdentityRepository(session)
+        await repository.register_delegation(
+            tenant_id=seed.scope.tenant_id,
+            caller_id=seed.scope.caller_id,
+            grant_ref=grant_ref,
+            issuer=seed.issuer,
+            subject="subject-chain-final",
+            audience=AUDIENCE,
+            client_id=seed.client_id,
+            scopes=[READ_SCOPE],
+            scope_digest=scope_set_digest([READ_SCOPE]),
+            delegation_key_issuer=seed.issuer,
+            delegation_key_id="key-one",
+            delegation_key_fingerprint=seed.key_fingerprint,
+            expires_at=seed.delegation_expires_at,
+            operation_id=operation_id(),
+            evidence_digest=digest(f"register-{grant_ref}"),
+        )
+        await repository.revoke_fact(
+            tenant_id=seed.scope.tenant_id,
+            caller_id=seed.scope.caller_id,
+            subject_kind=IdentityFactKind.DELEGATION,
+            subject_issuer=seed.issuer,
+            subject_id=grant_ref,
+            reason_code="DELEGATION_REVOKED",
+            operation_id=operation_id(),
+            evidence_digest=digest(f"revoke-{grant_ref}"),
+        )
+
+
 def _requirement(seed: Seed, chain: tuple[DelegationEntry, ...]) -> FenceRequirement:
     now = datetime.now(UTC)
     caller = AuthenticatedCaller(
@@ -163,6 +220,59 @@ def _requirement(seed: Seed, chain: tuple[DelegationEntry, ...]) -> FenceRequire
         ),
     )
     return FenceRequirement(caller, context, (READ_SCOPE,), "policy-chain", now)
+
+
+class _UnusedTaskLookup:
+    async def lookup(self, query: TaskAuthorizationQuery) -> TaskAuthorizationRecord | None:
+        raise AssertionError(f"task lookup must not run: {query}")
+
+
+def _gate_inputs(
+    seed: Seed,
+    chain: tuple[DelegationEntry, ...],
+    now: datetime,
+) -> tuple[VerifiedActor, VerifiedPolicySnapshot, TaskEntryRequest]:
+    requirement = _requirement(seed, chain)
+    actor = VerifiedActor(
+        authenticated_caller=requirement.caller,
+        workspace_id="workspace-one",
+        actor_context=requirement.actor_context,
+        evidence=ActorVerificationEvidence(
+            verified_at=now - timedelta(seconds=1),
+            observed_at=now - timedelta(seconds=2),
+            assertion_jti_digest=digest("delegation-order-jti"),
+            access_token_jti_digest=digest("delegation-order-token"),
+            introspection_observed_at=None,
+            introspection_fingerprint=None,
+            verification_library_version="joserfc-1.8.0",
+            instance_id="delegation-order-instance",
+            request_id="delegation-order-request",
+        ),
+        effective_scopes=(READ_SCOPE,),
+    )
+    policy = VerifiedPolicySnapshot(
+        tenant_id=seed.scope.tenant_id,
+        caller_id=seed.scope.caller_id,
+        policy_revision="policy-chain",
+        observed_at=now - timedelta(seconds=1),
+        not_after=now + timedelta(minutes=5),
+        action=ACTION,
+        resource=RESOURCE,
+        allowed_scopes=(READ_SCOPE,),
+        decision=PolicyDecision.ALLOW,
+        verification_digest=digest("delegation-order-policy"),
+    )
+    request = TaskEntryRequest(
+        action=ACTION,
+        resource=RESOURCE,
+        effective_scopes=(READ_SCOPE,),
+        expected_policy_revision="policy-chain",
+        domain=DOMAIN,
+        provider_config_id=PROVIDER_ID,
+        provider_revision=PROVIDER_REVISION,
+        task_id=None,
+    )
+    return actor, policy, request
 
 
 async def _payload_in_chain_order(
@@ -233,3 +343,90 @@ async def test_delegation_snapshot_rejects_reversed_order_and_hop_mismatch(
     async with identity_transaction(session_factory, seed.scope) as session:
         with pytest.raises(FenceRejected):
             await IdentityFenceRepository(session).get_current(_requirement(seed, mismatched))
+
+
+@pytest.mark.asyncio
+async def test_revoked_unrelated_delegation_does_not_break_other_fences(
+    session_factory: async_sessionmaker[AsyncSession],
+    identity_scope: IdentityScope,
+) -> None:
+    seed = await seed_identity(session_factory, identity_scope)
+    current_chain = await _register_chain(session_factory, seed, 1)
+    await _register_and_revoke_delegation(
+        session_factory,
+        seed,
+        REVOKED_UNRELATED_REF,
+    )
+    await _register_and_revoke_delegation(
+        session_factory,
+        seed,
+        SECOND_REVOKED_UNRELATED_REF,
+    )
+
+    caller_only = _requirement(seed, ())
+    caller_only = replace(
+        caller_only,
+        actor_context=ActorContext(
+            source=ActorSource.CALLER_ONLY,
+            actor_issuer=None,
+            actor_subject=None,
+            authenticated_client_id=seed.client_id,
+            end_user=None,
+            agent=None,
+            session=None,
+            delegation_chain=(),
+            assertion_audience=None,
+            assertion_key_id=None,
+            assertion_key_fingerprint=None,
+            assertion_scope_digest=None,
+            actor_context_not_after=caller_only.caller.not_after,
+        ),
+    )
+    async with identity_transaction(session_factory, seed.scope) as session:
+        caller_only_decision = await IdentityFenceRepository(session).get_current(caller_only)
+    assert caller_only_decision.snapshot.payload["delegations"] == []
+    revoked = cast(
+        list[dict[str, object]],
+        caller_only_decision.snapshot.payload["revoked_delegations"],
+    )
+    assert [fact["grant_ref"] for fact in revoked] == [
+        SECOND_REVOKED_UNRELATED_REF,
+        REVOKED_UNRELATED_REF,
+    ]
+    foreign = deepcopy(dict(caller_only_decision.snapshot.payload))
+    cast(list[dict[str, object]], foreign["revoked_delegations"])[0]["caller_id"] = "foreign-caller"
+    with pytest.raises(FenceUnavailable):
+        snapshot_from_payload(seal_snapshot_payload(foreign), caller_only)
+    duplicate = deepcopy(dict(caller_only_decision.snapshot.payload))
+    duplicate_rows = cast(list[dict[str, object]], duplicate["revoked_delegations"])
+    duplicate_rows.append(deepcopy(duplicate_rows[0]))
+    with pytest.raises(FenceUnavailable):
+        snapshot_from_payload(seal_snapshot_payload(duplicate), caller_only)
+
+    valid = _requirement(seed, current_chain)
+    async with identity_transaction(session_factory, seed.scope) as session:
+        valid_decision = await IdentityFenceRepository(session).get_current(valid)
+    assert [
+        fact["grant_ref"]
+        for fact in cast(list[dict[str, object]], valid_decision.snapshot.payload["delegations"])
+    ] == [current_chain[0].grant_ref]
+
+    revoked_chain = (replace(current_chain[0], grant_ref=REVOKED_UNRELATED_REF),)
+    revoked_requirement = _requirement(seed, revoked_chain)
+    actor, policy, request = _gate_inputs(
+        seed,
+        revoked_chain,
+        revoked_requirement.policy_observed_at,
+    )
+    async with identity_transaction(session_factory, seed.scope) as session:
+        with pytest.raises(AuthenticationRequired) as caught:
+            await TaskEntryAuthorizer(
+                _UnusedTaskLookup(),
+                IdentityFenceRepository(session),
+            ).authorize(
+                actor,
+                policy,
+                request,
+                now=revoked_requirement.policy_observed_at,
+            )
+    assert caught.value.status_code == HTTP_UNAUTHORIZED

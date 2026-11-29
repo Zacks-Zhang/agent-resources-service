@@ -21,6 +21,8 @@ from ._models import (
 )
 from ._revocations import (
     find_fact,
+    normalize_revoked_delegations,
+    require_snapshot_scope,
     session_was_rotated,
     validate_delegation_order,
     validate_revocation_chain,
@@ -44,7 +46,8 @@ def _names(value: str) -> frozenset[str]:
 
 _TOP_KEYS = _names(
     "schema_version,contract_schema_version,tenant_id,caller_id,requested_client_id,"
-    "client,clients,issuer_scopes,signing_keys,sessions,delegations,revocations,fence"
+    "client,clients,issuer_scopes,signing_keys,sessions,delegations,"
+    "revoked_delegations,revocations,fence"
 )
 _CLIENT_KEYS = _names(
     "tenant_id,caller_id,client_id,scopes,scope_digest,state,revision,"
@@ -97,11 +100,6 @@ def _sort_scopes(fact: dict[str, object]) -> dict[str, object]:
     return fact
 
 
-def _require_scope(fact: Mapping[str, object], *, tenant_id: str, caller_id: str) -> None:
-    if fact.get("tenant_id") != tenant_id or fact.get("caller_id") != caller_id:
-        raise FenceUnavailable() from None
-
-
 def _normalize(payload: Mapping[str, object]) -> dict[str, object]:
     raw = _object(dict(payload))
     digest = raw.pop("snapshot_digest", None)
@@ -113,7 +111,7 @@ def _normalize(payload: Mapping[str, object]) -> dict[str, object]:
     tenant_id = _text(raw["tenant_id"])
     caller_id = _text(raw["caller_id"])
     client = _sort_scopes(_object(raw["client"], _CLIENT_KEYS))
-    _require_scope(client, tenant_id=tenant_id, caller_id=caller_id)
+    require_snapshot_scope(client, tenant_id=tenant_id, caller_id=caller_id)
     result["client"] = client
     for name, sort_key in (
         ("clients", lambda item: item["client_id"]),
@@ -121,6 +119,7 @@ def _normalize(payload: Mapping[str, object]) -> dict[str, object]:
         ("signing_keys", lambda item: (item["issuer"], item["key_id"])),
         ("sessions", lambda item: (item["session"]["issuer"], item["session"]["id"])),
         ("delegations", lambda item: item["grant_ref"]),
+        ("revoked_delegations", lambda item: (item["issuer"], item["grant_ref"])),
         ("revocations", lambda item: (item["fence_epoch"], item["revocation_id"])),
     ):
         raw_values = raw[name]
@@ -131,10 +130,13 @@ def _normalize(payload: Mapping[str, object]) -> dict[str, object]:
             for item in raw_values
         ]
         for item in values:
-            _require_scope(item, tenant_id=tenant_id, caller_id=caller_id)
+            require_snapshot_scope(item, tenant_id=tenant_id, caller_id=caller_id)
         if name == "sessions":
             for item in values:
                 _object(item["session"], frozenset({"issuer", "id", "epoch"}))
+        if name == "revoked_delegations":
+            result[name] = normalize_revoked_delegations(values)
+            continue
         result[name] = values if name == "delegations" else sorted(values, key=sort_key)
     clients = cast(list[dict[str, object]], result["clients"])
     matching_clients = [item for item in clients if item["client_id"] == client["client_id"]]
@@ -162,7 +164,7 @@ def _facts(
     facts: list[dict[str, object]] = []
     for value in cast(list[object], payload[name]):
         item = _object(value)
-        _require_scope(item, tenant_id=caller.tenant_id, caller_id=caller.caller_id)
+        require_snapshot_scope(item, tenant_id=caller.tenant_id, caller_id=caller.caller_id)
         facts.append(item)
     return facts
 

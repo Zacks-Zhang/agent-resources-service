@@ -255,6 +255,7 @@ def _caller_only_payload() -> tuple[dict[str, object], FenceRequirement]:
         ],
         "sessions": [],
         "delegations": [],
+        "revoked_delegations": [],
         "revocations": [],
         "fence": {
             "fence_epoch": 1,

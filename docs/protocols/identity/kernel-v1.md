@@ -232,7 +232,9 @@ snapshot_digest = sha256: + lowercase_hex(
 `snapshot_preimage` 是除 `snapshot_digest` 外的完整安全字段。事实数组采用固定 kind 顺序；
 非 delegation 事实由稳定引用排序；delegation 必须按请求 ActorContext 的 grant_ref 顺序由 SQL
 `array_position` 返回，禁止按 grant_ref 字典序重排，Python 也不得再次排序。逐跳 correlation
-按同一索引比较。scope 等集合先按该事实的冻结表示排序，缺失和 null 不合并。caller 必须验证 tenant/caller、contract version、每个必需
+按同一索引比较。当前链之外已撤销的 delegation 进入独立 `revoked_delegations` 闭合证据数组，
+按稳定 issuer/grant_ref 顺序返回；该数组只用于证明撤销链连续，不能进入当前授权上下文。
+scope 等集合先按该事实的冻结表示排序，缺失和 null 不合并。caller 必须验证 tenant/caller、contract version、每个必需
 事实、revoked 终态及重算后的 digest。响应无法形成可信快照（版本/digest/结构/终止状态不
 一致）时是 `task_authorization_unavailable`；快照可信且完整地证明所需事实已撤销时，是当前
 身份认证失败。两者都发生在 task 查询前。
