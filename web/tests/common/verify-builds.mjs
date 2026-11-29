@@ -122,6 +122,9 @@ function assertScopedApplicationCss(source, label) {
     (selector) =>
       selector !== ".app-shell" &&
       !selector.startsWith(".app-shell ") &&
+      !selector.startsWith(".app-shell.") &&
+      !selector.startsWith(".app-shell:") &&
+      !selector.startsWith(".app-shell[") &&
       selector !== "body.ars-standalone-body",
   );
   if (unsafe.length > 0) {

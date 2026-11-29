@@ -426,20 +426,20 @@ body.ars-standalone-body {
   border-top: 1px solid rgba(25, 65, 53, 0.1);
 }
 
-.app-shell .app-loading, .app-shell .standalone-failure {
+.app-shell.app-loading, .app-shell.standalone-failure {
   display: grid;
   min-height: 100vh;
   padding: 24px;
   place-items: center;
 }
 
-.app-shell .app-loading {
+.app-shell.app-loading {
   align-content: center;
   justify-items: center;
   gap: 16px;
 }
 
-.app-shell .standalone-failure {
+.app-shell.standalone-failure {
   background:
   linear-gradient(rgba(13, 47, 39, 0.86), rgba(13, 47, 39, 0.94)),
   repeating-linear-gradient(

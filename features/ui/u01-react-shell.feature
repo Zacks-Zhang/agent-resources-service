@@ -13,6 +13,12 @@ Feature: ARS React application shell
     Then it shows that Foundation SSO and the BFF are required
     And it does not create a caller from local storage or a post message
 
+  Scenario: Keep loading and session failure inside the application shell
+    Given the Foundation BFF session is pending or cannot be verified
+    When the application renders loading or failure feedback
+    Then the feedback remains inside the scoped .app-shell root
+    And the loading layout and problem or authentication boundary retain their intended styles
+
   Scenario: Switch caller and rebuild the request scope
     Given the session grants access to two callers with different scopes
     When the operator switches the active caller

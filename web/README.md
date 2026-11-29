@@ -28,7 +28,7 @@ The explicit /harness.html fixture remains available for focused component diagn
     npm run build
     npm run test:browser
 
-`npm run test:browser` first rebuilds standalone and Portal, then serves the built assets and runs Chromium at 1440x900 and 390x844. It checks the production standalone entry, the built remoteEntry module in a real host, two consecutive task queries, console/network/layout failures, and the Portal host style negative control. Screenshots go to a temporary directory by default so a clean clone remains clean. To keep review evidence in an explicit location:
+`npm run test:browser` first rebuilds standalone and Portal, then serves the built assets and runs Chromium at 1440x900 and 390x844. It checks the production standalone entry, pending and failed session boundaries, the built remoteEntry module in a real host, two consecutive task queries, console/network/layout failures, and the Portal host style negative control. Screenshots go to a temporary directory by default so a clean clone remains clean. To keep review evidence in an explicit location:
 
     WP253_EVIDENCE_DIR=/absolute/path/to/outputs npm run test:browser
 

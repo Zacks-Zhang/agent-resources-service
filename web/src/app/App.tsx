@@ -408,7 +408,7 @@ export function App({ services, demo }: AppProps) {
 
   if (loadState.kind === "loading") {
     return (
-      <div className="app-loading" aria-label="正在验证身份">
+      <div className="app-shell app-loading" aria-label="正在验证身份">
         <Spin size="large" />
         <Typography.Text>正在通过 Foundation BFF 验证会话…</Typography.Text>
       </div>
@@ -427,7 +427,7 @@ export function App({ services, demo }: AppProps) {
           },
         }}
       >
-        <main className="standalone-failure">
+        <main className="app-shell standalone-failure">
           <AppError error={loadState.error} />
         </main>
       </ConfigProvider>

@@ -96,6 +96,18 @@ describe("application identity boundary", () => {
     expect(
       screen.getByText(/不创建本地身份.*postMessage/),
     ).toBeInTheDocument();
+    expect(screen.getByLabelText("身份检查失败").closest("main")).toHaveClass(
+      "app-shell",
+      "standalone-failure",
+    );
+  });
+
+  it("keeps the loading boundary inside the scoped app shell", () => {
+    render(<App services={services(() => new Promise(() => undefined))} />);
+    expect(screen.getByLabelText("正在验证身份")).toHaveClass(
+      "app-shell",
+      "app-loading",
+    );
   });
 
   it("switches only among server-provided callers and rebuilds scope", async () => {

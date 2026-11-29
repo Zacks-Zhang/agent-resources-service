@@ -82,7 +82,15 @@ function json(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-async function startProductServer(directory, { apiFixtures = false } = {}) {
+async function startProductServer(
+  directory,
+  {
+    apiFixtures = false,
+    sessionDelayMs = 0,
+    sessionStatus = 200,
+    sessionTransportFailure = false,
+  } = {},
+) {
   const state = { taskQueries: 0, reconcileQueries: 0, secretWrites: 0 };
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
@@ -97,7 +105,22 @@ async function startProductServer(directory, { apiFixtures = false } = {}) {
     }
 
     if (apiFixtures && url.pathname === "/api/v1/ui/session") {
-      json(response, 200, sessionFixture);
+      if (sessionDelayMs > 0) {
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, sessionDelayMs));
+      }
+      if (sessionTransportFailure) {
+        request.socket.destroy();
+        return;
+      }
+      if (sessionStatus >= 400) {
+        json(response, sessionStatus, {
+          ...problemFixture,
+          status: sessionStatus,
+          title: "Foundation session unavailable",
+        });
+      } else {
+        json(response, 200, sessionFixture);
+      }
       return;
     }
     if (
@@ -525,6 +548,9 @@ async function assertPortalAbort(page) {
 
 let browser;
 let standaloneServer;
+let slowStandaloneServer;
+let failureStandaloneServer;
+let transportFailureStandaloneServer;
 let portalServer;
 try {
   await access(resolve(standaloneDir, "index.html"));
@@ -544,8 +570,140 @@ try {
 
   await mkdir(outputDir, { recursive: true });
   standaloneServer = await startProductServer(standaloneDir, { apiFixtures: true });
+  slowStandaloneServer = await startProductServer(standaloneDir, {
+    apiFixtures: true,
+    sessionDelayMs: 1_500,
+  });
+  failureStandaloneServer = await startProductServer(standaloneDir, {
+    apiFixtures: true,
+    sessionStatus: 401,
+  });
+  transportFailureStandaloneServer = await startProductServer(standaloneDir, {
+    apiFixtures: true,
+    sessionTransportFailure: true,
+  });
   portalServer = await startPortalHostServer("/" + sharedMapPath);
   browser = await chromium.launch({ headless: true });
+
+  const loadingPage = await browser.newPage({ viewport: { width: 1024, height: 768 } });
+  const loadingPageErrors = [];
+  loadingPage.on("pageerror", (error) => loadingPageErrors.push(error.message));
+  await loadingPage.goto(slowStandaloneServer.origin + "/", {
+    waitUntil: "domcontentloaded",
+  });
+  await loadingPage.locator("#root > .app-shell.app-loading").waitFor();
+  const loadingStyles = await loadingPage.evaluate(() => {
+    const loading = document.querySelector("#root > .app-shell.app-loading");
+    const style = getComputedStyle(loading);
+    return {
+      display: style.display,
+      minHeight: style.minHeight,
+      fontFamily: style.fontFamily,
+    };
+  });
+  if (
+    loadingStyles.display !== "grid" ||
+    loadingStyles.minHeight !== "768px" ||
+    !loadingStyles.fontFamily.includes("Avenir Next")
+  ) {
+    throw new Error("standalone loading boundary is outside the scoped styles: " + JSON.stringify(loadingStyles));
+  }
+  if (loadingPageErrors.length) {
+    throw new Error("standalone loading page errors: " + JSON.stringify(loadingPageErrors));
+  }
+  await loadingPage.screenshot({
+    path: resolve(outputDir, "u01-standalone-loading.png"),
+    fullPage: true,
+  });
+  await loadingPage.close();
+
+  const failurePage = await browser.newPage({ viewport: { width: 1024, height: 768 } });
+  const failurePageErrors = [];
+  failurePage.on("pageerror", (error) => failurePageErrors.push(error.message));
+  await failurePage.goto(failureStandaloneServer.origin + "/", {
+    waitUntil: "networkidle",
+  });
+  await failurePage.getByLabel("RFC 9457 错误").waitFor();
+  const failureStyles = await failurePage.evaluate(() => {
+    const shell = document.querySelector("#root > .app-shell.standalone-failure");
+    const panel = shell?.querySelector(".problem-panel");
+    const shellStyle = getComputedStyle(shell);
+    const panelStyle = getComputedStyle(panel);
+    return {
+      shellDisplay: shellStyle.display,
+      shellMinHeight: shellStyle.minHeight,
+      shellBackground: shellStyle.backgroundImage,
+      panelDisplay: panelStyle.display,
+      panelPadding: panelStyle.padding,
+      panelBackground: panelStyle.backgroundColor,
+    };
+  });
+  if (
+    failureStyles.shellDisplay !== "grid" ||
+    failureStyles.shellMinHeight !== "768px" ||
+    failureStyles.shellBackground === "none" ||
+    failureStyles.panelDisplay !== "block" ||
+    failureStyles.panelPadding !== "22px" ||
+    failureStyles.panelBackground === "rgba(0, 0, 0, 0)"
+  ) {
+    throw new Error("standalone ProblemPanel is outside the scoped styles: " + JSON.stringify(failureStyles));
+  }
+  if (failurePageErrors.length) {
+    throw new Error("standalone failure page errors: " + JSON.stringify(failurePageErrors));
+  }
+  await failurePage.screenshot({
+    path: resolve(outputDir, "u01-standalone-problem-failure.png"),
+    fullPage: true,
+  });
+  await failurePage.close();
+
+  const transportFailurePage = await browser.newPage({
+    viewport: { width: 1024, height: 768 },
+  });
+  const transportFailureErrors = [];
+  transportFailurePage.on("pageerror", (error) => transportFailureErrors.push(error.message));
+  await transportFailurePage.goto(transportFailureStandaloneServer.origin + "/", {
+    waitUntil: "networkidle",
+  });
+  await transportFailurePage.getByRole("heading", { name: "身份检查未完成" }).waitFor();
+  const transportFailureStyles = await transportFailurePage.evaluate(() => {
+    const shell = document.querySelector("#root > .app-shell.standalone-failure");
+    const boundary = shell?.querySelector(".auth-boundary");
+    const shellStyle = getComputedStyle(shell);
+    const boundaryStyle = getComputedStyle(boundary);
+    return {
+      shellDisplay: shellStyle.display,
+      shellMinHeight: shellStyle.minHeight,
+      shellBackground: shellStyle.backgroundImage,
+      boundaryDisplay: boundaryStyle.display,
+      boundaryPadding: boundaryStyle.padding,
+      boundaryBackground: boundaryStyle.backgroundColor,
+    };
+  });
+  if (
+    transportFailureStyles.shellDisplay !== "grid" ||
+    transportFailureStyles.shellMinHeight !== "768px" ||
+    transportFailureStyles.shellBackground === "none" ||
+    transportFailureStyles.boundaryDisplay !== "flex" ||
+    transportFailureStyles.boundaryPadding !== "42px" ||
+    transportFailureStyles.boundaryBackground === "rgba(0, 0, 0, 0)"
+  ) {
+    throw new Error(
+      "standalone auth boundary is outside the scoped styles: " +
+        JSON.stringify(transportFailureStyles),
+    );
+  }
+  if (transportFailureErrors.length) {
+    throw new Error(
+      "standalone transport failure page errors: " +
+        JSON.stringify(transportFailureErrors),
+    );
+  }
+  await transportFailurePage.screenshot({
+    path: resolve(outputDir, "u01-standalone-auth-failure.png"),
+    fullPage: true,
+  });
+  await transportFailurePage.close();
 
   for (const [label, viewport] of [
     ["desktop", { width: 1440, height: 900 }],
@@ -627,7 +785,11 @@ try {
       "\n" +
       "portal host CSS computed-style negative control: detected\n" +
       "portal native AbortError unknown UI: passed\n" +
+      "standalone loading/failure scoped styles: passed\n" +
       [
+        "u01-standalone-loading.png",
+        "u01-standalone-problem-failure.png",
+        "u01-standalone-auth-failure.png",
         "u01-standalone-desktop.png",
         "u01-standalone-mobile.png",
         "u01-portal-desktop.png",
@@ -641,5 +803,8 @@ try {
 } finally {
   await browser?.close();
   await standaloneServer?.close();
+  await slowStandaloneServer?.close();
+  await failureStandaloneServer?.close();
+  await transportFailureStandaloneServer?.close();
   await portalServer?.close();
 }
