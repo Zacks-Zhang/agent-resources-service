@@ -36,6 +36,8 @@ finally:
 
 `QuotaGuard.reserve()` 先执行有 50ms 默认上限的易失预检查，再在 caller 事务中调用 `QuotaRepository.reserve()`。预检查 timeout 必须是有限正数；事务成功提交前不能向调用方报告已获得配额。执行结束后必须显式选择：
 
+数据库接受后，accelerator `observe()` 以有界 fire-and-forget task 执行，不在 caller 事务内等待。默认最多 16 个 observer task；达到上限只增加 `observer_dropped_count`。`flush_observers(timeout)` 返回是否已排空，`close()` 取消并回收未完成任务；observer 异常只增加 `observer_failure_count`，不得让慢/坏 Redis 延长 PostgreSQL 分区锁。
+
 | 结果 | 数据库动作 | 最终 charge |
 |---|---|---|
 | 已完成 | `settle(SUCCEEDED)` | 是 |

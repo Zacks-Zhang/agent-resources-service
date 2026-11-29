@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import UTC, datetime, timedelta
+from typing import cast
 from uuid import uuid4
 
 import pytest
@@ -89,32 +91,42 @@ async def test_guard_uses_database_outcome_and_accelerator_only_as_hint() -> Non
     accelerator = Accelerator()
     guard = QuotaGuard(store, accelerator)
     assert await guard.reserve(cmd) == accepted
+    assert await guard.flush_observers(1)
     assert accelerator.observed == 1
     settled = await guard.settle(accepted, QuotaOutcome.OUTCOME_UNKNOWN)
     assert settled.state is QuotaState.OUTCOME_UNKNOWN
     assert (await guard.release(accepted)).state is QuotaState.RELEASED
+    await guard.close()
 
 
 @pytest.mark.asyncio
 async def test_accelerator_can_reject_early_and_failure_falls_back_to_database() -> None:
     cmd = command()
     denied_store = Store(reservation(cmd))
+    denied_guard = QuotaGuard(denied_store, Accelerator(allowed=False))
     with pytest.raises(QuotaExceededError):
-        await QuotaGuard(denied_store, Accelerator(allowed=False)).reserve(cmd)
+        await denied_guard.reserve(cmd)
     assert denied_store.reserve_calls == 0
+    await denied_guard.close()
 
     failed_store = Store(reservation(cmd))
     failed = Accelerator(fail=True)
-    result = await QuotaGuard(failed_store, failed).reserve(cmd)
+    failed_guard = QuotaGuard(failed_store, failed)
+    result = await failed_guard.reserve(cmd)
+    assert await failed_guard.flush_observers(1)
     assert result.state is QuotaState.RESERVED
     assert failed_store.reserve_calls == 1
+    assert failed_guard.observer_failure_count == 1
+    await failed_guard.close()
 
 
 @pytest.mark.asyncio
 async def test_database_rejection_and_invalid_timeout() -> None:
     cmd = command()
-    accepted = await QuotaGuard(Store(reservation(cmd))).reserve(cmd)
+    accepted_guard = QuotaGuard(Store(reservation(cmd)))
+    accepted = await accepted_guard.reserve(cmd)
     assert accepted.state is QuotaState.RESERVED
+    await accepted_guard.close()
     with pytest.raises(QuotaExceededError):
         await QuotaGuard(Store(None)).reserve(cmd)
     with pytest.raises(ValueError):
@@ -122,6 +134,15 @@ async def test_database_rejection_and_invalid_timeout() -> None:
     for timeout in (float("nan"), float("inf")):
         with pytest.raises(ValueError):
             QuotaGuard(Store(None), accelerator_timeout_seconds=timeout)
+    for limit in (0, True):
+        with pytest.raises(ValueError):
+            QuotaGuard(Store(None), max_observer_tasks=limit)
+    idle_guard = QuotaGuard(Store(None))
+    assert await idle_guard.flush_observers(0)
+    for timeout in (-1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            await idle_guard.flush_observers(cast(float, timeout))
+    await idle_guard.close()
 
 
 @pytest.mark.asyncio
@@ -140,3 +161,31 @@ async def test_cancellation_is_not_swallowed_by_accelerator() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.asyncio
+async def test_slow_observe_does_not_delay_reserve_and_tasks_are_bounded() -> None:
+    class SlowObserve:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+
+        async def precheck(self, command: QuotaCommand) -> bool:
+            return True
+
+        async def observe(self, command: QuotaCommand) -> None:
+            self.started.set()
+            await asyncio.sleep(10)
+
+    cmd = command()
+    accelerator = SlowObserve()
+    guard = QuotaGuard(Store(reservation(cmd)), accelerator, max_observer_tasks=1)
+    started = time.perf_counter()
+    assert await guard.reserve(cmd) is not None
+    await accelerator.started.wait()
+    assert await guard.reserve(cmd) is not None
+    elapsed = time.perf_counter() - started
+    maximum_elapsed = 0.1
+    assert elapsed < maximum_elapsed
+    assert guard.observer_dropped_count == 1
+    assert not await guard.flush_observers(0.01)
+    await guard.close()

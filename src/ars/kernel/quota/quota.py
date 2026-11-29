@@ -22,6 +22,8 @@ from .models import (
     QuotaUnavailableError,
 )
 
+_MAX_OBSERVER_TASKS = 10_000
+
 
 class QuotaAccelerator(Protocol):
     """A volatile pre-check. It may reject early and may never become the final bill."""
@@ -132,6 +134,7 @@ class QuotaGuard:
         accelerator: QuotaAccelerator | None = None,
         *,
         accelerator_timeout_seconds: float = 0.05,
+        max_observer_tasks: int = 16,
     ) -> None:
         if (
             isinstance(accelerator_timeout_seconds, bool)
@@ -140,9 +143,19 @@ class QuotaGuard:
             or accelerator_timeout_seconds <= 0
         ):
             raise ValueError("accelerator_timeout_seconds must be finite and positive")
+        if (
+            isinstance(max_observer_tasks, bool)
+            or not isinstance(max_observer_tasks, int)
+            or not 1 <= max_observer_tasks <= _MAX_OBSERVER_TASKS
+        ):
+            raise ValueError("max_observer_tasks must be between 1 and 10000")
         self._store = store
         self._accelerator = accelerator
         self._accelerator_timeout = accelerator_timeout_seconds
+        self._max_observer_tasks = max_observer_tasks
+        self._observer_tasks: set[asyncio.Task[None]] = set()
+        self._observer_dropped = 0
+        self._observer_failures = 0
 
     async def reserve(self, command: QuotaCommand) -> QuotaReservation:
         if self._accelerator is not None:
@@ -157,12 +170,31 @@ class QuotaGuard:
         if reservation is None:
             raise QuotaExceededError(retry_after_seconds=command.window_seconds)
         if self._accelerator is not None:
-            try:
-                async with asyncio.timeout(self._accelerator_timeout):
-                    await self._accelerator.observe(command)
-            except Exception:
-                pass
+            self._schedule_observe(command)
         return reservation
+
+    @property
+    def observer_dropped_count(self) -> int:
+        return self._observer_dropped
+
+    @property
+    def observer_failure_count(self) -> int:
+        return self._observer_failures
+
+    async def flush_observers(self, timeout_seconds: float) -> bool:
+        timeout = self._timer_value("timeout_seconds", timeout_seconds)
+        tasks = tuple(self._observer_tasks)
+        if not tasks:
+            return True
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        return not pending
+
+    async def close(self) -> None:
+        tasks = tuple(self._observer_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def settle(
         self, reservation: QuotaReservation, outcome: QuotaOutcome
@@ -171,3 +203,30 @@ class QuotaGuard:
 
     async def release(self, reservation: QuotaReservation) -> QuotaReservation:
         return await self._store.release(reservation)
+
+    def _schedule_observe(self, command: QuotaCommand) -> None:
+        if len(self._observer_tasks) >= self._max_observer_tasks:
+            self._observer_dropped += 1
+            return
+        task = asyncio.get_running_loop().create_task(self._observe(command))
+        self._observer_tasks.add(task)
+        task.add_done_callback(self._observer_tasks.discard)
+
+    async def _observe(self, command: QuotaCommand) -> None:
+        assert self._accelerator is not None
+        try:
+            async with asyncio.timeout(self._accelerator_timeout):
+                await self._accelerator.observe(command)
+        except Exception:
+            self._observer_failures += 1
+
+    @staticmethod
+    def _timer_value(name: str, value: float) -> float:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ValueError(f"{name} must be finite and non-negative")
+        return float(value)
