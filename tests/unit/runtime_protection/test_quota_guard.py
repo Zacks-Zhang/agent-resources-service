@@ -69,6 +69,18 @@ class Accelerator:
             raise ConnectionError("redis secret token")
 
 
+class BlockingStore(Store):
+    def __init__(self, result: QuotaReservation) -> None:
+        super().__init__(result)
+        self.started = asyncio.Event()
+        self.release_event = asyncio.Event()
+
+    async def reserve(self, command: QuotaCommand) -> QuotaReservation | None:
+        self.started.set()
+        await self.release_event.wait()
+        return self.result
+
+
 def command() -> QuotaCommand:
     return QuotaCommand(PartitionKey("tenant-1", "caller-1", "model"), uuid4(), 1, 10, 60, 30)
 
@@ -189,3 +201,20 @@ async def test_slow_observe_does_not_delay_reserve_and_tasks_are_bounded() -> No
     assert guard.observer_dropped_count == 1
     assert not await guard.flush_observers(0.01)
     await guard.close()
+
+
+@pytest.mark.asyncio
+async def test_close_fences_inflight_reserve_from_scheduling_observer() -> None:
+    cmd = command()
+    store = BlockingStore(reservation(cmd))
+    accelerator = Accelerator()
+    guard = QuotaGuard(store, accelerator)
+    reserving = asyncio.create_task(guard.reserve(cmd))
+    await store.started.wait()
+    await guard.close()
+    store.release_event.set()
+    assert await reserving is not None
+    assert await guard.flush_observers(0.05)
+    assert accelerator.observed == 0
+    with pytest.raises(RuntimeError):
+        await guard.reserve(command())

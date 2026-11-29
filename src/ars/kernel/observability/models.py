@@ -88,7 +88,7 @@ class SafeErrorCode(StrEnum):
     INTERNAL_ERROR = "internal_error"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MetricLabels:
     domain: RuntimeDomain
     operation: RuntimeOperation
@@ -108,7 +108,7 @@ class MetricLabels:
                 raise TypeError(f"{name} must be a controlled enum")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MetricSample:
     name: MetricName
     value: int | float
@@ -123,7 +123,7 @@ class MetricSample:
             raise ValueError("metric value must be finite and non-negative")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LogRecord:
     event: LogEvent
     level: LogLevel
@@ -142,7 +142,7 @@ class LogRecord:
             raise ValueError("log count must be positive")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SafeError:
     code: SafeErrorCode
     retryable: bool
@@ -157,7 +157,7 @@ class SafeError:
             raise ValueError("an error cannot be classified as success")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ObservabilityStats:
     metric_queue_depth: int
     log_queue_depth: int

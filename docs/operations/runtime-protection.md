@@ -193,11 +193,22 @@ uv run python -m migrations._runner \
   --domain kernel_quota \
   --directory migrations/kernel/quota \
   --phase expand \
-  --database-url "postgresql://kernel_quota_migrator:${POSTGRES_PASSWORD}@127.0.0.1:${ARS_TEST_PORT}/${ARS_TEST_DB}" \
+  --database-url "postgresql://kernel_quota_migrator:${POSTGRES_PASSWORD}@127.0.0.1:5432/${ARS_TEST_DB}" \
   -- docker exec -i ars-f08-postgres psql
 ```
 
-预期退出 0；stdout 包含 `kernel_quota: expand revision 1 already applied`。
+这里的前缀是 `docker exec`，所以 psql 运行在容器网络命名空间，数据库端口必须是容器内的 5432；宿主机映射端口 `${ARS_TEST_PORT}` 只用于 pytest 的 `ARS_RUNTIME_POSTGRES_URL`。预期退出 0；stdout 包含 `kernel_quota: expand revision 1 already applied`。
+
+若明确使用宿主 `psql`，应去掉 `docker exec` 前缀并使用宿主映射端口：
+
+```bash
+uv run python -m migrations._runner \
+  --domain kernel_quota \
+  --directory migrations/kernel/quota \
+  --phase expand \
+  --database-url "postgresql://kernel_quota_migrator:${POSTGRES_PASSWORD}@127.0.0.1:${ARS_TEST_PORT}/${ARS_TEST_DB}" \
+  -- psql
+```
 
 重置空库后应再次首次执行：
 

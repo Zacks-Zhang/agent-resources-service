@@ -156,8 +156,11 @@ class QuotaGuard:
         self._observer_tasks: set[asyncio.Task[None]] = set()
         self._observer_dropped = 0
         self._observer_failures = 0
+        self._closed = False
 
     async def reserve(self, command: QuotaCommand) -> QuotaReservation:
+        if self._closed:
+            raise RuntimeError("quota guard is closed")
         if self._accelerator is not None:
             try:
                 async with asyncio.timeout(self._accelerator_timeout):
@@ -190,6 +193,7 @@ class QuotaGuard:
         return not pending
 
     async def close(self) -> None:
+        self._closed = True
         tasks = tuple(self._observer_tasks)
         for task in tasks:
             task.cancel()
@@ -205,6 +209,9 @@ class QuotaGuard:
         return await self._store.release(reservation)
 
     def _schedule_observe(self, command: QuotaCommand) -> None:
+        if self._closed:
+            self._observer_dropped += 1
+            return
         if len(self._observer_tasks) >= self._max_observer_tasks:
             self._observer_dropped += 1
             return

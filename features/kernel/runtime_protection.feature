@@ -47,3 +47,26 @@ Feature: Partitioned runtime protection
     Then overflow observations are classified as queue_full drops
     When the blocking sinks are released
     Then queued observations drain and bounded shutdown completes
+
+  Scenario: A cancelled sink error is isolated from dispatcher shutdown
+    Given metric and log sinks fail their first write with asyncio.CancelledError
+    When a later observation is enqueued
+    Then the first failures are classified as sink-error drops
+    And the later observations drain and worker shutdown succeeds
+
+  Scenario: Observation payloads enforce exact controlled types
+    Given dataclass subclasses attempt to attach credential and prompt fields
+    When those subclasses are submitted as metric or log observations
+    Then every submission is rejected before reaching a sink
+    And no sensitive field appears in the observation payload
+
+  Scenario: Quota guard shutdown fences observer scheduling
+    Given quota reserve is blocked inside the store
+    When the guard is closed before the reserve returns
+    Then the in-flight reserve cannot schedule an accelerator observer
+    And observer flush converges and later reserves fail closed
+
+  Scenario: Migration runbook uses the correct network namespace
+    Given the operations runbook contains container and host migration commands
+    When the container command is executed as documented
+    Then it connects through container port 5432 and reports the migration already applied

@@ -15,6 +15,8 @@ from ars.kernel.quota.models import (
 )
 
 from .models import (
+    LogEvent,
+    LogLevel,
     LogRecord,
     MetricLabels,
     MetricName,
@@ -128,7 +130,11 @@ class SafeObservability:
             )
 
     def record_metric(self, sample: MetricSample) -> bool:
-        if not isinstance(sample, MetricSample):
+        if (
+            type(sample) is not MetricSample
+            or type(sample.labels) is not MetricLabels
+            or type(sample.name) is not MetricName
+        ):
             raise TypeError("metric observations must be MetricSample")
         with self._condition:
             if not self._accepting:
@@ -143,7 +149,13 @@ class SafeObservability:
             return True
 
     def record_log(self, record: LogRecord) -> bool:
-        if not isinstance(record, LogRecord):
+        if (
+            type(record) is not LogRecord
+            or type(record.labels) is not MetricLabels
+            or type(record.event) is not LogEvent
+            or type(record.level) is not LogLevel
+            or (record.error_code is not None and type(record.error_code) is not SafeErrorCode)
+        ):
             raise TypeError("log observations must be LogRecord")
         with self._condition:
             if not self._accepting:
@@ -227,6 +239,9 @@ class SafeObservability:
                 self._in_flight_metrics += 1
             try:
                 self._metrics.write(sample)
+            except asyncio.CancelledError:
+                with self._condition:
+                    self._dropped_metric_sink_error += 1
             except Exception:
                 with self._condition:
                     self._dropped_metric_sink_error += 1
@@ -252,6 +267,9 @@ class SafeObservability:
                 self._in_flight_logs += 1
             try:
                 self._logs.write(record)
+            except asyncio.CancelledError:
+                with self._condition:
+                    self._dropped_log_sink_error += 1
             except Exception:
                 with self._condition:
                     self._dropped_log_sink_error += 1

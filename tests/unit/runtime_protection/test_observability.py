@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 import time
+from dataclasses import dataclass, fields
 from typing import cast
 
 import pytest
@@ -98,6 +99,48 @@ class BlockingLogs(Logs):
         self.records.append(record)
 
 
+class CancelledOnceMetrics(Metrics):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def write(self, sample: MetricSample) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            raise asyncio.CancelledError
+        self.samples.append(sample)
+
+
+class CancelledOnceLogs(Logs):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def write(self, record: LogRecord) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            raise asyncio.CancelledError
+        self.records.append(record)
+
+
+@dataclass(frozen=True)
+class LeakyLabels(MetricLabels):
+    credential: str
+    prompt: str
+
+
+@dataclass(frozen=True)
+class LeakyMetric(MetricSample):
+    credential: str
+    prompt: str
+
+
+@dataclass(frozen=True)
+class LeakyLog(LogRecord):
+    credential: str = "Bearer raw-token"
+    prompt: str = "private document"
+
+
 def test_metric_and_log_types_reject_unsafe_shapes() -> None:
     with pytest.raises(TypeError):
         MetricLabels(
@@ -156,7 +199,10 @@ def test_observations_have_fixed_labels_and_no_free_form_content() -> None:
                     {
                         "name": sample.name.value,
                         "value": sample.value,
-                        "labels": {key: value.value for key, value in vars(sample.labels).items()},
+                        "labels": {
+                            field.name: getattr(sample.labels, field.name).value
+                            for field in fields(sample.labels)
+                        },
                     }
                     for sample in metrics.samples
                 ],
@@ -165,14 +211,17 @@ def test_observations_have_fixed_labels_and_no_free_form_content() -> None:
                         "event": record.event.value,
                         "level": record.level.value,
                         "count": record.count,
-                        "labels": {key: value.value for key, value in vars(record.labels).items()},
+                        "labels": {
+                            field.name: getattr(record.labels, field.name).value
+                            for field in fields(record.labels)
+                        },
                     }
                     for record in logs.records
                 ],
             }
         )
         assert metrics.samples[0].labels.result is RuntimeResult.OUTCOME_UNKNOWN
-        assert set(vars(metrics.samples[0].labels)) == {
+        assert {field.name for field in fields(metrics.samples[0].labels)} == {
             "domain",
             "operation",
             "provider_type",
@@ -373,6 +422,70 @@ async def test_hung_sink_never_blocks_calls_and_shutdown_reports_failure() -> No
     metrics.release.set()
     logs.release.set()
     assert safe.shutdown(1)
+
+
+def test_cancelled_error_sink_isolated_and_worker_recovers() -> None:
+    metrics = CancelledOnceMetrics()
+    logs = CancelledOnceLogs()
+    safe = SafeObservability(metrics, logs, max_buffer=2)
+    try:
+        assert safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels()))
+        assert safe.record_log(LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels()))
+        assert safe.flush(1)
+        stats = safe.snapshot()
+        assert stats.dropped_metric_sink_error == 1
+        assert stats.dropped_log_sink_error == 1
+
+        assert safe.record_metric(MetricSample(MetricName.OUTCOMES, 1, labels()))
+        assert safe.record_log(LogRecord(LogEvent.REQUEST_FINISHED, LogLevel.INFO, labels()))
+        assert safe.flush(1)
+        assert len(metrics.samples) == 1
+        assert len(logs.records) == 1
+    finally:
+        assert safe.shutdown(1)
+
+
+def test_exact_observation_types_reject_sensitive_dataclass_subclasses() -> None:
+    metrics = Metrics()
+    logs = Logs()
+    safe = SafeObservability(metrics, logs)
+    try:
+        unsafe_labels = LeakyLabels(
+            RuntimeDomain.MCP,
+            RuntimeOperation.INVOKE,
+            ProviderType.BUILTIN,
+            ProtocolVersion.MCP_2026_07_28,
+            RuntimeResult.SUCCESS,
+            "Bearer raw-token",
+            "private document",
+        )
+        unsafe_metric = LeakyMetric(
+            MetricName.REQUESTS,
+            1,
+            labels(),
+            "Bearer raw-token",
+            "private document",
+        )
+        unsafe_log = LeakyLog(
+            LogEvent.REQUEST_STARTED,
+            LogLevel.INFO,
+            unsafe_labels,
+            1,
+            None,
+            "Bearer raw-token",
+            "private document",
+        )
+        with pytest.raises(TypeError):
+            safe.record_metric(unsafe_metric)
+        with pytest.raises(TypeError):
+            safe.record_metric(MetricSample(MetricName.REQUESTS, 1, unsafe_labels))
+        with pytest.raises(TypeError):
+            safe.record_log(unsafe_log)
+        assert safe.flush(1)
+        assert metrics.samples == []
+        assert logs.records == []
+    finally:
+        assert safe.shutdown(1)
 
 
 def test_context_manager_shuts_down_workers() -> None:

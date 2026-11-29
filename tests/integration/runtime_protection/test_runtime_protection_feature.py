@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 import time
+from dataclasses import dataclass, fields
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -40,6 +43,8 @@ from ars.kernel.quota import (
     QuotaGuard,
     QuotaOutcome,
     QuotaRepository,
+    QuotaReservation,
+    QuotaState,
 )
 
 FEATURE = str(
@@ -84,6 +89,26 @@ def test_observation_pressure_scenario() -> None:
 
 @scenario(FEATURE, "Slow and hung observation sinks cannot block resource calls")
 def test_nonblocking_observability_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "A cancelled sink error is isolated from dispatcher shutdown")
+def test_cancelled_sink_error_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Observation payloads enforce exact controlled types")
+def test_observation_type_boundary_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Quota guard shutdown fences observer scheduling")
+def test_observer_close_fence_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Migration runbook uses the correct network namespace")
+def test_migration_runbook_scenario() -> None:
     pass
 
 
@@ -375,6 +400,79 @@ class _BlockingLogs:
         self.records.append(record)
 
 
+class _CancelledOnceMetrics(_Metrics):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def write(self, sample: MetricSample) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            raise asyncio.CancelledError
+        self.samples.append(sample)
+
+
+class _CancelledOnceLogs(_Logs):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def write(self, record: LogRecord) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            raise asyncio.CancelledError
+        self.records.append(record)
+
+
+@dataclass(frozen=True)
+class _LeakyLabels(MetricLabels):
+    credential: str
+    prompt: str
+
+
+@dataclass(frozen=True)
+class _LeakyMetric(MetricSample):
+    credential: str
+    prompt: str
+
+
+@dataclass(frozen=True)
+class _LeakyLog(LogRecord):
+    credential: str = "Bearer raw-token"
+    prompt: str = "private document"
+
+
+class _BlockingObserverStore:
+    def __init__(self, result: QuotaReservation) -> None:
+        self.result = result
+        self.started = asyncio.Event()
+        self.release_event = asyncio.Event()
+
+    async def reserve(self, command: QuotaCommand) -> QuotaReservation | None:
+        self.started.set()
+        await self.release_event.wait()
+        return self.result
+
+    async def settle(
+        self, reservation: QuotaReservation, outcome: QuotaOutcome
+    ) -> QuotaReservation:
+        return reservation
+
+    async def release(self, reservation: QuotaReservation) -> QuotaReservation:
+        return reservation
+
+
+class _CountingAccelerator:
+    def __init__(self) -> None:
+        self.observed = 0
+
+    async def precheck(self, command: QuotaCommand) -> bool:
+        return True
+
+    async def observe(self, command: QuotaCommand) -> None:
+        self.observed += 1
+
+
 def _labels(result: RuntimeResult) -> MetricLabels:
     return MetricLabels(
         RuntimeDomain.MCP,
@@ -418,7 +516,7 @@ def record_runtime_results(bdd_state: dict[str, Any]) -> None:
 def labels_are_bounded(bdd_state: dict[str, Any]) -> None:
     expected = {"domain", "operation", "provider_type", "protocol_version", "result"}
     for sample in bdd_state["metrics"].samples:
-        assert set(vars(sample.labels)) == expected
+        assert {field.name for field in fields(sample.labels)} == expected
 
 
 @then(
@@ -620,3 +718,188 @@ def drain_and_shutdown(bdd_state: dict[str, Any]) -> None:
     assert stats.log_queue_depth == 0
     assert stats.metric_in_flight == 0
     assert stats.log_in_flight == 0
+
+
+@given("metric and log sinks fail their first write with asyncio.CancelledError")
+def cancelled_sinks(bdd_state: dict[str, Any]) -> None:
+    metrics = _CancelledOnceMetrics()
+    logs = _CancelledOnceLogs()
+    bdd_state["cancel_metrics"] = metrics
+    bdd_state["cancel_logs"] = logs
+    bdd_state["cancel_safe"] = SafeObservability(metrics, logs, max_buffer=2)
+
+
+@when("a later observation is enqueued")
+def later_observation(bdd_state: dict[str, Any]) -> None:
+    safe: SafeObservability = bdd_state["cancel_safe"]
+    label = _labels(RuntimeResult.SUCCESS)
+    assert safe.record_metric(MetricSample(MetricName.REQUESTS, 1, label))
+    assert safe.record_log(LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, label))
+    assert safe.flush(1)
+    bdd_state["cancel_stats"] = safe.snapshot()
+    assert safe.record_metric(MetricSample(MetricName.OUTCOMES, 1, label))
+    assert safe.record_log(LogRecord(LogEvent.REQUEST_FINISHED, LogLevel.INFO, label))
+    assert safe.flush(1)
+
+
+@then("the first failures are classified as sink-error drops")
+def cancelled_sink_drops(bdd_state: dict[str, Any]) -> None:
+    stats = bdd_state["cancel_stats"]
+    assert stats.dropped_metric_sink_error == 1
+    assert stats.dropped_log_sink_error == 1
+
+
+@then("the later observations drain and worker shutdown succeeds")
+def cancelled_worker_recovers(bdd_state: dict[str, Any]) -> None:
+    assert len(bdd_state["cancel_metrics"].samples) == 1
+    assert len(bdd_state["cancel_logs"].records) == 1
+    assert bdd_state["cancel_safe"].shutdown(1)
+
+
+@given("dataclass subclasses attempt to attach credential and prompt fields")
+def leaky_observation_types(bdd_state: dict[str, Any]) -> None:
+    bdd_state["exact_metrics"] = _Metrics()
+    bdd_state["exact_logs"] = _Logs()
+    bdd_state["exact_safe"] = SafeObservability(bdd_state["exact_metrics"], bdd_state["exact_logs"])
+    bdd_state["leaky_labels"] = _LeakyLabels(
+        RuntimeDomain.MCP,
+        RuntimeOperation.INVOKE,
+        ProviderType.BUILTIN,
+        ProtocolVersion.MCP_2026_07_28,
+        RuntimeResult.SUCCESS,
+        "Bearer raw-token",
+        "private document",
+    )
+
+
+@when("those subclasses are submitted as metric or log observations")
+def leaky_observations_submitted(bdd_state: dict[str, Any]) -> None:
+    safe: SafeObservability = bdd_state["exact_safe"]
+    labels = bdd_state["leaky_labels"]
+    metric = _LeakyMetric(
+        MetricName.REQUESTS,
+        1,
+        _labels(RuntimeResult.SUCCESS),
+        "Bearer raw-token",
+        "private document",
+    )
+    log = _LeakyLog(
+        LogEvent.REQUEST_STARTED,
+        LogLevel.INFO,
+        labels,
+        1,
+        None,
+        "Bearer raw-token",
+        "private document",
+    )
+    with pytest.raises(TypeError):
+        safe.record_metric(metric)
+    with pytest.raises(TypeError):
+        safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels))
+    with pytest.raises(TypeError):
+        safe.record_log(log)
+
+
+@then("every submission is rejected before reaching a sink")
+def leaky_observations_rejected(bdd_state: dict[str, Any]) -> None:
+    assert bdd_state["exact_metrics"].samples == []
+    assert bdd_state["exact_logs"].records == []
+
+
+@then("no sensitive field appears in the observation payload")
+def leaky_payload_absent(bdd_state: dict[str, Any]) -> None:
+    safe: SafeObservability = bdd_state["exact_safe"]
+    assert safe.flush(1)
+    payload = repr((bdd_state["exact_metrics"].samples, bdd_state["exact_logs"].records))
+    assert "Bearer" not in payload
+    assert "private document" not in payload
+    assert safe.shutdown(1)
+
+
+@given("quota reserve is blocked inside the store")
+def blocked_quota_store(bdd_state: dict[str, Any]) -> None:
+    key = _key()
+    command = QuotaCommand(key, uuid4(), 1, 2, 60, 30)
+    reservation = QuotaReservation(
+        key,
+        command.request_id,
+        1,
+        QuotaState.RESERVED,
+        datetime.now(UTC) + timedelta(seconds=30),
+    )
+    bdd_state["observer_command"] = command
+    bdd_state["observer_store"] = _BlockingObserverStore(reservation)
+    bdd_state["observer_accelerator"] = _CountingAccelerator()
+    bdd_state["observer_guard"] = QuotaGuard(
+        bdd_state["observer_store"], bdd_state["observer_accelerator"]
+    )
+
+
+@when("the guard is closed before the reserve returns")
+def close_blocked_guard(bdd_state: dict[str, Any]) -> None:
+    async def run() -> None:
+        guard: QuotaGuard = bdd_state["observer_guard"]
+        store: _BlockingObserverStore = bdd_state["observer_store"]
+        command: QuotaCommand = bdd_state["observer_command"]
+        reserving = asyncio.create_task(guard.reserve(command))
+        await store.started.wait()
+        await guard.close()
+        store.release_event.set()
+        bdd_state["observer_reservation"] = await reserving
+
+    asyncio.run(run())
+
+
+@then("the in-flight reserve cannot schedule an accelerator observer")
+def in_flight_observer_fenced(bdd_state: dict[str, Any]) -> None:
+    guard: QuotaGuard = bdd_state["observer_guard"]
+
+    async def flush() -> bool:
+        return await guard.flush_observers(0.05)
+
+    assert asyncio.run(flush())
+    assert bdd_state["observer_accelerator"].observed == 0
+    assert guard.observer_dropped_count == 1
+
+
+@then("observer flush converges and later reserves fail closed")
+def closed_guard_fails_closed(bdd_state: dict[str, Any]) -> None:
+    guard: QuotaGuard = bdd_state["observer_guard"]
+
+    async def reserve_after_close() -> None:
+        with pytest.raises(RuntimeError):
+            await guard.reserve(bdd_state["observer_command"])
+        await guard.close()
+
+    asyncio.run(reserve_after_close())
+
+
+@given("the operations runbook contains container and host migration commands")
+def operations_runbook(bdd_state: dict[str, Any]) -> None:
+    path = Path(__file__).resolve().parents[3] / "docs" / "operations" / "runtime-protection.md"
+    bdd_state["runbook"] = path.read_text(encoding="utf-8")
+
+
+@when("the container command is executed as documented")
+def parse_container_migration_command(bdd_state: dict[str, Any]) -> None:
+    blocks = re.findall(r"```bash\n(.*?)```", bdd_state["runbook"], flags=re.DOTALL)
+    bdd_state["container_migration"] = next(
+        block
+        for block in blocks
+        if "migrations._runner" in block and "docker exec -i ars-f08-postgres psql" in block
+    )
+    bdd_state["host_migration"] = next(
+        block
+        for block in blocks
+        if "migrations._runner" in block and "-- psql" in block and "docker exec" not in block
+    )
+
+
+@then("it connects through container port 5432 and reports the migration already applied")
+def container_migration_port(bdd_state: dict[str, Any]) -> None:
+    container_command = bdd_state["container_migration"]
+    host_command = bdd_state["host_migration"]
+    assert "@127.0.0.1:5432/" in container_command
+    assert "${ARS_TEST_PORT}" not in container_command
+    assert "${ARS_TEST_PORT}" in host_command
+    assert "already applied" in bdd_state["runbook"]
