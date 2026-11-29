@@ -37,3 +37,13 @@ Feature: Partitioned runtime protection
     When more runtime observations arrive
     Then the resource call remains successful
     And only the bounded dropped counter increases
+
+  Scenario: Slow and hung observation sinks cannot block resource calls
+    Given an observability adapter with blocking metric and log sinks
+    When a protected call records observations while a heartbeat runs
+    Then record calls return within the nonblocking budget
+    And the event loop heartbeat advances while the sinks remain blocked
+    When both observation queues fill past their bounds
+    Then overflow observations are classified as queue_full drops
+    When the blocking sinks are released
+    Then queued observations drain and bounded shutdown completes

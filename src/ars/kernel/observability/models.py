@@ -71,6 +71,11 @@ class LogLevel(StrEnum):
     ERROR = "error"
 
 
+class ObservationKind(StrEnum):
+    METRIC = "metric"
+    LOG = "log"
+
+
 class SafeErrorCode(StrEnum):
     CAPACITY_REJECTED = "capacity_rejected"
     RATE_LIMITED = "rate_limited"
@@ -150,3 +155,28 @@ class SafeError:
             raise TypeError("safe error retryable must be boolean")
         if self.result is RuntimeResult.SUCCESS:
             raise ValueError("an error cannot be classified as success")
+
+
+@dataclass(frozen=True)
+class ObservabilityStats:
+    metric_queue_depth: int
+    log_queue_depth: int
+    metric_in_flight: int
+    log_in_flight: int
+    dropped_metric_full: int
+    dropped_log_full: int
+    dropped_metric_sink_error: int
+    dropped_log_sink_error: int
+    dropped_metric_shutdown: int
+    dropped_log_shutdown: int
+
+    @property
+    def dropped_count(self) -> int:
+        return (
+            self.dropped_metric_full
+            + self.dropped_log_full
+            + self.dropped_metric_sink_error
+            + self.dropped_log_sink_error
+            + self.dropped_metric_shutdown
+            + self.dropped_log_shutdown
+        )

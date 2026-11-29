@@ -9,7 +9,7 @@
 - 慢消费者触发 `queue_full`、`waiters_full`、`wait_timeout` 或 `deadline_exceeded`；实现从不通过无限创建 task 或队列项吸收突发。
 - PostgreSQL 是配额最终判定和最终账单事实源。Redis 型加速器只能做短时预检查，可以提前拒绝；异常或超时就回退 PostgreSQL，不能接受用量或替代 charge。
 - 进程在外部调用后崩溃时，到期 reservation 由数据库事务恢复为 `outcome_unknown` 并完整计费。只有确认未发送或明确取消才可 `release`。
-- 指标和日志只接收固定枚举、受控错误码与非负数值。tenant、caller、resource、正文、凭据和任意异常 message 不在可写类型内。
+- 指标和日志只接收固定枚举、受控错误码与非负数值。tenant、caller、resource、正文、凭据和任意异常 message 不在可写类型内。业务线程只做有界非阻塞入队，sink 写入由 metric/log 两个独立后台 dispatcher 执行。
 
 ## 2. 运行入口
 
@@ -109,7 +109,13 @@ quota units、limit 与数据库函数参数统一使用 PostgreSQL `bigint`，�
 
 tenant、caller、resource、request、URL、用户、文档标题、prompt 和任意正文都不能作为 label。高基数关联使用 trace 或受控摘要，但不得把可逆编码后的敏感值写入可观测系统。
 
-关键指标包括请求/结果、in-flight、queue depth、waiters、rejection、lease loss 和 dropped observation。metric 与 log 使用彼此独立的本地有界缓冲；任一 sink 不可用时，另一类观测仍可继续。缓冲满时下一次观测先尝试排空旧数据，sink 恢复后自动继续；仍无法写入时才增加 dropped 计数，绝不阻塞或失败资源调用。
+关键指标包括请求/结果、in-flight、queue depth、waiters、rejection、lease loss 和 dropped observation。metric 与 log 各自拥有一个有界 `queue.Queue` 和一个 daemon dispatcher；业务调用只执行 `put_nowait()`，从不等待 sink。任一 sink 慢、抛错或永久悬挂时，另一类观测和资源 event loop 仍可继续。
+
+`SafeObservability.snapshot()` 提供固定数值快照，分别记录 metric/log queue depth、in-flight、queue-full drop、sink-error drop 和 shutdown 后 drop。sink 异常只以计数分类，不保存异常 message。不能把 sink 写回调用线程，也不能用同步 timeout 包装 sink。
+
+- `flush(timeout_seconds)` 只等待已入队 observation 完成，返回 `True/False`；不调用 sink。
+- `shutdown(timeout_seconds)` 先停止接收新 observation，再在截止时间内 drain 并 join 两个 dispatcher。悬挂 sink 超时会返回 `False`，不会卡住业务线程；sink 恢复后可再次调用 `shutdown` 完成回收。worker 是 daemon，不会阻止进程退出。
+- `record_metric()`/`record_log()` 在队列满、sink dispatch 尚未处理或 shutdown 后都不抛 sink 异常；返回值 `False` 表示本次 observation 被丢弃，原因由 snapshot 分类。
 
 日志只由受控 event、level、同一组枚举 label、计数和受控 `error_code` 组成。`SafeObservability.safe_error()` 根据异常类别映射错误码，不保留原始异常 message；舱壁/ACL 类拒绝映射为 `rejected`，配额超限映射为可重试的 `rate_limited`，冲突映射为不可重试的 `conflict`，数据库不可用映射为 `dependency_unavailable + outcome_unknown`。
 
@@ -126,9 +132,106 @@ tenant、caller、resource、request、URL、用户、文档标题、prompt 和�
 
 出现 Redis 故障时禁用预检查或让其超时回退 PostgreSQL；出现 PostgreSQL 故障时停止新准入，不能把 Redis 的本地成功当作账单。出现单分区 429 激增时检查该精确分区的上游延迟和配额，不应无条件扩大其他 caller 的共享池。
 
-## 8. 验证与 UNCOVERED
+## 8. 可复现验证与清理
 
-本 PR 包含模型/边界单测、真实 asyncio 并发/FIFO/取消/慢消费者测试、Gherkin 场景、PostgreSQL 多连接并发与恢复集成测试。合并前仍必须由 CI 在精确 HEAD 重新运行 migration 和完整测试；本地 PostgreSQL 证据不能替代 PR CI 的最终结果。
+以下命令均从仓库根目录执行。成功预期为退出码 0，除非单独注明。
+
+### 8.1 环境
+
+- Python 3.12.12 + `uv`。
+- 全量 pytest 需要可用的 Docker daemon、Compose 和空闲本地端口。
+- 本机 PostgreSQL 直连测试使用 `ARS_RUNTIME_POSTGRES_URL`，值是管理员数据库 URL；fixture 会创建 `kernel_quota_migrator`/`kernel_quota_app`、schema 并运行 migration。
+- 示例变量：
+
+```bash
+export ARS_TEST_PORT=55432
+export POSTGRES_PASSWORD=local-only-password
+export ARS_TEST_DB=ars_f08
+export ARS_RUNTIME_POSTGRES_URL="postgresql://postgres:${POSTGRES_PASSWORD}@127.0.0.1:${ARS_TEST_PORT}/${ARS_TEST_DB}"
+```
+
+### 8.2 聚焦 unit 与运行时 integration
+
+```bash
+uv sync --locked
+uv run pytest tests/unit/runtime_protection -q -o addopts='' \
+  --cov=src/ars/kernel/quota --cov=src/ars/kernel/observability \
+  --cov-branch --cov-report=term-missing --cov-fail-under=100
+uv run pytest tests/integration/runtime_protection -q -o addopts=''
+```
+
+预期：unit 命令退出 0 且新源码 statement/branch coverage 为 100%；integration 命令退出 0。慢 sink 回归在 unit 中真实运行 250ms sink 和悬挂 sink；Gherkin 场景使用同一后台 dispatcher 调度路径。
+
+### 8.3 PostgreSQL 16 首次 migration 与重复 migration
+
+启动隔离实例：
+
+```bash
+docker volume create ars-f08-postgres-data
+docker run --detach --name ars-f08-postgres \
+  --env POSTGRES_DB="${ARS_TEST_DB}" \
+  --env POSTGRES_USER=postgres \
+  --env POSTGRES_PASSWORD="${POSTGRES_PASSWORD}" \
+  --publish "127.0.0.1:${ARS_TEST_PORT}:5432" \
+  --volume ars-f08-postgres-data:/var/lib/postgresql/data \
+  postgres:16.15
+docker exec ars-f08-postgres pg_isready -U postgres -d "${ARS_TEST_DB}"
+```
+
+空库首次运行 integration 时，fixture 会执行首次 expand migration：
+
+```bash
+uv run pytest tests/integration/runtime_protection -q -o addopts=''
+```
+
+预期首次运行退出 0。显式重复同一 migration 应为 no-op：
+
+```bash
+uv run python -m migrations._runner \
+  --domain kernel_quota \
+  --directory migrations/kernel/quota \
+  --phase expand \
+  --database-url "postgresql://kernel_quota_migrator:${POSTGRES_PASSWORD}@127.0.0.1:${ARS_TEST_PORT}/${ARS_TEST_DB}" \
+  -- docker exec -i ars-f08-postgres psql
+```
+
+预期退出 0；stdout 包含 `kernel_quota: expand revision 1 already applied`。
+
+重置空库后应再次首次执行：
+
+```bash
+docker exec ars-f08-postgres dropdb -U postgres --if-exists "${ARS_TEST_DB}"
+docker exec ars-f08-postgres createdb -U postgres "${ARS_TEST_DB}"
+uv run pytest tests/integration/runtime_protection -q -o addopts=''
+```
+
+### 8.4 完整门禁
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run ty check
+uv run lint-imports
+uv run python scripts/check_module_size.py src --max-lines 400
+uv run pytest
+uv build
+```
+
+全部预期退出 0。完整 pytest 同时运行 unit、contract、Gherkin、PostgreSQL/RLS 与多 worker 测试；CI 必须绑定最终 HEAD。
+
+### 8.5 容器、卷和端口清理
+
+```bash
+docker rm --force ars-f08-postgres
+docker volume rm ars-f08-postgres-data
+docker ps --all --filter name='^/ars-f08-postgres$' --format '{{.Names}}'
+docker volume ls --filter name='^ars-f08-postgres-data$' --format '{{.Name}}'
+lsof -nP -iTCP:"${ARS_TEST_PORT}" -sTCP:LISTEN
+```
+
+前两条清理命令预期退出 0（或资源已不存在）。`docker ps`/`docker volume ls` 预期退出 0 且无输出。`lsof` 在端口无监听时通常退出 1，也是预期；若退出 0 并列出进程，必须先定位并停止残留监听。
+
+## 9. UNCOVERED
 
 以下范围明确为 UNCOVERED：
 

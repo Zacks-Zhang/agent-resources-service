@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
 from typing import cast
 
 import pytest
@@ -13,6 +15,7 @@ from ars.kernel.observability import (
     MetricLabels,
     MetricName,
     MetricSample,
+    ObservationKind,
     ProtocolVersion,
     ProviderType,
     RuntimeDomain,
@@ -44,24 +47,54 @@ def labels(result: RuntimeResult = RuntimeResult.SUCCESS) -> MetricLabels:
 
 
 class Metrics:
-    def __init__(self, *, fail: bool = False) -> None:
+    def __init__(self, *, fail: bool = False, delay_seconds: float = 0) -> None:
         self.samples: list[MetricSample] = []
         self.fail = fail
+        self.delay_seconds = delay_seconds
 
     def write(self, sample: MetricSample) -> None:
+        if self.delay_seconds:
+            time.sleep(self.delay_seconds)
         if self.fail:
             raise RuntimeError("backing observability unavailable")
         self.samples.append(sample)
 
 
 class Logs:
-    def __init__(self, *, fail: bool = False) -> None:
+    def __init__(self, *, fail: bool = False, delay_seconds: float = 0) -> None:
         self.records: list[LogRecord] = []
         self.fail = fail
+        self.delay_seconds = delay_seconds
 
     def write(self, record: LogRecord) -> None:
+        if self.delay_seconds:
+            time.sleep(self.delay_seconds)
         if self.fail:
             raise RuntimeError("backing observability unavailable")
+        self.records.append(record)
+
+
+class BlockingMetrics(Metrics):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def write(self, sample: MetricSample) -> None:
+        self.started.set()
+        self.release.wait()
+        self.samples.append(sample)
+
+
+class BlockingLogs(Logs):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def write(self, record: LogRecord) -> None:
+        self.started.set()
+        self.release.wait()
         self.records.append(record)
 
 
@@ -109,52 +142,58 @@ def test_observations_have_fixed_labels_and_no_free_form_content() -> None:
     metrics = Metrics()
     logs = Logs()
     safe = SafeObservability(metrics, logs)
-    runtime_labels = labels(RuntimeResult.OUTCOME_UNKNOWN)
-    assert safe.record_result(runtime_labels)
-    assert safe.record_log(LogRecord(LogEvent.RECOVERY_OBSERVED, LogLevel.WARNING, runtime_labels))
-
-    payload = json.dumps(
-        {
-            "metrics": [
-                {
-                    "name": sample.name.value,
-                    "value": sample.value,
-                    "labels": {key: value.value for key, value in vars(sample.labels).items()},
-                }
-                for sample in metrics.samples
-            ],
-            "logs": [
-                {
-                    "event": record.event.value,
-                    "level": record.level.value,
-                    "count": record.count,
-                    "labels": {key: value.value for key, value in vars(record.labels).items()},
-                }
-                for record in logs.records
-            ],
-        }
-    )
-    assert metrics.samples[0].labels.result is RuntimeResult.OUTCOME_UNKNOWN
-    assert set(vars(metrics.samples[0].labels)) == {
-        "domain",
-        "operation",
-        "provider_type",
-        "protocol_version",
-        "result",
-    }
-    assert not any(secret in payload for secret in SECRETS)
-
-    with pytest.raises(TypeError):
-        safe.record_metric(cast(MetricSample, "secret-value"))
-    with pytest.raises(TypeError):
-        safe.record_metric(
-            cast(
-                MetricSample,
-                LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels()),
-            )
+    try:
+        runtime_labels = labels(RuntimeResult.OUTCOME_UNKNOWN)
+        assert safe.record_result(runtime_labels)
+        assert safe.record_log(
+            LogRecord(LogEvent.RECOVERY_OBSERVED, LogLevel.WARNING, runtime_labels)
         )
-    with pytest.raises(TypeError):
-        safe.record_log(cast(LogRecord, MetricSample(MetricName.REQUESTS, 1, labels())))
+        assert safe.flush(1)
+
+        payload = json.dumps(
+            {
+                "metrics": [
+                    {
+                        "name": sample.name.value,
+                        "value": sample.value,
+                        "labels": {key: value.value for key, value in vars(sample.labels).items()},
+                    }
+                    for sample in metrics.samples
+                ],
+                "logs": [
+                    {
+                        "event": record.event.value,
+                        "level": record.level.value,
+                        "count": record.count,
+                        "labels": {key: value.value for key, value in vars(record.labels).items()},
+                    }
+                    for record in logs.records
+                ],
+            }
+        )
+        assert metrics.samples[0].labels.result is RuntimeResult.OUTCOME_UNKNOWN
+        assert set(vars(metrics.samples[0].labels)) == {
+            "domain",
+            "operation",
+            "provider_type",
+            "protocol_version",
+            "result",
+        }
+        assert not any(secret in payload for secret in SECRETS)
+
+        with pytest.raises(TypeError):
+            safe.record_metric(cast(MetricSample, "secret-value"))
+        with pytest.raises(TypeError):
+            safe.record_metric(
+                cast(
+                    MetricSample,
+                    LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels()),
+                )
+            )
+        with pytest.raises(TypeError):
+            safe.record_log(cast(LogRecord, MetricSample(MetricName.REQUESTS, 1, labels())))
+    finally:
+        assert safe.shutdown(1)
 
 
 def test_errors_use_controlled_classes_and_never_exception_text() -> None:
@@ -198,68 +237,163 @@ def test_errors_use_controlled_classes_and_never_exception_text() -> None:
         assert not any(secret in rendered for secret in SECRETS)
 
 
-def test_bounded_buffer_drops_without_raising_then_can_recover() -> None:
+def test_queue_full_drops_are_nonblocking_and_classified() -> None:
+    metrics = BlockingMetrics()
+    logs = BlockingLogs()
+    safe = SafeObservability(metrics, logs, max_buffer=1)
+    try:
+        first_metric = MetricSample(MetricName.REQUESTS, 1, labels())
+        second_metric = MetricSample(MetricName.OUTCOMES, 1, labels())
+        first_log = LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels())
+        second_log = LogRecord(LogEvent.REQUEST_FINISHED, LogLevel.INFO, labels())
+
+        assert safe.record_metric(first_metric)
+        assert metrics.started.wait(1)
+        assert safe.record_metric(second_metric)
+        assert not safe.record_metric(first_metric)
+
+        assert safe.record_log(first_log)
+        assert logs.started.wait(1)
+        assert safe.record_log(second_log)
+        assert not safe.record_log(first_log)
+
+        stats = safe.snapshot()
+        assert stats.dropped_metric_full == 1
+        assert stats.dropped_log_full == 1
+        assert stats.metric_in_flight == 1
+        assert stats.log_in_flight == 1
+    finally:
+        metrics.release.set()
+        logs.release.set()
+        assert safe.shutdown(1)
+
+
+def test_sink_failures_are_classified_without_exception_leakage() -> None:
     metrics = Metrics(fail=True)
     logs = Logs(fail=True)
-    safe = SafeObservability(metrics, logs, max_buffer=1)
-    first = MetricSample(MetricName.REQUESTS, 1, labels())
-    second = MetricSample(MetricName.REQUESTS, 1, labels())
-    assert not safe.record_metric(first)
-    assert safe.buffer_size == 1
-    assert not safe.record_metric(second)
-    assert safe.dropped_count == 1
-
-    metrics.fail = False
-    safe.flush()
-    assert safe.buffer_size == 0
-    assert len(metrics.samples) == 1
-
-    with pytest.raises(ValueError):
-        SafeObservability(metrics, logs, max_buffer=0)
+    safe = SafeObservability(metrics, logs, max_buffer=2)
+    try:
+        assert safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels()))
+        assert safe.record_log(LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels()))
+        assert safe.flush(1)
+        stats = safe.snapshot()
+        assert stats.dropped_metric_sink_error == 1
+        assert stats.dropped_log_sink_error == 1
+        expected_failures = 2
+        assert stats.dropped_count == expected_failures
+        assert not any(secret in repr(stats) for secret in SECRETS)
+    finally:
+        assert safe.shutdown(1)
 
 
-def test_failing_sink_does_not_block_healthy_sink() -> None:
+def test_shutdown_and_flush_validate_bounds_and_reject_late_records() -> None:
     metrics = Metrics()
-    logs = Logs(fail=True)
-    safe = SafeObservability(metrics, logs, max_buffer=1)
-    assert not safe.record_log(LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels()))
-    assert safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels()))
-    assert len(metrics.samples) == 1
-    assert safe.buffer_size == 1
-
-    logs.fail = False
-    safe.flush()
-    assert len(logs.records) == 1
-    assert safe.buffer_size == 0
-
-    metrics.fail = True
-    safe.record_log(LogRecord(LogEvent.REQUEST_FINISHED, LogLevel.INFO, labels()))
-    expected_records = 2
-    assert len(logs.records) == expected_records
-    assert safe.buffer_size == 0
-    assert not safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels()))
-    metrics.fail = False
-    safe.flush()
-    assert safe.buffer_size == 0
-    assert len(metrics.samples) == expected_records
-
-
-def test_full_buffer_retries_before_dropping_after_sink_recovers() -> None:
-    metrics = Metrics(fail=True)
     logs = Logs()
-    safe = SafeObservability(metrics, logs, max_buffer=1)
-    first = MetricSample(MetricName.REQUESTS, 1, labels())
-    second = MetricSample(MetricName.OUTCOMES, 1, labels())
-    assert not safe.record_metric(first)
-    metrics.fail = False
-    assert safe.record_metric(second)
-    assert metrics.samples == [first, second]
-    assert safe.dropped_count == 0
+    for max_buffer in (0, True):
+        with pytest.raises(ValueError):
+            SafeObservability(metrics, logs, max_buffer=cast(int, max_buffer))
+    for timeout in (-1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            SafeObservability(metrics, logs, shutdown_timeout_seconds=cast(float, timeout))
 
-    log_first = LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels())
-    log_second = LogRecord(LogEvent.REQUEST_FINISHED, LogLevel.INFO, labels())
-    logs.fail = True
-    assert not safe.record_log(log_first)
-    logs.fail = False
-    assert safe.record_log(log_second)
-    assert logs.records == [log_first, log_second]
+    safe = SafeObservability(metrics, logs, max_buffer=1)
+    assert safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels()))
+    assert safe.flush(1)
+    assert safe.shutdown(1)
+    assert not safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels()))
+    assert not safe.record_log(LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels()))
+    stats = safe.snapshot()
+    assert stats.dropped_metric_shutdown == 1
+    assert stats.dropped_log_shutdown == 1
+    assert safe.shutdown(1)
+
+
+@pytest.mark.asyncio
+async def test_slow_sink_does_not_block_event_loop_or_record_calls() -> None:
+    metrics = Metrics(delay_seconds=0.25)
+    logs = Logs(delay_seconds=0.25)
+    safe = SafeObservability(metrics, logs, max_buffer=2)
+    heartbeats = 0
+    stop_heartbeat = asyncio.Event()
+
+    async def heartbeat() -> None:
+        nonlocal heartbeats
+        while not stop_heartbeat.is_set():
+            heartbeats += 1
+            await asyncio.sleep(0.01)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    started = time.perf_counter()
+    try:
+        assert safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels()))
+        assert safe.record_log(LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels()))
+        elapsed = time.perf_counter() - started
+        await asyncio.sleep(0.08)
+        maximum_record_elapsed = 0.1
+        minimum_heartbeats = 3
+        assert elapsed < maximum_record_elapsed
+        assert heartbeats >= minimum_heartbeats
+    finally:
+        stop_heartbeat.set()
+        await heartbeat_task
+        assert safe.flush(1)
+        assert safe.shutdown(1)
+    assert len(metrics.samples) == 1
+    assert len(logs.records) == 1
+
+
+@pytest.mark.asyncio
+async def test_hung_sink_never_blocks_calls_and_shutdown_reports_failure() -> None:
+    metrics = BlockingMetrics()
+    logs = BlockingLogs()
+    safe = SafeObservability(metrics, logs, max_buffer=2)
+    heartbeats = 0
+    stop_heartbeat = asyncio.Event()
+
+    async def heartbeat() -> None:
+        nonlocal heartbeats
+        while not stop_heartbeat.is_set():
+            heartbeats += 1
+            await asyncio.sleep(0.01)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    started = time.perf_counter()
+    assert safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels()))
+    assert safe.record_log(LogRecord(LogEvent.REQUEST_STARTED, LogLevel.INFO, labels()))
+    elapsed = time.perf_counter() - started
+    await asyncio.sleep(0.08)
+    maximum_record_elapsed = 0.1
+    minimum_heartbeats = 3
+    assert elapsed < maximum_record_elapsed
+    assert heartbeats >= minimum_heartbeats
+    assert not safe.flush(0.02)
+    assert not safe.shutdown(0.02)
+    stop_heartbeat.set()
+    await heartbeat_task
+    metrics.release.set()
+    logs.release.set()
+    assert safe.shutdown(1)
+
+
+def test_context_manager_shuts_down_workers() -> None:
+    metrics = Metrics()
+    logs = Logs()
+    with SafeObservability(metrics, logs) as safe:
+        assert safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels()))
+    assert not safe.record_metric(MetricSample(MetricName.REQUESTS, 1, labels()))
+
+
+def test_idle_workers_snapshot_properties_and_shutdown() -> None:
+    metrics = Metrics()
+    logs = Logs()
+    safe = SafeObservability(metrics, logs)
+    time.sleep(0.12)
+    assert safe.buffer_size == 0
+    assert safe.dropped_count == 0
+    assert safe.snapshot().metric_queue_depth == 0
+    assert safe.shutdown(1)
+
+
+def test_observation_kind_is_fixed_enum() -> None:
+    assert ObservationKind.METRIC.value == "metric"
+    assert ObservationKind.LOG.value == "log"

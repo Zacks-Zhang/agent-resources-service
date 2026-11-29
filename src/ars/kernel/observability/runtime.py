@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+import math
+import queue
+import threading
+import time
 from typing import Protocol
 
 from ars.kernel.quota.models import (
@@ -16,6 +19,7 @@ from .models import (
     MetricLabels,
     MetricName,
     MetricSample,
+    ObservabilityStats,
     RuntimeResult,
     SafeError,
     SafeErrorCode,
@@ -23,6 +27,7 @@ from .models import (
 
 Observation = MetricSample | LogRecord
 _MAX_BUFFER = 100_000
+_POLL_SECONDS = 0.05
 
 
 class MetricSink(Protocol):
@@ -35,12 +40,7 @@ class LogSink(Protocol):
 
 _ERROR_CLASSES: tuple[tuple[type[BaseException], SafeErrorCode, bool, RuntimeResult], ...] = (
     (asyncio.CancelledError, SafeErrorCode.REQUEST_CANCELLED, False, RuntimeResult.CANCELLED),
-    (
-        BackpressureError,
-        SafeErrorCode.CAPACITY_REJECTED,
-        True,
-        RuntimeResult.REJECTED,
-    ),
+    (BackpressureError, SafeErrorCode.CAPACITY_REJECTED, True, RuntimeResult.REJECTED),
     (QuotaExceededError, SafeErrorCode.RATE_LIMITED, True, RuntimeResult.REJECTED),
     (QuotaConflictError, SafeErrorCode.CONFLICT, False, RuntimeResult.REJECTED),
     (
@@ -57,39 +57,137 @@ _ERROR_CLASSES: tuple[tuple[type[BaseException], SafeErrorCode, bool, RuntimeRes
 
 
 class SafeObservability:
-    """Allowlist-only observations with a bounded, non-blocking local buffer."""
+    """Bounded, non-blocking observation queues with one dispatcher per sink."""
 
-    def __init__(self, metrics: MetricSink, logs: LogSink, *, max_buffer: int = 256) -> None:
-        if not 1 <= max_buffer <= _MAX_BUFFER:
+    def __init__(
+        self,
+        metrics: MetricSink,
+        logs: LogSink,
+        *,
+        max_buffer: int = 256,
+        shutdown_timeout_seconds: float = 1.0,
+    ) -> None:
+        if (
+            isinstance(max_buffer, bool)
+            or not isinstance(max_buffer, int)
+            or not 1 <= max_buffer <= _MAX_BUFFER
+        ):
             raise ValueError("max_buffer must be between 1 and 100000")
+        self._shutdown_timeout = self._timeout("shutdown_timeout_seconds", shutdown_timeout_seconds)
         self._metrics = metrics
         self._logs = logs
-        self._max_buffer = max_buffer
-        self._metric_buffer: deque[MetricSample] = deque()
-        self._log_buffer: deque[LogRecord] = deque()
-        self._dropped = 0
+        self._metric_queue: queue.Queue[MetricSample] = queue.Queue(maxsize=max_buffer)
+        self._log_queue: queue.Queue[LogRecord] = queue.Queue(maxsize=max_buffer)
+        self._condition = threading.Condition()
+        self._stop = threading.Event()
+        self._accepting = True
+        self._pending_metrics = 0
+        self._pending_logs = 0
+        self._in_flight_metrics = 0
+        self._in_flight_logs = 0
+        self._dropped_metric_full = 0
+        self._dropped_log_full = 0
+        self._dropped_metric_sink_error = 0
+        self._dropped_log_sink_error = 0
+        self._dropped_metric_shutdown = 0
+        self._dropped_log_shutdown = 0
+        self._metric_thread = threading.Thread(
+            target=self._run_metric_worker,
+            name=f"ars-observability-metric-{id(self):x}",
+            daemon=True,
+        )
+        self._log_thread = threading.Thread(
+            target=self._run_log_worker,
+            name=f"ars-observability-log-{id(self):x}",
+            daemon=True,
+        )
+        self._metric_thread.start()
+        self._log_thread.start()
 
     @property
     def dropped_count(self) -> int:
-        return self._dropped
+        return self.snapshot().dropped_count
 
     @property
     def buffer_size(self) -> int:
-        return len(self._metric_buffer) + len(self._log_buffer)
+        return self._metric_queue.qsize() + self._log_queue.qsize()
+
+    def snapshot(self) -> ObservabilityStats:
+        with self._condition:
+            return ObservabilityStats(
+                metric_queue_depth=self._metric_queue.qsize(),
+                log_queue_depth=self._log_queue.qsize(),
+                metric_in_flight=self._in_flight_metrics,
+                log_in_flight=self._in_flight_logs,
+                dropped_metric_full=self._dropped_metric_full,
+                dropped_log_full=self._dropped_log_full,
+                dropped_metric_sink_error=self._dropped_metric_sink_error,
+                dropped_log_sink_error=self._dropped_log_sink_error,
+                dropped_metric_shutdown=self._dropped_metric_shutdown,
+                dropped_log_shutdown=self._dropped_log_shutdown,
+            )
 
     def record_metric(self, sample: MetricSample) -> bool:
         if not isinstance(sample, MetricSample):
             raise TypeError("metric observations must be MetricSample")
-        return self._enqueue(sample, self._metric_buffer)
+        with self._condition:
+            if not self._accepting:
+                self._dropped_metric_shutdown += 1
+                return False
+            try:
+                self._metric_queue.put_nowait(sample)
+            except queue.Full:
+                self._dropped_metric_full += 1
+                return False
+            self._pending_metrics += 1
+            return True
 
     def record_log(self, record: LogRecord) -> bool:
         if not isinstance(record, LogRecord):
             raise TypeError("log observations must be LogRecord")
-        return self._enqueue(record, self._log_buffer)
+        with self._condition:
+            if not self._accepting:
+                self._dropped_log_shutdown += 1
+                return False
+            try:
+                self._log_queue.put_nowait(record)
+            except queue.Full:
+                self._dropped_log_full += 1
+                return False
+            self._pending_logs += 1
+            return True
 
-    def flush(self) -> None:
-        self._flush_metrics()
-        self._flush_logs()
+    def flush(self, timeout_seconds: float | None = None) -> bool:
+        timeout = (
+            self._shutdown_timeout
+            if timeout_seconds is None
+            else self._timeout("timeout_seconds", timeout_seconds)
+        )
+        deadline = time.monotonic() + timeout
+        with self._condition:
+            return self._wait_pending(deadline)
+
+    def shutdown(self, timeout_seconds: float | None = None) -> bool:
+        timeout = (
+            self._shutdown_timeout
+            if timeout_seconds is None
+            else self._timeout("timeout_seconds", timeout_seconds)
+        )
+        with self._condition:
+            self._accepting = False
+            self._stop.set()
+        deadline = time.monotonic() + timeout
+        with self._condition:
+            self._wait_pending(deadline)
+        for worker in (self._metric_thread, self._log_thread):
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                worker.join(remaining)
+        with self._condition:
+            pending = self._pending_metrics + self._pending_logs
+        return (
+            pending == 0 and not self._metric_thread.is_alive() and not self._log_thread.is_alive()
+        )
 
     def record_result(self, labels: MetricLabels, *, count: int = 1) -> bool:
         return self.record_metric(
@@ -107,36 +205,69 @@ class SafeObservability:
             result=RuntimeResult.OUTCOME_UNKNOWN,
         )
 
-    def _enqueue[T: Observation](self, observation: T, buffer: deque[T]) -> bool:
-        if len(buffer) >= self._max_buffer:
-            if isinstance(observation, MetricSample):
-                self._flush_metrics()
-            else:
-                self._flush_logs()
-        if len(buffer) >= self._max_buffer:
-            self._dropped += 1
-            return False
-        buffer.append(observation)
-        if isinstance(observation, MetricSample):
-            self._flush_metrics()
-        else:
-            self._flush_logs()
-        return not buffer
+    def __enter__(self) -> SafeObservability:
+        return self
 
-    def _flush_metrics(self) -> None:
-        while self._metric_buffer:
-            sample = self._metric_buffer[0]
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        self.shutdown()
+
+    def _run_metric_worker(self) -> None:
+        while True:
+            try:
+                sample = self._metric_queue.get(timeout=_POLL_SECONDS)
+            except queue.Empty:
+                if self._stop.is_set():
+                    return
+                continue
+            with self._condition:
+                self._in_flight_metrics += 1
             try:
                 self._metrics.write(sample)
             except Exception:
-                return
-            self._metric_buffer.popleft()
+                with self._condition:
+                    self._dropped_metric_sink_error += 1
+            finally:
+                with self._condition:
+                    self._in_flight_metrics -= 1
+                    self._pending_metrics -= 1
+                    self._condition.notify_all()
 
-    def _flush_logs(self) -> None:
-        while self._log_buffer:
-            record = self._log_buffer[0]
+    def _run_log_worker(self) -> None:
+        while True:
+            try:
+                record = self._log_queue.get(timeout=_POLL_SECONDS)
+            except queue.Empty:
+                if self._stop.is_set():
+                    return
+                continue
+            with self._condition:
+                self._in_flight_logs += 1
             try:
                 self._logs.write(record)
             except Exception:
-                return
-            self._log_buffer.popleft()
+                with self._condition:
+                    self._dropped_log_sink_error += 1
+            finally:
+                with self._condition:
+                    self._in_flight_logs -= 1
+                    self._pending_logs -= 1
+                    self._condition.notify_all()
+
+    def _wait_pending(self, deadline: float) -> bool:
+        while self._pending_metrics or self._pending_logs:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._condition.wait(remaining)
+        return True
+
+    @staticmethod
+    def _timeout(name: str, value: float) -> float:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ValueError(f"{name} must be finite and non-negative")
+        return float(value)
