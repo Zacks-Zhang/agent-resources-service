@@ -37,7 +37,7 @@ npm run build creates both products and checks that their Vite manifests use the
 - dist/standalone: independent WebUI, including index.html
 - dist/portal: Portal remote, including index.html, remoteEntry.js, and the same application entry
 
-@module-federation/vite is pinned in both package.json and package-lock.json. The Portal build exposes ./App as agentResources. A Portal host must still obtain ARS identity through its backend integration; it must not send a trusted caller through postMessage.
+@module-federation/vite is pinned in both package.json and package-lock.json. The Portal build exposes ./App as agentResources. A Portal host must still obtain ARS identity through its backend integration; it must not send a trusted caller through postMessage. App styles are scoped below the application root, and the standalone body marker is set only by main.tsx, so importing ./App does not restyle the Portal host document.
 
 ## Security behavior
 
@@ -48,7 +48,7 @@ npm run build creates both products and checks that their Vite manifests use the
 - Caller switching is temporarily disabled while a secret PUT is pending. The original editor remains mounted so success, problem, and unknown-outcome feedback stays visible; switching is restored when the request settles.
 - Pending writes disable repeat submission and connection testing; a pending connection test also blocks writes. Starting a rewrite invalidates the previous probe result; connection-test state is independent from write errors, so a later probe cannot erase an unresolved unknown-write warning.
 - Connection tests accept only a redacted, allow-listed outcome with a valid RFC 3339 `checkedAt`; invalid or missing timestamps are contract problems and never displayed as success. No raw provider message is rendered.
-- A connection-test transport failure has `outcomeUnknown=false` and is described as a retryable read-only probe that did not modify the secret reference. A secret PUT transport failure remains `outcomeUnknown=true`; classification is explicit business semantics rather than HTTP method.
+- A connection-test transport failure has `outcomeUnknown=false` and is described as a retryable read-only probe that did not modify the secret reference. A secret PUT transport failure or 5xx response remains `outcomeUnknown=true`; classification is explicit business semantics rather than HTTP method.
 - Browser controls can be hidden or disabled for usability, but they are never described as security enforcement.
 
 ## OpenAPI types

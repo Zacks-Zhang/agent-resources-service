@@ -6,6 +6,7 @@ import { applicationId } from "./delivery";
 import type { AppServices } from "./services";
 
 document.documentElement.dataset.arsApp = applicationId;
+document.body.classList.add("ars-standalone-body");
 
 const services: AppServices = {
   loadSession: () => loadBffSession(),

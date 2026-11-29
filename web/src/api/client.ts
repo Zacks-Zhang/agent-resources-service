@@ -134,12 +134,22 @@ export class ArsApiClient implements CommonApi {
         },
       );
       if (response.error || !response.data) {
+        if (response.response.status >= 500) {
+          throw new ApiTransportError(
+            true,
+            response.error,
+            "secret 写入结果未知。请先对账，不要重试写操作。",
+          );
+        }
         throwResponseError(response.error, response.response);
       }
       assertSecretReference(response.data);
       return response.data;
     } catch (error) {
-      if (error instanceof ProblemDetailsError) {
+      if (
+        error instanceof ProblemDetailsError ||
+        error instanceof ApiTransportError
+      ) {
         throw error;
       }
       throw new ApiTransportError(true, error);

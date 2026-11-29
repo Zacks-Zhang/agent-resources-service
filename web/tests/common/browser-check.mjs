@@ -83,6 +83,23 @@ function assertClean(label, errors) {
 }
 
 async function assertLayout(page, label) {
+  const hostStyles = await page.evaluate(() => {
+    const body = getComputedStyle(document.body);
+    return {
+      margin: body.margin,
+      fontFamily: body.fontFamily,
+      boxSizing: body.boxSizing,
+      backgroundColor: body.backgroundColor,
+    };
+  });
+  if (
+    hostStyles.margin !== "8px" ||
+    hostStyles.fontFamily.includes("Avenir Next") ||
+    hostStyles.boxSizing !== "content-box" ||
+    hostStyles.backgroundColor === "rgb(244, 246, 242)"
+  ) {
+    throw new Error(label + " leaked App styles into the Portal host: " + JSON.stringify(hostStyles));
+  }
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - window.innerWidth,
   );

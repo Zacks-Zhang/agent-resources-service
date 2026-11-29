@@ -11,7 +11,7 @@
 
 - 初始化 FastAPI 服务骨架，提供 `GET /health` 健康检查。
 - 添加 MIT 许可证。
-- 新增 U01 React 应用壳，同一应用支持独立 WebUI 与 Portal remote 双构建，并提供锁版 Module Federation、OpenAPI client、权限、RFC 9457 错误、任务对账和只写 secret 公共组件；secret 提交先清空输入与状态，写入期间暂停 caller 切换以保留成功或 unknown 结果，响应严格执行引用、正整数 revision、updatedAt 与连接测试 checkedAt 的 RFC 3339 时间值域，并按显式业务副作用区分可重试探测与 unknown 写入。
+- 新增 U01 React 应用壳，同一应用支持独立 WebUI 与 Portal remote 双构建，并提供锁版 Module Federation、OpenAPI client、权限、RFC 9457 错误、任务对账和只写 secret 公共组件；secret 提交先清空输入与状态，写入期间暂停 caller 切换以保留成功或 unknown 结果，响应严格执行引用、正整数 revision、updatedAt 与连接测试 checkedAt 的 RFC 3339 时间值域，按显式业务副作用区分可重试探测与 unknown 写入；5xx 写入按 unknown 处理，Portal 样式限制在应用根。
 - 增加本地持久任务内核，支持 owner/epoch fencing 的 acquire、renew、完成和失败恢复；旧 owner 晚写被拒绝，已授权外部调用的消失 worker 只能进入对账，不能盲目重发。
 - 增加事件 outbox/inbox、重复投递去重、缺口持久化与 replay，业务事件、发布记录、消费投影和游标在本地事务内一致提交。
 - 为 StoredEvent 增加数据库内 RFC 8785/JCS 规范化与 SHA-256 校验，以原始 JSON source 的递归解析器统一 repository 和直接 SQL writer，移除事件 JSONB 物化依赖，阻止交叉 source/canonical/digest 及不可重放事件提交。

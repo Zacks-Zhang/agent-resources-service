@@ -1,26 +1,27 @@
-:root {
+.app-shell {
   color: #17231f;
   background: #f4f6f2;
   font-family: "Avenir Next", "Segoe UI", "PingFang SC", sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
+  min-height: 100vh;
 }
-
-* {
+.app-shell,
+.app-shell * {
   box-sizing: border-box;
 }
-
-body {
+body.ars-standalone-body {
   margin: 0;
+  color: #17231f;
+  font-family: "Avenir Next", "Segoe UI", "PingFang SC", sans-serif;
   min-width: 320px;
   min-height: 100vh;
   background:
     radial-gradient(circle at 88% 4%, rgba(189, 218, 201, 0.45), transparent 24rem),
     #f4f6f2;
 }
-
-button,
-input {
+.app-shell button,
+.app-shell input {
   font: inherit;
 }
 

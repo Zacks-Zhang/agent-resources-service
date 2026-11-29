@@ -7,7 +7,7 @@
 ## 当前能力
 
 - `GET /health`：返回服务健康状态。
-- 同一 React 应用可作为独立 WebUI 或 Portal remote 构建，并展示权限、RFC 9457 错误、任务对账和只写 secret 的公共组件。
+- 同一 React 应用可作为独立 WebUI 或 Portal remote 构建，并展示权限、RFC 9457 错误、任务对账和只写 secret 的公共组件；Portal 样式限制在应用根，不修改宿主文档。
 
 ## 环境要求
 

@@ -49,6 +49,7 @@ Feature: ARS React application shell
     And a write cannot start while a connection test is pending
     And the form save control is disabled while a connection test is pending
     And the original editor remains mounted to show success, error, or unknown outcome
+    And a 5xx secret write response remains outcome_unknown
     And running a connection test does not clear an unknown-write warning
     And caller switching is restored after the write settles
     And the value is sent only in the write request
@@ -70,3 +71,4 @@ Feature: ARS React application shell
     When both builds complete
     Then each manifest identifies the same application entry
     And only the Portal build publishes a locked-version Module Federation remoteEntry
+    And importing the Portal remote leaves host document styles unchanged

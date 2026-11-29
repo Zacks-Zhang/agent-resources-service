@@ -256,6 +256,21 @@ describe("scope and response safety", () => {
     ).rejects.toBeInstanceOf(ProblemDetailsError);
   });
 
+  it("classifies a secret write 5xx as an unknown outcome", async () => {
+    const { fetcher } = captureRequests(
+      () => new Response("gateway timeout", { status: 504 }),
+    );
+    const client = new ArsApiClient(platformCaller, { fetcher });
+    const error = await client
+      .writeSecret(secretFixture.reference, "write-only-value")
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ApiTransportError);
+    expect((error as ApiTransportError).outcomeUnknown).toBe(true);
+    expect((error as Error).message).toBe(
+      "secret 写入结果未知。请先对账，不要重试写操作。",
+    );
+  });
+
   it("classifies a malformed successful session as a contract problem", async () => {
     const { fetcher } = captureRequests(
       () =>
