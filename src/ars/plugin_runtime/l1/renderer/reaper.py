@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import platform
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +18,17 @@ KNOWN_PID1_REAPERS = frozenset(
         "tini",
     }
 )
+TRUSTED_PID1_DIRECTORIES = frozenset(
+    {
+        "/bin",
+        "/sbin",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/lib/systemd",
+        "/dev",
+        "/command",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +37,30 @@ class Pid1ReaperCapability:
     ready: bool
     pid1_comm: str
     matched_reaper: str | None
+    executable_path: str | None = None
+    device: int | None = None
+    inode: int | None = None
+    mode: int | None = None
+    uid: int | None = None
+
+    @property
+    def identity(self) -> tuple[str, int, int, int, int] | None:
+        if (
+            not self.ready
+            or self.executable_path is None
+            or self.device is None
+            or self.inode is None
+            or self.mode is None
+            or self.uid is None
+        ):
+            return None
+        return (
+            self.executable_path,
+            self.device,
+            self.inode,
+            self.mode,
+            self.uid,
+        )
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -32,10 +68,33 @@ class Pid1ReaperCapability:
             "ready": self.ready,
             "pid1_comm": self.pid1_comm,
             "matched_reaper": self.matched_reaper,
+            "executable_path": self.executable_path,
+            "device": self.device,
+            "inode": self.inode,
+            "mode": self.mode,
+            "uid": self.uid,
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _Pid1Identity:
+    comm: str
+    argv0: str
+    executable: Path | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ExecutableIdentity:
+    name: str
+    path: str
+    device: int
+    inode: int
+    mode: int
+    uid: int
+
+
 def known_pid1_reaper(comm: str, argv0: str) -> str | None:
+    """Retain mutable diagnostics without granting trust from them."""
     comm_name = comm.strip().lower()
     if comm_name in KNOWN_PID1_REAPERS:
         return comm_name
@@ -45,7 +104,7 @@ def known_pid1_reaper(comm: str, argv0: str) -> str | None:
     return None
 
 
-def _read_pid1_identity() -> tuple[str, str]:
+def _read_pid1_identity() -> _Pid1Identity:
     try:
         comm = Path("/proc/1/comm").read_text().strip()
     except OSError:
@@ -55,7 +114,37 @@ def _read_pid1_identity() -> tuple[str, str]:
     except OSError:
         raw = b""
     argv0 = raw.split(b"\0", 1)[0].decode("utf-8", errors="replace")
-    return comm, argv0
+    try:
+        executable = Path("/proc/1/exe").resolve(strict=True)
+    except (OSError, RuntimeError):
+        executable = None
+    return _Pid1Identity(comm=comm, argv0=argv0, executable=executable)
+
+
+def _executable_identity(path: Path | None) -> _ExecutableIdentity | None:
+    if path is None or " (deleted)" in str(path):
+        return None
+    name = path.name.lower()
+    if name not in KNOWN_PID1_REAPERS or path.parent.as_posix() not in TRUSTED_PID1_DIRECTORIES:
+        return None
+    try:
+        details = path.stat()
+    except OSError:
+        return None
+    if (
+        not stat.S_ISREG(details.st_mode)
+        or details.st_uid != 0
+        or details.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        return None
+    return _ExecutableIdentity(
+        name=name,
+        path=str(path),
+        device=details.st_dev,
+        inode=details.st_ino,
+        mode=details.st_mode,
+        uid=details.st_uid,
+    )
 
 
 def detect_pid1_reaper() -> Pid1ReaperCapability:
@@ -67,11 +156,24 @@ def detect_pid1_reaper() -> Pid1ReaperCapability:
             pid1_comm="",
             matched_reaper=None,
         )
-    comm, argv0 = _read_pid1_identity()
-    matched = known_pid1_reaper(comm, argv0)
+    identity = _read_pid1_identity()
+    executable = _executable_identity(identity.executable)
     return Pid1ReaperCapability(
         required=True,
-        ready=matched is not None,
-        pid1_comm=comm,
-        matched_reaper=matched,
+        ready=executable is not None,
+        pid1_comm=identity.comm,
+        matched_reaper=executable.name if executable is not None else None,
+        executable_path=executable.path if executable is not None else None,
+        device=executable.device if executable is not None else None,
+        inode=executable.inode if executable is not None else None,
+        mode=executable.mode if executable is not None else None,
+        uid=executable.uid if executable is not None else None,
     )
+
+
+def verify_pid1_reaper_identity(cached: Pid1ReaperCapability) -> bool:
+    """Revalidate the cached immutable executable identity before every spawn."""
+    if not cached.ready or cached.identity is None:
+        return False
+    current = detect_pid1_reaper()
+    return current.ready and current.identity == cached.identity

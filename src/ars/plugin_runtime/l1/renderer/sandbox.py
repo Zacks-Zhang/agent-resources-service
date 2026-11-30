@@ -97,9 +97,9 @@ def detect_sandbox_capabilities() -> SandboxCapabilities:
 
 def _limit(kind: int, value: int) -> None:
     soft, hard = resource.getrlimit(kind)
-    hard = value if hard == resource.RLIM_INFINITY else min(value, hard)
-    soft = min(value, hard)
-    resource.setrlimit(kind, (soft, hard))
+    new_hard = value if hard == resource.RLIM_INFINITY else min(value, hard)
+    new_soft = new_hard if soft == resource.RLIM_INFINITY else min(soft, new_hard)
+    resource.setrlimit(kind, (new_soft, new_hard))
 
 
 def apply_resource_limits(limits: RendererLimits) -> None:
@@ -111,14 +111,17 @@ def apply_resource_limits(limits: RendererLimits) -> None:
 
 
 def _set_cpu_limit(soft_seconds: int) -> None:
-    _, hard = resource.getrlimit(resource.RLIMIT_CPU)
-    soft = min(soft_seconds, hard) if hard != resource.RLIM_INFINITY else soft_seconds
+    inherited_soft, inherited_hard = resource.getrlimit(resource.RLIMIT_CPU)
     backstop = min(
-        max(soft + 1, _CPU_HARD_BACKSTOP_SECONDS),
-        hard if hard != resource.RLIM_INFINITY else soft + 1,
+        max(soft_seconds + 1, _CPU_HARD_BACKSTOP_SECONDS),
+        inherited_hard if inherited_hard != resource.RLIM_INFINITY else soft_seconds + 1,
     )
-    if backstop <= soft:
-        raise OSError(errno.EPERM, "CPU hard limit cannot provide a termination backstop")
+    soft = (
+        min(soft_seconds, inherited_soft)
+        if inherited_soft != resource.RLIM_INFINITY
+        else soft_seconds
+    )
+    soft = min(soft, backstop)
     resource.setrlimit(resource.RLIMIT_CPU, (soft, backstop))
 
 

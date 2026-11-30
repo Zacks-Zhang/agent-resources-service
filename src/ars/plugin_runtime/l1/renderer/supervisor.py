@@ -6,8 +6,10 @@ import platform
 import signal
 import sys
 from dataclasses import dataclass, field
+from typing import Any
 
 from .errors import ErrorCode, RendererError
+from .execution import cleanup_execution
 from .ipc import (
     IpcOverrun,
     OutputOverrun,
@@ -19,11 +21,15 @@ from .ipc import (
 from .json_stream import validate_json_bytes
 from .limits import RendererLimits
 from .models import CompiledTemplate, template_digest
-from .process import kill_process_group, reap_process, settle_exchange
-from .reaper import detect_pid1_reaper
+from .process import kill_process_group, reap_process
+from .queue_state import (
+    abort_if_cancelled,
+    discard_queued,
+    fail_queued,
+    purge_inactive_queued,
+)
+from .reaper import detect_pid1_reaper, verify_pid1_reaper_identity
 from .request import RendererRequest, measure_utf8_text, write_request
-
-_CLEANUP_SECONDS = 1.0
 
 
 @dataclass(slots=True)
@@ -124,7 +130,7 @@ class L1Renderer:
                 await self._finish_consumer()
                 return
             self._closed = True
-            self._fail_queued()
+            fail_queued(self._queue)
             active_job = self._active_job
             process = self._active_process
             if active_job is not None:
@@ -155,7 +161,7 @@ class L1Renderer:
 
     def _require_available(self) -> None:
         self._require_open()
-        if platform.system() == "Linux" and not self._pid1_reaper.ready:
+        if platform.system() == "Linux" and not verify_pid1_reaper_identity(self._pid1_reaper):
             raise RendererError(ErrorCode.UNAVAILABLE)
 
     def _validate_template_size(self, source: object) -> None:
@@ -165,6 +171,7 @@ class L1Renderer:
 
     async def _submit(self, request: RendererRequest) -> object:
         self._require_available()
+        purge_inactive_queued(self._queue)
         if self._queue.full():
             raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
         now = asyncio.get_running_loop().time()
@@ -173,7 +180,7 @@ class L1Renderer:
             future=asyncio.get_running_loop().create_future(),
             queue_deadline=now + self.limits.queue_wait_seconds,
         )
-        job.future.add_done_callback(lambda future: self._abort_if_cancelled(job, future))
+        job.future.add_done_callback(lambda future: abort_if_cancelled(self._queue, job, future))
         job.queue_timer = asyncio.get_running_loop().call_later(
             self.limits.queue_wait_seconds,
             self._expire_queued,
@@ -186,12 +193,8 @@ class L1Renderer:
         except asyncio.CancelledError:
             job.abort.set()
             job.future.cancel()
+            discard_queued(self._queue, job)
             raise
-
-    @staticmethod
-    def _abort_if_cancelled(job: _Job, future: asyncio.Future[object]) -> None:
-        if future.cancelled():
-            job.abort.set()
 
     def _ensure_consumer(self) -> None:
         if self._consumer_task is None or self._consumer_task.done():
@@ -201,13 +204,14 @@ class L1Renderer:
         if not job.queued or job.future.done():
             return
         job.abort.set()
+        discard_queued(self._queue, job)
         self._reject(job, ErrorCode.UNAVAILABLE)
 
     async def _consume(self) -> None:
         while not self._closed:
             job = await self._queue.get()
             await self._process_job(job)
-        self._fail_queued()
+        fail_queued(self._queue)
 
     async def _process_job(self, job: _Job) -> None:
         job.queued = False
@@ -248,18 +252,6 @@ class L1Renderer:
         if not job.future.done():
             job.future.set_exception(RendererError(code))
 
-    def _fail_queued(self) -> None:
-        while True:
-            try:
-                job = self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            job.queued = False
-            if job.queue_timer is not None:
-                job.queue_timer.cancel()
-            self._reject(job, ErrorCode.UNAVAILABLE)
-            self._queue.task_done()
-
     async def _finish_consumer(self) -> None:
         task = self._consumer_task
         if task is None:
@@ -270,11 +262,20 @@ class L1Renderer:
         self._active_process = None
 
     async def _execute(self, job: _Job) -> object:
+        deadline = job.execution_deadline
+        if deadline is None:
+            raise RendererError(ErrorCode.WORKER_CRASHED)
+        if asyncio.get_running_loop().time() >= deadline:
+            raise RendererError(ErrorCode.TIMEOUT)
+        self._require_available()
         environment = {
             "PYTHONHASHSEED": "0",
             "PYTHONIOENCODING": "utf-8",
             "LANG": "C.UTF-8",
         }
+        process: asyncio.subprocess.Process | None = None
+        exchange: asyncio.Task[object] | None = None
+        aborted: asyncio.Task[bool] | None = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *self._worker_command,
@@ -286,42 +287,44 @@ class L1Renderer:
                 cwd="/",
                 env=environment,
             )
+            self._active_process = process
+            exchange = asyncio.create_task(self._exchange(process, job.request))
+            aborted = asyncio.create_task(job.abort.wait())
+            return await self._await_exchange_outcome(exchange, aborted, job, deadline)
         except (OSError, ValueError) as error:
             raise RendererError(ErrorCode.UNAVAILABLE) from error
-        self._active_process = process
-        exchange = asyncio.create_task(self._exchange(process, job.request))
-        aborted = asyncio.create_task(job.abort.wait())
-        deadline = job.execution_deadline
-        if deadline is None:
-            raise RendererError(ErrorCode.WORKER_CRASHED)
-        timeout = max(0.0, deadline - asyncio.get_running_loop().time())
-        try:
-            done, _ = await asyncio.wait(
-                {exchange, aborted},
-                timeout=timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if exchange in done:
-                try:
-                    result = await self._exchange_result(exchange)
-                except RendererError:
-                    if self._closed:
-                        raise RendererError(ErrorCode.UNAVAILABLE) from None
-                    raise
-                if self._closed:
-                    raise RendererError(ErrorCode.UNAVAILABLE)
-                return result
-            reason = ErrorCode.UNAVAILABLE if job.abort.is_set() else ErrorCode.TIMEOUT
-            kill_process_group(process)
-            await settle_exchange(process, exchange, _CLEANUP_SECONDS)
-            raise RendererError(reason)
         finally:
-            aborted.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await aborted
-            await reap_process(process)
-            if self._active_process is process:
-                self._active_process = None
+            try:
+                await cleanup_execution(process, exchange, aborted)
+            finally:
+                if process is not None:
+                    self._active_process = None
+
+    async def _await_exchange_outcome(
+        self,
+        exchange: asyncio.Task[object],
+        aborted: asyncio.Task[bool],
+        job: _Job,
+        deadline: float,
+    ) -> object:
+        timeout = max(0.0, deadline - asyncio.get_running_loop().time())
+        done, _ = await asyncio.wait(
+            {exchange, aborted},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if exchange not in done:
+            reason = ErrorCode.UNAVAILABLE if job.abort.is_set() else ErrorCode.TIMEOUT
+            raise RendererError(reason)
+        try:
+            result = await self._exchange_result(exchange)
+        except RendererError:
+            if self._closed:
+                raise RendererError(ErrorCode.UNAVAILABLE) from None
+            raise
+        if self._closed:
+            raise RendererError(ErrorCode.UNAVAILABLE)
+        return result
 
     async def _exchange_result(self, exchange: asyncio.Task[object]) -> object:
         try:
@@ -342,19 +345,24 @@ class L1Renderer:
         process: asyncio.subprocess.Process,
         request: RendererRequest,
     ) -> object:
-        if process.stdin is None or process.stdout is None or process.stderr is None:
-            raise RendererError(ErrorCode.WORKER_CRASHED)
-        writer = asyncio.create_task(write_request(process.stdin, request, self.limits))
-        stdout = asyncio.create_task(
-            read_response(
-                process.stdout,
-                ipc_limit=self.limits.ipc_bytes,
-                output_limit=self.limits.output_bytes,
-            )
-        )
-        stderr = asyncio.create_task(drain_stderr(process.stderr))
-        waited = asyncio.create_task(process.wait())
+        tasks: list[asyncio.Task[Any]] = []
         try:
+            if process.stdin is None or process.stdout is None or process.stderr is None:
+                raise RendererError(ErrorCode.WORKER_CRASHED)
+            writer = asyncio.create_task(write_request(process.stdin, request, self.limits))
+            tasks.append(writer)
+            stdout = asyncio.create_task(
+                read_response(
+                    process.stdout,
+                    ipc_limit=self.limits.ipc_bytes,
+                    output_limit=self.limits.output_bytes,
+                )
+            )
+            tasks.append(stdout)
+            stderr = asyncio.create_task(drain_stderr(process.stderr))
+            tasks.append(stderr)
+            waited = asyncio.create_task(process.wait())
+            tasks.append(waited)
             done, _ = await asyncio.wait(
                 {writer, stdout},
                 return_when=asyncio.FIRST_COMPLETED,
@@ -373,7 +381,7 @@ class L1Renderer:
                 raise WorkerExit(returncode)
             return result
         finally:
-            for task in (writer, stdout, stderr, waited):
+            for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(writer, stdout, stderr, waited, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)

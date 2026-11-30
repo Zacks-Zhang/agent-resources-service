@@ -85,3 +85,24 @@ Feature: Killable L1 YAML and Jinja rendering
     When a marker worker request is submitted
     Then the request is unavailable before the marker worker can run
     And the marker remains absent with the FD baseline restored and close remains idempotent
+
+  Scenario: Mutable PID1 names cannot impersonate a reaper
+    Given a Linux PID1 process whose mutable name claims init but whose executable is Python
+    When a marker worker request is submitted
+    Then the request is unavailable before the marker worker can run
+    And the marker remains absent with the FD baseline restored and close remains idempotent
+
+  Scenario: Expired and cancelled queue entries release their live slots
+    Given an L1 renderer with one active worker and a short queue deadline
+    When a queued request expires or is cancelled before admission
+    Then another eligible request immediately uses the released queue slot
+
+  Scenario: Renderer limits preserve stricter inherited soft limits
+    Given inherited soft limits are stricter than renderer caps
+    When the renderer applies its resource limits
+    Then every inherited soft limit remains unchanged
+
+  Scenario: Missing execution deadline cannot spawn or leak a worker
+    Given a direct renderer execution job without an execution deadline
+    When the supervisor attempts execution
+    Then execution fails before spawning and leaves no process, task, or pipe behind

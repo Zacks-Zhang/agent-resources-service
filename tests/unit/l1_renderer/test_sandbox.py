@@ -196,7 +196,13 @@ def test_production_ready_requires_every_linux_control() -> None:
     assert not replace(base, seccomp=False).production_ready
 
 
-def test_cpu_limit_requires_hard_backstop(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cpu_limit_preserves_an_inherited_hard_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    applied: list[tuple[int, tuple[int, int]]] = []
     monkeypatch.setattr(sandbox.resource, "getrlimit", lambda kind: (1, 1))
-    with pytest.raises(OSError):
-        sandbox._set_cpu_limit(1)
+    monkeypatch.setattr(
+        sandbox.resource,
+        "setrlimit",
+        lambda kind, values: applied.append((kind, values)),
+    )
+    sandbox._set_cpu_limit(1)
+    assert applied == [(resource.RLIMIT_CPU, (1, 1))]

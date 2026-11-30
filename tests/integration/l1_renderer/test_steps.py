@@ -4,22 +4,35 @@ import asyncio
 import contextlib
 import io
 import os
-import pathlib
+import resource
 import signal
+import stat
 import sys
 import unittest
-from typing import Any
+from pathlib import PurePosixPath
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from integration.l1_renderer.support import run_sandbox_probe
 from pytest_bdd import given, parsers, then, when
 
-from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, RendererLimits
+from ars.plugin_runtime.l1.renderer import (
+    ErrorCode,
+    L1Renderer,
+    RendererError,
+    RendererLimits,
+    sandbox,
+    supervisor,
+)
+from ars.plugin_runtime.l1.renderer import reaper as reaper_module
+from ars.plugin_runtime.l1.renderer.reaper import detect_pid1_reaper
 from ars.plugin_runtime.l1.renderer.request import (
     MAX_CHUNK_BYTES,
     RendererRequest,
     write_request,
 )
+from ars.plugin_runtime.l1.renderer.supervisor import _Job
 
 _KNOWN_PID1_REAPERS = {
     "catatonit",
@@ -31,6 +44,7 @@ _KNOWN_PID1_REAPERS = {
     "systemd",
     "tini",
 }
+_STRICT_NOFILE_SOFT = 8
 
 
 @pytest.fixture
@@ -435,21 +449,8 @@ def _group_exists(pgid: int) -> bool:
 
 
 def _pid1_reaper_name() -> str:
-    try:
-        comm = pathlib.Path("/proc/1/comm").read_text().strip()
-    except OSError:
-        return ""
-    if comm in _KNOWN_PID1_REAPERS:
-        return comm
-    try:
-        argv = pathlib.Path("/proc/1/cmdline").read_bytes().split(b"\0")
-    except OSError:
-        return comm
-    for item in argv:
-        name = pathlib.Path(item.decode(errors="replace")).name
-        if name in _KNOWN_PID1_REAPERS:
-            return name
-    return comm
+    capability = detect_pid1_reaper()
+    return capability.matched_reaper or capability.pid1_comm
 
 
 def _fd_count() -> int:
@@ -663,3 +664,205 @@ def marker_worker_resources_clean(l1_state: dict[str, Any]) -> None:
     assert not l1_state["marker"].exists()
     assert l1_state["fd_after"] == l1_state["fd_baseline"]
     assert not l1_state.get("close_errors")
+
+
+class _SpoofedPid1Path:
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    @property
+    def name(self) -> str:
+        return PurePosixPath(self.value).name
+
+    def read_text(self) -> str:
+        assert self.value == "/proc/1/comm"
+        return "init\n"
+
+    def read_bytes(self) -> bytes:
+        assert self.value == "/proc/1/cmdline"
+        return b"/usr/local/bin/python\0-c\0spoof\0"
+
+    def resolve(self, *, strict: bool = False) -> _SpoofedPid1Path:
+        del strict
+        if self.value == "/proc/1/exe":
+            return _SpoofedPid1Path("/usr/local/bin/python3.12")
+        return self
+
+    def stat(self) -> Any:
+        return SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o755,
+            st_uid=0,
+            st_dev=10,
+            st_ino=20,
+        )
+
+
+@given("a Linux PID1 process whose mutable name claims init but whose executable is Python")
+def spoofed_pid1_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reaper_module.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(reaper_module, "Path", _SpoofedPid1Path)
+
+
+def _queue_renderer() -> L1Renderer:
+    worker = (
+        sys.executable,
+        "-c",
+        "import sys,time; sys.stdin.buffer.readline(); time.sleep(0.15); "
+        'sys.stdout.write(\'{"event":"result","value":"ok"}\\n\'); '
+        "sys.stdout.flush()",
+    )
+    return L1Renderer(
+        RendererLimits(queue_capacity=1, queue_wait_seconds=0.1, wall_time_seconds=1.0),
+        _worker_command=worker,
+    )
+
+
+@given(
+    "an L1 renderer with one active worker and a short queue deadline",
+    target_fixture="l1_renderers",
+)
+def short_queue_renderers() -> list[tuple[str, L1Renderer]]:
+    return [("expired", _queue_renderer()), ("cancelled", _queue_renderer())]
+
+
+@when("a queued request expires or is cancelled before admission")
+def release_inactive_queue_slot(
+    l1_renderers: list[tuple[str, L1Renderer]],
+    l1_state: dict[str, Any],
+) -> None:
+    async def exercise(disposition: str, renderer: L1Renderer) -> dict[str, object]:
+        first = asyncio.create_task(renderer.parse_yaml("value: first\n"))
+        for _ in range(200):
+            if renderer._active_process is not None:
+                break
+            await asyncio.sleep(0.01)
+        inactive = asyncio.create_task(renderer.parse_yaml("value: inactive\n"))
+        await asyncio.sleep(0)
+        if disposition == "expired":
+            with pytest.raises(RendererError) as expired:
+                await asyncio.wait_for(inactive, timeout=0.5)
+            assert expired.value.code is ErrorCode.UNAVAILABLE
+        else:
+            inactive.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await inactive
+            await asyncio.sleep(0.08)
+        replacement = asyncio.create_task(renderer.parse_yaml("value: replacement\n"))
+        error: ErrorCode | None = None
+        result: object = None
+        try:
+            result = await asyncio.wait_for(replacement, timeout=1.0)
+        except RendererError as caught:
+            error = caught.code
+        finally:
+            await renderer.close()
+            await asyncio.gather(first, inactive, replacement, return_exceptions=True)
+        return {"error": error, "result": result, "queue_size": renderer._queue.qsize()}
+
+    async def run() -> list[dict[str, object]]:
+        return [await exercise(disposition, renderer) for disposition, renderer in l1_renderers]
+
+    l1_state["queue_results"] = asyncio.run(run())
+
+
+@then("another eligible request immediately uses the released queue slot")
+def inactive_queue_slot_reused(l1_state: dict[str, Any]) -> None:
+    assert l1_state["queue_results"] == [
+        {"error": None, "result": "ok", "queue_size": 0},
+        {"error": None, "result": "ok", "queue_size": 0},
+    ]
+
+
+@given("inherited soft limits are stricter than renderer caps")
+def stricter_inherited_limits(
+    monkeypatch: pytest.MonkeyPatch,
+    l1_state: dict[str, Any],
+) -> None:
+    address_kind = getattr(resource, "RLIMIT_AS", 1024)
+    if not hasattr(resource, "RLIMIT_AS"):
+        monkeypatch.setattr(resource, "RLIMIT_AS", address_kind, raising=False)
+    values = {
+        resource.RLIMIT_CPU: (1, 2),
+        resource.RLIMIT_FSIZE: (512 * 1024, 2 * 1024 * 1024),
+        resource.RLIMIT_NOFILE: (_STRICT_NOFILE_SOFT, 64),
+        address_kind: (64 * 1024 * 1024, 256 * 1024 * 1024),
+    }
+    monkeypatch.setattr(sandbox.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(sandbox.resource, "getrlimit", values.__getitem__)
+    monkeypatch.setattr(
+        sandbox.resource,
+        "setrlimit",
+        values.__setitem__,
+    )
+    l1_state["rlimit_values"] = values
+
+
+@when("the renderer applies its resource limits")
+def apply_inherited_limits(l1_state: dict[str, Any]) -> None:
+    sandbox.apply_resource_limits(RendererLimits())
+    l1_state["rlimits_applied"] = True
+
+
+@then("every inherited soft limit remains unchanged")
+def inherited_soft_limits_preserved(l1_state: dict[str, Any]) -> None:
+    assert l1_state["rlimits_applied"] is True
+    values = l1_state["rlimit_values"]
+    assert values[resource.RLIMIT_CPU][0] == 1
+    assert values[resource.RLIMIT_FSIZE][0] == 512 * 1024
+    assert values[resource.RLIMIT_NOFILE][0] == _STRICT_NOFILE_SOFT
+    assert values[resource.RLIMIT_AS][0] == 64 * 1024 * 1024
+
+
+@given("a direct renderer execution job without an execution deadline")
+def deadline_probe_job(monkeypatch: pytest.MonkeyPatch, l1_state: dict[str, Any]) -> None:
+    original_spawn = asyncio.create_subprocess_exec
+    spawn_calls = 0
+
+    async def recording_spawn(*args: object, **kwargs: object) -> object:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        return await cast(Any, original_spawn)(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recording_spawn)
+
+    async def run() -> None:
+        renderer = L1Renderer(_worker_command=(sys.executable, "-c", "import time; time.sleep(30)"))
+        loop = asyncio.get_running_loop()
+        job = _Job(
+            request=RendererRequest("parse_yaml", source="value: ok\n"),
+            future=loop.create_future(),
+            queue_deadline=loop.time() + 1,
+        )
+        baseline_tasks = set(asyncio.all_tasks())
+        baseline_fds = _fd_count()
+        observed: dict[str, object] = {}
+        try:
+            with pytest.raises(RendererError) as error:
+                await renderer._execute(job)
+            observed.update(
+                code=error.value.code,
+                active_process=renderer._active_process,
+                leaked_tasks=[task for task in asyncio.all_tasks() if task not in baseline_tasks],
+                fd_delta=_fd_count() - baseline_fds,
+            )
+        finally:
+            await renderer.close()
+        l1_state["deadline_observation"] = observed
+
+    asyncio.run(run())
+    l1_state["deadline_spawn_calls"] = spawn_calls
+
+
+@when("the supervisor attempts execution")
+def missing_deadline_execution(l1_state: dict[str, Any]) -> None:
+    assert l1_state["deadline_observation"]["code"] is ErrorCode.WORKER_CRASHED
+
+
+@then("execution fails before spawning and leaves no process, task, or pipe behind")
+def missing_deadline_clean(l1_state: dict[str, Any]) -> None:
+    observed = l1_state["deadline_observation"]
+    assert l1_state["deadline_spawn_calls"] == 0
+    assert observed["active_process"] is None
+    assert observed["leaked_tasks"] == []
+    assert observed["fd_delta"] == 0

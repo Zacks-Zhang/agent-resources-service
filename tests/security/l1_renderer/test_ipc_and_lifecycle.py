@@ -255,7 +255,7 @@ async def test_cancelled_queued_job_is_never_executed_after_dequeue() -> None:
         queued.cancel()
         with pytest.raises(asyncio.CancelledError):
             await queued
-        assert renderer._queue.qsize() == 1
+        assert renderer._queue.qsize() == 0
     await renderer.close()
     with pytest.raises(RendererError):
         await first

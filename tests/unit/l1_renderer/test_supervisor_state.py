@@ -18,6 +18,7 @@ from ars.plugin_runtime.l1.renderer import (
 from ars.plugin_runtime.l1.renderer import supervisor as supervisor_module
 from ars.plugin_runtime.l1.renderer.ipc import WorkerExit
 from ars.plugin_runtime.l1.renderer.models import template_digest
+from ars.plugin_runtime.l1.renderer.queue_state import fail_queued, purge_inactive_queued
 from ars.plugin_runtime.l1.renderer.request import RendererRequest
 from ars.plugin_runtime.l1.renderer.supervisor import _Job
 
@@ -133,6 +134,36 @@ async def test_consumer_skips_aborted_and_queue_deadline_jobs() -> None:
 
 
 @pytest.mark.asyncio
+async def test_queue_rewrite_preserves_unfinished_task_count() -> None:
+    renderer = L1Renderer()
+    loop = asyncio.get_running_loop()
+    discarded = _job(deadline=loop.time() + 10, queue_deadline=loop.time() + 10)
+    discarded_without_timer = _job(deadline=loop.time() + 10, queue_deadline=loop.time() + 10)
+    retained = _job(deadline=loop.time() + 10, queue_deadline=loop.time() + 10)
+    discarded.queue_timer = loop.call_later(10, lambda: None)
+    retained.queue_timer = loop.call_later(10, lambda: None)
+    renderer._queue.put_nowait(discarded)
+    renderer._queue.put_nowait(discarded_without_timer)
+    renderer._queue.put_nowait(retained)
+    discarded.abort.set()
+    discarded_without_timer.abort.set()
+
+    purge_inactive_queued(renderer._queue)
+    joined = asyncio.create_task(renderer._queue.join())
+    await asyncio.sleep(0)
+    assert renderer._queue.qsize() == 1
+    assert not joined.done()
+    assert discarded.queue_timer.cancelled()
+
+    queued = renderer._queue.get_nowait()
+    assert queued is retained
+    renderer._queue.task_done()
+    await asyncio.wait_for(joined, timeout=0.5)
+    retained.queue_timer.cancel()
+    await renderer.close()
+
+
+@pytest.mark.asyncio
 async def test_consumer_failure_and_preexisting_result_branches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -193,10 +224,27 @@ async def test_fail_queued_without_timer_and_finish_without_consumer() -> None:
         queue_deadline=asyncio.get_running_loop().time() + 10,
     )
     renderer._queue.put_nowait(job)
-    renderer._fail_queued()
+    fail_queued(renderer._queue)
     with pytest.raises(RendererError):
         await job.future
     await renderer._finish_consumer()
+    await renderer.close()
+
+
+@pytest.mark.asyncio
+async def test_fail_queued_cancels_each_queue_timer() -> None:
+    renderer = L1Renderer()
+    loop = asyncio.get_running_loop()
+    job = _job(deadline=loop.time() + 10, queue_deadline=loop.time() + 10)
+    job.queue_timer = loop.call_later(10, lambda: None)
+    renderer._queue.put_nowait(job)
+
+    fail_queued(renderer._queue)
+
+    assert job.queue_timer.cancelled()
+    with pytest.raises(RendererError) as error:
+        await job.future
+    assert error.value.code is ErrorCode.UNAVAILABLE
     await renderer.close()
 
 

@@ -17,6 +17,11 @@ from ars.plugin_runtime.l1.renderer.reaper import (
 )
 
 
+def _raise_missing_exe(self: Path, *, strict: bool = False) -> Path:
+    del self, strict
+    raise OSError("missing exe")
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -54,15 +59,28 @@ def test_linux_pid1_detection_uses_proc_identity(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr("ars.plugin_runtime.l1.renderer.reaper.platform.system", lambda: "Linux")
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.reaper._read_pid1_identity",
-        lambda: ("docker-init", "/sbin/docker-init"),
+        lambda: reaper_module._Pid1Identity(
+            "docker-init", "/sbin/docker-init", Path("/usr/sbin/docker-init")
+        ),
+    )
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.reaper._executable_identity",
+        lambda path: reaper_module._ExecutableIdentity(
+            "docker-init", str(path), 10, 20, 0o100755, 0
+        ),
     )
     ready = detect_pid1_reaper()
     assert ready.required and ready.ready
     assert ready.matched_reaper == "docker-init"
+    assert ready.identity == ("/usr/sbin/docker-init", 10, 20, 0o100755, 0)
 
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.reaper._read_pid1_identity",
-        lambda: ("python", "/usr/bin/python"),
+        lambda: reaper_module._Pid1Identity("python", "/usr/bin/python", Path("/usr/bin/python")),
+    )
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.reaper._executable_identity",
+        lambda path: None,
     )
     missing = detect_pid1_reaper()
     assert missing.required and not missing.ready
@@ -79,7 +97,9 @@ def test_pid1_comm_read_error_falls_back_to_empty_identity(
         lambda self, *args, **kwargs: (_ for _ in ()).throw(OSError("missing comm")),
     )
     monkeypatch.setattr(reaper_module.Path, "read_bytes", lambda self: b"")
-    assert reaper_module._read_pid1_identity() == ("", "")
+    monkeypatch.setattr(reaper_module.Path, "resolve", _raise_missing_exe)
+    identity = reaper_module._read_pid1_identity()
+    assert (identity.comm, identity.argv0, identity.executable) == ("", "", None)
     capability = detect_pid1_reaper()
     assert capability.required
     assert not capability.ready
@@ -96,7 +116,9 @@ def test_pid1_cmdline_read_error_preserves_comm(
         "read_bytes",
         lambda self: (_ for _ in ()).throw(OSError("missing cmdline")),
     )
-    assert reaper_module._read_pid1_identity() == ("python", "")
+    monkeypatch.setattr(reaper_module.Path, "resolve", _raise_missing_exe)
+    identity = reaper_module._read_pid1_identity()
+    assert (identity.comm, identity.argv0, identity.executable) == ("python", "", None)
     capability = detect_pid1_reaper()
     assert capability.required
     assert not capability.ready
@@ -108,7 +130,9 @@ def test_empty_pid1_cmdline_has_no_reaper_identity(
     monkeypatch.setattr(reaper_module.platform, "system", lambda: "Linux")
     monkeypatch.setattr(reaper_module.Path, "read_text", lambda self: "\n")
     monkeypatch.setattr(reaper_module.Path, "read_bytes", lambda self: b"")
-    assert reaper_module._read_pid1_identity() == ("", "")
+    monkeypatch.setattr(reaper_module.Path, "resolve", _raise_missing_exe)
+    identity = reaper_module._read_pid1_identity()
+    assert (identity.comm, identity.argv0, identity.executable) == ("", "", None)
     capability = detect_pid1_reaper()
     assert capability.required
     assert not capability.ready

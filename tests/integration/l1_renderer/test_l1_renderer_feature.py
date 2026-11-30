@@ -89,3 +89,23 @@ def test_jinja_recursion_scenario() -> None:
 @scenario(FEATURE, "Linux without a verified PID1 reaper fails closed before spawn")
 def test_pid1_reaper_failure_scenario() -> None:
     pass
+
+
+@scenario(FEATURE, "Mutable PID1 names cannot impersonate a reaper")
+def test_spoofed_pid1_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Expired and cancelled queue entries release their live slots")
+def test_inactive_queue_slot_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Renderer limits preserve stricter inherited soft limits")
+def test_inherited_rlimit_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Missing execution deadline cannot spawn or leak a worker")
+def test_missing_deadline_scenario() -> None:
+    pass

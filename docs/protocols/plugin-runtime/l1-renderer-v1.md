@@ -23,7 +23,7 @@ L1Renderer 的 contract：
 
 L1Renderer 支持 async context manager。close() 幂等；第一次 close 会拒绝所有新调用、使排队 job 返回 unavailable、向当前 worker 的进程组发送 SIGKILL 并等待回收。已经开始的并发调用按取消/close 语义结束，不得在 close 后启动新 worker。
 
-Linux 额外要求进程树由经验证的 PID 1 init/reaper 托管。L1Renderer 在构造时读取 /proc/1/comm 与 /proc/1/cmdline 并缓存检测结果；__aenter__、parse_yaml、compile、render 在 spawn 前检查。没有已知 reaper 时固定返回 unavailable，不启动 worker，也不产生 child/PGID；close 仍幂等。非 Linux 开发环境不要求 PID 1 reaper。
+Linux 额外要求进程树由可信的 PID 1 init/reaper 托管。启动检测解析 `/proc/1/exe` 的真实路径，只有可执行文件 basename 在显式 allowlist、真实父目录属于可信系统目录、文件为 root 所有的普通文件且 group/world 不可写时才缓存 ready 身份。`/proc/1/comm` 与 `cmdline` 只保留作诊断，绝不能单独授予 ready。缓存包含真实路径、device、inode、mode 和 uid；`__aenter__`、`parse_yaml`、`compile`、`render` 在 spawn 前重新读取同一内核路径并要求完整身份不变。身份缺失、变化或不可信时固定返回 unavailable，不启动 worker，也不产生 child/PGID；close 仍幂等。worker 在进入 `_handle` 前再次执行 fresh detect。非 Linux 开发环境不要求 PID 1 reaper。
 
 parse_yaml 接受 UTF-8 str 或 bytes。非法 UTF-8、surrogate 或其他非文本输入返回 invalid_config。
 
@@ -81,16 +81,18 @@ RendererError.code 只取以下稳定值，str(error) 也只返回常量说明�
 
 supervisor 使用一个有界 asyncio.Queue 和一个消费者。每个 job 有两条 monotonic deadline：
 
-1. queue_deadline = submitted_at + queue_wait_seconds 由独立 call_later timer 执行。即使前序任务长期占用 worker，队列中的 job 到期时 future 也立即完成 unavailable；它之后被取出时只清理，不再执行。
+1. queue_deadline = submitted_at + queue_wait_seconds 由独立 call_later timer 执行。即使前序任务长期占用 worker，队列中的 job 到期时 future 也立即完成 unavailable，并从实际 asyncio.Queue 中移除和完成 queue accounting。
 2. execution_deadline = dequeued_at + wall_time_seconds。每个 job 在真正出队时新建独立 deadline，排队消耗不侵占执行预算。
 
-队列已满时 admission 立即返回 resource_exhausted。已取消或 abort 的 job 在 dequeue 时直接跳过。单 job 失败不替换、不缓存作为 revision，也不污染其他 supervisor 实例或仍持有的旧 CompiledTemplate。
+每次 admission 先原子清理 done、cancelled、abort 或已过 queue_deadline 的项；timer 和取消路径也主动移除对应项。清理时每个已出队项先 `task_done()`，保留项重新入队，因此 `unfinished_tasks` 与 `queue.join()` 不漂移。只有仍可能执行的 live queue item 占 capacity；队列满时 admission 立即返回 resource_exhausted。已取消或 abort 的 job 即使已由 consumer 取出，也不会执行。单 job 失败不替换、不缓存作为 revision，也不污染其他 supervisor 实例或仍持有的旧 CompiledTemplate。
 
 总时延上界为 queue_wait_seconds + wall_time_seconds；v1 不提供独立 total deadline。
 
 ## Worker 和 IPC
 
 父进程只调用 asyncio.create_subprocess_exec(..., start_new_session=True, close_fds=True)。worker 使用隔离 Python -I 启动，cwd 为 /，环境仅保留固定的 locale/hash 设置。
+
+`_execute` 在调用 create_subprocess_exec 前读取并验证 execution_deadline。直接执行缺失 deadline 固定返回 worker_crashed，已经过期固定返回 timeout；两条路径都不 spawn。spawn 成功后，process、exchange、abort waiter、stderr drain、pipe 与 active-process 状态都处于同一无条件 finally 范围；exchange 或 abort task 创建中途异常也会杀进程组、取消任务、关闭 pipe 并清空 active 状态。
 
 request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。header 最大 16 KiB；part 行格式为 S <bytes> 或 I <bytes>，后接恰好该长度的原始字节。S 可重复分块且允许合法空源 S 0，I 只允许 render 且不能为空，最终以 Z 结束。8 KiB 是编码完成后的最终 S/I payload bytes 上限，不含 part header；source 编码在 UTF-8 codepoint 边界切分，JSON string 按最坏 6 字节转义上界切片，因此非 ASCII source 或 C0 control escape 不会产生超长 part。父进程不创建完整 JSON/UTF-8 copy；render JSON 先做无物化严格预检，再由流式 encoder 重验。header/part 之外的累计 wire bytes 仍受 IPC 总预算约束。
 
@@ -129,13 +131,13 @@ Jinja 3.1 不保证引擎内部绝对流式；本协议通过禁止已知 captur
 
 ## Linux 资源保护
 
-生产目标为 Linux。部署必须使本服务位于经验证的 PID 1 reaper 下。systemd 正常作为 PID 1 的发行版满足要求；Docker CLI 当前必须使用 docker run --init 启动，使容器的 PID 1 是 docker-init/tini。Kubernetes 或其他运行器必须明确验证其 PID 1 是下文认可的 init/reaper。
+生产目标为 Linux。部署必须使本服务位于可信的 PID 1 reaper 下。systemd 正常作为 PID 1 的发行版满足要求；Docker CLI 当前必须使用 docker run --init 启动，使容器的 PID 1 是 docker-init/tini（当前实测 `/usr/sbin/docker-init`）。Kubernetes 或其他运行器必须明确验证其 PID 1 是下文认可的 init/reaper。
 
-认可的 PID 1 comm/executable 为 systemd、init、docker-init、tini、dumb-init、catatonit、s6-svscan、runit、runsvdir。检测是显式名称 allowlist；python、sh 或未知包装器不会被自动视为 reaper，也没有 force-degrade 环境开关。
+认可的可执行文件 basename 为 systemd、init、docker-init、tini、dumb-init、catatonit、s6-svscan、runit、runsvdir。其 `/proc/1/exe` 解析后的真实父目录必须精确属于 `/bin`、`/sbin`、`/usr/bin`、`/usr/sbin`、`/usr/lib/systemd`、`/dev` 或 `/command`。可执行文件必须是 root 所有的普通文件，不能带 `(deleted)`，且 mode 的 group/world write 位必须为零。python、sh、名称伪装或不可信目录中的同名程序都不会被视为 reaper，也没有 force-degrade 环境开关。构造时缓存 path/device/inode/mode/uid；每次 spawn 前重新 stat 并比较完整身份，PID 1 exec 或文件身份变化后返回 unavailable。
 
 worker 在读取并解码 request、完成 Jinja 相关模块预热后应用：
 
-- RLIMIT_CPU soft 1 s、hard 2 s backstop，以及 RLIMIT_AS、RLIMIT_FSIZE、RLIMIT_NOFILE
+- RLIMIT_CPU soft 1 s、hard 2 s backstop，以及 RLIMIT_AS、RLIMIT_FSIZE、RLIMIT_NOFILE；任何继承 hard 更严格时取更小值，任何继承 soft 更严格时原值保留，绝不把父进程限制放宽
 - PR_SET_NO_NEW_PRIVS
 - Classic BPF seccomp deny-list：socket/connect/...、open/openat/openat2、clone/fork/vfork/execve/execveat
 - start_new_session=True、独立进程组、close-on-exec/close_fds
