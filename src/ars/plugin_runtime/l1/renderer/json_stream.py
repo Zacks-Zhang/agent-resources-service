@@ -7,7 +7,8 @@ from typing import cast
 
 from .errors import ErrorCode, RendererError
 
-_STRING_CHUNK_CHARS = 2048
+# JSON worst case is six wire bytes per input character (\u0000 .. \u001f).
+_STRING_CHUNK_CHARS = 8192 // 6
 
 
 class _BoundedJsonEncoder:

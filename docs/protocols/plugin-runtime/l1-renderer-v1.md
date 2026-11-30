@@ -90,7 +90,7 @@ supervisor 使用一个有界 asyncio.Queue 和一个消费者。每个 job 有�
 
 父进程只调用 asyncio.create_subprocess_exec(..., start_new_session=True, close_fds=True)。worker 使用隔离 Python -I 启动，cwd 为 /，环境仅保留固定的 locale/hash 设置。
 
-request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。header 最大 16 KiB；part 行格式为 S <bytes> 或 I <bytes>，后接恰好该长度的原始字节。S 可重复分块且允许合法空源 S 0，I 只允许 render 且不能为空，最终以 Z 结束。父进程按最长 8 KiB 分块流式写 source 和 JSON，不在 supervisor 创建完整 JSON/UTF-8 copy。render JSON 还先做无物化严格类型、深度、有限数和字节预算预检，再由流式 encoder 重验。
+request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。header 最大 16 KiB；part 行格式为 S <bytes> 或 I <bytes>，后接恰好该长度的原始字节。S 可重复分块且允许合法空源 S 0，I 只允许 render 且不能为空，最终以 Z 结束。8 KiB 是编码完成后的最终 S/I payload bytes 上限，不含 part header；source 编码在 UTF-8 codepoint 边界切分，JSON string 按最坏 6 字节转义上界切片，因此非 ASCII source 或 C0 control escape 不会产生超长 part。父进程不创建完整 JSON/UTF-8 copy；render JSON 先做无物化严格预检，再由流式 encoder 重验。header/part 之外的累计 wire bytes 仍受 IPC 总预算约束。
 
 响应是以换行分隔的 JSON frame：
 
@@ -117,9 +117,9 @@ supervisor 流式读取 stdout，累计 wire bytes 超过 ipc_bytes、render 累
 - filters：default、length、string、trim
 - tests：boolean、defined、mapping、none、number、sequence、string、undefined
 
-禁止 import/include/extends/from import/macro/call/set/with、函数调用、集合字面量、算术和显式 concat、join/replace 等放大 filter、私有名、dunder 属性、私有/非字面量下标键。自定义 SandboxedEnvironment 只允许读取 dict 实际 string 字段和 list 常量下标；list/str/number 不暴露 method 对象，LoopContext 只允许 index/index0/revindex/revindex0/first/last/length。模板不能访问文件、网络、子进程、Python 对象或构造动态集合。
+禁止 import/include/extends/from import/macro/call/set/with、AST 捕获 FilterBlock/CallBlock/Macro/SetBlock、函数调用、集合字面量、算术和显式 concat、join/replace 等放大 filter、私有名、dunder 属性、私有/非字面量下标键。string/default/trim 只在普通 expression filter 位置允许；FilterBlock 会在输出预算检查前物化内部生成流，因此一律 invalid_config。自定义 SandboxedEnvironment 只允许读取 dict 实际 string 字段和 list 常量下标；list/str/number 不暴露 method 对象，LoopContext 只允许 index/index0/revindex/revindex0/first/last/length。模板不能访问文件、网络、子进程、Python 对象或构造动态集合。
 
-Jinja 3.1 不保证引擎内部绝对流式；本协议通过禁止可无界放大表达式，使循环输出按 Jinja generate chunk 返回。单个合法 JSON scalar 仍可能先形成不超过 input_bytes 的字符串，worker/ supervisor 在 output/IPC 超限时销毁整个 worker。该相对输入上界是明确行为边界，不当作 Jinja 内部绝对流式保证。
+Jinja 3.1 不保证引擎内部绝对流式；本协议通过禁止已知 capture/放大构造，使普通 loops 输出按 Jinja generate chunk 返回，并可由 worker/supervisor 在预算处中断。单个合法 JSON scalar 仍可能先形成不超过 input_bytes 的字符串，worker/ supervisor 在 output/IPC 超限时销毁整个 worker。该相对输入上界是明确行为边界，不当作 Jinja 内部绝对流式保证。parser、compile 或 generate 侧 RecursionError 稳定映射 invalid_config，其他 RuntimeError 不被该分类吞掉。
 
 ## Linux 资源保护
 

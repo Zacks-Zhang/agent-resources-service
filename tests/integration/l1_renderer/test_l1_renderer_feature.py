@@ -69,3 +69,18 @@ def test_amplifying_jinja_scenario() -> None:
 @scenario(FEATURE, "Linux sandbox installation failure is unavailable")
 def test_sandbox_failure_scenario() -> None:
     pass
+
+
+@scenario(FEATURE, "Filter block is rejected before amplifying output")
+def test_filter_block_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Final part framing respects the eight KiB wire limit")
+def test_final_part_framing_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Deep Jinja expression recursion is a stable configuration error")
+def test_jinja_recursion_scenario() -> None:
+    pass

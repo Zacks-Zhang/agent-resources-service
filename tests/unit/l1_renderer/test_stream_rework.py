@@ -14,6 +14,7 @@ from ars.plugin_runtime.l1.renderer.request import (
     RendererRequest,
     _decode_header,
     _part_line,
+    _write_parts,
     measure_utf8_text,
     read_request,
     write_request,
@@ -265,6 +266,21 @@ def test_decode_header_private_helpers_reject_digest_for_source_operations() -> 
             ).encode()
             + b"\n"
         )
+
+
+@pytest.mark.parametrize("part", [b"I"])
+def test_writer_rejects_internal_empty_or_oversized_payload(part: bytes) -> None:
+    def empty_chunks():
+        yield b""
+
+    with pytest.raises(RendererError):
+        asyncio.run(_write_parts(_Writer(), part, empty_chunks()))
+
+    def oversized_chunks():
+        yield b"x" * 8193
+
+    with pytest.raises(RendererError):
+        asyncio.run(_write_parts(_Writer(), b"S", oversized_chunks()))
 
 
 def test_request_helpers_cover_remaining_size_and_part_boundaries() -> None:

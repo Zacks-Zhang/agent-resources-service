@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import os
 import signal
 import sys
@@ -13,6 +14,11 @@ from integration.l1_renderer.support import run_sandbox_probe
 from pytest_bdd import given, parsers, then, when
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, RendererLimits
+from ars.plugin_runtime.l1.renderer.request import (
+    MAX_CHUNK_BYTES,
+    RendererRequest,
+    write_request,
+)
 
 
 @pytest.fixture
@@ -175,7 +181,10 @@ pid = os.fork()
 if pid == 0:
     while True:
         time.sleep(1)
-pathlib.Path({str(child_file)!r}).write_text(str(pid))
+target = pathlib.Path({str(child_file)!r})
+ready = target.with_suffix(".tmp")
+ready.write_text(str(pid))
+ready.replace(target)
 os._exit(0)
 """
 
@@ -406,3 +415,155 @@ def _group_exists(pgid: int) -> bool:
 def _fd_count() -> int:
     path = "/proc/self/fd" if os.path.exists("/proc/self/fd") else "/dev/fd"
     return len(os.listdir(path))
+
+
+class _MemoryWriter:
+    def __init__(self) -> None:
+        self.data = io.BytesIO()
+
+    def write(self, data: bytes, /) -> None:
+        self.data.write(data)
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def _written_parts(
+    request: RendererRequest,
+    limits: RendererLimits,
+) -> list[tuple[bytes, bytes]]:
+    writer = _MemoryWriter()
+    asyncio.run(write_request(writer, request, limits))
+    stream = io.BytesIO(writer.data.getvalue())
+    stream.readline()
+    parts: list[tuple[bytes, bytes]] = []
+    while True:
+        line = stream.readline()
+        if line == b"Z\n":
+            return parts
+        part, size_text = line[:-1].split(b" ", 1)
+        size = int(size_text)
+        payload = stream.read(size)
+        assert len(payload) == size
+        parts.append((part, payload))
+
+
+@given("an L1 renderer with a one KiB output budget", target_fixture="l1_renderer")
+def filter_block_renderer() -> L1Renderer:
+    return L1Renderer(RendererLimits(output_bytes=1024))
+
+
+@when("a filter block wraps a high-cardinality loop")
+def compile_filter_block(l1_renderer: L1Renderer, l1_state: dict[str, Any]) -> None:
+    async def run() -> None:
+        async with l1_renderer:
+            try:
+                await l1_renderer.compile(
+                    "{% filter string %}{% for item in items %}"
+                    + "x" * 400
+                    + "{% endfor %}{% endfilter %}"
+                )
+            except RendererError as error:
+                l1_state["error"] = error
+            else:
+                l1_state["filter_compiled"] = True
+
+    asyncio.run(run())
+
+
+@then("compilation fails as invalid config before render")
+def filter_block_rejected(l1_state: dict[str, Any]) -> None:
+    assert not l1_state.get("filter_compiled", False)
+    assert l1_state["error"].code is ErrorCode.INVALID_CONFIG
+
+
+@given("a request writer that records source and JSON parts")
+def part_writer_given(l1_state: dict[str, Any]) -> None:
+    l1_state["parts"] = []
+
+
+@when("legal non-ASCII source and escaped control-character JSON are written")
+def write_boundary_parts(l1_state: dict[str, Any]) -> None:
+    source = "a" * 8191 + "é"
+    control_data = "\x01" * 2048
+    template = "{{ data }}"
+    limits = RendererLimits()
+    requests = [
+        RendererRequest("parse_yaml", source=source),
+        RendererRequest("compile", source=source),
+        RendererRequest(
+            "render",
+            source=template,
+            digest="sha256:" + "a" * 64,
+            input_value={"data": control_data},
+        ),
+    ]
+    for request in requests:
+        l1_state["parts"].extend(_written_parts(request, limits))
+
+    async def run() -> None:
+        async with L1Renderer() as renderer:
+            l1_state["parsed"] = await renderer.parse_yaml(source)
+            compiled = await renderer.compile(source)
+            l1_state["compiled_source"] = await renderer.render(compiled, {})
+            bound = await renderer.compile(template)
+            l1_state["control_result"] = await renderer.render(
+                bound,
+                {"data": control_data},
+            )
+
+    asyncio.run(run())
+
+
+@then("every source or JSON payload part is at most eight KiB")
+def payload_parts_bounded(l1_state: dict[str, Any]) -> None:
+    assert l1_state["parts"]
+    invalid = [
+        (part, len(payload))
+        for part, payload in l1_state["parts"]
+        if part not in {b"S", b"I"} or len(payload) > MAX_CHUNK_BYTES
+    ]
+    assert not invalid, invalid
+
+
+@then("the Unicode source and control-character render result are preserved")
+def boundary_payload_preserved(l1_state: dict[str, Any]) -> None:
+    source = "a" * 8191 + "é"
+    assert l1_state["parsed"] == source
+    assert l1_state["compiled_source"] == source
+    assert l1_state["control_result"] == "\x01" * 2048
+
+
+@given("a Jinja expression depth boundary")
+def jinja_depth_given(l1_state: dict[str, Any]) -> None:
+    shallow_depth = 50
+    deep_depth = 75
+    expected_deep_bytes = 157
+    l1_state["shallow"] = "{{ " + "(" * shallow_depth + "x" + ")" * shallow_depth + " }}"
+    l1_state["deep"] = "{{ " + "(" * deep_depth + "x" + ")" * deep_depth + " }}"
+    assert len(l1_state["deep"]) == expected_deep_bytes
+
+
+@when("expressions with 50 and 75 parenthesis pairs are compiled")
+def compile_depth_boundary(l1_state: dict[str, Any]) -> None:
+    async def run() -> None:
+        async with L1Renderer() as renderer:
+            l1_state["shallow_compiled"] = await renderer.compile(l1_state["shallow"])
+            try:
+                await renderer.compile(l1_state["deep"])
+            except RendererError as error:
+                l1_state["depth_error"] = error
+            else:
+                l1_state["deep_compiled"] = True
+
+    asyncio.run(run())
+
+
+@then("the 50-level expression compiles and the 75-level expression is invalid config")
+def depth_boundary_result(l1_state: dict[str, Any]) -> None:
+    assert l1_state["shallow_compiled"] is not None
+    assert not l1_state.get("deep_compiled", False)
+    assert l1_state["depth_error"].code is ErrorCode.INVALID_CONFIG

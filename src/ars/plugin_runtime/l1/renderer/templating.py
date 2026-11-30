@@ -24,6 +24,7 @@ _BANNED_NODES = (
     nodes.Div,
     nodes.Extends,
     nodes.FloorDiv,
+    nodes.FilterBlock,
     nodes.FromImport,
     nodes.Import,
     nodes.Include,
@@ -111,7 +112,7 @@ def compile_template(source: str, limits: RendererLimits) -> tuple[Template, str
         tree = environment.parse(source)
         ast_nodes = _inspect_ast(tree, limits)
         template = environment.from_string(source)
-    except TemplateSyntaxError as error:
+    except (TemplateSyntaxError, RecursionError) as error:
         raise RendererError(ErrorCode.INVALID_CONFIG) from error
     return template, template_digest(source), ast_nodes
 
@@ -140,5 +141,5 @@ def render_template(
             if not isinstance(chunk, str):
                 raise RendererError(ErrorCode.INVALID_CONFIG)
             yield chunk
-    except (TypeError, ValueError, LookupError, UndefinedError) as error:
+    except (TypeError, ValueError, LookupError, UndefinedError, RecursionError) as error:
         raise RendererError(ErrorCode.INVALID_CONFIG) from error

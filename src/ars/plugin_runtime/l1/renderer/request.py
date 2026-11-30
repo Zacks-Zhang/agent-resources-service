@@ -83,15 +83,20 @@ def _text_chunks(
         yield b""
         return
     total = 0
-    for start in range(0, len(source), MAX_CHUNK_BYTES):
+    wire = bytearray()
+    for character in source:
         try:
-            chunk = source[start : start + MAX_CHUNK_BYTES].encode("utf-8")
+            encoded = character.encode("utf-8")
         except UnicodeEncodeError as error:
             raise RendererError(ErrorCode.INVALID_CONFIG) from error
-        total += len(chunk)
+        total += len(encoded)
         if total > limit:
             raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
-        yield chunk
+        if len(wire) + len(encoded) > MAX_CHUNK_BYTES:
+            yield bytes(wire)
+            wire.clear()
+        wire.extend(encoded)
+    yield bytes(wire)
 
 
 def _source_chunks(
@@ -112,6 +117,8 @@ async def _write_parts(
     chunks,
 ) -> None:
     for chunk in chunks:
+        if len(chunk) > MAX_CHUNK_BYTES or (not chunk and part != b"S"):
+            raise RendererError(ErrorCode.INVALID_CONFIG)
         stream.write(part + b" " + str(len(chunk)).encode() + b"\n")
         stream.write(chunk)
         await stream.drain()

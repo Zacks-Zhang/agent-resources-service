@@ -62,3 +62,19 @@ Feature: Killable L1 YAML and Jinja rendering
     Given a Linux sandbox initializer that cannot install required controls
     When a parse request reaches the worker
     Then the worker returns unavailable without executing the operation
+
+  Scenario: Filter block is rejected before amplifying output
+    Given an L1 renderer with a one KiB output budget
+    When a filter block wraps a high-cardinality loop
+    Then compilation fails as invalid config before render
+
+  Scenario: Final part framing respects the eight KiB wire limit
+    Given a request writer that records source and JSON parts
+    When legal non-ASCII source and escaped control-character JSON are written
+    Then every source or JSON payload part is at most eight KiB
+    And the Unicode source and control-character render result are preserved
+
+  Scenario: Deep Jinja expression recursion is a stable configuration error
+    Given a Jinja expression depth boundary
+    When expressions with 50 and 75 parenthesis pairs are compiled
+    Then the 50-level expression compiles and the 75-level expression is invalid config
