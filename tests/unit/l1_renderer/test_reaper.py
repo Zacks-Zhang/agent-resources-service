@@ -8,6 +8,7 @@ from typing import Any, cast
 import pytest
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
+from ars.plugin_runtime.l1.renderer import reaper as reaper_module
 from ars.plugin_runtime.l1.renderer import supervisor as supervisor_module
 from ars.plugin_runtime.l1.renderer.reaper import (
     Pid1ReaperCapability,
@@ -66,6 +67,51 @@ def test_linux_pid1_detection_uses_proc_identity(monkeypatch: pytest.MonkeyPatch
     missing = detect_pid1_reaper()
     assert missing.required and not missing.ready
     assert missing.matched_reaper is None
+
+
+def test_pid1_comm_read_error_falls_back_to_empty_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reaper_module.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(
+        reaper_module.Path,
+        "read_text",
+        lambda self, *args, **kwargs: (_ for _ in ()).throw(OSError("missing comm")),
+    )
+    monkeypatch.setattr(reaper_module.Path, "read_bytes", lambda self: b"")
+    assert reaper_module._read_pid1_identity() == ("", "")
+    capability = detect_pid1_reaper()
+    assert capability.required
+    assert not capability.ready
+    assert capability.pid1_comm == ""
+
+
+def test_pid1_cmdline_read_error_preserves_comm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reaper_module.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(reaper_module.Path, "read_text", lambda self: "python\n")
+    monkeypatch.setattr(
+        reaper_module.Path,
+        "read_bytes",
+        lambda self: (_ for _ in ()).throw(OSError("missing cmdline")),
+    )
+    assert reaper_module._read_pid1_identity() == ("python", "")
+    capability = detect_pid1_reaper()
+    assert capability.required
+    assert not capability.ready
+
+
+def test_empty_pid1_cmdline_has_no_reaper_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reaper_module.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(reaper_module.Path, "read_text", lambda self: "\n")
+    monkeypatch.setattr(reaper_module.Path, "read_bytes", lambda self: b"")
+    assert reaper_module._read_pid1_identity() == ("", "")
+    capability = detect_pid1_reaper()
+    assert capability.required
+    assert not capability.ready
 
 
 def test_missing_pid1_reaper_blocks_supervisor_before_spawn(
