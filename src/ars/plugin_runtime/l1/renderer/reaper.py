@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import platform
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -171,9 +172,12 @@ def detect_pid1_reaper() -> Pid1ReaperCapability:
     )
 
 
-def verify_pid1_reaper_identity(cached: Pid1ReaperCapability) -> bool:
+def verify_pid1_reaper_identity(
+    cached: Pid1ReaperCapability,
+    detector: Callable[[], Pid1ReaperCapability] | None = None,
+) -> bool:
     """Revalidate the cached immutable executable identity before every spawn."""
     if not cached.ready or cached.identity is None:
         return False
-    current = detect_pid1_reaper()
+    current = detector() if detector is not None else detect_pid1_reaper()
     return current.ready and current.identity == cached.identity

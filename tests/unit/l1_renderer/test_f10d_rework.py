@@ -98,7 +98,8 @@ async def test_pid1_identity_cache_is_revalidated_before_spawn(
     changed = replace(cached, device=11) if changed_field == "device" else replace(cached, inode=21)
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: cached)
-    monkeypatch.setattr(reaper_module, "detect_pid1_reaper", lambda: changed)
+    renderer = L1Renderer()
+    monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: changed)
     spawn_calls = 0
 
     async def unexpected_spawn(*args: object, **kwargs: object) -> object:
@@ -108,7 +109,6 @@ async def test_pid1_identity_cache_is_revalidated_before_spawn(
         raise AssertionError("worker spawn must be blocked")
 
     monkeypatch.setattr(supervisor.asyncio, "create_subprocess_exec", unexpected_spawn)
-    renderer = L1Renderer()
     with pytest.raises(RendererError) as error:
         await renderer.parse_yaml("value: must-not-run\n")
     await renderer.close()
@@ -135,7 +135,8 @@ async def test_execute_revalidates_pid1_identity_at_the_spawn_boundary(
     changed = replace(cached, inode=21)
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: cached)
-    monkeypatch.setattr(reaper_module, "detect_pid1_reaper", lambda: changed)
+    renderer = L1Renderer()
+    monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: changed)
     spawn_calls = 0
 
     async def unexpected_spawn(*args: object, **kwargs: object) -> object:
@@ -145,7 +146,6 @@ async def test_execute_revalidates_pid1_identity_at_the_spawn_boundary(
         raise AssertionError("changed PID1 identity must block spawn")
 
     monkeypatch.setattr(supervisor.asyncio, "create_subprocess_exec", unexpected_spawn)
-    renderer = L1Renderer()
     loop = asyncio.get_running_loop()
     job = _Job(
         request=RendererRequest("parse_yaml", source="value: ok\n"),

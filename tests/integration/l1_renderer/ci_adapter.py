@@ -8,7 +8,6 @@ from typing import Any
 import pytest
 
 from ars.plugin_runtime.l1.renderer import L1Renderer, sandbox, supervisor
-from ars.plugin_runtime.l1.renderer import reaper as reaper_module
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability, detect_pid1_reaper
 
 _SYNTHETIC_PID1 = Pid1ReaperCapability(
@@ -64,7 +63,6 @@ def install_github_actions_pid1_adapter(
         return False
 
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
-    monkeypatch.setattr(reaper_module, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
     monkeypatch.setattr(sandbox, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
 
     original_init = L1Renderer.__init__

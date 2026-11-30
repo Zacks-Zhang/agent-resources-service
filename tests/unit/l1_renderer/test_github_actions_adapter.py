@@ -7,7 +7,6 @@ import pytest
 from integration.l1_renderer.ci_adapter import _SYNTHETIC_PID1, install_github_actions_pid1_adapter
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, supervisor
-from ars.plugin_runtime.l1.renderer import reaper as reaper_module
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability
 
 
@@ -65,8 +64,9 @@ async def test_ci_adapter_keeps_production_reaper_identity_verification(
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     assert install_github_actions_pid1_adapter(monkeypatch, actual_ready=False)
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
+    renderer = L1Renderer()
     changed = replace(_SYNTHETIC_PID1, device=1)
-    monkeypatch.setattr(reaper_module, "detect_pid1_reaper", lambda: changed)
+    monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: changed)
     spawn_calls = 0
 
     async def unexpected_spawn(*args: object, **kwargs: object) -> Any:
@@ -76,7 +76,6 @@ async def test_ci_adapter_keeps_production_reaper_identity_verification(
         raise AssertionError("changed PID1 identity must block spawn")
 
     monkeypatch.setattr(supervisor.asyncio, "create_subprocess_exec", unexpected_spawn)
-    renderer = L1Renderer()
     with pytest.raises(RendererError) as error:
         await renderer.parse_yaml("value: must-not-run\n")
     await renderer.close()

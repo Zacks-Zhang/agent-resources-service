@@ -161,7 +161,10 @@ class L1Renderer:
 
     def _require_available(self) -> None:
         self._require_open()
-        if platform.system() == "Linux" and not verify_pid1_reaper_identity(self._pid1_reaper):
+        if platform.system() == "Linux" and not verify_pid1_reaper_identity(
+            self._pid1_reaper,
+            detect_pid1_reaper,
+        ):
             raise RendererError(ErrorCode.UNAVAILABLE)
 
     def _validate_template_size(self, source: object) -> None:
