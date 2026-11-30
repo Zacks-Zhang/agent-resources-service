@@ -189,7 +189,8 @@ class ViewBuilder:
                     :index_ref, :index_digest, :index_payload_source,
                     :signature, :issued_at, :expires_at
                 ) ON CONFLICT (
-                    view_revision, context_scope_type, context_scope_id
+                    view_revision, context_scope_type, context_scope_id,
+                    owner_tenant_id
                 ) DO UPDATE SET
                     owner_tenant_id = EXCLUDED.owner_tenant_id,
                     payload_source = EXCLUDED.payload_source,

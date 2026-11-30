@@ -36,7 +36,7 @@
 | 表 | 事实或派生结构 |
 | --- | --- |
 | `registry_heads` | 单行注册表级 `view_revision`。每次非幂等 mutation 在行锁内加一。 |
-| `scope_heads` | `(scope_type, scope_id)` 内的连续 `trust_seq`。 |
+| `scope_heads` | `(scope_type, scope_id, owner_tenant_id)` 内的连续 `trust_seq`；相同 caller ID 在不同 tenant 下互不共享序号或视图状态。 |
 | `policies`、`anchors`、`revocations` | 追加式权威事实；保存原始 payload、JCS bytes 和 payload digest。 |
 | `anchor_identities` | 固定 anchor 的 scope、kind、fingerprint、parent 和有效时间，阻止同一 ID 改写身份。 |
 | `request_receipts` | `request_id` 对应的语义 digest 和原结果；精确重放不再产生副作用。 |
@@ -119,8 +119,8 @@ index 重算 digest 一致、
 
 ## Event replay 与本地状态
 
-event 的 `trust_seq` 只在 `(scope_type, scope_id)` 连续，`trust_view_revision` 是注册表级
-revision。consumer 对 scope 独立处理：
+event 的 `trust_seq` 只在 `(scope_type, scope_id, owner_tenant_id)` 连续，
+`trust_view_revision` 是注册表级 revision。consumer 对 tenant-qualified scope 独立处理：
 
 - 同 seq、同 event ID 和同 canonical payload digest：`DUPLICATE`，不推进 cursor。
 - 同 seq 或 event ID 但 payload 不同：`INTEGRITY_CONFLICT`，持久化冲突且不推进 cursor。

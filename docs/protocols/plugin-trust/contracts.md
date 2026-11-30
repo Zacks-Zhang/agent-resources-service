@@ -9,8 +9,9 @@
 
 - 所有核心对象封闭，时间使用 RFC3339 UTC，序号和版本使用 JCS 安全的非负/正整数。
 - digest 和 public-key/anchor fingerprint 统一为 `sha256:` 加 64 位小写 hex。
-- `trust_seq` 只在 `(scope_type, scope_id)` 内连续；`trust_view_revision` 是注册表级 fence，
-  不能当作六域事件的全局顺序。
+- `trust_seq` 只在 `(scope_type, scope_id, owner_tenant_id)` 内连续；相同 caller ID 在不同
+  tenant 下不共享序号、视图、撤销索引或 consumer 状态；`trust_view_revision` 是注册表级
+  fence，不能当作六域事件的全局顺序。
 - 策略取 SYSTEM、TENANT、CALLER 的交集，撤销取并集；下层策略不能恢复上层撤销。
   SUSPENDED、WITHDRAWN、未知、过期和无法验证都不能产生正信任。
 

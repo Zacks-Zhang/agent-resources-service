@@ -445,3 +445,61 @@ async def test_same_revision_view_can_refresh_before_it_becomes_stale(
             context=later_context,
         )
         assert decision.code is DecisionCode.TRUSTED
+
+
+@pytest.mark.asyncio
+async def test_same_caller_id_in_two_tenants_has_separate_scope_state(
+    plugin_trust_postgres,
+) -> None:
+    caller_id = "shared-caller"
+    contexts = {
+        "tenant-a": EvaluationContext("tenant-a", caller_id, TrustLevel.REVIEWED_TRUSTED, AT),
+        "tenant-b": EvaluationContext("tenant-b", caller_id, TrustLevel.REVIEWED_TRUSTED, AT),
+    }
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+        await _seed(registry)
+        for tenant_id in contexts:
+            sequence = await registry.next_trust_seq(
+                TrustScope("CALLER", caller_id), tenant_id=tenant_id
+            )
+            policy = _policy(sequence)
+            policy.update(
+                policy_id=f"policy-{tenant_id}",
+                scope_type="CALLER",
+                scope_id=caller_id,
+                signer_anchor_id="key-a",
+                allowed_anchor_ids=["key-a"],
+            )
+            await registry.register_policy(
+                policy,
+                MutationMetadata(f"request-{tenant_id}", "admin-1", AT, tenant_id),
+            )
+
+        for context in contexts.values():
+            await registry.publish_view(context)
+
+        for context in contexts.values():
+            decision = await TrustDecisionService(session, FakeVerifier()).evaluate(
+                artifact=_artifact(),
+                signatures=[ArtifactSignature("key-a", "EdDSA")],
+                context=context,
+            )
+            assert decision.code is DecisionCode.TRUSTED
+
+        for tenant_id in contexts:
+            await session.execute(
+                text("SELECT set_config('app.tenant_id', :value, true)"), {"value": tenant_id}
+            )
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT owner_tenant_id, trust_seq FROM plugin_trust.scope_heads "
+                        "WHERE scope_type = 'CALLER' AND scope_id = :caller_id"
+                    ),
+                    {"caller_id": caller_id},
+                )
+            ).all()
+            assert [tuple(row) for row in rows] == [(tenant_id, 1)]

@@ -62,7 +62,7 @@ CREATE TABLE plugin_trust.scope_heads (
     scope_id text COLLATE "C" NOT NULL CHECK (scope_id <> ''),
     owner_tenant_id text COLLATE "C" NOT NULL CHECK (owner_tenant_id <> ''),
     trust_seq bigint NOT NULL DEFAULT 0 CHECK (trust_seq >= 0),
-    PRIMARY KEY (scope_type, scope_id)
+    PRIMARY KEY (scope_type, scope_id, owner_tenant_id)
 );
 
 CREATE TABLE plugin_trust.anchor_identities (
@@ -118,8 +118,8 @@ CREATE TABLE plugin_trust.policies (
     payload_jcs bytea NOT NULL,
     payload_hash text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(payload_hash)),
     created_at timestamptz NOT NULL,
-    UNIQUE (scope_type, scope_id, policy_id, policy_version),
-    UNIQUE (scope_type, scope_id, trust_seq)
+    UNIQUE (scope_type, scope_id, owner_tenant_id, policy_id, policy_version),
+    UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq)
 );
 
 CREATE TABLE plugin_trust.anchors (
@@ -153,7 +153,7 @@ CREATE TABLE plugin_trust.anchors (
         OR state <> 'RETIRING'),
     CHECK (state = 'REVOKED' AND revocation_id IS NOT NULL
         OR state <> 'REVOKED' AND revocation_id IS NULL),
-    UNIQUE (scope_type, scope_id, trust_seq)
+    UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq)
 );
 
 CREATE TABLE plugin_trust.revocations (
@@ -191,7 +191,7 @@ CREATE TABLE plugin_trust.revocations (
         AND plugin_trust.is_digest(anchor_fingerprint)
         OR subject_type = 'POLICY'
         AND plugin_id IS NULL AND artifact_digest IS NULL AND anchor_fingerprint IS NULL),
-    UNIQUE (scope_type, scope_id, trust_seq)
+    UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq)
 );
 
 CREATE TABLE plugin_trust.events (
@@ -211,7 +211,7 @@ CREATE TABLE plugin_trust.events (
     payload_source text COLLATE "C" NOT NULL,
     payload_jcs bytea NOT NULL,
     payload_hash text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(payload_hash)),
-    PRIMARY KEY (scope_type, scope_id, trust_seq),
+    PRIMARY KEY (scope_type, scope_id, owner_tenant_id, trust_seq),
     UNIQUE (event_id)
 );
 
@@ -260,7 +260,7 @@ CREATE TABLE plugin_trust.views (
     registry_signature text COLLATE "C" NOT NULL,
     issued_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,
-    PRIMARY KEY (view_revision, context_scope_type, context_scope_id)
+    PRIMARY KEY (view_revision, context_scope_type, context_scope_id, owner_tenant_id)
 );
 
 CREATE TABLE plugin_trust.revocation_index_entries (
@@ -278,7 +278,10 @@ CREATE TABLE plugin_trust.revocation_index_entries (
     anchor_fingerprint text COLLATE "C",
     effective_at timestamptz NOT NULL,
     trust_seq bigint NOT NULL,
-    PRIMARY KEY (view_revision, context_scope_type, context_scope_id, revocation_id)
+    PRIMARY KEY (
+        view_revision, context_scope_type, context_scope_id,
+        owner_tenant_id, revocation_id
+    )
 );
 
 CREATE TABLE plugin_trust.consumer_cursors (
@@ -287,7 +290,7 @@ CREATE TABLE plugin_trust.consumer_cursors (
     scope_id text COLLATE "C" NOT NULL,
     owner_tenant_id text COLLATE "C" NOT NULL,
     last_applied_seq bigint NOT NULL DEFAULT 0 CHECK (last_applied_seq >= 0),
-    PRIMARY KEY (consumer_name, scope_type, scope_id)
+    PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id)
 );
 
 CREATE TABLE plugin_trust.consumer_inbox (
@@ -298,8 +301,8 @@ CREATE TABLE plugin_trust.consumer_inbox (
     trust_seq bigint NOT NULL,
     event_id text COLLATE "C" NOT NULL,
     payload_hash text COLLATE "C" NOT NULL,
-    PRIMARY KEY (consumer_name, scope_type, scope_id, trust_seq),
-    UNIQUE (consumer_name, event_id)
+    PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id, trust_seq),
+    UNIQUE (consumer_name, owner_tenant_id, event_id)
 );
 
 CREATE TABLE plugin_trust.consumer_gaps (
@@ -311,7 +314,7 @@ CREATE TABLE plugin_trust.consumer_gaps (
     expected_seq bigint NOT NULL,
     event_id text COLLATE "C" NOT NULL,
     payload_hash text COLLATE "C" NOT NULL,
-    PRIMARY KEY (consumer_name, scope_type, scope_id, observed_seq)
+    PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id, observed_seq)
 );
 
 CREATE TABLE plugin_trust.consumer_conflicts (
@@ -323,7 +326,7 @@ CREATE TABLE plugin_trust.consumer_conflicts (
     event_id text COLLATE "C" NOT NULL,
     payload_hash text COLLATE "C" NOT NULL,
     reason_code text COLLATE "C" NOT NULL,
-    PRIMARY KEY (consumer_name, scope_type, scope_id, observed_seq)
+    PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id, observed_seq)
 );
 
 DO $roles$

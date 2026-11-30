@@ -11,12 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ._time import event_time
 from ._view_builder import ViewBuilder, ViewSnapshot
-from .contracts import digest_value
+from .contracts import TrustContractError, digest_value, validate_envelope
 from .evaluation import PluginTrustEvaluator, TrustEvaluation
 from .models import (
     AcceptedTrustView,
     ArtifactSignature,
     DecisionCacheKey,
+    DecisionCode,
     EvaluationContext,
     TrustDecision,
 )
@@ -55,10 +56,14 @@ class TrustDecisionService:
         signatures: Sequence[ArtifactSignature],
         context: EvaluationContext,
     ) -> TrustDecision:
+        inputs = self._validated_inputs(artifact, signatures)
+        if inputs is None:
+            return TrustDecision.denied(DecisionCode.ENVELOPE_INVALID, "contract rejected")
+        envelope, evidence = inputs
         now = context.now
         await self._set_context(context)
         view, revision, payload_hash = await self._view_metadata(context)
-        cache_key = self._cache_key(context, artifact, signatures, view)
+        cache_key = self._cache_key(context, envelope, evidence, view)
         watermark = self._watermark(view)
         cached = self._decisions.get(
             cache_key,
@@ -87,8 +92,8 @@ class TrustDecisionService:
             )
         decision = PluginTrustEvaluator.evaluate(
             TrustEvaluation(
-                artifact,
-                signatures,
+                envelope,
+                evidence,
                 snapshot.policies,
                 snapshot.anchors,
                 list(accepted.revocations),
@@ -104,6 +109,20 @@ class TrustDecisionService:
                 valid_until=self._decision_valid_until(snapshot, now),
             )
         return decision
+
+    @staticmethod
+    def _validated_inputs(
+        artifact: Mapping[str, Any],
+        signatures: Sequence[ArtifactSignature],
+    ) -> tuple[dict[str, Any], tuple[ArtifactSignature, ...]] | None:
+        try:
+            envelope = validate_envelope(dict(artifact))
+            evidence = tuple(signatures)
+        except (TrustContractError, KeyError, TypeError, ValueError):
+            return None
+        if any(not isinstance(signature, ArtifactSignature) for signature in evidence):
+            return None
+        return envelope, evidence
 
     async def _view_metadata(self, context: EvaluationContext) -> tuple[dict[str, Any], int, str]:
         row = (

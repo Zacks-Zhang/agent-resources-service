@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ars.plugin_runtime.trust import (
     ArtifactSignature,
+    DecisionCode,
     EvaluationContext,
     RevocationIndex,
     SignatureVerifier,
@@ -134,6 +135,59 @@ async def test_decision_reader_rejects_missing_stale_and_hash_mismatched_views()
             signatures=[ArtifactSignature("key-a", "EdDSA")],
             context=context,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "artifact",
+    [
+        {},
+        {**_artifact(), "signer_key_ids": "key-a"},
+        {**_artifact(), "signer_key_ids": [1]},
+    ],
+)
+async def test_decision_reader_rejects_malformed_envelope_before_cache_key(
+    artifact: dict[str, Any],
+) -> None:
+    _, view = _index_and_view()
+    metadata = (2, json.dumps(view), digest_value(view))
+    service = TrustDecisionService(cast(AsyncSession, OneRowSession(metadata)), Verifier())
+
+    decision = await service.evaluate(
+        artifact=artifact,
+        signatures=[ArtifactSignature("key-a", "EdDSA")],
+        context=_context(),
+    )
+
+    assert decision == TrustDecision.denied(DecisionCode.ENVELOPE_INVALID, "contract rejected")
+
+
+@pytest.mark.asyncio
+async def test_decision_reader_rejects_malformed_signature_evidence() -> None:
+    _, view = _index_and_view()
+    metadata = (2, json.dumps(view), digest_value(view))
+    service = TrustDecisionService(cast(AsyncSession, OneRowSession(metadata)), Verifier())
+
+    decision = await service.evaluate(
+        artifact=_artifact(),
+        signatures=cast(Any, [object()]),
+        context=_context(),
+    )
+
+    assert decision == TrustDecision.denied(DecisionCode.ENVELOPE_INVALID, "contract rejected")
+
+
+@pytest.mark.asyncio
+async def test_decision_reader_rejects_non_sequence_signature_evidence() -> None:
+    service = TrustDecisionService(cast(AsyncSession, OneRowSession(None)), Verifier())
+
+    decision = await service.evaluate(
+        artifact=_artifact(),
+        signatures=cast(Any, None),
+        context=_context(),
+    )
+
+    assert decision == TrustDecision.denied(DecisionCode.ENVELOPE_INVALID, "contract rejected")
 
 
 def _full_row(index: RevocationIndex, view: dict[str, Any]):
