@@ -16,8 +16,18 @@ def test_successful_render_scenario() -> None:
     pass
 
 
-@scenario(FEATURE, "YAML alias and depth budgets reject adversarial structures")
-def test_yaml_budget_scenario() -> None:
+@scenario(FEATURE, "YAML alias budget rejects a real alias expansion")
+def test_yaml_alias_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "YAML depth budget rejects nested containers")
+def test_yaml_depth_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Quoted merge marker is legal JSON-compatible YAML")
+def test_quoted_merge_scenario() -> None:
     pass
 
 
@@ -36,6 +46,11 @@ def test_linux_resource_scenario() -> None:
     pass
 
 
+@scenario(FEATURE, "A worker leader exiting cannot leave a descendant process behind")
+def test_leader_child_scenario() -> None:
+    pass
+
+
 @scenario(FEATURE, "A crashed worker is isolated from later requests")
 def test_worker_crash_scenario() -> None:
     pass
@@ -43,4 +58,14 @@ def test_worker_crash_scenario() -> None:
 
 @scenario(FEATURE, "Queue backpressure is bounded and a failed request does not poison isolation")
 def test_backpressure_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Amplifying Jinja operations are rejected before render")
+def test_amplifying_jinja_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Linux sandbox installation failure is unavailable")
+def test_sandbox_failure_scenario() -> None:
     pass

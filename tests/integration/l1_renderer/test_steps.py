@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import sys
@@ -46,12 +47,12 @@ def small_renderer() -> L1Renderer:
     return L1Renderer(RendererLimits(yaml_depth=3, yaml_aliases=1, yaml_expanded_nodes=5))
 
 
-@when("YAML exceeds an alias, expansion, or depth budget")
+@when("YAML applies more aliases than allowed")
 def parse_adversarial(l1_renderer: L1Renderer, l1_state: dict[str, Any]) -> None:
     async def run() -> None:
         async with l1_renderer:
             with pytest.raises(RendererError) as error:
-                await l1_renderer.parse_yaml("a: [[[1]]]\n")
+                await l1_renderer.parse_yaml("base: &base {x: 1}\nitems: [*base, *base]\n")
             l1_state["error"] = error.value
 
     asyncio.run(run())
@@ -60,6 +61,33 @@ def parse_adversarial(l1_renderer: L1Renderer, l1_state: dict[str, Any]) -> None
 @then("parsing fails as resource exhausted")
 def parsing_budget(l1_state: dict[str, Any]) -> None:
     assert l1_state["error"].code is ErrorCode.RESOURCE_EXHAUSTED
+
+
+@when("YAML exceeds the container depth budget")
+def parse_depth_adversarial(l1_state: dict[str, Any]) -> None:
+    async def run() -> None:
+        async with L1Renderer(
+            RendererLimits(yaml_depth=3, yaml_aliases=1, yaml_expanded_nodes=5)
+        ) as renderer:
+            with pytest.raises(RendererError) as error:
+                await renderer.parse_yaml("value: [[[1]]]\n")
+            l1_state["error"] = error.value
+
+    asyncio.run(run())
+
+
+@when("YAML uses a quoted merge marker as a value and key")
+def parse_quoted_merge(l1_state: dict[str, Any]) -> None:
+    async def run() -> None:
+        async with L1Renderer() as renderer:
+            l1_state["result"] = await renderer.parse_yaml("note: '<<'\n'<<': literal\n")
+
+    asyncio.run(run())
+
+
+@then("parsing preserves both quoted strings literally")
+def quoted_merge_preserved(l1_state: dict[str, Any]) -> None:
+    assert l1_state["result"] == {"note": "<<", "<<": "literal"}
 
 
 @given("an L1 renderer with default limits", target_fixture="l1_renderer")
@@ -116,13 +144,85 @@ def linux_worker(l1_state: dict[str, Any]) -> None:
 
 @when(parsers.parse("a sandbox probe exceeds {resource} limits"))
 def exceed_resource(resource: str, l1_state: dict[str, Any]) -> None:
-    l1_state.setdefault("probes", []).append(run_sandbox_probe(resource))
+    l1_state.setdefault("probes", []).append(run_sandbox_probe(resource.lower()))
 
 
-@then("the operating system terminates or rejects the probe")
+@then("each probe reports its specific resource exhausted cause")
 def probe_terminated(l1_state: dict[str, Any]) -> None:
     assert l1_state["probes"]
     assert all(probe.terminated_or_rejected for probe in l1_state["probes"])
+    assert [probe.resource_error for probe in l1_state["probes"]] == [
+        "cpu",
+        "memory_exhausted",
+    ]
+
+
+@given("a worker leader that forks a child inheriting stdout and exits")
+def leader_child_given(l1_state: dict[str, Any]) -> None:
+    l1_state["leader_child_ready"] = True
+
+
+@when("the renderer deadline expires")
+def leader_child_timeout(l1_state: dict[str, Any], tmp_path: Any) -> None:
+    child_file = tmp_path / "child.pid"
+    code = f"""
+import os
+import pathlib
+import sys
+import time
+sys.stdin.buffer.readline()
+pid = os.fork()
+if pid == 0:
+    while True:
+        time.sleep(1)
+pathlib.Path({str(child_file)!r}).write_text(str(pid))
+os._exit(0)
+"""
+
+    async def run() -> None:
+        fd_baseline = _fd_count()
+        renderer = L1Renderer(
+            RendererLimits(wall_time_seconds=0.3),
+            _worker_command=(sys.executable, "-c", code),
+        )
+        call = asyncio.create_task(renderer.parse_yaml("value: ok\n"))
+        leader_pid = 0
+        for _ in range(200):
+            process = renderer._active_process
+            if process is not None:
+                leader_pid = process.pid
+                break
+            await asyncio.sleep(0.01)
+        for _ in range(200):
+            if child_file.exists():
+                break
+            await asyncio.sleep(0.01)
+        child_pid = int(child_file.read_text())
+        with pytest.raises(RendererError) as error:
+            await call
+        l1_state["leader_pid"] = leader_pid
+        l1_state["child_pid"] = child_pid
+        l1_state["error"] = error.value
+        l1_state["fd_baseline"] = fd_baseline
+        l1_state["fd_after"] = _fd_count()
+        l1_state["child_alive"] = _pid_exists(child_pid)
+        l1_state["group_alive"] = _group_exists(leader_pid)
+        await renderer.close()
+
+    asyncio.run(run())
+
+
+@then("the descendant and process group are gone")
+def leader_child_cleaned(l1_state: dict[str, Any]) -> None:
+    try:
+        assert l1_state["error"].code is ErrorCode.TIMEOUT
+        assert not l1_state["child_alive"]
+        assert not l1_state["group_alive"]
+        assert l1_state["fd_after"] == l1_state["fd_baseline"]
+    finally:
+        if _group_exists(l1_state["leader_pid"]):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(l1_state["leader_pid"], signal.SIGKILL)
 
 
 @given("an active L1 render worker", target_fixture="l1_renderer")
@@ -214,3 +314,95 @@ def queue_backpressure(l1_state: dict[str, Any]) -> None:
             assert await renderer.render(compiled, {"value": "isolated"}) == "isolated"
 
     asyncio.run(check())
+
+
+@when("a template requests multiplication or an amplifying filter")
+def amplifying_template(l1_state: dict[str, Any]) -> None:
+    async def run() -> None:
+        async with L1Renderer() as renderer:
+            l1_state["compiled"] = []
+            for source in (
+                "{{ value * count }}",
+                "{{ items | join(',') }}",
+                "{{ value | replace('a', 'b') }}",
+            ):
+                try:
+                    await renderer.compile(source)
+                except RendererError:
+                    continue
+                l1_state["compiled"].append(source)
+
+    asyncio.run(run())
+
+
+@then("the amplifying constructs are rejected as invalid config")
+def amplifying_rejected(l1_state: dict[str, Any]) -> None:
+    assert l1_state["compiled"] == []
+
+
+@given("a Linux sandbox initializer that cannot install required controls")
+def sandbox_failure_given(l1_state: dict[str, Any]) -> None:
+    code = """
+import sys
+from ars.plugin_runtime.l1.renderer import sandbox, worker
+sandbox.platform.system = lambda: "Linux"
+worker.initialize_worker_sandbox = lambda limits: sandbox.SandboxCapabilities(
+    platform="Linux",
+    machine="aarch64",
+    rlimits=False,
+    address_space_limit=False,
+    cpu_limit=False,
+    no_new_privs=False,
+    seccomp=False,
+    private_tmp=False,
+    read_only_root=False,
+    network_isolation=False,
+    process_isolation=False,
+    file_open_after_init_blocked=False,
+)
+raise SystemExit(worker.main())
+"""
+    l1_state["worker_command"] = (sys.executable, "-c", code)
+
+
+@when("a parse request reaches the worker")
+def sandbox_failure_request(l1_state: dict[str, Any]) -> None:
+    async def run() -> None:
+        async with L1Renderer(_worker_command=l1_state["worker_command"]) as renderer:
+            try:
+                l1_state["result"] = await renderer.parse_yaml("value: should-not-run\n")
+            except RendererError as error:
+                l1_state["error"] = error
+
+    asyncio.run(run())
+
+
+@then("the worker returns unavailable without executing the operation")
+def sandbox_failure_rejected(l1_state: dict[str, Any]) -> None:
+    assert l1_state["error"].code is ErrorCode.UNAVAILABLE
+    assert "result" not in l1_state
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _fd_count() -> int:
+    path = "/proc/self/fd" if os.path.exists("/proc/self/fd") else "/dev/fd"
+    return len(os.listdir(path))

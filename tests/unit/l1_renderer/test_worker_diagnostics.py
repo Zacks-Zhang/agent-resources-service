@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import errno
 import io
 import runpy
@@ -12,9 +13,48 @@ import pytest
 
 from ars.plugin_runtime.l1.renderer import worker
 from ars.plugin_runtime.l1.renderer.limits import RendererLimits
-from ars.plugin_runtime.l1.renderer.protocol import encode_request
+from ars.plugin_runtime.l1.renderer.request import RendererRequest, write_request
+from ars.plugin_runtime.l1.renderer.sandbox import SandboxCapabilities
 
 FAILURE_EXIT = 2
+
+
+class _MemoryWriter:
+    def __init__(self) -> None:
+        self.buffer = io.BytesIO()
+
+    def write(self, data: bytes, /) -> None:
+        self.buffer.write(data)
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def _stream(request: RendererRequest) -> io.BytesIO:
+    writer = _MemoryWriter()
+    asyncio.run(write_request(writer, request, RendererLimits()))
+    writer.buffer.seek(0)
+    return writer.buffer
+
+
+def _capabilities() -> SandboxCapabilities:
+    return SandboxCapabilities(
+        platform="Linux",
+        machine="aarch64",
+        rlimits=True,
+        address_space_limit=True,
+        cpu_limit=True,
+        no_new_privs=True,
+        seccomp=True,
+        private_tmp=False,
+        read_only_root=False,
+        network_isolation=True,
+        process_isolation=True,
+        file_open_after_init_blocked=True,
+    )
 
 
 @pytest.mark.parametrize(
@@ -59,10 +99,10 @@ def test_serve_once_general_os_error_is_sanitized(
     )
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker._handle",
-        lambda operation, payload, limits: (_ for _ in ()).throw(OSError(errno.EIO, "private")),
+        lambda request, limits: (_ for _ in ()).throw(OSError(errno.EIO, "private")),
     )
-    frame = encode_request("compile", {"source": "x"}, RendererLimits())
-    assert worker._serve_once(frame) == FAILURE_EXIT
+    stream = _stream(RendererRequest("compile", source="x"))
+    assert worker._serve_once(stream) == FAILURE_EXIT
     output = capsysbinary.readouterr().out.decode()
     assert "worker_crashed" in output
     assert "private" not in output
@@ -99,13 +139,13 @@ def test_cpu_and_memory_probe_loops_execute_one_bounded_step(
 def test_worker_module_entrypoint_runs_through_guarded_main(
     monkeypatch: pytest.MonkeyPatch, capsysbinary: Any
 ) -> None:
-    frame = encode_request("parse_yaml", {"source": "ok: true\n"}, RendererLimits())
+    stream = _stream(RendererRequest("parse_yaml", source="ok: true\n"))
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.sandbox.initialize_worker_sandbox",
-        lambda limits: object(),
+        lambda limits: _capabilities(),
     )
     monkeypatch.setattr(worker.signal, "signal", lambda signum, handler: None)
-    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(frame)), raising=False)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=stream), raising=False)
     monkeypatch.setattr(sys, "argv", ["ars-l1-renderer-worker"])
     with pytest.raises(SystemExit) as exit_error:
         runpy.run_module("ars.plugin_runtime.l1.renderer.worker", run_name="__main__")

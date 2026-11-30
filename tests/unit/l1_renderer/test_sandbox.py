@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import resource
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -64,7 +65,7 @@ def test_resource_limits_lower_infinite_and_finite_hard_limits(
     )
     monkeypatch.setattr(sandbox.platform, "system", lambda: "Linux")
     sandbox.apply_resource_limits(RendererLimits(cpu_seconds=1, file_bytes=100, open_files=16))
-    assert set_values[0] == (resource.RLIMIT_CPU, (1, 1))
+    assert set_values[0] == (resource.RLIMIT_CPU, (1, 2))
     assert set_values[1] == (resource.RLIMIT_FSIZE, (50, 50))
     assert set_values[3] == (
         resource.RLIMIT_AS,
@@ -172,3 +173,28 @@ def test_initializer_combines_real_control_results(
     assert result.no_new_privs
     assert result.seccomp
     assert result.network_isolation
+
+
+def test_production_ready_requires_every_linux_control() -> None:
+    base = sandbox.SandboxCapabilities(
+        platform="Linux",
+        machine="aarch64",
+        rlimits=True,
+        address_space_limit=True,
+        cpu_limit=True,
+        no_new_privs=True,
+        seccomp=True,
+        private_tmp=False,
+        read_only_root=False,
+        network_isolation=True,
+        process_isolation=True,
+        file_open_after_init_blocked=True,
+    )
+    assert base.production_ready
+    assert not replace(base, seccomp=False).production_ready
+
+
+def test_cpu_limit_requires_hard_backstop(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sandbox.resource, "getrlimit", lambda kind: (1, 1))
+    with pytest.raises(OSError):
+        sandbox._set_cpu_limit(1)

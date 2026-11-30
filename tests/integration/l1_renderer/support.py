@@ -11,10 +11,23 @@ from dataclasses import dataclass
 class ProbeResult:
     returncode: int
     timed_out: bool
+    stdout: bytes = b""
+    stderr: bytes = b""
 
     @property
     def terminated_or_rejected(self) -> bool:
         return self.timed_out or self.returncode != 0
+
+    @property
+    def resource_error(self) -> str | None:
+        for line in self.stdout.splitlines():
+            try:
+                value = json.loads(line)
+            except (UnicodeError, ValueError):
+                continue
+            if value.get("event") == "error" and value.get("code") == "resource_exhausted":
+                return str(value.get("cause", ""))
+        return None
 
 
 @dataclass(frozen=True)
@@ -43,15 +56,19 @@ def run_sandbox_probe(resource: str) -> ProbeResult:
                 resource,
             ],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            capture_output=True,
             timeout=5,
             check=False,
             start_new_session=True,
         )
     except subprocess.TimeoutExpired:
         return ProbeResult(returncode=-1, timed_out=True)
-    return ProbeResult(returncode=completed.returncode, timed_out=False)
+    return ProbeResult(
+        returncode=completed.returncode,
+        timed_out=False,
+        stdout=completed.stdout,
+        stderr=completed.stderr,
+    )
 
 
 def inspect_linux_sandbox() -> LinuxSandboxReport:

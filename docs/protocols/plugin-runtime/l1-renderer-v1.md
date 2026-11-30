@@ -40,7 +40,7 @@ RendererLimits 是 frozen dataclass，只能从默认上限下调：
 
 | 字段 | 默认/最大 | 语义 |
 |---|---:|---|
-| wall_time_seconds | 2 s | 单次提交从入队开始的 monotonic deadline |
+| wall_time_seconds | 2 s | job 从 dequeue 开始执行的独立 monotonic deadline |
 | yaml_bytes | 256 KiB | YAML UTF-8 原始字节 |
 | yaml_depth | 32 | event 容器深度 |
 | yaml_nodes | 10000 | event 节点数 |
@@ -49,6 +49,7 @@ RendererLimits 是 frozen dataclass，只能从默认上限下调：
 | template_bytes | 64 KiB | Jinja 源 UTF-8 字节 |
 | ast_nodes | 2000 | Jinja AST 节点 |
 | input_bytes | 1 MiB | 严格 JSON 输入 |
+| input_depth | 32 | 严格 JSON 最大容器深度，根为第 1 层 |
 | output_bytes | 1 MiB | render UTF-8 输出与 supervisor/worker 累计检查 |
 | cpu_seconds | 1 s | RLIMIT_CPU |
 | address_space_bytes | 128 MiB | Linux RLIMIT_AS |
@@ -68,7 +69,7 @@ RendererError.code 只取以下稳定值，str(error) 也只返回常量说明�
 |---|---|
 | invalid_config | 非文本/surrogate、YAML 类型或语法不允许、merge key、递归 alias、模板语法/AST 禁止项、StrictUndefined、digest 不符 |
 | resource_exhausted | 任一输入、YAML、AST、输出或 IPC 预算用尽，CPU/内存/文件/FD 限制触发，队列满 |
-| timeout | 排队前已越过全局 wall deadline，或 worker 执行越过剩余 wall deadline |
+| timeout | worker 执行越过自身 wall deadline |
 | worker_crashed | 非零退出、外部 SIGKILL、缺失/畸形/多帧 IPC 或不符合响应状态机 |
 | unavailable | close 后新调用、排队 timer 到期、spawn 失败、supervisor draining |
 
@@ -79,45 +80,52 @@ RendererError.code 只取以下稳定值，str(error) 也只返回常量说明�
 supervisor 使用一个有界 asyncio.Queue 和一个消费者。每个 job 有两条 monotonic deadline：
 
 1. queue_deadline = submitted_at + queue_wait_seconds 由独立 call_later timer 执行。即使前序任务长期占用 worker，队列中的 job 到期时 future 也立即完成 unavailable；它之后被取出时只清理，不再执行。
-2. execution_deadline = submitted_at + wall_time_seconds 限制排队加执行总时长。执行开始后用剩余时间监控 worker。
+2. execution_deadline = dequeued_at + wall_time_seconds。每个 job 在真正出队时新建独立 deadline，排队消耗不侵占执行预算。
 
 队列已满时 admission 立即返回 resource_exhausted。已取消或 abort 的 job 在 dequeue 时直接跳过。单 job 失败不替换、不缓存作为 revision，也不污染其他 supervisor 实例或仍持有的旧 CompiledTemplate。
+
+总时延上界为 queue_wait_seconds + wall_time_seconds；v1 不提供独立 total deadline。
 
 ## Worker 和 IPC
 
 父进程只调用 asyncio.create_subprocess_exec(..., start_new_session=True, close_fds=True)。worker 使用隔离 Python -I 启动，cwd 为 /，环境仅保留固定的 locale/hash 设置。
 
-request 是一行有界 JSON，最多 2 * input_bytes + template_bytes + 64 KiB。响应是以换行分隔的 JSON frame：
+request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。header 最大 16 KiB；part 行格式为 S <bytes> 或 I <bytes>，后接恰好该长度的原始字节。S 可重复分块且允许合法空源 S 0，I 只允许 render 且不能为空，最终以 Z 结束。父进程按最长 8 KiB 分块流式写 source 和 JSON，不在 supervisor 创建完整 JSON/UTF-8 copy。render JSON 还先做无物化严格类型、深度、有限数和字节预算预检，再由流式 encoder 重验。
+
+响应是以换行分隔的 JSON frame：
 
 - {"event":"result","value":...}：parse 或 compile 的唯一终帧。
 - {"event":"start"}、零到多个 {"event":"chunk","data":"..."}、{"event":"end"}：render 状态机。
-- {"event":"error","code":"..."}：稳定错误终帧。
+- {"event":"error","code":"..."}：稳定错误终帧；内部可选 cause 只允许 cpu 或 memory_exhausted。
 
 supervisor 流式读取 stdout，累计 wire bytes 超过 ipc_bytes、render 累计输出超过 output_bytes、出现错误事件、额外帧、无终帧或畸形 JSON 时立即停止读取并杀进程组。stderr 同时并发 drain，但只丢弃，不进入异常或日志。worker 端也独立累计 render 输出，避免只依赖父进程事后检查。
 
-父进程先 kill 进程组、随后 wait 回收；异常/超时/close 后还验证 PID/PGID 不再存在、pipe FD 数量回到基线。SIGXCPU 由 worker 专用 handler 映射为 resource_exhausted；外部 SIGKILL 或非零退出映射为 worker_crashed。
+父进程对成功、异常、超时、取消和 close 都无条件尝试 killpg(SIGKILL)，即使 leader 已先退出也不例外；随后 wait leader、等待 PGID 消失并确认 pipe FD 回落。真实 fork child 继承 stdout 的回归覆盖该路径。CPU soft limit 为 1 s，hard backstop 为 2 s；SIGXCPU handler 写入 cause=cpu 的 resource_exhausted 终帧后退出。外部 SIGKILL 或非零退出映射为 worker_crashed。
 
 ## YAML 规则
 
-1. 先以 SafeLoader event stream 计费源字节、深度、节点、alias 和 merge key。
+1. 先以 SafeLoader event stream 计费 source 字节、深度、节点和 alias。
 2. 通过 SafeLoader 节点图在构造 Python 值前计算 alias 解引用后的展开访问预算；每次复用都重走后代，不以全局 seen 集合跳过。active 栈检测直接或间接递归 alias。
 3. 构造后只接受 JSON 兼容 string、有限 number、bool、null、list 和键全为字符串的 object。
-4. 不注册自定义 constructor，不放宽 timestamp、binary、set、非字符串键或其他 SafeLoader 类型。
+4. merge 只按 mapping key 的 tag:yaml.org,2002:merge 和 key 位置拒绝；值位置或 quoted key 的合法字符串 << 保留。
+5. 不注册自定义 constructor，不放宽 timestamp、binary、set、非字符串键或其他 SafeLoader 类型。构造阶段 ValueError/OverflowError 稳定映射 invalid_config。
 
 ## Jinja 规则
 
 环境固定为 SandboxedEnvironment + StrictUndefined + autoescape=False。默认 globals、filters、tests 全部清空后仅登记：
 
-- filters：default、join、length、lower、replace、trim、upper
+- filters：default、length、string、trim
 - tests：boolean、defined、mapping、none、number、sequence、string、undefined
 
-禁止 import/include/extends/from import/macro/call/set/with、函数调用、集合字面量、私有名、dunder 属性、私有/非字面量下标键。固定点路径和 JSON 数组常量下标可读取纯 JSON 值。模板不能访问文件、网络、子进程、Python 对象或构造动态集合。
+禁止 import/include/extends/from import/macro/call/set/with、函数调用、集合字面量、算术和显式 concat、join/replace 等放大 filter、私有名、dunder 属性、私有/非字面量下标键。自定义 SandboxedEnvironment 只允许读取 dict 实际 string 字段和 list 常量下标；list/str/number 不暴露 method 对象，LoopContext 只允许 index/index0/revindex/revindex0/first/last/length。模板不能访问文件、网络、子进程、Python 对象或构造动态集合。
+
+Jinja 3.1 不保证引擎内部绝对流式；本协议通过禁止可无界放大表达式，使循环输出按 Jinja generate chunk 返回。单个合法 JSON scalar 仍可能先形成不超过 input_bytes 的字符串，worker/ supervisor 在 output/IPC 超限时销毁整个 worker。该相对输入上界是明确行为边界，不当作 Jinja 内部绝对流式保证。
 
 ## Linux 资源保护
 
 生产目标为 Linux。worker 在读取并解码 request、完成 Jinja 相关模块预热后应用：
 
-- RLIMIT_CPU、RLIMIT_AS、RLIMIT_FSIZE、RLIMIT_NOFILE
+- RLIMIT_CPU soft 1 s、hard 2 s backstop，以及 RLIMIT_AS、RLIMIT_FSIZE、RLIMIT_NOFILE
 - PR_SET_NO_NEW_PRIVS
 - Classic BPF seccomp deny-list：socket/connect/...、open/openat/openat2、clone/fork/vfork/execve/execveat
 - start_new_session=True、独立进程组、close-on-exec/close_fds
@@ -131,7 +139,7 @@ detect_sandbox_capabilities() 报告实现能力。Linux 6.10.14 arm64 的真实
 - 完整 allowlist seccomp：当前是 deny-list；UNCOVERED
 - macOS 上的 Linux rlimit/namespace/seccomp：UNCOVERED，只可用于本地功能与进程组测试
 
-部署门禁必须拒绝缺少 Linux no_new_privs/seccomp 证据的 production profile。单靠 Jinja sandbox、非 root 或只读代码审查不能替代进程外资源保护。
+Linux worker 自身强制 production fail-closed：rlimit、address space、CPU、no_new_privs、seccomp 任一未安装即返回 unavailable，且不执行 operation。非 Linux 可明确以开发降级运行，不暴露生产 force-degrade 开关。真实 arm64 Docker 条件 seccomp 拒绝 PR_GET_NO_NEW_PRIVS 的负向测试验证该门禁。
 
 ## 依赖
 

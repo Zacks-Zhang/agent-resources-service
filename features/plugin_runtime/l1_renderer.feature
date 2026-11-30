@@ -7,10 +7,20 @@ Feature: Killable L1 YAML and Jinja rendering
     When a template consumes JSON input
     Then the rendered result contains the expected escaped values
 
-  Scenario: YAML alias and depth budgets reject adversarial structures
+  Scenario: YAML alias budget rejects a real alias expansion
     Given an L1 renderer with small YAML budgets
-    When YAML exceeds an alias, expansion, or depth budget
+    When YAML applies more aliases than allowed
     Then parsing fails as resource exhausted
+
+  Scenario: YAML depth budget rejects nested containers
+    Given an L1 renderer with small YAML budgets
+    When YAML exceeds the container depth budget
+    Then parsing fails as resource exhausted
+
+  Scenario: Quoted merge marker is legal JSON-compatible YAML
+    Given an L1 renderer with default limits
+    When YAML uses a quoted merge marker as a value and key
+    Then parsing preserves both quoted strings literally
 
   Scenario: Server-side template injection is rejected before rendering
     Given an L1 renderer with default limits
@@ -26,7 +36,12 @@ Feature: Killable L1 YAML and Jinja rendering
     Given a Linux worker with renderer resource limits
     When a sandbox probe exceeds CPU limits
     And a sandbox probe exceeds memory limits
-    Then the operating system terminates or rejects the probe
+    Then each probe reports its specific resource exhausted cause
+
+  Scenario: A worker leader exiting cannot leave a descendant process behind
+    Given a worker leader that forks a child inheriting stdout and exits
+    When the renderer deadline expires
+    Then the descendant and process group are gone
 
   Scenario: A crashed worker is isolated from later requests
     Given an active L1 render worker
@@ -37,3 +52,13 @@ Feature: Killable L1 YAML and Jinja rendering
     Given an L1 renderer with one active worker and one queue slot
     When more requests contend while the active worker is running
     Then excess requests fail as resource exhausted without blocking another renderer
+
+  Scenario: Amplifying Jinja operations are rejected before render
+    Given an L1 renderer with default limits
+    When a template requests multiplication or an amplifying filter
+    Then the amplifying constructs are rejected as invalid config
+
+  Scenario: Linux sandbox installation failure is unavailable
+    Given a Linux sandbox initializer that cannot install required controls
+    When a parse request reaches the worker
+    Then the worker returns unavailable without executing the operation

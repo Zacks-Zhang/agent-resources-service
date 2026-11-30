@@ -32,8 +32,6 @@ class _EventBudget:
 
     def _scalar(self, event: yaml.ScalarEvent) -> None:
         self.nodes += 1
-        if event.value == "<<":
-            raise RendererError(ErrorCode.INVALID_CONFIG)
 
     def _container_start(self) -> None:
         self.depth += 1
@@ -51,7 +49,7 @@ def _charge_events(source: str, limits: RendererLimits) -> None:
     try:
         for event in yaml.parse(source, Loader=yaml.SafeLoader):
             budget.charge(event)
-    except yaml.YAMLError as error:
+    except (yaml.YAMLError, ValueError, OverflowError) as error:
         raise RendererError(ErrorCode.INVALID_CONFIG) from error
 
 
@@ -87,6 +85,8 @@ def _inspect_mapping(
     scalar_keys: set[tuple[str, str]] = set()
     for key, value in node.value:
         if isinstance(key, yaml.ScalarNode):
+            if key.tag == "tag:yaml.org,2002:merge":
+                raise RendererError(ErrorCode.INVALID_CONFIG)
             token = (key.tag, key.value)
             if token in scalar_keys:
                 raise RendererError(ErrorCode.INVALID_CONFIG)
@@ -127,7 +127,7 @@ def parse_yaml_document(source: str, limits: RendererLimits) -> object:
         _inspect_node(node, limits)
         value = loader.construct_document(node)
         return _to_json_value(value)
-    except yaml.YAMLError as error:
+    except (yaml.YAMLError, ValueError, OverflowError) as error:
         raise RendererError(ErrorCode.INVALID_CONFIG) from error
     finally:
         loader.dispose()

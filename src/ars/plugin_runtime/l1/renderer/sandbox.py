@@ -15,6 +15,7 @@ _SECCOMP_MODE_FILTER = 2
 _SECCOMP_RET_ALLOW = 0x7FFF0000
 _SECCOMP_RET_ERRNO = 0x00050000
 _SECCOMP_RET_KILL_PROCESS = 0x80000000
+_CPU_HARD_BACKSTOP_SECONDS = 2
 
 
 class _SockFilter(ctypes.Structure):
@@ -47,6 +48,18 @@ class SandboxCapabilities:
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
+
+    @property
+    def production_ready(self) -> bool:
+        return all(
+            (
+                self.rlimits,
+                self.address_space_limit,
+                self.cpu_limit,
+                self.no_new_privs,
+                self.seccomp,
+            )
+        )
 
 
 def _supports_seccomp() -> bool:
@@ -85,11 +98,23 @@ def _limit(kind: int, value: int) -> None:
 
 
 def apply_resource_limits(limits: RendererLimits) -> None:
-    _limit(resource.RLIMIT_CPU, limits.cpu_seconds)
+    _set_cpu_limit(limits.cpu_seconds)
     _limit(resource.RLIMIT_FSIZE, limits.file_bytes)
     _limit(resource.RLIMIT_NOFILE, limits.open_files)
     if platform.system() == "Linux" and hasattr(resource, "RLIMIT_AS"):
         _limit(resource.RLIMIT_AS, limits.address_space_bytes)
+
+
+def _set_cpu_limit(soft_seconds: int) -> None:
+    _, hard = resource.getrlimit(resource.RLIMIT_CPU)
+    soft = min(soft_seconds, hard) if hard != resource.RLIM_INFINITY else soft_seconds
+    backstop = min(
+        max(soft + 1, _CPU_HARD_BACKSTOP_SECONDS),
+        hard if hard != resource.RLIM_INFINITY else soft + 1,
+    )
+    if backstop <= soft:
+        raise OSError(errno.EPERM, "CPU hard limit cannot provide a termination backstop")
+    resource.setrlimit(resource.RLIMIT_CPU, (soft, backstop))
 
 
 def _libc() -> ctypes.CDLL | None:

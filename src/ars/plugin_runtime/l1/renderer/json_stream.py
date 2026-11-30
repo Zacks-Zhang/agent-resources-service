@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Generator
+from typing import cast
+
+from .errors import ErrorCode, RendererError
+
+_STRING_CHUNK_CHARS = 2048
+
+
+class _BoundedJsonEncoder:
+    def __init__(self, limit: int, depth: int) -> None:
+        self.limit = limit
+        self.depth_limit = depth
+        self.total = 0
+        self.active: set[int] = set()
+
+    def encode(self, value: object, depth: int = 1) -> Generator[bytes]:
+        if depth > self.depth_limit:
+            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
+        value_type = type(value)
+        if value is None:
+            yield self.emit(b"null")
+        elif value_type is bool:
+            yield self.emit(b"true" if value else b"false")
+        elif value_type is int:
+            yield self.integer(cast(int, value))
+        elif value_type is float:
+            yield self.float_value(cast(float, value))
+        elif value_type is str:
+            yield from self.string(cast(str, value))
+        elif value_type is list:
+            yield from self.sequence(cast(list[object], value), depth)
+        elif value_type is dict:
+            yield from self.mapping(cast(dict[object, object], value), depth)
+        else:
+            raise RendererError(ErrorCode.INVALID_CONFIG)
+
+    def integer(self, value: int) -> bytes:
+        try:
+            return self.emit(str(value).encode())
+        except (ValueError, OverflowError) as error:
+            raise RendererError(ErrorCode.INVALID_CONFIG) from error
+
+    def float_value(self, value: float) -> bytes:
+        if not math.isfinite(value):
+            raise RendererError(ErrorCode.INVALID_CONFIG)
+        return self.emit(repr(value).encode())
+
+    def emit(self, data: bytes) -> bytes:
+        self.total += len(data)
+        if self.total > self.limit:
+            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
+        return data
+
+    def string(self, value: str) -> Generator[bytes]:
+        yield self.emit(b'"')
+        for start in range(0, len(value), _STRING_CHUNK_CHARS):
+            chunk = value[start : start + _STRING_CHUNK_CHARS]
+            try:
+                chunk.encode("utf-8")
+                escaped = json.dumps(chunk, ensure_ascii=False)[1:-1].encode("utf-8")
+            except (ValueError, UnicodeError) as error:
+                raise RendererError(ErrorCode.INVALID_CONFIG) from error
+            yield self.emit(escaped)
+        yield self.emit(b'"')
+
+    def sequence(self, value: list[object], depth: int) -> Generator[bytes]:
+        identity = id(value)
+        self._enter(identity)
+        try:
+            yield self.emit(b"[")
+            for index, item in enumerate(value):
+                if index:
+                    yield self.emit(b",")
+                yield from self.encode(item, depth + 1)
+            yield self.emit(b"]")
+        finally:
+            self.active.remove(identity)
+
+    def mapping(self, value: dict[object, object], depth: int) -> Generator[bytes]:
+        identity = id(value)
+        self._enter(identity)
+        try:
+            yield self.emit(b"{")
+            for index, (key, item) in enumerate(value.items()):
+                if type(key) is not str:
+                    raise RendererError(ErrorCode.INVALID_CONFIG)
+                if index:
+                    yield self.emit(b",")
+                yield from self.string(key)
+                yield self.emit(b":")
+                yield from self.encode(item, depth + 1)
+            yield self.emit(b"}")
+        finally:
+            self.active.remove(identity)
+
+    def _enter(self, identity: int) -> None:
+        if identity in self.active:
+            raise RendererError(ErrorCode.INVALID_CONFIG)
+        self.active.add(identity)
+
+
+def iter_json_bytes(value: object, *, limit: int, depth: int) -> Generator[bytes]:
+    yield from _BoundedJsonEncoder(limit, depth).encode(value)
+
+
+def validate_json_bytes(value: object, *, limit: int, depth: int) -> int:
+    encoder = _BoundedJsonEncoder(limit, depth)
+    for _ in encoder.encode(value):
+        pass
+    return encoder.total

@@ -18,7 +18,7 @@ from ars.plugin_runtime.l1.renderer import (
 from ars.plugin_runtime.l1.renderer import supervisor as supervisor_module
 from ars.plugin_runtime.l1.renderer.ipc import WorkerExit
 from ars.plugin_runtime.l1.renderer.models import template_digest
-from ars.plugin_runtime.l1.renderer.protocol import encode_request
+from ars.plugin_runtime.l1.renderer.request import RendererRequest
 from ars.plugin_runtime.l1.renderer.supervisor import _Job
 
 
@@ -33,11 +33,10 @@ def _job(
     frame: bytes = b"{}\n",
 ) -> _Job:
     return _Job(
-        operation="parse_yaml",
-        frame=frame,
+        request=RendererRequest("parse_yaml", source="value: ok\n"),
         future=asyncio.get_running_loop().create_future(),
-        deadline=deadline,
         queue_deadline=queue_deadline,
+        execution_deadline=deadline,
     )
 
 
@@ -107,7 +106,7 @@ async def test_queue_timer_is_idempotent_and_rejection_ignores_finished_future()
 
 
 @pytest.mark.asyncio
-async def test_consumer_skips_aborted_deadline_and_queue_deadline_jobs() -> None:
+async def test_consumer_skips_aborted_and_queue_deadline_jobs() -> None:
     renderer = L1Renderer()
     await renderer.close()
     renderer._closed = False
@@ -122,11 +121,6 @@ async def test_consumer_skips_aborted_deadline_and_queue_deadline_jobs() -> None
     assert not aborted.queued
     aborted.future.set_result(None)
 
-    deadline = _job(deadline=loop.time() - 1, queue_deadline=loop.time() + 10)
-    renderer._queue.put_nowait(deadline)
-    with pytest.raises(RendererError) as timed:
-        await deadline.future
-
     queue_deadline = _job(deadline=loop.time() + 10, queue_deadline=loop.time() - 1)
     renderer._queue.put_nowait(queue_deadline)
     with pytest.raises(RendererError) as unavailable:
@@ -135,7 +129,6 @@ async def test_consumer_skips_aborted_deadline_and_queue_deadline_jobs() -> None
     renderer._closed = True
     renderer._queue.put_nowait(_job(deadline=loop.time() + 10, queue_deadline=loop.time() + 10))
     await consumer
-    assert timed.value.code is ErrorCode.TIMEOUT
     assert unavailable.value.code is ErrorCode.UNAVAILABLE
 
 
@@ -232,7 +225,10 @@ async def test_exchange_requires_pipes() -> None:
     renderer = L1Renderer()
     fake = SimpleNamespace(stdin=None, stdout=None, stderr=None)
     with pytest.raises(RendererError) as error:
-        await renderer._exchange(cast(Any, fake), b"{}\n")
+        await renderer._exchange(
+            cast(Any, fake),
+            RendererRequest("parse_yaml", source="value: ok\n"),
+        )
     await renderer.close()
     assert error.value.code is ErrorCode.WORKER_CRASHED
 
@@ -257,14 +253,12 @@ async def test_execute_converts_inflight_results_to_unavailable_after_close(
 ) -> None:
     code = "import sys,time; sys.stdin.buffer.readline(); time.sleep(0.1); " + response
     renderer = L1Renderer(_worker_command=_command(code))
-    frame = encode_request("parse_yaml", {"source": "value: ok\n"}, renderer.limits)
     loop = asyncio.get_running_loop()
     job = _Job(
-        operation="parse_yaml",
-        frame=frame,
+        request=RendererRequest("parse_yaml", source="value: ok\n"),
         future=loop.create_future(),
-        deadline=loop.time() + 1,
         queue_deadline=loop.time() + 1,
+        execution_deadline=loop.time() + 1,
     )
     execution = asyncio.create_task(renderer._execute(job))
     for _ in range(100):
@@ -318,5 +312,110 @@ async def test_exchange_waits_for_process_before_reading_completed_output(
 
     monkeypatch.setattr(supervisor_module, "read_response", delayed_response)
     monkeypatch.setattr(supervisor_module, "drain_stderr", drained)
-    result = await L1Renderer()._exchange(cast(Any, Process()), b"{}\n")
+    result = await L1Renderer()._exchange(
+        cast(Any, Process()),
+        RendererRequest("parse_yaml", source="value: ok\n"),
+    )
     assert result == {"done": True}
+
+
+@pytest.mark.asyncio
+async def test_execute_rejects_missing_execution_deadline() -> None:
+    code = "import time; time.sleep(30)"
+    renderer = L1Renderer(_worker_command=_command(code))
+    loop = asyncio.get_running_loop()
+    job = _Job(
+        request=RendererRequest("parse_yaml", source="value: ok\n"),
+        future=loop.create_future(),
+        queue_deadline=loop.time() + 1,
+    )
+    with pytest.raises(RendererError) as error:
+        await renderer._execute(job)
+    await renderer.close()
+    assert error.value.code is ErrorCode.WORKER_CRASHED
+
+
+@pytest.mark.asyncio
+async def test_exchange_propagates_writer_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BadStdin:
+        def write(self, data: bytes, /) -> None:
+            del data
+            raise BrokenPipeError
+
+        async def drain(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class Process:
+        pid = 1
+        returncode = 0
+        stdin = BadStdin()
+        stdout = object()
+        stderr = object()
+
+        async def wait(self) -> int:
+            return 0
+
+    async def never(stream: object, *, ipc_limit: int, output_limit: int) -> object:
+        del stream, ipc_limit, output_limit
+        await asyncio.Event().wait()
+
+    async def drained(stream: object) -> None:
+        del stream
+
+    monkeypatch.setattr(supervisor_module, "read_response", never)
+    monkeypatch.setattr(supervisor_module, "drain_stderr", drained)
+    with pytest.raises(BrokenPipeError):
+        await L1Renderer()._exchange(
+            cast(Any, Process()),
+            RendererRequest("parse_yaml", source="value: ok\n"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_exchange_accepts_stdout_completion_before_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Stream:
+        def write(self, data: bytes, /) -> None:
+            del data
+
+        async def drain(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class Process:
+        pid = 1
+        returncode = 0
+        stdin = Stream()
+        stdout = object()
+        stderr = object()
+
+        async def wait(self) -> int:
+            return 0
+
+    async def slow_writer(stream: object, request: object, limits: object) -> None:
+        del stream, request, limits
+        await asyncio.Event().wait()
+
+    async def response(stream: object, *, ipc_limit: int, output_limit: int) -> object:
+        del stream, ipc_limit, output_limit
+        return "done"
+
+    async def drained(stream: object) -> None:
+        del stream
+
+    monkeypatch.setattr(supervisor_module, "write_request", slow_writer)
+    monkeypatch.setattr(supervisor_module, "read_response", response)
+    monkeypatch.setattr(supervisor_module, "drain_stderr", drained)
+    result = await L1Renderer()._exchange(
+        cast(Any, Process()),
+        RendererRequest("parse_yaml", source="value: ok\n"),
+    )
+    assert result == "done"

@@ -18,7 +18,10 @@ LOWERED_OUTPUT_BYTES = 4096
 async def test_parse_compile_and_render_use_public_supervisor_api() -> None:
     async with L1Renderer(RendererLimits()) as renderer:
         parsed = await renderer.parse_yaml("name: Ada\nroles: [admin]\n")
-        compiled = await renderer.compile("{{ name }}: {{ roles | join(',') }}")
+        compiled = await renderer.compile(
+            "{{ name }}: {% for role in roles %}{{ role }}"
+            "{% if not loop.last %},{% endif %}{% endfor %}"
+        )
         rendered = await renderer.render(compiled, parsed)
 
     assert parsed == {"name": "Ada", "roles": ["admin"]}

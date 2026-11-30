@@ -19,9 +19,10 @@ def _render(source: str, value: object = None, limits: RendererLimits | None = N
 
 def test_allowlisted_filters_tests_and_root_binding_render() -> None:
     source = (
-        "{% if value is defined and value is string %}{{ value | upper | trim }}"
+        "{% if value is defined and value is string %}{{ value | trim }}"
         "{% endif %}|{{ missing is undefined }}|{{ empty is none }}|"
-        "{{ items | join('-') | lower }}|{{ payload | replace('a', 'b') }}"
+        "{% for item in items %}{{ loop.index }}:{{ item }};{% endfor %}|"
+        "{{ absent | default('fallback') }}"
     )
     result = _render(
         source,
@@ -32,19 +33,16 @@ def test_allowlisted_filters_tests_and_root_binding_render() -> None:
             "payload": "data",
         },
     )
-    assert result == "ADA|True|True|a-b|dbtb"
+    assert result == "ada|True|True|1:A;2:B;|fallback"
     assert _render("{{ input }}|{{ input | length }}", ["x"]) == "['x']|1"
     assert _render("{{ items[0] }}", {"items": ["first"]}) == "first"
     environment = _environment()
     assert not environment.globals
     assert set(environment.filters) == {
         "default",
-        "join",
         "length",
-        "lower",
-        "replace",
+        "string",
         "trim",
-        "upper",
     }
     assert "range" not in environment.globals
 
@@ -69,6 +67,9 @@ def test_allowlisted_filters_tests_and_root_binding_render() -> None:
         "{{ value['__class__'] }}",
         "{{ value[key] }}",
         "{{ _private }}",
+        "{{ value * count }}",
+        "{{ items | join(',') }}",
+        "{{ value | replace('a', 'b') }}",
     ],
 )
 def test_forbidden_jinja_constructs_are_rejected(source: str) -> None:
@@ -136,3 +137,33 @@ def test_render_rejects_compiled_digest_drift_and_non_text_chunks(
     with pytest.raises(RendererError) as chunk:
         list(render_template(source, {}, digest, RendererLimits()))
     assert chunk.value.code is ErrorCode.INVALID_CONFIG
+
+
+def test_json_attribute_and_index_access_is_strictly_read_only() -> None:
+    assert _render("{{ value.key }}", {"value": {"key": "field"}}) == "field"
+    assert _render("{{ value['key'] }}", {"value": {"key": "field"}}) == "field"
+    assert _render("{{ items[0] }}", {"items": ["first"]}) == "first"
+    assert (
+        _render(
+            "{% for item in items %}{{ loop.index0 }}:{{ loop.first }}:"
+            "{{ loop.last }};{% endfor %}",
+            {"items": ["a", "b"]},
+        )
+        == "0:True:False;1:False:True;"
+    )
+    for source, value in (
+        ("{{ value.items }}", {"value": {}}),
+        ("{{ value.upper }}", {"value": "text"}),
+        ("{{ value[0] }}", {"value": "text"}),
+        ("{{ missing['key'] }}", {}),
+        ("{{ items[99] }}", {"items": ["one"]}),
+        ("{% for item in items %}{{ loop.cycle }}{% endfor %}", {"items": [1]}),
+    ):
+        with pytest.raises(RendererError) as error:
+            _render(source, value)
+        assert error.value.code is ErrorCode.INVALID_CONFIG
+
+    environment = _environment()
+    assert environment.getitem({"visible": "value"}, "visible") == "value"
+    assert environment.getitem({"visible": "value"}, "_private") is not None
+    assert environment.getitem({"visible": "value"}, "missing") is not None

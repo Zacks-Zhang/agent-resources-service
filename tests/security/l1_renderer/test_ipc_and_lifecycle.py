@@ -37,7 +37,7 @@ MULTIPLE_RESULTS = (
 )
 QUEUE_RETURN_SECONDS = 0.2
 SINGLE_OUTPUT_OVERRUN = (
-    "import json,sys,time; sys.stdin.buffer.readline(); "
+    "import json,sys,time; sys.stdin.buffer.readline(); time.sleep(0.2); "
     'print(json.dumps({"event":"start"}), flush=True); '
     'print(json.dumps({"event":"chunk","data":"x" * 65}), flush=True); '
     'print(json.dumps({"event":"end"}), flush=True); time.sleep(30)'
@@ -47,6 +47,7 @@ import json
 import sys
 import time
 sys.stdin.buffer.readline()
+time.sleep(0.2)
 print(json.dumps({"event": "start"}), flush=True)
 for _ in range(3):
     print(json.dumps({"event": "chunk", "data": "x" * 30}), flush=True)

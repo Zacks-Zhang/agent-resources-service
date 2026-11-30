@@ -36,7 +36,11 @@ class _ResponseState:
 
 
 def _error_event(frame: dict[str, object]) -> None:
-    if set(frame) != {"event", "code"} or not isinstance(frame["code"], str):
+    allowed = {"event", "code"} | ({"cause"} if "cause" in frame else set())
+    if set(frame) != allowed or not isinstance(frame["code"], str):
+        raise ProtocolFailure
+    cause = frame.get("cause")
+    if cause is not None and cause not in {"cpu", "memory_exhausted"}:
         raise ProtocolFailure
     try:
         raise RendererError(ErrorCode(frame["code"]))

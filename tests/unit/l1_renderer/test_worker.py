@@ -1,18 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import errno
 import io
 import json
 import resource
 import signal
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, RendererError, RendererLimits
 from ars.plugin_runtime.l1.renderer.models import template_digest
-from ars.plugin_runtime.l1.renderer.protocol import MAX_REQUEST_BYTES, encode_request
+from ars.plugin_runtime.l1.renderer.request import RendererRequest, write_request
 from ars.plugin_runtime.l1.renderer.sandbox import SandboxCapabilities
 from ars.plugin_runtime.l1.renderer.worker import (
     _blocked,
@@ -21,6 +22,7 @@ from ars.plugin_runtime.l1.renderer.worker import (
     _handle,
     _install_cpu_limit_handler,
     _sandbox_report,
+    _self_test,
     _serve_once,
     _write_error,
     main,
@@ -30,6 +32,32 @@ FAILURE_EXIT = 2
 SANDBOX_REPORT_EXIT = 11
 SELF_TEST_EXIT = 12
 FINITE_LIMIT = 3
+RESOURCE_EXIT = 124
+
+
+class _MemoryWriter:
+    def __init__(self) -> None:
+        self.buffer = io.BytesIO()
+
+    def write(self, data: bytes, /) -> None:
+        self.buffer.write(data)
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def _request_stream(
+    request: RendererRequest,
+    limits: RendererLimits | None = None,
+) -> io.BytesIO:
+    selected = limits or RendererLimits()
+    writer = _MemoryWriter()
+    asyncio.run(write_request(writer, request, selected))
+    writer.buffer.seek(0)
+    return writer.buffer
 
 
 def _capabilities(*, seccomp: bool = True) -> SandboxCapabilities:
@@ -51,12 +79,16 @@ def _capabilities(*, seccomp: bool = True) -> SandboxCapabilities:
 
 def test_worker_handle_emits_parse_compile_and_streamed_render(capsysbinary: Any) -> None:
     limits = RendererLimits()
-    _handle("parse_yaml", {"source": "value: ok\n"}, limits)
+    _handle(RendererRequest("parse_yaml", source="value: ok\n"), limits)
     source = "{{ value }}"
-    _handle("compile", {"source": source}, limits)
+    _handle(RendererRequest("compile", source=source), limits)
     _handle(
-        "render",
-        {"source": source, "digest": template_digest(source), "input": {"value": "yes"}},
+        RendererRequest(
+            "render",
+            source=source,
+            digest=template_digest(source),
+            input_value={"value": "yes"},
+        ),
         limits,
     )
     frames = [json.loads(line) for line in capsysbinary.readouterr().out.splitlines()]
@@ -73,12 +105,12 @@ def test_worker_handle_enforces_cumulative_output_budget(capsysbinary: Any) -> N
     source = "{{ first }}{{ second }}"
     with pytest.raises(RendererError) as error:
         _handle(
-            "render",
-            {
-                "source": source,
-                "digest": template_digest(source),
-                "input": {"first": "x" * 8, "second": "y" * 9},
-            },
+            RendererRequest(
+                "render",
+                source=source,
+                digest=template_digest(source),
+                input_value={"first": "x" * 8, "second": "y" * 9},
+            ),
             RendererLimits(output_bytes=16),
         )
     assert error.value.code is ErrorCode.RESOURCE_EXHAUSTED
@@ -90,17 +122,17 @@ def test_worker_handle_enforces_cumulative_output_budget(capsysbinary: Any) -> N
 
 
 @pytest.mark.parametrize(
-    ("operation", "payload"),
+    "renderer_request",
     [
-        ("parse_yaml", {}),
-        ("compile", {"source": 1}),
-        ("render", {"source": "x", "digest": "x"}),
-        ("unknown", {}),
+        RendererRequest("parse_yaml"),
+        RendererRequest("compile", source=cast(Any, 1)),
+        RendererRequest("render", source="x", input_value={}),
+        RendererRequest("unknown", source="x"),
     ],
 )
-def test_worker_handle_rejects_wrong_shapes(operation: str, payload: dict[str, object]) -> None:
+def test_worker_handle_rejects_wrong_shapes(renderer_request: RendererRequest) -> None:
     with pytest.raises(RendererError) as error:
-        _handle(operation, payload, RendererLimits())
+        _handle(renderer_request, RendererLimits())
     assert error.value.code is ErrorCode.INVALID_CONFIG
 
 
@@ -112,19 +144,19 @@ def test_valid_request_supports_all_worker_operations(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
         lambda limits: _capabilities(),
     )
-    payload: dict[str, object]
     if operation == "render":
         source = "{{ value }}"
-        payload = {
-            "source": source,
-            "digest": template_digest(source),
-            "input": {"value": "ok"},
-        }
+        request = RendererRequest(
+            operation,
+            source=source,
+            digest=template_digest(source),
+            input_value={"value": "ok"},
+        )
     elif operation == "compile":
-        payload = {"source": "{{ value }}"}
+        request = RendererRequest(operation, source="{{ value }}")
     else:
-        payload = {"source": "value: ok\n"}
-    result = _serve_once(encode_request(operation, payload, RendererLimits()))
+        request = RendererRequest(operation, source="value: ok\n")
+    result = _serve_once(_request_stream(request))
     assert result == 0
     assert (
         json.loads(capsysbinary.readouterr().out.splitlines()[-1])["event"]
@@ -143,22 +175,21 @@ def test_serve_once_sanitizes_config_and_unexpected_failures(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
         lambda limits: _capabilities(),
     )
-    assert _serve_once(b"not-json\n") == FAILURE_EXIT
-    invalid = encode_request("unknown", {}, RendererLimits())
-    assert _serve_once(invalid) == 0
+    assert _serve_once(io.BytesIO(b"not-json\n")) == FAILURE_EXIT
+    invalid = _request_stream(RendererRequest("unknown", source="value"))
+    assert _serve_once(invalid) == FAILURE_EXIT
 
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
         lambda limits: (_ for _ in ()).throw(RuntimeError("secret stack")),
     )
-    valid = encode_request("parse_yaml", {"source": "value: ok\n"}, RendererLimits())
+    valid = _request_stream(RendererRequest("parse_yaml", source="value: ok\n"))
     assert _serve_once(valid) == FAILURE_EXIT
     output = capsysbinary.readouterr().out.decode()
     assert "secret stack" not in output
     assert "worker_crashed" in output
 
-    oversize = b"x" * (MAX_REQUEST_BYTES + 1)
-    assert _serve_once(oversize) == FAILURE_EXIT
+    assert _serve_once(io.BytesIO(b"x" * 20_000 + b"\n")) == FAILURE_EXIT
 
 
 @pytest.mark.parametrize(
@@ -176,13 +207,97 @@ def test_serve_once_maps_memory_failures_to_resource_exhausted(
     )
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker._handle",
-        lambda operation, payload, limits: (_ for _ in ()).throw(failure),
+        lambda request, limits: (_ for _ in ()).throw(failure),
     )
-    frame = encode_request("compile", {"source": "{{ value }}"}, RendererLimits())
-    assert _serve_once(frame) == 0
+    stream = _request_stream(RendererRequest("compile", source="{{ value }}"))
+    assert _serve_once(stream) == 0
     assert json.loads(capsysbinary.readouterr().out) == {
         "event": "error",
         "code": "resource_exhausted",
+        "cause": "memory_exhausted",
+    }
+
+
+def test_linux_worker_fails_closed_when_required_controls_are_missing(
+    monkeypatch: pytest.MonkeyPatch, capsysbinary: Any
+) -> None:
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.worker.platform.system",
+        lambda: "Linux",
+    )
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
+        lambda limits: SandboxCapabilities(
+            platform="Linux",
+            machine="aarch64",
+            rlimits=True,
+            address_space_limit=True,
+            cpu_limit=True,
+            no_new_privs=False,
+            seccomp=False,
+            private_tmp=False,
+            read_only_root=False,
+            network_isolation=False,
+            process_isolation=False,
+            file_open_after_init_blocked=False,
+        ),
+    )
+    called: list[bool] = []
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.worker._handle",
+        lambda request, limits: called.append(True),
+    )
+    stream = _request_stream(RendererRequest("parse_yaml", source="value: no\n"))
+    assert _serve_once(stream) == 0
+    assert json.loads(capsysbinary.readouterr().out)["code"] == "unavailable"
+    assert not called
+
+
+@pytest.mark.parametrize(
+    ("installation_error", "expected"),
+    [
+        (OSError(errno.EPERM, "denied"), {"event": "error", "code": "unavailable"}),
+        (ValueError(), {"event": "error", "code": "unavailable"}),
+        (
+            OSError(errno.ENOMEM, "memory"),
+            {
+                "event": "error",
+                "code": "resource_exhausted",
+            },
+        ),
+    ],
+)
+def test_sandbox_installation_exception_is_unavailable(
+    installation_error: Exception,
+    expected: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: Any,
+) -> None:
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
+        lambda limits: (_ for _ in ()).throw(installation_error),
+    )
+    stream = _request_stream(RendererRequest("parse_yaml", source="value: no\n"))
+    assert _serve_once(stream) == 0
+    assert json.loads(capsysbinary.readouterr().out) == expected
+
+
+def test_self_test_memory_error_emits_specific_cause(
+    monkeypatch: pytest.MonkeyPatch, capsysbinary: Any
+) -> None:
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
+        lambda limits: _capabilities(),
+    )
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.worker._consume_memory_until_limited",
+        lambda: (_ for _ in ()).throw(MemoryError()),
+    )
+    assert _self_test("memory") == RESOURCE_EXIT
+    assert json.loads(capsysbinary.readouterr().out) == {
+        "event": "error",
+        "code": "resource_exhausted",
+        "cause": "memory_exhausted",
     }
 
 
@@ -221,12 +336,12 @@ def test_worker_main_dispatch(monkeypatch: pytest.MonkeyPatch, capsysbinary: Any
     assert main(["--sandbox-report"]) == SANDBOX_REPORT_EXIT
     assert main(["--self-test", "unknown"]) == SELF_TEST_EXIT
 
-    frame = encode_request("parse_yaml", {"source": "ok: true\n"}, RendererLimits())
+    stream = _request_stream(RendererRequest("parse_yaml", source="ok: true\n"))
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
         lambda limits: _capabilities(),
     )
-    monkeypatch.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(frame)), raising=False)
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(buffer=stream), raising=False)
     assert main([]) == 0
     assert json.loads(capsysbinary.readouterr().out) == {
         "event": "result",

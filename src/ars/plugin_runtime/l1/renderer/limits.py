@@ -13,6 +13,7 @@ MAX_YAML_EXPANDED_NODES = 50_000
 MAX_TEMPLATE_BYTES = 64 * 1024
 MAX_AST_NODES = 2_000
 MAX_INPUT_BYTES = 1024 * 1024
+MAX_INPUT_DEPTH = 32
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_CPU_SECONDS = 1
 MAX_ADDRESS_SPACE_BYTES = 128 * 1024 * 1024
@@ -40,6 +41,7 @@ class RendererLimits:
     template_bytes: int = MAX_TEMPLATE_BYTES
     ast_nodes: int = MAX_AST_NODES
     input_bytes: int = MAX_INPUT_BYTES
+    input_depth: int = MAX_INPUT_DEPTH
     output_bytes: int = MAX_OUTPUT_BYTES
     cpu_seconds: int = MAX_CPU_SECONDS
     address_space_bytes: int = MAX_ADDRESS_SPACE_BYTES
@@ -66,6 +68,7 @@ class RendererLimits:
             "template_bytes": MAX_TEMPLATE_BYTES,
             "ast_nodes": MAX_AST_NODES,
             "input_bytes": MAX_INPUT_BYTES,
+            "input_depth": MAX_INPUT_DEPTH,
             "output_bytes": MAX_OUTPUT_BYTES,
             "cpu_seconds": MAX_CPU_SECONDS,
             "address_space_bytes": MAX_ADDRESS_SPACE_BYTES,

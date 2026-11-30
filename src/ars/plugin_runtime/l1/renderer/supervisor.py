@@ -15,21 +15,21 @@ from .ipc import (
     drain_stderr,
     read_response,
 )
+from .json_stream import validate_json_bytes
 from .limits import RendererLimits
 from .models import CompiledTemplate, template_digest
 from .process import kill_process_group, reap_process, settle_exchange
-from .protocol import encode_request, require_json_value
+from .request import RendererRequest, measure_utf8_text, write_request
 
 _CLEANUP_SECONDS = 1.0
 
 
 @dataclass(slots=True)
 class _Job:
-    operation: str
-    frame: bytes
+    request: RendererRequest
     future: asyncio.Future[object]
-    deadline: float
     queue_deadline: float
+    execution_deadline: float | None = None
     abort: asyncio.Event = field(default_factory=asyncio.Event)
     queued: bool = True
     queue_timer: asyncio.TimerHandle | None = None
@@ -69,13 +69,13 @@ class L1Renderer:
 
     async def parse_yaml(self, source: str | bytes) -> object:
         self._require_open()
-        text = self._yaml_text(source)
-        return await self._submit("parse_yaml", {"source": text})
+        value = self._yaml_source(source)
+        return await self._submit(RendererRequest("parse_yaml", source=value))
 
     async def compile(self, template: str) -> CompiledTemplate:
         self._require_open()
         self._validate_template_size(template)
-        value = await self._submit("compile", {"source": template})
+        value = await self._submit(RendererRequest("compile", source=template))
         if (
             not isinstance(value, dict)
             or set(value) != {"digest", "ast_nodes"}
@@ -97,16 +97,20 @@ class L1Renderer:
             raise RendererError(ErrorCode.INVALID_CONFIG)
         source = compiled._source
         self._validate_template_size(source)
-        require_json_value(input_value, limit=self.limits.input_bytes)
+        validate_json_bytes(
+            input_value,
+            limit=self.limits.input_bytes,
+            depth=self.limits.input_depth,
+        )
         if template_digest(source) != compiled.digest:
             raise RendererError(ErrorCode.INVALID_CONFIG)
         value = await self._submit(
-            "render",
-            {
-                "source": source,
-                "digest": compiled.digest,
-                "input": input_value,
-            },
+            RendererRequest(
+                "render",
+                source=source,
+                digest=compiled.digest,
+                input_value=input_value,
+            )
         )
         if not isinstance(value, str):
             raise RendererError(ErrorCode.WORKER_CRASHED)
@@ -132,23 +136,16 @@ class L1Renderer:
             if process is not None:
                 await reap_process(process)
 
-    def _yaml_text(self, source: str | bytes) -> str:
+    def _yaml_source(self, source: str | bytes) -> str | bytes:
         if isinstance(source, bytes):
-            try:
-                text = source.decode("utf-8")
-            except UnicodeDecodeError as error:
-                raise RendererError(ErrorCode.INVALID_CONFIG) from error
+            if len(source) > self.limits.yaml_bytes:
+                raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
+            return source
         elif isinstance(source, str):
-            text = source
+            measure_utf8_text(source, limit=self.limits.yaml_bytes)
+            return source
         else:
             raise RendererError(ErrorCode.INVALID_CONFIG)
-        try:
-            size = len(text.encode("utf-8"))
-        except UnicodeEncodeError as error:
-            raise RendererError(ErrorCode.INVALID_CONFIG) from error
-        if size > self.limits.yaml_bytes:
-            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
-        return text
 
     def _require_open(self) -> None:
         if self._closed:
@@ -157,23 +154,16 @@ class L1Renderer:
     def _validate_template_size(self, source: object) -> None:
         if not isinstance(source, str):
             raise RendererError(ErrorCode.INVALID_CONFIG)
-        try:
-            size = len(source.encode("utf-8"))
-        except UnicodeEncodeError as error:
-            raise RendererError(ErrorCode.INVALID_CONFIG) from error
-        if size > self.limits.template_bytes:
-            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
+        measure_utf8_text(source, limit=self.limits.template_bytes)
 
-    async def _submit(self, operation: str, payload: dict[str, object]) -> object:
+    async def _submit(self, request: RendererRequest) -> object:
         self._require_open()
         if self._queue.full():
             raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
         now = asyncio.get_running_loop().time()
         job = _Job(
-            operation=operation,
-            frame=encode_request(operation, payload, self.limits),
+            request=request,
             future=asyncio.get_running_loop().create_future(),
-            deadline=now + self.limits.wall_time_seconds,
             queue_deadline=now + self.limits.queue_wait_seconds,
         )
         job.future.add_done_callback(lambda future: self._abort_if_cancelled(job, future))
@@ -228,12 +218,10 @@ class L1Renderer:
             self._reject(job, ErrorCode.UNAVAILABLE)
             return
         now = asyncio.get_running_loop().time()
-        if now >= job.deadline:
-            self._reject(job, ErrorCode.TIMEOUT)
-            return
         if now >= job.queue_deadline:
             self._reject(job, ErrorCode.UNAVAILABLE)
             return
+        job.execution_deadline = now + self.limits.wall_time_seconds
         self._active_job = job
         try:
             result = await self._execute(job)
@@ -294,9 +282,12 @@ class L1Renderer:
         except (OSError, ValueError) as error:
             raise RendererError(ErrorCode.UNAVAILABLE) from error
         self._active_process = process
-        exchange = asyncio.create_task(self._exchange(process, job.frame))
+        exchange = asyncio.create_task(self._exchange(process, job.request))
         aborted = asyncio.create_task(job.abort.wait())
-        timeout = max(0.0, job.deadline - asyncio.get_running_loop().time())
+        deadline = job.execution_deadline
+        if deadline is None:
+            raise RendererError(ErrorCode.WORKER_CRASHED)
+        timeout = max(0.0, deadline - asyncio.get_running_loop().time())
         try:
             done, _ = await asyncio.wait(
                 {exchange, aborted},
@@ -321,8 +312,7 @@ class L1Renderer:
             aborted.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await aborted
-            if process.returncode is None:
-                await reap_process(process)
+            await reap_process(process)
             if self._active_process is process:
                 self._active_process = None
 
@@ -340,12 +330,14 @@ class L1Renderer:
         except (ProtocolFailure, BrokenPipeError) as error:
             raise RendererError(ErrorCode.WORKER_CRASHED) from error
 
-    async def _exchange(self, process: asyncio.subprocess.Process, frame: bytes) -> object:
+    async def _exchange(
+        self,
+        process: asyncio.subprocess.Process,
+        request: RendererRequest,
+    ) -> object:
         if process.stdin is None or process.stdout is None or process.stderr is None:
             raise RendererError(ErrorCode.WORKER_CRASHED)
-        process.stdin.write(frame)
-        await process.stdin.drain()
-        process.stdin.close()
+        writer = asyncio.create_task(write_request(process.stdin, request, self.limits))
         stdout = asyncio.create_task(
             read_response(
                 process.stdout,
@@ -356,20 +348,25 @@ class L1Renderer:
         stderr = asyncio.create_task(drain_stderr(process.stderr))
         waited = asyncio.create_task(process.wait())
         try:
-            done, _ = await asyncio.wait({stdout, waited}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(
+                {writer, stdout},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if writer in done and writer.exception() is not None:
+                await writer
             if stdout in done:
                 result = await stdout
-                await waited
             else:
-                await waited
+                await writer
                 result = await stdout
+            await waited
             await stderr
             returncode = process.returncode
             if returncode is not None and returncode != 0:
                 raise WorkerExit(returncode)
             return result
         finally:
-            for task in (stdout, stderr, waited):
+            for task in (writer, stdout, stderr, waited):
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(stdout, stderr, waited, return_exceptions=True)
+            await asyncio.gather(writer, stdout, stderr, waited, return_exceptions=True)

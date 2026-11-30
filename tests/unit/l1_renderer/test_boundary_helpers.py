@@ -19,7 +19,9 @@ from ars.plugin_runtime.l1.renderer.ipc import (
 from ars.plugin_runtime.l1.renderer.limits import RendererLimits
 from ars.plugin_runtime.l1.renderer.models import CompiledTemplate, template_digest
 from ars.plugin_runtime.l1.renderer.process import (
+    ProcessGroupCleanupError,
     kill_process_group,
+    process_group_exists,
     reap_process,
     settle_exchange,
 )
@@ -53,6 +55,7 @@ async def test_ipc_accepts_result_and_chunked_render_frames() -> None:
     [
         b'{"event":"error","extra":1}\n',
         b'{"event":"error","code":"unknown"}\n',
+        b'{"event":"error","code":"resource_exhausted","cause":"disk"}\n',
         b'{"event":"start"}\n{"event":"result","value":1}\n',
         b'{"event":"result","value":1}\n{"event":"result","value":2}\n',
         b'{"event":"chunk","data":"x"}\n',
@@ -109,11 +112,11 @@ def test_kill_and_reap_handle_finished_missing_and_permission(
     )
     finished = _FakeProcess(returncode=0)
     kill_process_group(cast(asyncio.subprocess.Process, finished))
-    assert not calls
+    assert calls == [(123, signal.SIGKILL)]
 
     running = _FakeProcess()
     kill_process_group(cast(asyncio.subprocess.Process, running))
-    assert calls == [(123, signal.SIGKILL)]
+    assert calls == [(123, signal.SIGKILL), (123, signal.SIGKILL)]
     for error in (ProcessLookupError(), PermissionError()):
         monkeypatch.setattr(
             "ars.plugin_runtime.l1.renderer.process.os.killpg",
@@ -121,11 +124,31 @@ def test_kill_and_reap_handle_finished_missing_and_permission(
         )
         kill_process_group(cast(asyncio.subprocess.Process, _FakeProcess()))
 
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.process.os.killpg",
+        lambda pid, signum: None,
+    )
+    assert process_group_exists(123)
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.process.os.killpg",
+        lambda pid, signum: (_ for _ in ()).throw(ProcessLookupError()),
+    )
+    assert not process_group_exists(123)
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.process.os.killpg",
+        lambda pid, signum: (_ for _ in ()).throw(PermissionError()),
+    )
+    assert process_group_exists(123)
+
 
 @pytest.mark.asyncio
 async def test_process_settlement_and_reaping_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.process.process_group_exists",
+        lambda pgid: False,
+    )
     process = _FakeProcess()
     done = asyncio.create_task(asyncio.sleep(0, result=1))
     await settle_exchange(cast(asyncio.subprocess.Process, process), done, 0.1)
@@ -152,6 +175,19 @@ async def test_process_settlement_and_reaping_paths(
             raise ChildProcessError
 
     await reap_process(cast(asyncio.subprocess.Process, ChildErrorProcess()))
+
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.process.process_group_exists",
+        lambda pgid: True,
+    )
+    with pytest.raises(ProcessGroupCleanupError):
+        await reap_process(cast(asyncio.subprocess.Process, _FakeProcess()))
+    with pytest.raises(ProcessGroupCleanupError):
+        await settle_exchange(
+            cast(asyncio.subprocess.Process, _FakeProcess()),
+            asyncio.create_task(asyncio.sleep(0)),
+            0.01,
+        )
 
 
 def test_compiled_template_is_opaque_and_not_serializable() -> None:

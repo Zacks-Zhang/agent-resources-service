@@ -4,6 +4,7 @@ import encodings.unicode_escape  # noqa: F401 - preload before filesystem lockdo
 import errno
 import json
 import os
+import platform
 import resource
 import signal
 import socket
@@ -17,11 +18,9 @@ import jinja2.debug  # noqa: F401 - preload exception rendering before lockdown
 from .errors import ErrorCode, RendererError
 from .limits import RendererLimits
 from .protocol import (
-    MAX_REQUEST_BYTES,
-    decode_request,
     encode_frame,
-    require_json_value,
 )
+from .request import RendererRequest, read_request
 from .sandbox import initialize_worker_sandbox
 from .templating import compile_template, render_template
 from .yaml_codec import parse_yaml_document
@@ -34,20 +33,27 @@ def _write(frame: dict[str, object]) -> None:
     sys.stdout.buffer.flush()
 
 
-def _write_error(code: ErrorCode) -> None:
-    _write({"event": "error", "code": code.value})
+def _write_error(code: ErrorCode, *, cause: str | None = None) -> None:
+    frame: dict[str, object] = {"event": "error", "code": code.value}
+    if cause is not None:
+        frame["cause"] = cause
+    _write(frame)
 
 
-def _handle(operation: str, payload: dict[str, Any], limits: RendererLimits) -> None:
+def _handle(
+    request: RendererRequest,
+    limits: RendererLimits,
+) -> None:
+    operation = request.operation
     if operation == "parse_yaml":
-        if set(payload) != {"source"} or not isinstance(payload["source"], str):
+        if not isinstance(request.source, str):
             raise RendererError(ErrorCode.INVALID_CONFIG)
-        _write({"event": "result", "value": parse_yaml_document(payload["source"], limits)})
+        _write({"event": "result", "value": parse_yaml_document(request.source, limits)})
         return
     if operation == "compile":
-        if set(payload) != {"source"} or not isinstance(payload["source"], str):
+        if not isinstance(request.source, str):
             raise RendererError(ErrorCode.INVALID_CONFIG)
-        _, digest, ast_nodes = compile_template(payload["source"], limits)
+        _, digest, ast_nodes = compile_template(request.source, limits)
         _write(
             {
                 "event": "result",
@@ -57,16 +63,16 @@ def _handle(operation: str, payload: dict[str, Any], limits: RendererLimits) -> 
         return
     if operation != "render":
         raise RendererError(ErrorCode.INVALID_CONFIG)
-    if (
-        set(payload) != {"source", "digest", "input"}
-        or not isinstance(payload["source"], str)
-        or not isinstance(payload["digest"], str)
-    ):
+    if not isinstance(request.source, str) or not isinstance(request.digest, str):
         raise RendererError(ErrorCode.INVALID_CONFIG)
-    require_json_value(payload["input"], limit=limits.input_bytes)
     _write({"event": "start"})
     output_bytes = 0
-    for chunk in render_template(payload["source"], payload["input"], payload["digest"], limits):
+    for chunk in render_template(
+        request.source,
+        request.input_value,
+        request.digest,
+        limits,
+    ):
         output_bytes += len(chunk.encode("utf-8"))
         if output_bytes > limits.output_bytes:
             raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
@@ -74,30 +80,43 @@ def _handle(operation: str, payload: dict[str, Any], limits: RendererLimits) -> 
     _write({"event": "end"})
 
 
-def _serve_once(frame: bytes) -> int:
-    operation = ""
+def _initialize_sandbox_for_operation(limits: RendererLimits):
     try:
-        if len(frame) > MAX_REQUEST_BYTES or not frame.endswith(b"\n"):
-            raise RendererError(ErrorCode.INVALID_CONFIG)
-        operation, limits, payload = decode_request(frame)
-        initialize_worker_sandbox(limits)
-        _handle(operation, payload, limits)
-        return 0
+        capabilities = initialize_worker_sandbox(limits)
+    except (OSError, ValueError) as error:
+        code = (
+            ErrorCode.RESOURCE_EXHAUSTED
+            if isinstance(error, OSError) and error.errno == errno.ENOMEM
+            else ErrorCode.UNAVAILABLE
+        )
+        raise RendererError(code) from error
+    if platform.system() == "Linux" and not capabilities.production_ready:
+        raise RendererError(ErrorCode.UNAVAILABLE)
+    return capabilities
+
+
+def _serve_once(stream: Any) -> int:
+    request: RendererRequest | None = None
+    exit_code = 0
+    try:
+        request, limits = read_request(stream)
+        _initialize_sandbox_for_operation(limits)
+        _handle(request, limits)
     except RendererError as error:
         _write_error(error.code)
-        return 0 if operation else 2
+        exit_code = 0 if request is not None else 2
     except MemoryError:
-        _write_error(ErrorCode.RESOURCE_EXHAUSTED)
-        return 0
+        _write_error(ErrorCode.RESOURCE_EXHAUSTED, cause="memory_exhausted")
     except OSError as error:
         if error.errno == errno.ENOMEM:
-            _write_error(ErrorCode.RESOURCE_EXHAUSTED)
-            return 0
-        _write_error(ErrorCode.WORKER_CRASHED)
-        return 2
+            _write_error(ErrorCode.RESOURCE_EXHAUSTED, cause="memory_exhausted")
+        else:
+            _write_error(ErrorCode.WORKER_CRASHED)
+            exit_code = 2
     except BaseException:
         _write_error(ErrorCode.WORKER_CRASHED)
-        return 2
+        exit_code = 2
+    return exit_code
 
 
 def _install_cpu_limit_handler() -> None:
@@ -106,7 +125,7 @@ def _install_cpu_limit_handler() -> None:
 
 def _cpu_limit_exceeded(signum: int, frame: object) -> None:
     del signum, frame
-    _write_error(ErrorCode.RESOURCE_EXHAUSTED)
+    _write_error(ErrorCode.RESOURCE_EXHAUSTED, cause="cpu")
     os._exit(124)
 
 
@@ -149,18 +168,22 @@ def _sandbox_report() -> int:
 
 
 def _self_test(resource_name: str) -> int:
-    initialize_worker_sandbox(RendererLimits())
-    if resource_name == "hang":
-        _sleep_until_limited()
-    elif resource_name == "cpu":
-        _consume_cpu_until_limited()
-    elif resource_name == "memory":
-        _consume_memory_until_limited()
-    elif resource_name == "crash":
-        _crash_self()
-    else:
-        return 2
-    return 0
+    try:
+        initialize_worker_sandbox(RendererLimits())
+        if resource_name == "hang":
+            _sleep_until_limited()
+        elif resource_name == "cpu":
+            _consume_cpu_until_limited()
+        elif resource_name == "memory":
+            _consume_memory_until_limited()
+        elif resource_name == "crash":
+            _crash_self()
+        else:
+            return 2
+        return 0
+    except MemoryError:
+        _write_error(ErrorCode.RESOURCE_EXHAUSTED, cause="memory_exhausted")
+        return 124
 
 
 def _sleep_until_limited() -> None:
@@ -200,9 +223,8 @@ def main(argv: list[str] | None = None) -> int:
     if len(arguments) == _SELF_TEST_ARGUMENT_COUNT and arguments[0] == "--self-test":
         _install_cpu_limit_handler()
         return _self_test(arguments[1])
-    frame = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
     _install_cpu_limit_handler()
-    return _serve_once(frame)
+    return _serve_once(sys.stdin.buffer)
 
 
 if __name__ == "__main__":
