@@ -261,11 +261,22 @@ def test_decision_cache_validity_uses_policy_anchor_and_future_revocation() -> N
         effective_at="2026-11-29T23:59:00Z",
         trust_seq=2,
     )
+    expired_policy = {
+        **_policy("TENANT", "tenant-a"),
+        "policy_id": "expired-policy",
+        "valid_until": "2026-11-29T23:59:00Z",
+    }
+    expired_anchor = {
+        **_anchor("expired-key", "sha256:" + "e" * 64, parent="root"),
+        "state": "EXPIRED",
+        "not_after": "2026-11-29T23:59:00Z",
+        "retire_at": "2026-11-29T23:58:00Z",
+    }
     snapshot = ViewSnapshot(
         view,
         index,
-        [policy],
-        [retiring],
+        [policy, expired_policy],
+        [retiring, expired_anchor],
         [past, future],
         view["scope_revisions"],
     )

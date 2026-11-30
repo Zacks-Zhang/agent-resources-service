@@ -273,11 +273,17 @@ class TrustDecisionService:
         candidates = [event_time(str(snapshot.view["expires_at"]))]
         for policy in snapshot.policies:
             if policy["valid_until"] is not None:
-                candidates.append(event_time(policy["valid_until"]))
+                valid_until = event_time(policy["valid_until"])
+                if valid_until > now:
+                    candidates.append(valid_until)
         for anchor in snapshot.anchors:
-            candidates.append(event_time(anchor["not_after"]))
+            not_after = event_time(anchor["not_after"])
+            if not_after > now:
+                candidates.append(not_after)
             if anchor["retire_at"] is not None:
-                candidates.append(event_time(anchor["retire_at"]))
+                retire_at = event_time(anchor["retire_at"])
+                if retire_at > now:
+                    candidates.append(retire_at)
         for revocation in snapshot.revocations:
             effective = event_time(revocation["effective_at"])
             if effective > now:

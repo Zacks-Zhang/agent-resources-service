@@ -419,3 +419,29 @@ async def test_new_registry_revision_requires_refreshed_caller_view(
                 signatures=[ArtifactSignature("key-a", "EdDSA")],
                 context=context,
             )
+
+
+@pytest.mark.asyncio
+async def test_same_revision_view_can_refresh_before_it_becomes_stale(
+    plugin_trust_postgres,
+) -> None:
+    first_context = EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT)
+    refreshed_at = AT + timedelta(seconds=30)
+    later_context = EvaluationContext(
+        "tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT + timedelta(seconds=70)
+    )
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        first = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+        await _seed(first)
+        first_view = await first.publish_view(first_context)
+        refreshed = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: refreshed_at)
+        second_view = await refreshed.publish_view(later_context)
+        assert second_view.view_revision == first_view.view_revision
+        decision = await TrustDecisionService(session, FakeVerifier()).evaluate(
+            artifact=_artifact(),
+            signatures=[ArtifactSignature("key-a", "EdDSA")],
+            context=later_context,
+        )
+        assert decision.code is DecisionCode.TRUSTED

@@ -188,7 +188,19 @@ class ViewBuilder:
                     :owner_tenant_id, :payload_source, :payload_jcs, :payload_hash,
                     :index_ref, :index_digest, :index_payload_source,
                     :signature, :issued_at, :expires_at
-                ) ON CONFLICT DO NOTHING
+                ) ON CONFLICT (
+                    view_revision, context_scope_type, context_scope_id
+                ) DO UPDATE SET
+                    owner_tenant_id = EXCLUDED.owner_tenant_id,
+                    payload_source = EXCLUDED.payload_source,
+                    payload_jcs = EXCLUDED.payload_jcs,
+                    payload_hash = EXCLUDED.payload_hash,
+                    revocation_index_ref = EXCLUDED.revocation_index_ref,
+                    revocation_index_digest = EXCLUDED.revocation_index_digest,
+                    revocation_index_payload_source = EXCLUDED.revocation_index_payload_source,
+                    registry_signature = EXCLUDED.registry_signature,
+                    issued_at = EXCLUDED.issued_at,
+                    expires_at = EXCLUDED.expires_at
                 """
             ),
             values,

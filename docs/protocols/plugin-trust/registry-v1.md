@@ -109,7 +109,8 @@ ref = "plugin-trust:revocation-index:<view_revision>"
 若第二条快照 revision 改变则 fail-closed。`TrustViewGuard` 同时要求 view/index revision 一致、
 index 重算 digest 一致、
 `revocation_index_ref/digest` 与 index 一致、view 未过期、签发时间不晚于当前时间且陈旧不超过
-60 秒。任何缺失、损坏或无法验证均返回 `trust_unavailable`。
+60 秒。相同 revision 的权威重签可以刷新签发/过期时间并以 payload hash 区分；更旧 revision
+不能覆盖本地状态。任何缺失、损坏或无法验证均返回 `trust_unavailable`。
 
 `RegistrySigner`/`SignatureVerifier` 是签名适配器端口。`RegistrySigner` 对 unsigned view
 生成 compact JWS 形状；`SignatureVerifier` 必须使用当前允许的 registry anchor 和部署密钥
@@ -132,8 +133,9 @@ revision。consumer 对 scope 独立处理：
 - view revision 或 revocation watermark 变化即失效；每条正缓存还保存 policy/root/key 有效期、
   retire/not-after、最近的未来 revocation 生效时间和 view expiry 的最小值，到达边界即失效。
   否决不缓存，避免未来生效状态被旧 deny 卡住。决策缓存默认最多 4096 项，已验证 view 缓存最多
-  256 项，均淘汰最旧项；命中前仍读取 O(1) head/view 元数据并校验 view payload hash，避免长期
-  历史导致无界增长或每次重建全部索引。
+  256 项，均淘汰最旧项；计算有效期时忽略已经过去的 policy/anchor 边界，只保留未来边界，避免
+  一个历史过期 anchor 永久关闭 hot cache。命中前仍读取 O(1) head/view 元数据并校验 view
+  payload hash，避免长期历史导致无界增长或每次重建全部索引。
 
 ## RLS 与最小权限
 

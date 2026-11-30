@@ -137,9 +137,20 @@ def test_signed_view_requires_fresh_revision_valid_signature_and_matching_index(
     accepted = guard.accept(view, index, local_revision=1, now=NOW)
     assert accepted.view_revision == VIEW_REVISION_TWO
     assert accepted.revocations == (_revocation(),)
+    refreshed = {
+        **view,
+        "issued_at": (NOW + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+        "expires_at": (NOW + timedelta(seconds=61)).isoformat().replace("+00:00", "Z"),
+    }
+    assert (
+        guard.accept(
+            refreshed, index, local_revision=0, now=NOW + timedelta(seconds=1)
+        ).view_revision
+        == VIEW_REVISION_TWO
+    )
 
     with pytest.raises(TrustUnavailable, match="view_revision"):
-        guard.accept(view, index, local_revision=2, now=NOW)
+        guard.accept(view, index, local_revision=3, now=NOW)
 
     with pytest.raises(TrustUnavailable, match="expired"):
         TrustViewGuard(FakeVerifier()).accept(

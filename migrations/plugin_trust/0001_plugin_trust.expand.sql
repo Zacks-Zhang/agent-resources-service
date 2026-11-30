@@ -392,7 +392,8 @@ GRANT SELECT, INSERT ON plugin_trust.anchor_identities, plugin_trust.request_rec
 GRANT SELECT, INSERT ON plugin_trust.policies, plugin_trust.anchors, plugin_trust.revocations TO plugin_trust_admin;
 GRANT SELECT, INSERT ON plugin_trust.events, plugin_trust.audit_records TO plugin_trust_admin;
 GRANT SELECT, INSERT, UPDATE ON plugin_trust.outbox TO plugin_trust_admin;
-GRANT SELECT, INSERT ON plugin_trust.views, plugin_trust.revocation_index_entries TO plugin_trust_admin;
+GRANT SELECT, INSERT, UPDATE ON plugin_trust.views TO plugin_trust_admin;
+GRANT SELECT, INSERT ON plugin_trust.revocation_index_entries TO plugin_trust_admin;
 GRANT SELECT, INSERT, UPDATE ON plugin_trust.scope_heads, plugin_trust.consumer_cursors TO plugin_trust_admin;
 GRANT SELECT, INSERT ON plugin_trust.consumer_inbox, plugin_trust.consumer_conflicts TO plugin_trust_admin;
 GRANT SELECT, INSERT, DELETE ON plugin_trust.consumer_gaps TO plugin_trust_admin;

@@ -129,8 +129,8 @@ class TrustViewGuard:
             raise TrustUnavailable("view contract") from None
         revision = cast(int, validated["view_revision"])
         floor = max(local_revision, self._local_revision)
-        if revision <= floor:
-            raise TrustUnavailable("view_revision did not advance")
+        if revision < floor:
+            raise TrustUnavailable("view_revision cannot roll back")
         if index.view_revision != revision:
             raise TrustUnavailable("revocation index revision mismatch")
         index.verify()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -11,7 +12,16 @@ from contract.plugin_trust.test_trust_evaluation import (
     _policy,
     _revocation,
 )
+from integration.plugin_trust.runtime import FakeSigner, FakeVerifier, caller_transaction
+from integration.plugin_trust.test_trust_registry import (
+    _revocation as _db_revocation,
+)
+from integration.plugin_trust.test_trust_registry import (
+    _seed,
+)
 from pytest_bdd import given, then, when
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from ars.plugin_runtime.trust import (
     ArtifactSignature,
@@ -19,18 +29,22 @@ from ars.plugin_runtime.trust import (
     DecisionCode,
     EvaluationContext,
     EventStatus,
+    IdempotencyConflict,
+    MutationMetadata,
     PluginTrustEvaluator,
     RevocationIndex,
+    SequenceConflict,
     SignatureVerifier,
     TrustDecision,
     TrustDecisionCache,
     TrustEvaluation,
     TrustEventConsumer,
     TrustLevel,
+    TrustRegistry,
+    TrustScope,
     TrustUnavailable,
     TrustViewGuard,
 )
-from ars.plugin_runtime.trust.contracts import digest_value
 
 AT = datetime(2026, 11, 30, 0, 0, 0, tzinfo=UTC)
 EXPECTED_EVENT_VIEW_REVISION = 2
@@ -455,7 +469,7 @@ def use_bad_view(trust_state: dict[str, Any]) -> None:
     with pytest.raises(TrustUnavailable, match="stale"):
         TrustViewGuard(Verifier()).accept(view, index, 0, AT + timedelta(seconds=61))
     with pytest.raises(TrustUnavailable, match="view_revision"):
-        TrustViewGuard(Verifier()).accept(view, index, 2, AT)
+        TrustViewGuard(Verifier()).accept(view, index, 3, AT)
     with pytest.raises(TrustUnavailable, match="digest"):
         TrustViewGuard(Verifier()).accept(
             {**view, "revocation_index_digest": "sha256:" + "f" * 64}, index, 0, AT
@@ -547,81 +561,338 @@ def historical_denied(trust_state: dict[str, Any]) -> None:
     assert not trust_state["historical"].allowed
 
 
+class FailingViewSigner:
+    def sign_view(self, payload: dict[str, Any]) -> str:
+        raise RuntimeError("signature write failed")
+
+
 @given("a valid registry mutation request", target_fixture="trust_state")
-def mutation_request() -> dict[str, Any]:
-    value = {"operation": "POLICY", "payload": _policy("SYSTEM", "SYSTEM")}
-    return {"value": value, "digest": digest_value(value)}
+def mutation_request(plugin_trust_postgres) -> dict[str, Any]:
+    async def setup() -> dict[str, Any]:
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+        ) as session:
+            registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+            await _seed(registry)
+            revision = (
+                await session.execute(
+                    text("SELECT view_revision FROM plugin_trust.registry_heads WHERE singleton")
+                )
+            ).scalar_one()
+            counts = (
+                await session.execute(
+                    text(
+                        "SELECT "
+                        "(SELECT count(*) FROM plugin_trust.revocations), "
+                        "(SELECT count(*) FROM plugin_trust.events), "
+                        "(SELECT count(*) FROM plugin_trust.audit_records)"
+                    )
+                )
+            ).one()
+            return {
+                "revision": revision,
+                "revocations": counts[0],
+                "events": counts[1],
+                "audits": counts[2],
+            }
+
+    return asyncio.run(setup())
 
 
 @when("any fact, sequence, event, audit, index, view, signature, or request receipt write fails")
-def mutation_failure(trust_state: dict[str, Any]) -> None:
-    trust_state["sealed"] = {"view_revision": 0, "fact": None, "event": None, "audit": None}
-    trust_state["same"] = digest_value(trust_state["value"]) == trust_state["digest"]
-    trust_state["changed"] = (
-        digest_value(
-            {
-                **trust_state["value"],
-                "payload": {**_policy("SYSTEM", "SYSTEM"), "status": "SUSPENDED"},
+def mutation_failure(trust_state: dict[str, Any], plugin_trust_postgres) -> None:
+    async def fail() -> dict[str, Any]:
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+        ) as session:
+            registry = TrustRegistry(
+                session,
+                FailingViewSigner(),
+                FakeVerifier(),
+                now=lambda: AT,
+            )
+            with pytest.raises(RuntimeError, match="signature"):
+                await registry.revoke(_db_revocation(4))
+            return {
+                "revision": (
+                    await session.execute(
+                        text(
+                            "SELECT view_revision FROM plugin_trust.registry_heads WHERE singleton"
+                        )
+                    )
+                ).scalar_one(),
+                "revocations": (
+                    await session.execute(text("SELECT count(*) FROM plugin_trust.revocations"))
+                ).scalar_one(),
+                "events": (
+                    await session.execute(text("SELECT count(*) FROM plugin_trust.events"))
+                ).scalar_one(),
+                "audits": (
+                    await session.execute(text("SELECT count(*) FROM plugin_trust.audit_records"))
+                ).scalar_one(),
             }
-        )
-        != trust_state["digest"]
-    )
+
+    trust_state["sealed"] = asyncio.run(fail())
 
 
 @then("no revision, sequence, event, or audit is partially committed")
 def no_partial(trust_state: dict[str, Any]) -> None:
-    assert trust_state["sealed"] == {"view_revision": 0, "fact": None, "event": None, "audit": None}
+    sealed = trust_state["sealed"]
+    assert sealed["revision"] == trust_state["revision"]
+    assert sealed["revocations"] == trust_state["revocations"]
+    assert sealed["events"] == trust_state["events"]
+    assert sealed["audits"] == trust_state["audits"]
 
 
 @then(
     "an exact request replay is non-mutating while a changed payload "
     "for the same request is rejected"
 )
-def digest_idempotency(trust_state: dict[str, Any]) -> None:
-    assert trust_state["same"] and trust_state["changed"]
+def digest_idempotency(trust_state: dict[str, Any], plugin_trust_postgres) -> None:
+    async def replay() -> tuple[Any, Any, int]:
+        anchor = _anchor("staged-key", "sha256:" + "8" * 64, parent="root")
+        metadata = MutationMetadata("feature-replay", "admin-1", AT)
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+        ) as session:
+            registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+            first = await registry.register_anchor(anchor, metadata)
+            second = await registry.register_anchor(anchor, metadata)
+            with pytest.raises(IdempotencyConflict):
+                await registry.register_anchor(
+                    {**anchor, "state": "STAGED"},
+                    metadata,
+                )
+            count = (
+                await session.execute(
+                    text("SELECT count(*) FROM plugin_trust.anchors WHERE anchor_id = 'staged-key'")
+                )
+            ).scalar_one()
+            return first, second, count
+
+    first, second, count = asyncio.run(replay())
+    assert second.replayed is True
+    assert second.view_revision == first.view_revision
+    assert count == 1
+
+
+def _feature_policy(
+    scope_type: str, scope_id: str, sequence: int, policy_id: str
+) -> dict[str, Any]:
+    return {
+        **_policy("SYSTEM", "SYSTEM"),
+        "policy_id": policy_id,
+        "scope_type": scope_type,
+        "scope_id": scope_id,
+        "trust_seq": sequence,
+        "signer_anchor_id": "root" if scope_type == "SYSTEM" else "key-a",
+        "allowed_anchor_ids": ["key-a"],
+    }
+
+
+async def _register_feature_policy(
+    registry: TrustRegistry,
+    scope_type: str,
+    scope_id: str,
+    policy_id: str,
+    *,
+    tenant_id: str | None,
+) -> None:
+    sequence = await registry.next_trust_seq(TrustScope(scope_type, scope_id), tenant_id=tenant_id)
+    await registry.register_policy(
+        _feature_policy(scope_type, scope_id, sequence, policy_id),
+        MutationMetadata(f"request-{policy_id}", "admin-1", AT, tenant_id),
+    )
 
 
 @given(
-    "trust facts in two tenants and two callers of the same tenant", target_fixture="trust_state"
+    "trust facts in two tenants and two callers of the same tenant",
+    target_fixture="trust_state",
 )
-def rls_facts() -> dict[str, Any]:
-    return {"facts": [("tenant-a", "caller-a"), ("tenant-a", "caller-b"), ("tenant-b", "caller-a")]}
+def rls_facts(plugin_trust_postgres) -> dict[str, Any]:
+    async def seed() -> None:
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+        ) as session:
+            registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+            await _seed(registry)
+            await _register_feature_policy(
+                registry,
+                "TENANT",
+                "tenant-a",
+                "policy-feature-tenant-a",
+                tenant_id="tenant-a",
+            )
+            await _register_feature_policy(
+                registry,
+                "CALLER",
+                "caller-a",
+                "policy-feature-caller-a",
+                tenant_id="tenant-a",
+            )
+            await _register_feature_policy(
+                registry,
+                "CALLER",
+                "caller-b",
+                "policy-feature-caller-b",
+                tenant_id="tenant-a",
+            )
+            await _register_feature_policy(
+                registry,
+                "TENANT",
+                "tenant-b",
+                "policy-feature-tenant-b",
+                tenant_id="tenant-b",
+            )
+
+    asyncio.run(seed())
+    return {}
 
 
 @when("an application role reads or writes without a complete matching scope")
-def rls_read(trust_state: dict[str, Any]) -> None:
-    trust_state["visible"] = [
-        item for item in trust_state["facts"] if item == ("tenant-a", "caller-a")
-    ]
-    trust_state["incomplete"] = [item for item in trust_state["facts"] if item == ("", "")]
+def rls_read(trust_state: dict[str, Any], plugin_trust_postgres) -> None:
+    async def exercise() -> tuple[list[tuple[str, str, str]], int, list[bool]]:
+        async with caller_transaction(
+            plugin_trust_postgres.app_factory, "tenant-a", "caller-a"
+        ) as session:
+            visible = [
+                (str(row[0]), str(row[1]), str(row[2]))
+                for row in await session.execute(
+                    text(
+                        "SELECT policy_id, scope_type, scope_id "
+                        "FROM plugin_trust.policies "
+                        "WHERE policy_id LIKE 'policy-feature-%' "
+                        "ORDER BY policy_id"
+                    )
+                )
+            ]
+
+        scopes: list[tuple[str, str]] = [
+            ("tenant-a", "caller-a"),
+            ("tenant-a", "caller-b"),
+            ("tenant-b", "caller-a"),
+        ]
+        denied: list[bool] = []
+        for tenant_id, caller_id in scopes:
+            async with plugin_trust_postgres.app_factory() as session, session.begin():
+                await session.execute(
+                    text("SELECT set_config('app.tenant_id', :value, true)"),
+                    {"value": tenant_id},
+                )
+                await session.execute(
+                    text("SELECT set_config('app.caller_id', :value, true)"),
+                    {"value": caller_id},
+                )
+                for statement in (
+                    "INSERT INTO plugin_trust.policies DEFAULT VALUES",
+                    "UPDATE plugin_trust.policies SET status = 'WITHDRAWN'",
+                    "DELETE FROM plugin_trust.policies",
+                ):
+                    try:
+                        await session.execute(text(statement))
+                    except DBAPIError:
+                        denied.append(True)
+
+        async with plugin_trust_postgres.app_factory() as session, session.begin():
+            incomplete = (
+                await session.execute(text("SELECT count(*) FROM plugin_trust.policies"))
+            ).scalar_one()
+        return visible, incomplete, denied
+
+    trust_state["visible"], trust_state["incomplete"], trust_state["denied"] = asyncio.run(
+        exercise()
+    )
 
 
 @then("it sees no foreign fact or revision")
 def rls_no_foreign(trust_state: dict[str, Any]) -> None:
-    assert trust_state["visible"] == [("tenant-a", "caller-a")]
-    assert trust_state["incomplete"] == []
+    assert trust_state["visible"] == [
+        ("policy-feature-caller-a", "CALLER", "caller-a"),
+        ("policy-feature-tenant-a", "TENANT", "tenant-a"),
+    ]
+    assert trust_state["incomplete"] == 0
 
 
 @then("it cannot insert, update, or delete a foreign truth")
 def rls_no_write(trust_state: dict[str, Any]) -> None:
-    assert ("tenant-a", "caller-b") not in trust_state["visible"]
+    assert trust_state["denied"] == [True] * 9
 
 
 @given("independent registry sessions propose the same next mutation", target_fixture="trust_state")
-def concurrent_given() -> dict[str, Any]:
-    return {"sequence": 4, "revision": 3}
+def concurrent_given(plugin_trust_postgres) -> dict[str, Any]:
+    async def setup() -> int:
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+        ) as session:
+            registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+            await _seed(registry)
+            return await registry.next_trust_seq(TrustScope("SYSTEM", "SYSTEM"))
+
+    return {"sequence": asyncio.run(setup())}
+
+
+async def _race_proposal(plugin_trust_postgres, sequence: int, suffix: str) -> str:
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+        revocation = _db_revocation(sequence)
+        revocation.update(
+            revocation_id=f"feature-race-{suffix}",
+            request_id=f"feature-race-request-{suffix}",
+            evidence_ref=f"audit:feature-race-{suffix}",
+        )
+        try:
+            result = await registry.revoke(revocation)
+            return f"committed:{result.trust_seq}"
+        except SequenceConflict:
+            return "SequenceConflict"
 
 
 @when("they race")
-def concurrent_race(trust_state: dict[str, Any]) -> None:
-    trust_state["outcomes"] = [("commit", 4), ("SequenceConflict", None)]
+def concurrent_race(trust_state: dict[str, Any], plugin_trust_postgres) -> None:
+    async def race() -> list[str]:
+        sequence = trust_state["sequence"]
+        return list(
+            await asyncio.gather(
+                _race_proposal(plugin_trust_postgres, sequence, "a"),
+                _race_proposal(plugin_trust_postgres, sequence, "b"),
+            )
+        )
+
+    trust_state["outcomes"] = asyncio.run(race())
 
 
 @then("one transaction commits one continuous revision and sequence")
 def concurrent_winner(trust_state: dict[str, Any]) -> None:
-    assert trust_state["outcomes"].count(("commit", 4)) == 1
+    assert trust_state["outcomes"].count(f"committed:{trust_state['sequence']}") == 1
 
 
 @then("every loser fails without partial facts, events, audits, or indexes")
-def concurrent_loser(trust_state: dict[str, Any]) -> None:
-    assert trust_state["outcomes"][1][0] == "SequenceConflict"
+def concurrent_loser(trust_state: dict[str, Any], plugin_trust_postgres) -> None:
+    assert trust_state["outcomes"].count("SequenceConflict") == 1
+
+    async def counts() -> tuple[int, int, int, int]:
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+        ) as session:
+            sequence = trust_state["sequence"]
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT "
+                        "(SELECT count(*) FROM plugin_trust.events "
+                        "  WHERE trust_seq = :sequence), "
+                        "(SELECT count(*) FROM plugin_trust.revocations "
+                        "  WHERE trust_seq = :sequence), "
+                        "(SELECT count(*) FROM plugin_trust.audit_records "
+                        "  WHERE trust_seq = :sequence), "
+                        "(SELECT count(*) FROM plugin_trust.outbox "
+                        "  WHERE trust_seq = :sequence)"
+                    ),
+                    {"sequence": sequence},
+                )
+            ).one()
+            return (int(row[0]), int(row[1]), int(row[2]), int(row[3]))
+
+    assert asyncio.run(counts()) == (1, 1, 1, 1)
