@@ -79,7 +79,10 @@ def test_spoofed_pid1_name_does_not_override_python_executable(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed_field", ["device", "inode"])
+@pytest.mark.parametrize(
+    "changed_field",
+    ["executable_path", "device", "inode", "mode", "uid"],
+)
 async def test_pid1_identity_cache_is_revalidated_before_spawn(
     changed_field: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -95,7 +98,19 @@ async def test_pid1_identity_cache_is_revalidated_before_spawn(
         0o100755,
         0,
     )
-    changed = replace(cached, device=11) if changed_field == "device" else replace(cached, inode=21)
+    match changed_field:
+        case "executable_path":
+            changed = replace(cached, executable_path="/usr/bin/tini")
+        case "device":
+            changed = replace(cached, device=11)
+        case "inode":
+            changed = replace(cached, inode=21)
+        case "mode":
+            changed = replace(cached, mode=0o100700)
+        case "uid":
+            changed = replace(cached, uid=1)
+        case _:
+            raise AssertionError(f"unexpected identity field: {changed_field}")
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: cached)
     renderer = L1Renderer()
