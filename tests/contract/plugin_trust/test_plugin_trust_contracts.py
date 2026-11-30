@@ -13,6 +13,12 @@ ROOT = Path(__file__).parents[3]
 SCHEMAS = ROOT / "contracts/plugin-trust"
 GOLDEN = json.loads((SCHEMAS / "golden/digests.json").read_text(encoding="utf-8"))
 MAX_POLICY_REVISION = 9_007_199_254_740_991
+REGISTRY_DOC = ROOT / "docs/protocols/plugin-trust/registry-v1.md"
+DOCS_TRUTH_FILES = (
+    REGISTRY_DOC,
+    ROOT / "docs/protocols/plugin-trust/contracts.md",
+    ROOT / "CHANGELOG.md",
+)
 
 
 def _digest(character: str) -> str:
@@ -299,3 +305,20 @@ def test_artifact_envelope_golden_and_external_digest_representation() -> None:
     _invalid("plugin-artifact-envelope", {**envelope, "signer_key_ids": []})
     _invalid("plugin-artifact-envelope", {**envelope, "runtime": "BUILTIN"})
     _invalid("plugin-artifact-envelope", {**envelope, "spi_major": 9_007_199_254_740_992})
+
+
+def test_registry_docs_scope_index_sharing_to_one_revision() -> None:
+    text = " ".join(REGISTRY_DOC.read_text(encoding="utf-8").split())
+    documents = " ".join(
+        " ".join(path.read_text(encoding="utf-8").split()) for path in DOCS_TRUTH_FILES
+    )
+
+    assert "跨 revision 仅共享 set content" in text
+    assert "index 按 view_revision 分存" in text
+    assert "同一 revision 内按完整 F02 payload digest 去重" in text
+    for stale_claim in (
+        "跨 revision 继续共享 content/index",
+        "index payload 与 set content 按 digest 共享",
+        "按 digest 共享 index payload/set content",
+    ):
+        assert stale_claim not in documents
