@@ -1,0 +1,173 @@
+# ARS 插件信任注册表实现 v1
+
+本文记录 F07/WP227 对 `docs/agent-resources-service-design.md` 第 6.7 节和
+`docs/protocols/plugin-trust/contracts.md` 的实现边界。公共对象仍以
+`contracts/plugin-trust/*.schema.json` 为唯一形状来源；本实现不增加另一个信任模型，
+也不把宿主本地加载标记、历史签名报告或 `verified=true` 当作当前信任事实。
+
+## Python 入口
+
+实现位于 `ars.plugin_runtime.trust`：
+
+- `TrustRegistry`：在调用方事务内追加 policy、anchor、revocation 事实，生成 event、
+  outbox、audit、signed view 和派生撤销索引。
+- `PluginTrustEvaluator`：只读取当前作用域内的 policy、anchor、revocation 和已验证的
+  artifact signature evidence，返回封闭的 `TrustDecision`。
+- `RevocationIndex`：生成并校验内容寻址撤销索引。
+- `TrustViewGuard`：检查 revision、签发/过期时间、60 秒最大陈旧时间、签名和索引 digest。
+- `TrustDecisionCache`：按完整 caller、plugin、digest、signer 集、runtime 和 policy digest
+  缓存结论；revision/watermark 变化后旧正缓存不可命中。
+- `TrustEventStore`、`TrustConsumerRepository` 和 `TrustEventConsumer`：分页 replay、
+  去重、seq identity 校验、gap 暂停和单 scope 单调应用。
+
+`TrustRegistry` 不自行 commit。每次写入使用调用方事务中的 savepoint；任何一步失败都会回滚
+该次 mutation，不会留下单独提交的 fact、head、event、outbox、audit、view 或 receipt。
+
+## PostgreSQL 事实与线性化
+
+迁移 `migrations/plugin_trust/0001_plugin_trust.expand.sql` 创建独立 schema。业务 schema
+和角色由部署/测试基座预先创建，迁移账号只拥有该 schema，运行账号不得是 superuser、
+`BYPASSRLS` 或迁移角色成员。
+
+关键表：
+
+| 表 | 事实或派生结构 |
+| --- | --- |
+| `registry_heads` | 单行注册表级 `view_revision`。每次非幂等 mutation 在行锁内加一。 |
+| `scope_heads` | `(scope_type, scope_id)` 内的连续 `trust_seq`。 |
+| `policies`、`anchors`、`revocations` | 追加式权威事实；保存原始 payload、JCS bytes 和 payload digest。 |
+| `anchor_identities` | 固定 anchor 的 scope、kind、fingerprint、parent 和有效时间，阻止同一 ID 改写身份。 |
+| `request_receipts` | `request_id` 对应的语义 digest 和原结果；精确重放不再产生副作用。 |
+| `events`、`outbox` | 同事务 event payload 与待发布记录。 |
+| `audit_records` | 与 event、scope、revision、actor 和 request digest 关联的追加式审计。 |
+| `views`、`revocation_index_entries` | 已签名 view 快照及该 view 实际包含的撤销条目。 |
+| `consumer_cursors`、`consumer_inbox`、`consumer_gaps`、`consumer_conflicts` | 多实例消费、幂等和缺口证据。 |
+
+一次 mutation 的顺序为：
+
+1. 在 transaction-scoped advisory lock 下检查 `request_id` receipt；语义相同的重放直接返回，
+   request 相同而 operation、scope 或 payload 不同的请求拒绝。
+2. 校验 F02 schema、scope、anchor parent/immutability 与合法状态迁移、policy
+   signer/allowed anchors/线性版本，以及 key/root revocation 与已注册 anchor identity 的精确
+   绑定。`STAGED` 可以进入 `ACTIVE`/`RETIRING`，`ACTIVE` 可以进入 `RETIRING`，两者可转为
+   `REVOKED`/`EXPIRED`；终止状态不能倒退。
+3. 锁定 `registry_heads` 并递增全局 `view_revision`，再对目标 scope 加锁并递增连续
+   `trust_seq`。policy/revocation payload 中的 `trust_seq` 必须等于分配值。
+4. 在同一 savepoint 内写 fact、event、outbox、audit、request receipt。若已有有效 policy，
+   再由 `RegistrySigner` 生成 view signature，写入 signed view 和 revocation index entries。
+5. 退出 savepoint 后才由调用方提交。数据库错误归并为无敏感正文的固定异常；并发失败者不会
+   获得真实事件中的连续 seq。
+
+初始 ROOT 和 signing key 可以在第一个 policy 前写入事实与事件；F02 view 要求至少一个
+policy digest，因此 bootstrap 阶段尚不生成正信任视图。首个有效 SYSTEM policy 写入后才产生
+可用于插件准入的 signed view。
+
+## 策略交集与撤销并集
+
+判定只使用 SYSTEM、当前 TENANT、当前 CALLER 三层：
+
+- 每个 `policy_id` 取最高 `policy_version`。后续版本必须线性 supersede 上一版。
+- SYSTEM 必须存在。TENANT/CALLER 未配置时继承上层；一旦配置，最新 policy 必须为
+  `ACTIVE` 且在有效期内。
+- runtime 和签名算法取各适用 policy 的集合交集；signature threshold 取最大值。
+- 可计数 signer 必须位于所有适用 `allowed_anchor_ids` 的交集，每把 key 只计一次，并拥有
+  可链到有效 ROOT 的当前 anchor 链。
+- 信任级按类别矩阵执行：`UNTRUSTED < REVIEWED_TRUSTED`，`BUILTIN` 只由 BUILTIN 满足。
+  矩阵不用于推导 policy revision 或撤销状态。
+- ARTIFACT revocation 精确匹配 `plugin_id + artifact_digest`；SIGNING_KEY/TRUST_ROOT
+  revocation 必须精确指向已登记 anchor 并使该子树签名失效；POLICY revocation 必须先存在，
+  并按最后一个 `@` 解析为 `policy_id@policy_version` 精确匹配。
+- 所有适用 scope 的撤销取并集。下层 policy 不能覆盖、恢复或弱化上层撤销。
+
+签名证据本身由调用方在进入 evaluator 前完成密码学验证。evaluator 负责把已验证的
+`anchor_id + algorithm` 与 envelope 的 `signer_key_ids`、当前 policy、scope、有效期和撤销链
+严格绑定。
+
+## 撤销索引与 signed view
+
+`RevocationIndex.build(revocations, view_revision)` 对适用撤销按
+`scope_type, scope_id, subject_type, subject_id, revocation_id` 稳定排序，计算：
+
+```text
+payload = {
+  "schema_version": 1,
+  "view_revision": <positive safe integer>,
+  "revocations": [<完整 F02 revocation objects, stable order>]
+}
+digest = "sha256:" + SHA256(RFC8785_JCS_UTF8(payload))
+ref = "plugin-trust:revocation-index:<view_revision>"
+```
+
+HEAD、policy、anchor、revocation 与 scope watermark 由一条 PostgreSQL 语句读取，使只读 app
+角色无需行锁权限也得到同一语句快照。`TrustViewGuard` 同时要求 view/index revision 一致、
+index 重算 digest 一致、
+`revocation_index_ref/digest` 与 index 一致、view 未过期、签发时间不晚于当前时间且陈旧不超过
+60 秒。任何缺失、损坏或无法验证均返回 `trust_unavailable`。
+
+`RegistrySigner`/`SignatureVerifier` 是签名适配器端口。`RegistrySigner` 对 unsigned view
+生成 compact JWS 形状；`SignatureVerifier` 必须使用当前允许的 registry anchor 和部署密钥
+验证。F07 的默认构造不提供“接受所有签名”的 verifier，测试 fixture 只能存在于测试代码。
+具体私钥托管、JWS protected header、key/root 轮换和外部 KMS/HSM 仍是后续部署边界。
+
+## Event replay 与本地状态
+
+event 的 `trust_seq` 只在 `(scope_type, scope_id)` 连续，`trust_view_revision` 是注册表级
+revision。consumer 对 scope 独立处理：
+
+- 同 seq、同 event ID 和同 canonical payload digest：`DUPLICATE`，不推进 cursor。
+- 同 seq 或 event ID 但 payload 不同：`INTEGRITY_CONFLICT`，持久化冲突且不推进 cursor。
+- `seq > last_applied + 1`：记录 gap，事件不应用，但其他 scope 可继续。
+- 从 `last_applied + 1` 开始逐页 replay；遇到首条缺口或无法证明保留边界时失败关闭。
+- 已应用 seq 没有 inbox 证据：拒绝并记录冲突，不能把“查不到”当作未发生。
+- 更低或更旧的 event/view 不能让本地取消撤销状态。正缓存只在完整授权键、view revision 和
+  revocation watermark 完全匹配时命中；scope revision 变化即失效。
+
+## RLS 与最小权限
+
+所有事实、receipt、event、audit、outbox、view、撤销索引和 consumer 表启用
+`ENABLE ROW LEVEL SECURITY` 与 `FORCE ROW LEVEL SECURITY`。事务内必须同时设置
+`app.tenant_id` 和 `app.caller_id`。
+
+- SYSTEM 事实对所有完整 caller context 只读可见。
+- TENANT 事实只对相同 tenant 的 caller 可见；TENANT 管理写要求 caller context 为 `*`。
+- CALLER 事实只对同一 tenant + caller 可见和可写。
+- 缺少、空或不完整 context 时 RLS 返回零行，跨 scope 写入被 `WITH CHECK` 拒绝。
+- `plugin_trust_app` 只有读权限；`plugin_trust_admin` 只获得运行所需 DML，事实表不可更新或
+  删除。迁移角色与应用角色不继承。
+
+## 迁移和回滚
+
+本地 PostgreSQL 16 测试基座在运行迁移前创建
+`plugin_trust_migrator`、`plugin_trust_app`、`plugin_trust_admin` 和 `plugin_trust` schema；
+生产必须由基础设施以同等最小权限预置。执行：
+
+```bash
+uv run python -m migrations._runner \
+  --domain plugin_trust \
+  --directory migrations/plugin_trust \
+  --phase expand \
+  --database-url "$PLUGIN_TRUST_DATABASE_URL"
+```
+
+迁移 history 位于 `plugin_trust._ars_migration_history`。已应用迁移重跑为 no-op，checksum
+漂移失败。回滚应用代码可以恢复旧调用方；已提交的 policy、anchor、revocation、event、audit
+和 consumer 证据不得删除回退。删除安全事实、复用旧 view 或恢复历史 verified 会重新打开
+撤销窗口，禁止作为回滚手段。需要纠正事实时追加新 policy/anchor/revocation。
+
+## 文档影响
+
+- README：未改。F07 没有新增生产 HTTP/CLI 入口、配置项或可直接启动的运行时宿主。
+- CONTRIBUTING：未改。现有分支、测试、文档同步和 PR 门禁已覆盖本实现。
+- API/CLI、示例和部署：未改。F07 只交付可嵌入的 Python/SQL 纵切，不暴露 facade。
+- migration 通用说明：未改。现有独立 schema、最小权限、RLS 和 expand/contract 规则仍然适用。
+- 本目录和根 `CHANGELOG.md` 已在同一 PR 更新。
+
+## UNCOVERED
+
+- 生产 KMS/HSM、私钥加载、registry anchor 选择、JWS protected-header 策略、ROOT 交叉签名、
+  policy/artifact threshold 的完整密码学实现和外部 conformance。
+- L1/L2/stdio parser、sandbox、plugin host、egress proxy、credential lease 和真实插件运行路径。
+- HTTP 管理 API、认证后的 system/tenant/caller administrator 授权、双人审批和人工通知。
+- 生产 10 秒主动拉取、15 秒运行中 checkpoint、宿主卸载/流取消、备份恢复演练和多区域部署。
+- 真实多主机网络分区、跨宿主编排、生产容量和人工 QA。多进程测试由两个独立 OS 进程针对同一
+  PostgreSQL 16 完成 sequence/revision 竞争，不冒充跨主机 HA。

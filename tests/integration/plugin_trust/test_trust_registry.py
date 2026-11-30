@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from integration.plugin_trust.runtime import FakeSigner, FakeVerifier, caller_transaction
+from sqlalchemy import text
+
+from ars.plugin_runtime.trust import (
+    ArtifactSignature,
+    DecisionCode,
+    EvaluationContext,
+    IdempotencyConflict,
+    MutationMetadata,
+    SignatureVerificationError,
+    TrustContractError,
+    TrustLevel,
+    TrustRegistry,
+    TrustScope,
+)
+
+AT = datetime(2026, 11, 30, 0, 0, 0, tzinfo=UTC)
+EXPECTED_EXTRA_SEQUENCE = 4
+
+
+def _meta(request_id: str, tenant_id: str | None = None) -> MutationMetadata:
+    return MutationMetadata(request_id, "admin-1", AT, tenant_id)
+
+
+def _anchor(anchor_id: str, fingerprint: str, parent: str | None = None) -> dict[str, Any]:
+    return {
+        "anchor_id": anchor_id,
+        "scope_type": "SYSTEM",
+        "scope_id": "SYSTEM",
+        "kind": "ROOT" if parent is None else "SIGNING_KEY",
+        "public_key_fingerprint": fingerprint,
+        "parent_anchor_id": parent,
+        "state": "ACTIVE",
+        "not_before": "2026-11-29T00:00:00Z",
+        "not_after": "2026-12-01T00:00:00Z",
+        "retire_at": None,
+        "revocation_id": None,
+    }
+
+
+def _policy(sequence: int, *, required: int = 1) -> dict[str, Any]:
+    return {
+        "policy_id": "policy-system",
+        "policy_version": 1,
+        "scope_type": "SYSTEM",
+        "scope_id": "SYSTEM",
+        "trust_seq": sequence,
+        "status": "ACTIVE",
+        "valid_from": "2026-11-29T00:00:00Z",
+        "valid_until": "2026-12-01T00:00:00Z",
+        "minimum_trust_level": "REVIEWED_TRUSTED",
+        "allowed_runtime": ["L2_APKG"],
+        "signature_algorithm_allowlist": ["EdDSA"],
+        "required_signatures": required,
+        "allowed_anchor_ids": ["key-a"],
+        "signer_anchor_id": "root",
+        "policy_digest": "sha256:" + "a" * 64,
+        "policy_signature": "header.payload.signature",
+    }
+
+
+def _revocation(sequence: int, subject_type: str = "ARTIFACT") -> dict[str, Any]:
+    artifact = subject_type == "ARTIFACT"
+    return {
+        "revocation_id": f"revocation-{subject_type}-{sequence}",
+        "scope_type": "SYSTEM",
+        "scope_id": "SYSTEM",
+        "subject_type": subject_type,
+        "subject_id": "plugin-a" if artifact else "key-a",
+        "plugin_id": "plugin-a" if artifact else None,
+        "artifact_digest": "sha256:" + "1" * 64 if artifact else None,
+        "anchor_fingerprint": None if artifact else "sha256:" + "2" * 64,
+        "reason": "ARTIFACT_COMPROMISE" if artifact else "KEY_COMPROMISE",
+        "evidence_ref": f"audit:{sequence}",
+        "recorded_at": "2026-11-30T00:00:00Z",
+        "effective_at": "2026-11-30T00:00:00Z",
+        "trust_seq": sequence,
+        "request_id": f"request-revocation-{sequence}",
+        "created_by": "admin-1",
+    }
+
+
+def _artifact() -> dict[str, Any]:
+    return {
+        "plugin_id": "plugin-a",
+        "version": "1.0.0",
+        "runtime": "L2_APKG",
+        "spi_major": 1,
+        "spi_minor": 0,
+        "artifact_digest": "sha256:" + "1" * 64,
+        "sbom_digest": "sha256:" + "3" * 64,
+        "provenance_digest": "sha256:" + "4" * 64,
+        "signer_key_ids": ["key-a"],
+        "signing_time": "2026-11-30T00:00:00Z",
+    }
+
+
+async def _seed(registry: Any) -> None:
+    await registry.register_anchor(
+        _anchor("root", "sha256:" + "0" * 64),
+        _meta("request-root"),
+    )
+    await registry.register_anchor(
+        _anchor("key-a", "sha256:" + "2" * 64, "root"),
+        _meta("request-key-a"),
+    )
+    sequence = await registry.next_trust_seq(TrustScope("SYSTEM", "SYSTEM"))
+    await registry.register_policy(
+        _policy(sequence),
+        _meta("request-policy"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_registry_persists_fact_event_audit_index_and_signed_view(
+    plugin_trust_postgres,
+) -> None:
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+        await _seed(registry)
+        result = await registry.revoke(_revocation(4))
+        assert result.replayed is False
+        assert result.trust_seq == EXPECTED_EXTRA_SEQUENCE
+        decision = await registry.evaluate(
+            artifact=_artifact(),
+            signatures=[ArtifactSignature("key-a", "EdDSA")],
+            context=EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT),
+        )
+        assert not decision.allowed
+        assert decision.code is DecisionCode.ARTIFACT_REVOKED
+
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        counts = (
+            await session.execute(
+                __import__("sqlalchemy").text(
+                    """
+                    SELECT
+                      (SELECT count(*) FROM plugin_trust.policies),
+                      (SELECT count(*) FROM plugin_trust.anchors),
+                      (SELECT count(*) FROM plugin_trust.revocations),
+                      (SELECT count(*) FROM plugin_trust.events),
+                      (SELECT count(*) FROM plugin_trust.audit_records),
+                      (SELECT count(*) FROM plugin_trust.outbox),
+                      (SELECT count(*) FROM plugin_trust.revocation_index_entries),
+                      (SELECT count(*) FROM plugin_trust.views)
+                    """
+                )
+            )
+        ).one()
+        assert counts == (1, 2, 1, 4, 4, 4, 1, 2)
+
+
+@pytest.mark.asyncio
+async def test_exact_request_replay_is_non_mutating_and_changed_payload_conflicts(
+    plugin_trust_postgres,
+) -> None:
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+        root = _anchor("root", "sha256:" + "0" * 64)
+        first = await registry.register_anchor(root, _meta("same-request"))
+        second = await registry.register_anchor(root, _meta("same-request"))
+        assert second.replayed is True
+        assert second.view_revision == first.view_revision
+        with pytest.raises(IdempotencyConflict):
+            await registry.register_anchor(
+                {**root, "state": "STAGED"},
+                _meta("same-request"),
+            )
+
+
+class FailingSigner:
+    def sign_view(self, payload: dict[str, Any]) -> str:
+        raise RuntimeError("signer secret must never persist")
+
+
+@pytest.mark.asyncio
+async def test_any_registry_write_failure_rolls_back_revision_fact_event_audit_and_view(
+    plugin_trust_postgres,
+) -> None:
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        await _seed(TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT))
+
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        before = (
+            await session.execute(
+                text("SELECT view_revision FROM plugin_trust.registry_heads WHERE singleton")
+            )
+        ).scalar_one()
+        registry = TrustRegistry(session, FailingSigner(), FakeVerifier(), now=lambda: AT)
+        with pytest.raises(RuntimeError, match="signer"):
+            await registry.revoke(_revocation(4))
+
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        after = (
+            await session.execute(
+                text("SELECT view_revision FROM plugin_trust.registry_heads WHERE singleton")
+            )
+        ).scalar_one()
+        assert after == before
+        facts = (
+            await session.execute(
+                text(
+                    "SELECT count(*) FROM plugin_trust.revocations "
+                    "WHERE revocation_id = 'revocation-ARTIFACT-4'"
+                )
+            )
+        ).scalar_one()
+        events = (
+            await session.execute(
+                text("SELECT count(*) FROM plugin_trust.events WHERE subject_id = 'plugin-a'")
+            )
+        ).scalar_one()
+        assert facts == events == 0
+
+
+@pytest.mark.asyncio
+async def test_registry_rejects_bad_policy_signature_and_scope_sequence(
+    plugin_trust_postgres,
+) -> None:
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        registry = TrustRegistry(session, FakeSigner(), FakeVerifier(valid=False), now=lambda: AT)
+        await registry.register_anchor(
+            _anchor("root", "sha256:" + "0" * 64),
+            _meta("root"),
+        )
+        with pytest.raises(SignatureVerificationError):
+            await registry.register_policy(
+                _policy(2),
+                _meta("policy"),
+            )
+        with pytest.raises(TrustContractError):
+            await registry.register_anchor(
+                {**_anchor("bad", "sha256:" + "6" * 64), "scope_type": "CALLER"},
+                _meta("bad-anchor"),
+            )

@@ -2,7 +2,8 @@
 
 本目录对应 `contracts/plugin-trust/` 的 JSON Schema 2020-12 文件、固定 envelope golden
 以及 `ars.contracts.plugin_trust`。这些是 ARS 自有控制面对象，不宣称官方协议制品已重新
-核验，也不把历史 `verified=true` 当作当前信任结论。
+核验，也不把历史 `verified=true` 当作当前信任结论。F07 的 PostgreSQL 事实、事务、签名视图、
+撤销索引、事件消费和 RLS 实现见 [registry-v1.md](registry-v1.md)。
 
 ## 表示与不变量
 
@@ -63,8 +64,11 @@ POLICY subject 的最后 `@` 解析与安全整数表示、TrustView 内部数�
 
 - artifact 二进制 digest 的完整输入规则：L1 bundle 的文件排序/编码/压缩，以及 L2 OCI
   manifest、全部 wheel 和 locks 引用的字节遍历规则尚未冻结。本实现不捏造该算法。
-- `policy_digest`、撤销索引 digest 和 registry/policy 签名的完整签名 preimage、密钥管理、
-  threshold 密码学验签、ROOT 交叉签名和真实信任链验证。
-- PostgreSQL 注册表、outbox/inbox、事件 replay、派生索引重建、多实例缓存与 15 秒 checkpoint。
+- `policy_digest` 的完整签名 preimage、artifact/policy threshold 密码学验签、ROOT 交叉签名、
+  生产 KMS/HSM、私钥托管和外部 conformance。F07 已实现 registry view 的签名端口、
+  内容寻址撤销索引和严格验证顺序，但不把测试 signer 冒充生产密码学实现。
+- F07 已实现 PostgreSQL 注册表、outbox/inbox、分页 replay、内容寻址撤销索引、本地正缓存
+  fencing 和双 OS 进程竞争；生产 10 秒主动拉取、15 秒运行中 checkpoint、跨主机网络分区和
+  备份恢复演练仍未覆盖。
 - L1/L2/stdio 的真实隔离、egress proxy、租约、插件运行时撤销和生产 fixture。
 - Foundation/SDK、M0/M1、真实外部 provider/基础设施及端到端 conformance。
