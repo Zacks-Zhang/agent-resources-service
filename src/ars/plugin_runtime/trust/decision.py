@@ -134,16 +134,23 @@ class TrustDecisionService:
                       head.view_revision,
                       view.payload_source,
                       view.payload_hash,
-                      view.revocation_index_payload_source,
+                      index.payload_source,
                       view.revocation_index_ref,
-                      view.revocation_index_digest
+                      view.revocation_index_digest,
+                      COALESCE((
+                        SELECT jsonb_agg(jsonb_build_object(
+                          'scope_type', scope_type,
+                          'scope_id', scope_id,
+                          'trust_seq', trust_seq
+                        ) ORDER BY scope_type, scope_id)::text
+                        FROM plugin_trust.scope_heads
+                      ), '[]')
                     FROM plugin_trust.registry_heads head
                     LEFT JOIN LATERAL (
                         SELECT
                           payload_source,
                           payload_hash,
                           view_revision,
-                          revocation_index_payload_source,
                           revocation_index_ref,
                           revocation_index_digest
                         FROM plugin_trust.views
@@ -153,6 +160,9 @@ class TrustDecisionService:
                         ORDER BY view_revision DESC
                         LIMIT 1
                     ) view ON true
+                    LEFT JOIN plugin_trust.revocation_indexes index
+                      ON index.index_ref = view.revocation_index_ref
+                     AND index.index_digest = view.revocation_index_digest
                     WHERE head.singleton
                     """
                 ),
@@ -161,7 +171,6 @@ class TrustDecisionService:
         ).one_or_none()
         if row is None or row[1] is None:
             raise TrustUnavailable("signed view unavailable")
-        head_revision = cast(int, row[0])
         try:
             view = json.loads(row[1])
         except (TypeError, ValueError):
@@ -171,7 +180,12 @@ class TrustDecisionService:
         revision = view.get("view_revision")
         if isinstance(revision, bool) or not isinstance(revision, int):
             raise TrustUnavailable("signed view contract")
-        if revision != head_revision or row[2] != digest_value(view):
+        heads = json.loads(row[6])
+        if (
+            row[2] != digest_value(view)
+            or view.get("scope_revisions") != heads
+            or view.get("revocation_watermark") != heads
+        ):
             raise TrustUnavailable("signed view revision is stale or corrupt")
         index = self._index_from_payload(row[3], revision)
         if row[4] != index.ref or row[5] != index.digest:
@@ -194,10 +208,13 @@ class TrustDecisionService:
                 text(
                     """
                     WITH latest_anchors AS (
-                        SELECT DISTINCT ON (anchor_id)
+                        SELECT DISTINCT ON (
+                          owner_tenant_id, scope_type, scope_id, anchor_id
+                        )
                           anchor_id, payload_source, record_revision
                         FROM plugin_trust.anchors
-                        ORDER BY anchor_id, record_revision DESC
+                        ORDER BY owner_tenant_id, scope_type, scope_id,
+                                 anchor_id, record_revision DESC
                     ), latest_policies AS (
                         SELECT DISTINCT ON (scope_type, scope_id, policy_id)
                           payload_source, scope_type, scope_id, policy_id, policy_version
@@ -215,7 +232,7 @@ class TrustDecisionService:
                       view.view_revision,
                       view.payload_source,
                       view.payload_hash,
-                      view.revocation_index_payload_source,
+                      index.payload_source,
                       ARRAY(SELECT payload_source FROM latest_policies
                         ORDER BY scope_type, scope_id, policy_id)::text[],
                       ARRAY(SELECT payload_source FROM latest_anchors
@@ -230,13 +247,16 @@ class TrustDecisionService:
                       ), '[]')
                     FROM plugin_trust.registry_heads head
                     LEFT JOIN selected_view view ON true
+                    LEFT JOIN plugin_trust.revocation_indexes index
+                      ON index.index_ref = view.revocation_index_ref
+                     AND index.index_digest = view.revocation_index_digest
                     WHERE head.singleton
                     """
                 ),
                 {"caller_id": context.caller_id, "tenant_id": context.tenant_id},
             )
         ).one_or_none()
-        if row is None or row[2] is None or row[1] != row[0]:
+        if row is None or row[2] is None:
             raise TrustUnavailable("signed view unavailable")
         if row[1] != expected_revision or row[3] != expected_hash:
             raise TrustUnavailable("signed view revision changed")
@@ -248,8 +268,8 @@ class TrustDecisionService:
         if (
             view["policy_digests"] != ViewBuilder._policy_digests(policies)
             or view["anchor_states"] != ViewBuilder._anchor_states(anchors)
-            or view["scope_revisions"] != heads
-            or view["revocation_watermark"] != heads
+            or view.get("scope_revisions") != heads
+            or view.get("revocation_watermark") != heads
         ):
             raise TrustUnavailable("signed view facts changed")
         accepted = TrustViewGuard(self.verifier).accept(

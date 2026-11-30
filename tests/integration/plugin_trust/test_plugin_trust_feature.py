@@ -224,9 +224,11 @@ async def _real_view(runtime) -> None:
         row = (
             await session.execute(
                 text(
-                    "SELECT payload_source, revocation_index_payload_source "
-                    "FROM plugin_trust.views WHERE context_scope_type = 'CALLER' "
-                    "AND context_scope_id = 'caller-a' AND owner_tenant_id = 'tenant-a'"
+                    "SELECT view.payload_source, index.payload_source "
+                    "FROM plugin_trust.views view JOIN plugin_trust.revocation_indexes index "
+                    "ON index.index_digest = view.revocation_index_digest "
+                    "WHERE view.context_scope_type = 'CALLER' "
+                    "AND view.context_scope_id = 'caller-a' AND view.owner_tenant_id = 'tenant-a'"
                 )
             )
         ).one()

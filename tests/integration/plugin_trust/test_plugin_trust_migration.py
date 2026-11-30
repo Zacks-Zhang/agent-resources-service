@@ -40,7 +40,8 @@ async def test_postgres16_migration_noop_roles_and_forced_rls(plugin_trust_postg
                       AND c.relkind = 'r'
                       AND c.relname IN (
                         'policies', 'anchors', 'revocations', 'events', 'audit_records',
-                        'view_revisions'
+                        'view_revisions', 'revocation_sets', 'revocation_indexes',
+                        'revocation_index_entries'
                       )
                     """
                 )

@@ -89,7 +89,7 @@ CREATE TABLE plugin_trust.scope_heads (
 );
 
 CREATE TABLE plugin_trust.anchor_identities (
-    anchor_id text COLLATE "C" PRIMARY KEY CHECK (anchor_id <> ''),
+    anchor_id text COLLATE "C" NOT NULL CHECK (anchor_id <> ''),
     scope_type text COLLATE "C" NOT NULL CHECK (scope_type IN ('SYSTEM', 'TENANT', 'CALLER')),
     scope_id text COLLATE "C" NOT NULL CHECK (scope_id <> ''),
     owner_tenant_id text COLLATE "C" NOT NULL CHECK (owner_tenant_id <> ''),
@@ -108,8 +108,11 @@ CREATE TABLE plugin_trust.anchor_identities (
     ),
     CONSTRAINT anchor_identity_scope_fk FOREIGN KEY (
         scope_type, scope_id, owner_tenant_id
-    ) REFERENCES plugin_trust.scope_heads (scope_type, scope_id, owner_tenant_id)
+    ) REFERENCES plugin_trust.scope_heads (scope_type, scope_id, owner_tenant_id),
+    PRIMARY KEY (owner_tenant_id, scope_type, scope_id, anchor_id)
 );
+CREATE INDEX anchor_identity_lookup
+    ON plugin_trust.anchor_identities (owner_tenant_id, anchor_id);
 
 CREATE TABLE plugin_trust.request_receipts (
     request_id text COLLATE "C" NOT NULL CHECK (request_id <> ''),
@@ -196,11 +199,16 @@ CREATE TABLE plugin_trust.anchors (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
     ),
     CONSTRAINT anchor_scope_fk FOREIGN KEY (scope_type, scope_id, owner_tenant_id)
-        REFERENCES plugin_trust.scope_heads (scope_type, scope_id, owner_tenant_id)
+        REFERENCES plugin_trust.scope_heads (scope_type, scope_id, owner_tenant_id),
+    CONSTRAINT anchor_state_identity_fk FOREIGN KEY (
+        owner_tenant_id, scope_type, scope_id, anchor_id
+    ) REFERENCES plugin_trust.anchor_identities (
+        owner_tenant_id, scope_type, scope_id, anchor_id
+    )
 );
 
 CREATE TABLE plugin_trust.revocations (
-    revocation_id text COLLATE "C" PRIMARY KEY CHECK (revocation_id <> ''),
+    revocation_id text COLLATE "C" NOT NULL CHECK (revocation_id <> ''),
     scope_type text COLLATE "C" NOT NULL CHECK (scope_type IN ('SYSTEM', 'TENANT', 'CALLER')),
     scope_id text COLLATE "C" NOT NULL CHECK (scope_id <> ''),
     owner_tenant_id text COLLATE "C" NOT NULL CHECK (owner_tenant_id <> ''),
@@ -235,13 +243,18 @@ CREATE TABLE plugin_trust.revocations (
         OR subject_type = 'POLICY'
         AND plugin_id IS NULL AND artifact_digest IS NULL AND anchor_fingerprint IS NULL),
     UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq),
-    UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq, revocation_id),
+    PRIMARY KEY (owner_tenant_id, scope_type, scope_id, revocation_id),
+    UNIQUE (
+        owner_tenant_id, scope_type, scope_id, revocation_id, trust_seq
+    ),
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
     ),
     CONSTRAINT revocation_scope_fk FOREIGN KEY (scope_type, scope_id, owner_tenant_id)
         REFERENCES plugin_trust.scope_heads (scope_type, scope_id, owner_tenant_id)
 );
+CREATE INDEX revocation_identity_lookup
+    ON plugin_trust.revocations (owner_tenant_id, revocation_id);
 
 CREATE TABLE plugin_trust.events (
     scope_type text COLLATE "C" NOT NULL CHECK (scope_type IN ('SYSTEM', 'TENANT', 'CALLER')),
@@ -326,6 +339,27 @@ CREATE TABLE plugin_trust.outbox (
     )
 );
 
+CREATE TABLE plugin_trust.revocation_sets (
+    set_digest text COLLATE "C" PRIMARY KEY CHECK (plugin_trust.is_digest(set_digest)),
+    created_at timestamptz NOT NULL
+);
+
+CREATE TABLE plugin_trust.revocation_indexes (
+    index_digest text COLLATE "C" PRIMARY KEY CHECK (plugin_trust.is_digest(index_digest)),
+    index_ref text COLLATE "C" NOT NULL,
+    view_revision bigint NOT NULL CHECK (view_revision >= 1),
+    set_digest text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(set_digest)),
+    payload_source text COLLATE "C" NOT NULL,
+    payload_jcs bytea NOT NULL,
+    payload_hash text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(payload_hash)),
+    created_at timestamptz NOT NULL,
+    UNIQUE (index_digest, index_ref),
+    CONSTRAINT revocation_index_set_fk FOREIGN KEY (set_digest)
+        REFERENCES plugin_trust.revocation_sets (set_digest)
+);
+CREATE INDEX revocation_index_set_lookup
+    ON plugin_trust.revocation_indexes (set_digest);
+
 CREATE TABLE plugin_trust.views (
     view_revision bigint NOT NULL CHECK (view_revision >= 1),
     context_scope_type text COLLATE "C" NOT NULL CHECK (
@@ -340,7 +374,6 @@ CREATE TABLE plugin_trust.views (
     revocation_index_digest text COLLATE "C" NOT NULL CHECK (
         plugin_trust.is_digest(revocation_index_digest)
     ),
-    revocation_index_payload_source text COLLATE "C" NOT NULL,
     registry_signature text COLLATE "C" NOT NULL,
     issued_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,
@@ -351,14 +384,19 @@ CREATE TABLE plugin_trust.views (
         )
     ),
     CONSTRAINT views_revision_fk FOREIGN KEY (view_revision, owner_tenant_id)
-        REFERENCES plugin_trust.view_revisions (view_revision, owner_tenant_id)
+        REFERENCES plugin_trust.view_revisions (view_revision, owner_tenant_id),
+    CONSTRAINT revocation_index_view_fk FOREIGN KEY (
+        revocation_index_digest, revocation_index_ref
+    ) REFERENCES plugin_trust.revocation_indexes (index_digest, index_ref)
 );
+CREATE INDEX views_context_lookup ON plugin_trust.views (
+    context_scope_type, context_scope_id, owner_tenant_id, view_revision DESC
+);
+CREATE INDEX views_revocation_index_lookup
+    ON plugin_trust.views (revocation_index_digest);
 
 CREATE TABLE plugin_trust.revocation_index_entries (
-    view_revision bigint NOT NULL,
-    context_scope_type text COLLATE "C" NOT NULL,
-    context_scope_id text COLLATE "C" NOT NULL,
-    owner_tenant_id text COLLATE "C" NOT NULL,
+    set_digest text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(set_digest)),
     revocation_id text COLLATE "C" NOT NULL,
     scope_type text COLLATE "C" NOT NULL,
     scope_id text COLLATE "C" NOT NULL,
@@ -370,29 +408,18 @@ CREATE TABLE plugin_trust.revocation_index_entries (
     effective_at timestamptz NOT NULL,
     fact_owner_tenant_id text COLLATE "C" NOT NULL,
     trust_seq bigint NOT NULL,
-    PRIMARY KEY (
-        view_revision, context_scope_type, context_scope_id,
-        owner_tenant_id, revocation_id
-    ),
-    CONSTRAINT scope_identity_canonical CHECK (
-        plugin_trust.scope_identity_valid(
-            context_scope_type, context_scope_id, owner_tenant_id
-        )
-    ),
+    PRIMARY KEY (set_digest, fact_owner_tenant_id, scope_type, scope_id, revocation_id),
     CONSTRAINT fact_scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(
             scope_type, scope_id, fact_owner_tenant_id
         )
     ),
-    CONSTRAINT revocation_index_view_fk FOREIGN KEY (
-        view_revision, context_scope_type, context_scope_id, owner_tenant_id
-    ) REFERENCES plugin_trust.views (
-        view_revision, context_scope_type, context_scope_id, owner_tenant_id
-    ),
+    CONSTRAINT revocation_index_set_fk FOREIGN KEY (set_digest)
+        REFERENCES plugin_trust.revocation_sets (set_digest),
     CONSTRAINT revocation_index_revocation_fk FOREIGN KEY (
-        scope_type, scope_id, fact_owner_tenant_id, trust_seq, revocation_id
+        fact_owner_tenant_id, scope_type, scope_id, revocation_id, trust_seq
     ) REFERENCES plugin_trust.revocations (
-        scope_type, scope_id, owner_tenant_id, trust_seq, revocation_id
+        owner_tenant_id, scope_type, scope_id, revocation_id, trust_seq
     )
 );
 
@@ -559,13 +586,82 @@ WITH CHECK (plugin_trust.scope_writable(context_scope_type, context_scope_id, ow
 CREATE POLICY caller_read ON plugin_trust.views FOR SELECT TO plugin_trust_app
 USING (plugin_trust.scope_visible(context_scope_type, context_scope_id, owner_tenant_id));
 
+ALTER TABLE plugin_trust.revocation_sets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE plugin_trust.revocation_sets FORCE ROW LEVEL SECURITY;
+CREATE POLICY caller_isolation ON plugin_trust.revocation_sets FOR ALL TO plugin_trust_admin
+USING (EXISTS (
+    SELECT 1
+    FROM plugin_trust.revocation_indexes index
+    JOIN plugin_trust.views view ON view.revocation_index_digest = index.index_digest
+    WHERE index.set_digest = revocation_sets.set_digest
+      AND plugin_trust.scope_visible(
+        view.context_scope_type, view.context_scope_id, view.owner_tenant_id
+      )
+))
+WITH CHECK (
+    plugin_trust.configured_setting('app.tenant_id') IS NOT NULL
+    AND plugin_trust.configured_setting('app.caller_id') IS NOT NULL
+);
+CREATE POLICY caller_read ON plugin_trust.revocation_sets FOR SELECT TO plugin_trust_app
+USING (EXISTS (
+    SELECT 1
+    FROM plugin_trust.revocation_indexes index
+    JOIN plugin_trust.views view ON view.revocation_index_digest = index.index_digest
+    WHERE index.set_digest = revocation_sets.set_digest
+      AND plugin_trust.scope_visible(
+        view.context_scope_type, view.context_scope_id, view.owner_tenant_id
+      )
+));
+
+ALTER TABLE plugin_trust.revocation_indexes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE plugin_trust.revocation_indexes FORCE ROW LEVEL SECURITY;
+CREATE POLICY caller_isolation ON plugin_trust.revocation_indexes FOR ALL TO plugin_trust_admin
+USING (EXISTS (
+    SELECT 1 FROM plugin_trust.views view
+    WHERE view.revocation_index_digest = revocation_indexes.index_digest
+      AND plugin_trust.scope_visible(
+        view.context_scope_type, view.context_scope_id, view.owner_tenant_id
+      )
+))
+WITH CHECK (
+    plugin_trust.configured_setting('app.tenant_id') IS NOT NULL
+    AND plugin_trust.configured_setting('app.caller_id') IS NOT NULL
+);
+CREATE POLICY caller_read ON plugin_trust.revocation_indexes FOR SELECT TO plugin_trust_app
+USING (EXISTS (
+    SELECT 1 FROM plugin_trust.views view
+    WHERE view.revocation_index_digest = revocation_indexes.index_digest
+      AND plugin_trust.scope_visible(
+        view.context_scope_type, view.context_scope_id, view.owner_tenant_id
+      )
+));
+
 ALTER TABLE plugin_trust.revocation_index_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE plugin_trust.revocation_index_entries FORCE ROW LEVEL SECURITY;
 CREATE POLICY caller_isolation ON plugin_trust.revocation_index_entries FOR ALL TO plugin_trust_admin
-USING (plugin_trust.scope_visible(context_scope_type, context_scope_id, owner_tenant_id))
-WITH CHECK (plugin_trust.scope_writable(context_scope_type, context_scope_id, owner_tenant_id));
+USING (EXISTS (
+    SELECT 1
+    FROM plugin_trust.revocation_indexes index
+    JOIN plugin_trust.views view ON view.revocation_index_digest = index.index_digest
+    WHERE index.set_digest = revocation_index_entries.set_digest
+      AND plugin_trust.scope_visible(
+        view.context_scope_type, view.context_scope_id, view.owner_tenant_id
+      )
+))
+WITH CHECK (
+    plugin_trust.configured_setting('app.tenant_id') IS NOT NULL
+    AND plugin_trust.configured_setting('app.caller_id') IS NOT NULL
+);
 CREATE POLICY caller_read ON plugin_trust.revocation_index_entries FOR SELECT TO plugin_trust_app
-USING (plugin_trust.scope_visible(context_scope_type, context_scope_id, owner_tenant_id));
+USING (EXISTS (
+    SELECT 1
+    FROM plugin_trust.revocation_indexes index
+    JOIN plugin_trust.views view ON view.revocation_index_digest = index.index_digest
+    WHERE index.set_digest = revocation_index_entries.set_digest
+      AND plugin_trust.scope_visible(
+        view.context_scope_type, view.context_scope_id, view.owner_tenant_id
+      )
+));
 
 REVOKE ALL ON SCHEMA plugin_trust FROM PUBLIC;
 GRANT USAGE ON SCHEMA plugin_trust TO plugin_trust_app, plugin_trust_admin;
@@ -577,6 +673,7 @@ GRANT SELECT, INSERT ON plugin_trust.events, plugin_trust.audit_records TO plugi
 GRANT SELECT, INSERT, UPDATE ON plugin_trust.outbox TO plugin_trust_admin;
 GRANT SELECT, INSERT, UPDATE ON plugin_trust.views TO plugin_trust_admin;
 GRANT SELECT, INSERT ON plugin_trust.view_revisions TO plugin_trust_admin;
+GRANT SELECT, INSERT ON plugin_trust.revocation_sets, plugin_trust.revocation_indexes TO plugin_trust_admin;
 GRANT SELECT, INSERT ON plugin_trust.revocation_index_entries TO plugin_trust_admin;
 GRANT SELECT, INSERT, UPDATE ON plugin_trust.scope_heads, plugin_trust.consumer_cursors TO plugin_trust_admin;
 GRANT SELECT, INSERT ON plugin_trust.consumer_inbox, plugin_trust.consumer_conflicts TO plugin_trust_admin;

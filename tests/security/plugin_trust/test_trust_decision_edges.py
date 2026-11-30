@@ -111,6 +111,24 @@ def _context() -> EvaluationContext:
     return EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT)
 
 
+def _metadata_row(
+    global_revision: int,
+    view: dict[str, Any],
+    index: RevocationIndex,
+    *,
+    heads: list[dict[str, Any]] | None = None,
+) -> tuple[Any, ...]:
+    return (
+        global_revision,
+        json.dumps(view),
+        digest_value(view),
+        json.dumps(index.payload),
+        index.ref,
+        index.digest,
+        json.dumps(heads if heads is not None else view["scope_revisions"]),
+    )
+
+
 @pytest.mark.asyncio
 async def test_decision_reader_rejects_missing_stale_and_hash_mismatched_views() -> None:
     context = _context()
@@ -122,13 +140,15 @@ async def test_decision_reader_rejects_missing_stale_and_hash_mismatched_views()
             context=context,
         )
 
-    _, view = _index_and_view()
+    index, view = _index_and_view()
+    stale_view = {
+        **view,
+        "scope_revisions": [{"scope_type": "SYSTEM", "scope_id": "SYSTEM", "trust_seq": 1}],
+    }
     stale = TrustDecisionService(
         cast(
             AsyncSession,
-            OneRowSession(
-                (2, json.dumps({"view_revision": 1}), digest_value({"view_revision": 1}))
-            ),
+            OneRowSession(_metadata_row(2, stale_view, index)),
         ),
         Verifier(),
     )
@@ -139,8 +159,10 @@ async def test_decision_reader_rejects_missing_stale_and_hash_mismatched_views()
             context=context,
         )
 
+    corrupted_row = list(_metadata_row(2, view, index))
+    corrupted_row[2] = "sha256:" + "0" * 64
     corrupted = TrustDecisionService(
-        cast(AsyncSession, OneRowSession((2, json.dumps(view), "sha256:" + "0" * 64))),
+        cast(AsyncSession, OneRowSession(tuple(corrupted_row))),
         Verifier(),
     )
     with pytest.raises(TrustUnavailable, match="stale or corrupt"):
@@ -164,6 +186,21 @@ async def test_decision_reader_rejects_missing_stale_and_hash_mismatched_views()
                 signatures=[ArtifactSignature("key-a", "EdDSA")],
                 context=context,
             )
+
+    missing_scope_fence = {"view_revision": 2}
+    malformed = TrustDecisionService(
+        cast(
+            AsyncSession,
+            OneRowSession(_metadata_row(2, missing_scope_fence, index, heads=[])),
+        ),
+        Verifier(),
+    )
+    with pytest.raises(TrustUnavailable, match="stale or corrupt"):
+        await malformed.evaluate(
+            artifact=_artifact(),
+            signatures=[ArtifactSignature("key-a", "EdDSA")],
+            context=context,
+        )
 
 
 @pytest.mark.asyncio
@@ -265,27 +302,13 @@ async def test_corrupted_same_revision_view_is_rejected_before_decision_cache(
         [json.dumps(item) for item in anchors],
         json.dumps(view["scope_revisions"]),
     )
-    metadata = (
-        2,
-        json.dumps(view),
-        digest_value(view),
-        json.dumps(index.payload),
-        index.ref,
-        index.digest,
-    )
+    metadata = _metadata_row(2, view, index)
     corrupt_view = dict(view)
     if corruption == "signature":
         corrupt_view["registry_signature"] = "corrupt.signature.evidence"
     elif corruption == "index_ref":
         corrupt_view["revocation_index_ref"] = "plugin-trust:revocation-index:999"
-    corrupt_metadata = [
-        2,
-        json.dumps(corrupt_view),
-        digest_value(corrupt_view),
-        json.dumps(index.payload),
-        index.ref,
-        index.digest,
-    ]
+    corrupt_metadata = list(_metadata_row(2, corrupt_view, index))
     if corruption == "stored_index_ref":
         corrupt_metadata[4] = "plugin-trust:revocation-index:999"
     session = SequencedSession(
@@ -341,14 +364,7 @@ async def test_persistent_service_rejects_observed_revision_rollback() -> None:
     }
 
     def metadata(revision: int, view: dict[str, Any], index: RevocationIndex):
-        return (
-            revision,
-            json.dumps(view),
-            digest_value(view),
-            json.dumps(index.payload),
-            index.ref,
-            index.digest,
-        )
+        return _metadata_row(revision, view, index)
 
     def snapshot(revision: int, view: dict[str, Any], index: RevocationIndex):
         return (

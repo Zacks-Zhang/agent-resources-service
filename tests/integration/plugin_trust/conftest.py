@@ -36,6 +36,8 @@ async def clean_plugin_trust(
                       plugin_trust.consumer_inbox,
                       plugin_trust.consumer_cursors,
                       plugin_trust.revocation_index_entries,
+                      plugin_trust.revocation_indexes,
+                      plugin_trust.revocation_sets,
                       plugin_trust.view_revisions,
                       plugin_trust.views,
                       plugin_trust.outbox,

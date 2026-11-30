@@ -31,7 +31,8 @@ async def clean_multinode_plugin_trust(
                 text("""
                 TRUNCATE plugin_trust.consumer_conflicts, plugin_trust.consumer_gaps,
                   plugin_trust.consumer_inbox, plugin_trust.consumer_cursors,
-                  plugin_trust.revocation_index_entries, plugin_trust.views,
+                  plugin_trust.revocation_index_entries, plugin_trust.revocation_indexes,
+                  plugin_trust.revocation_sets, plugin_trust.views,
                   plugin_trust.view_revisions,
                   plugin_trust.outbox, plugin_trust.audit_records, plugin_trust.events,
                   plugin_trust.revocations, plugin_trust.anchor_identities,

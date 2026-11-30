@@ -40,12 +40,12 @@
 | --- | --- |
 | `registry_heads` | 单行注册表级 `view_revision`。每次非幂等 mutation 在行锁内加一。 |
 | `scope_heads` | `(scope_type, scope_id, owner_tenant_id)` 内的连续 `trust_seq`；每个 scoped 表同时用 `scope_identity_canonical` 固化 SYSTEM、TENANT、CALLER 元组的唯一合法关系。 |
-| `policies`、`anchors`、`revocations` | 追加式权威事实；保存原始 payload、JCS bytes 和 payload digest。 |
-| `anchor_identities` | 固定 anchor 的 scope、kind、fingerprint、parent 和有效时间，阻止同一 ID 改写身份。 |
+| `policies`、`anchors`、`revocations` | 追加式权威事实；保存原始 payload、JCS bytes 和 payload digest。revocation 身份以 `(owner_tenant_id, scope_type, scope_id, revocation_id)` 限定。 |
+| `anchor_identities` | 以 `(owner_tenant_id, scope_type, scope_id, anchor_id)` 固定 anchor 的 kind、fingerprint、parent 和有效时间；不同 tenant/caller 可复用同一公开字符串 ID。 |
 | `request_receipts` | `(owner_tenant_id, request_id)` 对应的语义 digest 和原结果；SYSTEM、tenant 与不同 tenant 的 request 命名空间互相独立。 |
 | `events`、`outbox` | 同事务 event payload 与待发布记录。 |
 | `audit_records` | 与 event、scope、revision、actor 和 request digest 关联的追加式审计。 |
-| `views`、`revocation_index_entries` | 已签名 view 快照及该 view 实际包含的撤销条目。 |
+| `views`、`revocation_indexes`、`revocation_sets`、`revocation_index_entries` | 已签名 view 保存内容寻址 index 引用；完整 index payload 按 digest 共享，revocation set 和 entries 跨 caller/revision 共享。 |
 | `consumer_cursors`、`consumer_inbox`、`consumer_gaps`、`consumer_conflicts` | 多实例消费、幂等和缺口证据。 |
 
 一次 mutation 的顺序为：
@@ -58,10 +58,12 @@
    `REVOKED`/`EXPIRED`；终止状态不能倒退。父 ROOT/key 已终止时，子 anchor 仍可记录
    `REVOKED`/`EXPIRED` 终态，避免 root compromise 后历史停在 `ACTIVE`。
 3. 锁定 `registry_heads` 并递增全局 `view_revision`，再对目标 scope 加锁并递增连续
-   `trust_seq`。policy/revocation payload 中的 `trust_seq` 必须等于分配值。
+   `trust_seq`。全局 revision 只用于注册表线性化和内容标识；decision freshness 由适用的
+   SYSTEM/TENANT/CALLER `scope_heads` 决定。policy/revocation payload 中的 `trust_seq` 必须等于分配值。
 4. 在同一 savepoint 内写 fact、event、outbox、audit、request receipt。若已有有效 policy，
    再由 `RegistrySigner` 生成 view signature，先写 `(view_revision, owner_tenant_id)` revision
-   记录，再写 signed view、完整内容寻址撤销索引和可查询 entries。需要某 caller 的消费视图时，
+   记录，并按 index digest 共享写入完整 index payload、共享 revocation set/entries，再由 view
+   仅保存 index ref/digest。需要某 caller 的消费视图时，
    权威侧显式调用 `publish_view`；消费方
    `TrustDecisionService` 不接受 signer。
 5. 退出 savepoint 后才由调用方提交。数据库错误归并为无敏感正文的固定异常；并发失败者不会
@@ -108,15 +110,29 @@ ref = "plugin-trust:revocation-index:<view_revision>"
 ```
 
 权威发布时，HEAD、policy、anchor、revocation 与 scope watermark 由一条 PostgreSQL 语句
-读取，使只读 app 角色无需行锁权限也得到同一语句快照。消费方每次判定都先读取当前 head、
-caller view、revocation index payload/ref/digest，并在任何 decision cache 查询前执行 schema、
+读取，使只读 app 角色无需行锁权限也得到同一语句快照。消费方每次判定都先原子读取 caller
+view、当前适用的 visible `scope_heads` 和共享 revocation index payload/ref/digest；view 的
+`scope_revisions`/`revocation_watermark` 必须等于当前适用 scope heads，但不必等于全局
+`view_revision`。因此 tenant-A mutation 只使受影响的 SYSTEM 或 tenant-A scope 视图失效，不会
+让 tenant-B 的已发布 view 无故 stale。每次判定在任何 decision cache 查询前执行 schema、
 ref、index digest、view payload hash、时效和 registry signature 校验；损坏的同 revision view
 或签名不能借用历史 `TRUSTED` 结论。verified snapshot 未命中时才用第二条同语义快照读取最新
 facts，若第二条快照 revision 或 view payload hash 改变则 fail-closed。`TrustViewGuard` 同时要求 view/index revision 一致、
 index 重算 digest 一致、
-`revocation_index_ref/digest` 与 index 一致、view 未过期、签发时间不晚于当前时间且陈旧不超过
+`revocation_index_ref/digest` 与共享 index 一致、view 未过期、签发时间不晚于当前时间且陈旧不超过
 60 秒。相同 revision 的权威重签可以刷新签发/过期时间并以 payload hash 区分；更旧 revision
 不能覆盖本地状态。任何缺失、损坏或无法验证均返回 `trust_unavailable`。
+
+`revocation_sets` 以“去除 view revision 后的稳定 revocation 列表”计算 set digest，
+`revocation_index_entries` 只为每个 set 保存一份 revocation entries。`revocation_indexes` 以包含
+view revision 的完整 F02 payload digest 为键，因此同一 caller set 在同一 revision 只保存一份，
+同一 `index_ref` 可对应不同 caller 内容的多个 digest，view 仅引用精确 digest；相同 set
+跨 revision 继续共享 entries。view 数量仍随 caller/revision 增长，但完整 payload
+不再按 caller 复制，只有新的 set digest 才写入 entries，因此实际 entry 写入为
+O(unique sets × R)，不由 C×V×R 放大。
+最新 caller view、view 到 index、index 到 set 三条读取路径分别使用 context/revision、
+index digest 和 set digest 索引；decision hot path 由数据库索引定位单个最新 view 与共享
+index，随后只计算该 caller 当前可见的策略、anchor 和撤销事实。
 
 `RegistrySigner`/`SignatureVerifier` 是签名适配器端口。`RegistrySigner` 对 unsigned view
 生成 compact JWS 形状；`SignatureVerifier` 必须使用当前允许的 registry anchor 和部署密钥

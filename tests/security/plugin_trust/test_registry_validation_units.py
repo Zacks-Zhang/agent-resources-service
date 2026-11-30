@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import cast
 
 import pytest
@@ -27,9 +28,18 @@ class ScalarSession:
     def __init__(self, value):
         self.value = value
 
-    async def execute(self, statement, parameters):
+    async def execute(self, statement, parameters=None):
         del statement, parameters
         return ScalarResult(self.value)
+
+
+class RowsSession:
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def execute(self, statement, parameters=None):
+        del statement, parameters
+        return self.rows
 
 
 def test_context_for_rejects_unknown_or_unowned_scopes() -> None:
@@ -41,6 +51,31 @@ def test_context_for_rejects_unknown_or_unowned_scopes() -> None:
     ):
         with pytest.raises(TrustContractError):
             context_for(scope_type, scope_id, tenant)
+
+
+@pytest.mark.asyncio
+async def test_visible_anchor_id_must_be_unambiguous_across_scopes() -> None:
+    first = _anchor(
+        "shared",
+        "sha256:" + "1" * 64,
+        parent="root",
+        scope_type="SYSTEM",
+        scope_id="SYSTEM",
+    )
+    second = {
+        **first,
+        "public_key_fingerprint": "sha256:" + "2" * 64,
+        "scope_type": "CALLER",
+        "scope_id": "caller-a",
+    }
+    validator = RegistryValidator(
+        cast(
+            AsyncSession,
+            RowsSession([(json.dumps(first),), (json.dumps(second),)]),
+        )
+    )
+    with pytest.raises(TrustContractError):
+        await validator._current_anchors()
 
 
 @pytest.mark.asyncio
@@ -74,6 +109,16 @@ async def test_anchor_parent_rank_and_scope_mismatches_fail_closed(
     with pytest.raises(TrustContractError):
         await validator._validate_anchor_parent(
             _anchor("missing", "sha256:" + "3" * 64, parent="absent")
+        )
+    with pytest.raises(TrustContractError):
+        await validator._validate_anchor_parent(
+            _anchor(
+                "root",
+                "sha256:" + "3" * 64,
+                parent="root",
+                scope_type="CALLER",
+                scope_id="caller-a",
+            )
         )
 
     monkeypatch.setattr(validator, "_current_anchors", current([root, caller_parent]))

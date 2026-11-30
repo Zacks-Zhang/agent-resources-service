@@ -40,7 +40,8 @@ class RegistryValidator:
                     SELECT payload_source FROM (
                         SELECT payload_source,
                           row_number() OVER (
-                            PARTITION BY anchor_id ORDER BY record_revision DESC
+                            PARTITION BY owner_tenant_id, scope_type, scope_id, anchor_id
+                            ORDER BY record_revision DESC
                           ) AS rank
                         FROM plugin_trust.anchors
                     ) latest WHERE rank = 1
@@ -48,13 +49,25 @@ class RegistryValidator:
                 )
             )
         ]
-        return {cast(str, item["anchor_id"]): item for item in rows}
+        current: dict[str, dict[str, Any]] = {}
+        for item in rows:
+            anchor_id = cast(str, item["anchor_id"])
+            if anchor_id in current:
+                raise TrustContractError("plugin-trust-anchor")
+            current[anchor_id] = item
+        return current
 
     async def _validate_anchor_parent(self, value: dict[str, Any]) -> None:
         anchors = await self._current_anchors()
         current = anchors.get(cast(str, value["anchor_id"]))
-        if current is not None and value["state"] not in _ANCHOR_TRANSITIONS[current["state"]]:
-            raise TrustContractError("plugin-trust-anchor")
+        if current is not None:
+            if (current["scope_type"], current["scope_id"]) != (
+                value["scope_type"],
+                value["scope_id"],
+            ):
+                raise TrustContractError("plugin-trust-anchor")
+            if value["state"] not in _ANCHOR_TRANSITIONS[current["state"]]:
+                raise TrustContractError("plugin-trust-anchor")
         parent_id = value["parent_anchor_id"]
         if parent_id is None:
             return

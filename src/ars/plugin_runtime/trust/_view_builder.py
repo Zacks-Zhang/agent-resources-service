@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import text
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ars.contracts.canonicalization import canonical_bytes
@@ -88,10 +89,13 @@ class ViewBuilder:
                 text(
                     """
                     WITH latest_anchors AS (
-                        SELECT DISTINCT ON (anchor_id)
+                        SELECT DISTINCT ON (
+                          owner_tenant_id, scope_type, scope_id, anchor_id
+                        )
                           anchor_id, payload_source, record_revision
                         FROM plugin_trust.anchors
-                        ORDER BY anchor_id, record_revision DESC
+                        ORDER BY owner_tenant_id, scope_type, scope_id,
+                                 anchor_id, record_revision DESC
                     )
                     SELECT
                       head.view_revision,
@@ -159,6 +163,8 @@ class ViewBuilder:
     async def _persist(
         self, view: dict[str, Any], index: RevocationIndex, context: ViewContext
     ) -> None:
+        set_payload = {"schema_version": 1, "revocations": list(index.revocations)}
+        set_digest = digest_value(set_payload)
         values = {
             "revision": view["view_revision"],
             "context_scope_type": context.context_scope_type,
@@ -169,11 +175,41 @@ class ViewBuilder:
             "payload_hash": digest_value(view),
             "index_ref": index.ref,
             "index_digest": index.digest,
+            "set_digest": set_digest,
             "index_payload_source": payload_text(index.payload),
+            "index_payload_jcs": canonical_bytes(index.payload),
+            "set_created_at": context.now,
             "signature": view["registry_signature"],
             "issued_at": context.now,
             "expires_at": context.now + timedelta(seconds=60),
         }
+        inserted_set = cast(
+            CursorResult[Any],
+            await self.session.execute(
+                text(
+                    """
+                    INSERT INTO plugin_trust.revocation_sets (set_digest, created_at)
+                    VALUES (:set_digest, :set_created_at)
+                    ON CONFLICT DO NOTHING
+                    """
+                ),
+                values,
+            ),
+        )
+        await self.session.execute(
+            text(
+                """
+                INSERT INTO plugin_trust.revocation_indexes (
+                    index_digest, index_ref, view_revision, set_digest,
+                    payload_source, payload_jcs, payload_hash, created_at
+                ) VALUES (
+                    :index_digest, :index_ref, :revision, :set_digest,
+                    :index_payload_source, :index_payload_jcs, :index_digest, :set_created_at
+                ) ON CONFLICT DO NOTHING
+                """
+            ),
+            values,
+        )
         await self.session.execute(
             text(
                 """
@@ -191,13 +227,11 @@ class ViewBuilder:
                     view_revision, context_scope_type, context_scope_id,
                     owner_tenant_id, payload_source, payload_jcs, payload_hash,
                     revocation_index_ref, revocation_index_digest,
-                    revocation_index_payload_source, registry_signature,
-                    issued_at, expires_at
+                    registry_signature, issued_at, expires_at
                 ) VALUES (
                     :revision, :context_scope_type, :context_scope_id,
                     :owner_tenant_id, :payload_source, :payload_jcs, :payload_hash,
-                    :index_ref, :index_digest, :index_payload_source,
-                    :signature, :issued_at, :expires_at
+                    :index_ref, :index_digest, :signature, :issued_at, :expires_at
                 ) ON CONFLICT (
                     view_revision, context_scope_type, context_scope_id,
                     owner_tenant_id
@@ -208,7 +242,6 @@ class ViewBuilder:
                     payload_hash = EXCLUDED.payload_hash,
                     revocation_index_ref = EXCLUDED.revocation_index_ref,
                     revocation_index_digest = EXCLUDED.revocation_index_digest,
-                    revocation_index_payload_source = EXCLUDED.revocation_index_payload_source,
                     registry_signature = EXCLUDED.registry_signature,
                     issued_at = EXCLUDED.issued_at,
                     expires_at = EXCLUDED.expires_at
@@ -216,18 +249,18 @@ class ViewBuilder:
             ),
             values,
         )
+        if inserted_set.rowcount == 0:
+            return
         for item in index.revocations:
             await self.session.execute(
                 text(
                     """
                     INSERT INTO plugin_trust.revocation_index_entries (
-                        view_revision, context_scope_type, context_scope_id,
-                        owner_tenant_id, revocation_id, scope_type, scope_id,
+                        set_digest, revocation_id, scope_type, scope_id,
                         subject_type, subject_id, plugin_id, artifact_digest,
                         anchor_fingerprint, effective_at, fact_owner_tenant_id, trust_seq
                     ) VALUES (
-                        :revision, :context_scope_type, :context_scope_id,
-                        :owner_tenant_id, :revocation_id, :scope_type, :scope_id,
+                        :set_digest, :revocation_id, :scope_type, :scope_id,
                         :subject_type, :subject_id, :plugin_id, :artifact_digest,
                         :anchor_fingerprint, :effective_at, :fact_owner_tenant_id, :trust_seq
                     ) ON CONFLICT DO NOTHING

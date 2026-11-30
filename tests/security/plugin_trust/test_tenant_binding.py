@@ -43,7 +43,6 @@ SCOPED_TABLES = {
     "outbox",
     "policies",
     "request_receipts",
-    "revocation_index_entries",
     "revocations",
     "scope_heads",
     "views",

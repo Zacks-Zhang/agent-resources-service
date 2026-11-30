@@ -59,7 +59,10 @@ async def insert_anchor_identity(
                 """
                 SELECT scope_type, scope_id, owner_tenant_id, kind,
                   public_key_fingerprint, parent_anchor_id, not_before, not_after
-                FROM plugin_trust.anchor_identities WHERE anchor_id = :anchor_id
+                FROM plugin_trust.anchor_identities
+                WHERE owner_tenant_id = :owner_tenant_id
+                  AND scope_type = :scope_type AND scope_id = :scope_id
+                  AND anchor_id = :anchor_id
                 """
             ),
             parameters,
