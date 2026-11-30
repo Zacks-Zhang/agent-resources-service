@@ -2,14 +2,27 @@
 
 本目录对应 `contracts/plugin-trust/` 的 JSON Schema 2020-12 文件、固定 envelope golden
 以及 `ars.contracts.plugin_trust`。这些是 ARS 自有控制面对象，不宣称官方协议制品已重新
-核验，也不把历史 `verified=true` 当作当前信任结论。
+核验，也不把历史 `verified=true` 当作当前信任结论。F07 的 PostgreSQL 事实、事务、签名视图、
+撤销索引、事件消费和 RLS 实现见 [registry-v1.md](registry-v1.md)。
 
 ## 表示与不变量
 
 - 所有核心对象封闭，时间使用 RFC3339 UTC，序号和版本使用 JCS 安全的非负/正整数。
 - digest 和 public-key/anchor fingerprint 统一为 `sha256:` 加 64 位小写 hex。
-- `trust_seq` 只在 `(scope_type, scope_id)` 内连续；`trust_view_revision` 是注册表级 fence，
-  不能当作六域事件的全局顺序。
+- `trust_seq` 只在 `(scope_type, scope_id, owner_tenant_id)` 内连续；相同 caller ID 在不同
+  tenant 下不共享序号、视图、撤销索引或 consumer 状态；`trust_view_revision` 是注册表级
+  fence，不能当作六域事件的全局顺序。
+- SYSTEM、TENANT、CALLER 的 scope tuple 在数据库和 RLS 中采用同一 canonical 规则；replay
+  非空页尾部短读、损坏 view/index 或 decision cache 前的签名失效均 fail-closed。
+- request receipt 以 owner tenant 分域；派生 audit/outbox/view/index/consumer 事实通过含
+  owner/scope/identity 的复合外键绑定上游。replay 必须同时匹配持久 digest、JCS bytes、
+  payload scope/seq 与 SQL row identity。
+- anchor/revocation 的公开字符串 ID 以 owner tenant + scope 限定；view freshness 由适用的
+  SYSTEM/TENANT/CALLER scope revision 共同决定，全局 view revision 只承担注册表线性化。
+  signer 调用前必须确认最终可见 `anchor_states` 的 `anchor_id` 唯一，停用事实也参与校验；
+  同一 revision 内的 revocation index payload 按完整 payload digest 去重；set content 可跨
+  revision 共享，但 index payload 含 `view_revision`，因此 index 按 revision 分存。每个 tenant
+  另有 owner-qualified membership 和 entries，view 只引用精确 index identity。
 - 策略取 SYSTEM、TENANT、CALLER 的交集，撤销取并集；下层策略不能恢复上层撤销。
   SUSPENDED、WITHDRAWN、未知、过期和无法验证都不能产生正信任。
 
@@ -63,8 +76,11 @@ POLICY subject 的最后 `@` 解析与安全整数表示、TrustView 内部数�
 
 - artifact 二进制 digest 的完整输入规则：L1 bundle 的文件排序/编码/压缩，以及 L2 OCI
   manifest、全部 wheel 和 locks 引用的字节遍历规则尚未冻结。本实现不捏造该算法。
-- `policy_digest`、撤销索引 digest 和 registry/policy 签名的完整签名 preimage、密钥管理、
-  threshold 密码学验签、ROOT 交叉签名和真实信任链验证。
-- PostgreSQL 注册表、outbox/inbox、事件 replay、派生索引重建、多实例缓存与 15 秒 checkpoint。
+- `policy_digest` 的完整签名 preimage、artifact/policy threshold 密码学验签、ROOT 交叉签名、
+  生产 KMS/HSM、私钥托管和外部 conformance。F07 已实现 registry view 的签名端口、
+  内容寻址撤销索引和严格验证顺序，但不把测试 signer 冒充生产密码学实现。
+- F07 已实现 PostgreSQL 注册表、outbox/inbox、分页 replay、内容寻址撤销索引、本地正缓存
+  fencing 和双 OS 进程竞争；生产 10 秒主动拉取、15 秒运行中 checkpoint、跨主机网络分区和
+  备份恢复演练仍未覆盖。
 - L1/L2/stdio 的真实隔离、egress proxy、租约、插件运行时撤销和生产 fixture。
 - Foundation/SDK、M0/M1、真实外部 provider/基础设施及端到端 conformance。
