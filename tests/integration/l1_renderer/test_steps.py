@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from integration.l1_renderer.ci_adapter import github_actions_without_real_reaper
 from integration.l1_renderer.support import run_sandbox_probe
 from pytest_bdd import given, parsers, then, when
 
@@ -193,6 +194,10 @@ def probe_terminated(l1_state: dict[str, Any]) -> None:
 def verified_pid1_reaper(l1_state: dict[str, Any]) -> None:
     if os.uname().sysname != "Linux":
         raise unittest.SkipTest("Linux PID1 reaper verification")
+    if github_actions_without_real_reaper():
+        raise unittest.SkipTest(
+            "GitHub-host PID1 is not a production reaper; use explicit Docker --init"
+        )
     name = _pid1_reaper_name()
     assert name in _KNOWN_PID1_REAPERS
     l1_state["pid1_reaper"] = name
@@ -614,6 +619,10 @@ def depth_boundary_result(l1_state: dict[str, Any]) -> None:
 def missing_pid1_reaper(l1_state: dict[str, Any]) -> None:
     if os.uname().sysname != "Linux":
         raise unittest.SkipTest("Linux PID1 reaper missing path")
+    if github_actions_without_real_reaper():
+        raise unittest.SkipTest(
+            "GitHub-host no-init behavior requires an explicit no-init container"
+        )
     expected = os.environ.get("ARS_EXPECT_PID1_REAPER")
     name = _pid1_reaper_name()
     if name in _KNOWN_PID1_REAPERS:
@@ -699,6 +708,10 @@ class _SpoofedPid1Path:
 
 @given("a Linux PID1 process whose mutable name claims init but whose executable is Python")
 def spoofed_pid1_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    if github_actions_without_real_reaper():
+        raise unittest.SkipTest(
+            "GitHub-host no-init behavior requires an explicit no-init container"
+        )
     monkeypatch.setattr(reaper_module.platform, "system", lambda: "Linux")
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
     monkeypatch.setattr(reaper_module, "Path", _SpoofedPid1Path)

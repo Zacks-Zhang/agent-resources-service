@@ -154,6 +154,8 @@ detect_sandbox_capabilities() 与 --sandbox-report 报告 PID 1 reaper、rlimit�
 
 Linux worker 自身强制 production fail-closed：PID 1 reaper、rlimit、address space、CPU、no_new_privs、seccomp 任一未安装即返回 unavailable，且不执行 operation。非 Linux 可明确以开发降级运行，不暴露生产 force-degrade 开关。真实 arm64 Docker 条件 seccomp 拒绝 PR_GET_NO_NEW_PRIVS 的负向测试验证该门禁。部署门禁也必须拒绝未知 PID 1；应用层遗漏 --init 时失败为 unavailable，而不是静默遗留 PGID。
 
+GitHub-hosted runner 的 PID 1 不属于本协议认可的生产 reaper，因此不能据此证明生产 ready，也不能为通过测试而放宽 `src/**` 门禁。L1 renderer 的 `tests/unit|l1_renderer`、`tests/security/l1_renderer` 和 `tests/integration/l1_renderer` 各自提供 autouse test-only adapter；它仅当 `GITHUB_ACTIONS=true` 且真实 `detect_pid1_reaper().ready` 为 false 时启用，在 pytest 与默认 worker 子进程内合成 ready 身份，使纯行为测试仍真实 spawn/kill。显式 custom worker 不变，adapter 不读取任何 `ARS_*` 生产绕过变量且不存在于 `src/**`。依赖真实 PID 1 的 GitHub-host Linux kernel/report 与 with-init/no-init Gherkin 显式 skip；真实回收语义只由显式 Docker `--init`、no-init negative 和 spoofed-PID1 容器证据验收。
+
 ## 依赖
 
 - PyYAML：SafeLoader event/node 解析；不添加 constructor。

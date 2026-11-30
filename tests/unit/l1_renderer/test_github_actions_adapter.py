@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from integration.l1_renderer.ci_adapter import install_github_actions_pid1_adapter
+
+from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, supervisor
+from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability
+
+
+@pytest.mark.asyncio
+async def test_ci_adapter_runs_default_worker_only_for_missing_reaper_on_github(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
+
+    installed = install_github_actions_pid1_adapter(monkeypatch, actual_ready=False)
+
+    assert installed
+    renderer = L1Renderer()
+    async with renderer:
+        assert await renderer.parse_yaml("value: ci-adapter\n") == {"value": "ci-adapter"}
+
+    custom = ("custom-python", "-c", "pass")
+    explicit = L1Renderer(_worker_command=custom)
+    assert explicit._worker_command == custom
+    await explicit.close()
+
+
+@pytest.mark.asyncio
+async def test_ci_adapter_is_inert_off_github_and_production_gate_stays_strict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "false")
+    unavailable = Pid1ReaperCapability(True, False, "python3", None)
+    monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: unavailable)
+    spawn_calls = 0
+
+    async def unexpected_spawn(*args: object, **kwargs: object) -> Any:
+        nonlocal spawn_calls
+        del args, kwargs
+        spawn_calls += 1
+        raise AssertionError("production gate must block spawn")
+
+    monkeypatch.setattr(supervisor.asyncio, "create_subprocess_exec", unexpected_spawn)
+    assert not install_github_actions_pid1_adapter(monkeypatch, actual_ready=False)
+    renderer = L1Renderer()
+    with pytest.raises(RendererError) as error:
+        await renderer.parse_yaml("value: must-not-run\n")
+    await renderer.close()
+
+    assert error.value.code is ErrorCode.UNAVAILABLE
+    assert spawn_calls == 0
