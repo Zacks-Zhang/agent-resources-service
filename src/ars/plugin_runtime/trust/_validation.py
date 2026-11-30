@@ -21,13 +21,15 @@ class RegistryValidator:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def validate_subject(self, operation: str, value: dict[str, Any]) -> None:
+    async def validate_subject(
+        self, operation: str, value: dict[str, Any], owner_tenant_id: str
+    ) -> None:
         if operation == "ANCHOR":
             await self._validate_anchor_parent(value)
         elif operation == "POLICY":
-            await self._validate_policy_anchors(value)
+            await self._validate_policy_anchors(value, owner_tenant_id)
         else:
-            await self._validate_revocation_subject(value)
+            await self._validate_revocation_subject(value, owner_tenant_id)
 
     async def _current_anchors(self) -> dict[str, dict[str, Any]]:
         rows = [
@@ -76,7 +78,7 @@ class RegistryValidator:
         ):
             raise TrustContractError("plugin-trust-anchor")
 
-    async def _validate_policy_anchors(self, value: dict[str, Any]) -> None:
+    async def _validate_policy_anchors(self, value: dict[str, Any], owner_tenant_id: str) -> None:
         anchors = await self._current_anchors()
         signer = anchors.get(cast(str, value["signer_anchor_id"]))
         if signer is None:
@@ -95,10 +97,11 @@ class RegistryValidator:
                     """
                     SELECT policy_version FROM plugin_trust.policies
                     WHERE scope_type = :scope_type AND scope_id = :scope_id
+                      AND owner_tenant_id = :owner_tenant_id
                       AND policy_id = :policy_id ORDER BY policy_version DESC LIMIT 1
                     """
                 ),
-                value,
+                value | {"owner_tenant_id": owner_tenant_id},
             )
         ).scalar_one_or_none()
         if value["policy_version"] == 1 and previous is not None:
@@ -106,7 +109,9 @@ class RegistryValidator:
         if value["policy_version"] > 1 and previous != value["policy_version"] - 1:
             raise TrustContractError("plugin-trust-policy")
 
-    async def _validate_revocation_subject(self, value: dict[str, Any]) -> None:
+    async def _validate_revocation_subject(
+        self, value: dict[str, Any], owner_tenant_id: str
+    ) -> None:
         if value["subject_type"] == "POLICY":
             policy_id, version = value["subject_id"].rsplit("@", 1)
             exists = await self.session.execute(
@@ -114,9 +119,17 @@ class RegistryValidator:
                     """
                     SELECT 1 FROM plugin_trust.policies
                     WHERE policy_id = :policy_id AND policy_version = :version
+                      AND scope_type = :scope_type AND scope_id = :scope_id
+                      AND owner_tenant_id = :owner_tenant_id
                     """
                 ),
-                {"policy_id": policy_id, "version": int(version)},
+                {
+                    "policy_id": policy_id,
+                    "version": int(version),
+                    "scope_type": value["scope_type"],
+                    "scope_id": value["scope_id"],
+                    "owner_tenant_id": owner_tenant_id,
+                },
             )
             if exists.scalar_one_or_none() is None:
                 raise TrustContractError("plugin-artifact-revocation")

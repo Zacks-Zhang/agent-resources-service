@@ -11,8 +11,9 @@
 
 - `TrustRegistry`：在调用方事务内追加 policy、anchor、revocation 事实，生成 event、
   outbox、audit、signed view 和派生撤销索引；`publish_view` 是持有 signer 的权威侧入口。
-- `TrustDecisionService`：消费已发布 signed view，只持有 verifier，不持有 signer；它先读取
-  O(1) head/view 元数据，再按 revision 使用有界已验证 view 缓存和完整决策缓存。
+- `TrustDecisionService`：消费已发布 signed view，只持有 verifier，不持有 signer；它先从
+  head/view 元数据校验 revision、签名、内容寻址索引和 payload hash，之后才查询有界 decision
+  cache，并按 view payload hash 使用已验证 snapshot。
 - `PluginTrustEvaluator`：只读取已验证 view 对应的 policy、anchor、revocation 和 artifact
   signature evidence，返回封闭的 `TrustDecision`。
 - `RevocationIndex`：生成并校验内容寻址撤销索引。
@@ -36,7 +37,7 @@
 | 表 | 事实或派生结构 |
 | --- | --- |
 | `registry_heads` | 单行注册表级 `view_revision`。每次非幂等 mutation 在行锁内加一。 |
-| `scope_heads` | `(scope_type, scope_id, owner_tenant_id)` 内的连续 `trust_seq`；相同 caller ID 在不同 tenant 下互不共享序号或视图状态。 |
+| `scope_heads` | `(scope_type, scope_id, owner_tenant_id)` 内的连续 `trust_seq`；每个 scoped 表同时用 `scope_identity_canonical` 固化 SYSTEM、TENANT、CALLER 元组的唯一合法关系。 |
 | `policies`、`anchors`、`revocations` | 追加式权威事实；保存原始 payload、JCS bytes 和 payload digest。 |
 | `anchor_identities` | 固定 anchor 的 scope、kind、fingerprint、parent 和有效时间，阻止同一 ID 改写身份。 |
 | `request_receipts` | `request_id` 对应的语义 digest 和原结果；精确重放不再产生副作用。 |
@@ -104,9 +105,11 @@ ref = "plugin-trust:revocation-index:<view_revision>"
 ```
 
 权威发布时，HEAD、policy、anchor、revocation 与 scope watermark 由一条 PostgreSQL 语句
-读取，使只读 app 角色无需行锁权限也得到同一语句快照。消费方先读取 head 与最新 caller view
-的 revision/hash 元数据；未命中有界缓存时才用第二条同语义快照读取 view、索引和最新 facts。
-若第二条快照 revision 改变则 fail-closed。`TrustViewGuard` 同时要求 view/index revision 一致、
+读取，使只读 app 角色无需行锁权限也得到同一语句快照。消费方每次判定都先读取当前 head、
+caller view、revocation index payload/ref/digest，并在任何 decision cache 查询前执行 schema、
+ref、index digest、view payload hash、时效和 registry signature 校验；损坏的同 revision view
+或签名不能借用历史 `TRUSTED` 结论。verified snapshot 未命中时才用第二条同语义快照读取最新
+facts，若第二条快照 revision 或 view payload hash 改变则 fail-closed。`TrustViewGuard` 同时要求 view/index revision 一致、
 index 重算 digest 一致、
 `revocation_index_ref/digest` 与 index 一致、view 未过期、签发时间不晚于当前时间且陈旧不超过
 60 秒。相同 revision 的权威重签可以刷新签发/过期时间并以 payload hash 区分；更旧 revision
@@ -126,6 +129,8 @@ event 的 `trust_seq` 只在 `(scope_type, scope_id, owner_tenant_id)` 连续，
 - 同 seq 或 event ID 但 payload 不同：`INTEGRITY_CONFLICT`，持久化冲突且不推进 cursor。
 - `seq > last_applied + 1`：记录 gap，事件不应用，但其他 scope 可继续。
 - 从 `last_applied + 1` 开始逐页 replay；遇到首条缺口或无法证明保留边界时失败关闭。
+- replay 页即使非空，其最后返回的 seq 也必须覆盖本次查询应有的
+  `min(stored_head, after_seq + limit)` 边界；尾部短读同样失败关闭。
 - 已应用 seq 没有 inbox 证据：拒绝并记录冲突，不能把“查不到”当作未发生。
 - 更低或更旧的 event/view 不能让本地取消撤销状态。正缓存键包含 tenant/caller、plugin、
   artifact digest、envelope signer set、实际 signature `(anchor_id, algorithm)` 集、trust level、
@@ -133,9 +138,10 @@ event 的 `trust_seq` 只在 `(scope_type, scope_id, owner_tenant_id)` 连续，
 - view revision 或 revocation watermark 变化即失效；每条正缓存还保存 policy/root/key 有效期、
   retire/not-after、最近的未来 revocation 生效时间和 view expiry 的最小值，到达边界即失效。
   否决不缓存，避免未来生效状态被旧 deny 卡住。决策缓存默认最多 4096 项，已验证 view 缓存最多
-  256 项，均淘汰最旧项；计算有效期时忽略已经过去的 policy/anchor 边界，只保留未来边界，避免
-  一个历史过期 anchor 永久关闭 hot cache。命中前仍读取 O(1) head/view 元数据并校验 view
-  payload hash，避免长期历史导致无界增长或每次重建全部索引。
+  256 项，均淘汰最旧项；每条正缓存同时绑定 view payload hash。计算有效期时忽略已经过去的
+  policy/anchor 边界，只保留未来边界，避免一个历史过期 anchor 永久关闭 hot cache。命中前
+  必须校验当前 view payload hash、ref、index 和签名，避免长期历史导致无界增长，也避免损坏
+  view 恢复正信任。
 
 ## RLS 与最小权限
 
@@ -143,9 +149,17 @@ event 的 `trust_seq` 只在 `(scope_type, scope_id, owner_tenant_id)` 连续，
 `ENABLE ROW LEVEL SECURITY` 与 `FORCE ROW LEVEL SECURITY`。事务内必须同时设置
 `app.tenant_id` 和 `app.caller_id`。
 
+所有 scoped 表共享 `scope_identity_valid()` 和 `scope_identity_canonical` CHECK：SYSTEM 只能是
+`(SYSTEM, SYSTEM, SYSTEM)`，TENANT 必须满足 `scope_id = owner_tenant_id`，CALLER 必须同时匹配
+当前 tenant 与 caller。RLS 的 visible/writable 使用同一合法元组，不能出现 tenant-b 写入
+`scope_id=tenant-a` 后再让 tenant-a 读取的非对称授权。
+
 - SYSTEM 事实对所有完整 caller context 只读可见。
 - TENANT 事实只对相同 tenant 的 caller 可见；TENANT 管理写要求 caller context 为 `*`。
 - CALLER 事实只对同一 tenant + caller 可见和可写。
+- 内存 `TrustEventConsumer` 的 cursor、event identity 和 gap 状态以
+  `(owner_tenant_id, scope_type, scope_id)` 为键；持久化 consumer 的 cursor/inbox/gap/conflict
+  查询也显式绑定 `owner_tenant_id`。
 - 缺少、空或不完整 context 时 RLS 返回零行，跨 scope 写入被 `WITH CHECK` 拒绝。
 - `plugin_trust_app` 只有读权限；`plugin_trust_admin` 只获得运行所需 DML，事实表不可更新或
   删除。迁移角色与应用角色不继承。

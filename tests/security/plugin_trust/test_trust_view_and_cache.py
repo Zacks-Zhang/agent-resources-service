@@ -238,7 +238,7 @@ def test_positive_cache_is_bound_to_revision_watermark_and_full_scope() -> None:
     cache.put(
         key,
         decision,
-        view_revision=2,
+        view_fence=(2, "sha256:" + "d" * 64),
         revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
         valid_until=NOW + timedelta(seconds=60),
     )
@@ -246,7 +246,7 @@ def test_positive_cache_is_bound_to_revision_watermark_and_full_scope() -> None:
     assert (
         cache.get(
             key,
-            view_revision=2,
+            view_fence=(2, "sha256:" + "d" * 64),
             revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
             now=NOW,
         )
@@ -255,7 +255,7 @@ def test_positive_cache_is_bound_to_revision_watermark_and_full_scope() -> None:
     assert (
         cache.get(
             key,
-            view_revision=3,
+            view_fence=(3, "sha256:" + "d" * 64),
             revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
             now=NOW,
         )
@@ -264,7 +264,7 @@ def test_positive_cache_is_bound_to_revision_watermark_and_full_scope() -> None:
     assert (
         cache.get(
             key,
-            view_revision=2,
+            view_fence=(2, "sha256:" + "d" * 64),
             revocation_watermark=(("SYSTEM", "SYSTEM", 3),),
             now=NOW,
         )
@@ -273,7 +273,16 @@ def test_positive_cache_is_bound_to_revision_watermark_and_full_scope() -> None:
     assert (
         cache.get(
             _cache_key("caller-b"),
-            view_revision=2,
+            view_fence=(2, "sha256:" + "d" * 64),
+            revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
+            now=NOW,
+        )
+        is None
+    )
+    assert (
+        cache.get(
+            key,
+            view_fence=(2, "sha256:" + "e" * 64),
             revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
             now=NOW,
         )
@@ -284,7 +293,7 @@ def test_positive_cache_is_bound_to_revision_watermark_and_full_scope() -> None:
     assert (
         cache.get(
             key,
-            view_revision=2,
+            view_fence=(2, "sha256:" + "d" * 64),
             revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
             now=NOW,
         )
@@ -312,27 +321,50 @@ def test_consumer_deduplicates_and_rejects_sequence_identity_conflicts() -> None
     consumer = TrustEventConsumer()
     consumer.observe_view(2)
 
-    assert consumer.apply(_event()).status is EventStatus.APPLIED
-    assert consumer.apply(_event()).status is EventStatus.DUPLICATE
+    assert consumer.apply(_event(), owner_tenant_id="SYSTEM").status is EventStatus.APPLIED
+    assert consumer.apply(_event(), owner_tenant_id="SYSTEM").status is EventStatus.DUPLICATE
 
     conflict = _event(subject="plugin-b")
-    assert consumer.apply(conflict).status is EventStatus.INTEGRITY_CONFLICT
+    assert (
+        consumer.apply(conflict, owner_tenant_id="SYSTEM").status is EventStatus.INTEGRITY_CONFLICT
+    )
     assert consumer.last_applied == 1
+
+
+def test_consumer_separates_same_caller_id_in_two_tenants() -> None:
+    consumer = TrustEventConsumer()
+    event = _event()
+    event["scope_type"] = "CALLER"
+    event["scope_id"] = "shared-caller"
+
+    tenant_a = consumer.apply(event, owner_tenant_id="tenant-a")
+    tenant_b = consumer.apply({**event, "event_id": "event-tenant-b"}, owner_tenant_id="tenant-b")
+
+    assert tenant_a.status is EventStatus.APPLIED
+    assert tenant_b.status is EventStatus.APPLIED
+
+
+def test_consumer_rejects_missing_owner_tenant_context() -> None:
+    result = TrustEventConsumer().apply(_event(), owner_tenant_id="")
+    assert result.status is EventStatus.INVALID
 
 
 def test_gap_blocks_one_scope_and_replay_applies_contiguous_pages_once() -> None:
     consumer = TrustEventConsumer()
     consumer.observe_view(3)
 
-    gap = consumer.apply(_event(3, revision=3))
+    gap = consumer.apply(_event(3, revision=3), owner_tenant_id="SYSTEM")
     assert gap.status is EventStatus.GAP
     assert gap.expected == 1
     assert consumer.pending_gap == VIEW_REVISION_THREE
     assert consumer.last_applied == 0
 
-    assert consumer.apply(_event(1)).status is EventStatus.APPLIED
-    assert consumer.apply(_event(2)).status is EventStatus.APPLIED
-    assert consumer.apply(_event(3, revision=3)).status is EventStatus.APPLIED
+    assert consumer.apply(_event(1), owner_tenant_id="SYSTEM").status is EventStatus.APPLIED
+    assert consumer.apply(_event(2), owner_tenant_id="SYSTEM").status is EventStatus.APPLIED
+    assert (
+        consumer.apply(_event(3, revision=3), owner_tenant_id="SYSTEM").status
+        is EventStatus.APPLIED
+    )
     assert consumer.pending_gap is None
     assert consumer.last_applied == VIEW_REVISION_THREE
 
@@ -340,9 +372,9 @@ def test_gap_blocks_one_scope_and_replay_applies_contiguous_pages_once() -> None
 def test_stale_event_and_view_cannot_clear_local_revocation_evidence() -> None:
     consumer = TrustEventConsumer()
     consumer.observe_view(4)
-    consumer.apply(_event(1, revision=4))
+    consumer.apply(_event(1, revision=4), owner_tenant_id="SYSTEM")
 
-    stale = consumer.apply(_event(1, revision=3))
+    stale = consumer.apply(_event(1, revision=3), owner_tenant_id="SYSTEM")
     assert stale.status is EventStatus.INTEGRITY_CONFLICT
     assert consumer.last_applied == 1
     assert consumer.trust_view_revision == VIEW_REVISION_FOUR
@@ -357,6 +389,6 @@ def test_event_validation_never_reflects_untrusted_values() -> None:
     invalid = deepcopy(_event())
     invalid["trust_seq"] = 0
 
-    result = consumer.apply(invalid)
+    result = consumer.apply(invalid, owner_tenant_id="SYSTEM")
     assert result.status is EventStatus.INVALID
     assert "0" not in result.reason

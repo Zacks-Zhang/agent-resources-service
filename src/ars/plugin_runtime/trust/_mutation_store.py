@@ -102,10 +102,15 @@ class TrustMutationStore:
                 SELECT COALESCE((
                     SELECT trust_seq FROM plugin_trust.scope_heads
                     WHERE scope_type = :scope_type AND scope_id = :scope_id
+                      AND owner_tenant_id = :owner_tenant_id
                 ), 0) + 1
                 """
             ),
-            {"scope_type": scope.scope_type.value, "scope_id": scope.scope_id},
+            {
+                "scope_type": scope.scope_type.value,
+                "scope_id": scope.scope_id,
+                "owner_tenant_id": context.owner_tenant_id,
+            },
         )
         return value.scalar_one()
 
@@ -134,7 +139,9 @@ class TrustMutationStore:
                 )
                 if replay is not None:
                     return replay
-                await self.validator.validate_subject(command.operation, value)
+                await self.validator.validate_subject(
+                    command.operation, value, context.owner_tenant_id
+                )
                 revision, sequence = await self._reserve_sequence(scope, context.owner_tenant_id)
                 requested = value.get("trust_seq")
                 if requested is not None and requested != sequence:
@@ -244,10 +251,15 @@ class TrustMutationStore:
                     """
                     UPDATE plugin_trust.scope_heads SET trust_seq = trust_seq + 1
                     WHERE scope_type = :scope_type AND scope_id = :scope_id
+                      AND owner_tenant_id = :owner_tenant_id
                     RETURNING trust_seq
                     """
                 ),
-                {"scope_type": scope.scope_type.value, "scope_id": scope.scope_id},
+                {
+                    "scope_type": scope.scope_type.value,
+                    "scope_id": scope.scope_id,
+                    "owner_tenant_id": owner_tenant_id,
+                },
             )
         ).scalar_one()
         return revision, sequence

@@ -4,7 +4,7 @@ from typing import cast
 
 import pytest
 from integration.plugin_trust.runtime import FakeSigner, FakeVerifier, caller_transaction
-from integration.plugin_trust.test_trust_registry import AT, _seed
+from integration.plugin_trust.test_trust_registry import AT, _revocation, _seed
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -79,6 +79,32 @@ async def test_unknown_and_corrupt_replays_fail_closed(plugin_trust_postgres) ->
 
 
 @pytest.mark.asyncio
+async def test_replay_rejects_nonempty_page_that_short_reads_stored_tail(
+    plugin_trust_postgres,
+) -> None:
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+        await _seed(registry)
+        await registry.revoke(_revocation(4))
+
+    await _superuser_execute(
+        plugin_trust_postgres,
+        "DELETE FROM plugin_trust.events WHERE trust_seq = 4",
+    )
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        with pytest.raises(SequenceConflict):
+            await TrustEventStore(session).replay(
+                TrustScope("SYSTEM", "SYSTEM"),
+                owner_tenant_id="SYSTEM",
+                after_seq=2,
+            )
+
+
+@pytest.mark.asyncio
 async def test_consumer_missing_inbox_and_tenant_context_fail_closed(
     plugin_trust_postgres,
 ) -> None:
@@ -122,6 +148,33 @@ async def test_consumer_rejects_invalid_event_without_sensitive_detail(
         result = await consumer.deliver({"secret": "do-not-reflect"}, owner_tenant_id="SYSTEM")
         assert result.status is EventStatus.INVALID
         assert "secret" not in result.reason
+
+
+@pytest.mark.asyncio
+async def test_persistent_consumer_separates_same_caller_id_in_two_tenants(
+    plugin_trust_postgres,
+) -> None:
+    event = {
+        "schema_version": 1,
+        "event_id": "shared-caller-event",
+        "scope_type": "CALLER",
+        "scope_id": "shared-caller",
+        "trust_seq": 1,
+        "trust_view_revision": 2,
+        "subject_type": "ARTIFACT",
+        "subject_id": "plugin-a",
+        "reason": "ARTIFACT_COMPROMISE",
+        "effective_at": "2026-11-30T00:00:00Z",
+        "evidence_ref": "audit:shared-caller",
+    }
+    for tenant_id in ("tenant-a", "tenant-b"):
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, tenant_id, "shared-caller"
+        ) as session:
+            result = await TrustConsumerRepository(session, "tenant-isolation").deliver(
+                event, owner_tenant_id=tenant_id
+            )
+            assert result.status is EventStatus.APPLIED
 
 
 class ZeroRowResult:

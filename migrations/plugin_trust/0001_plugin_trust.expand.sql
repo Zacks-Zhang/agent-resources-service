@@ -8,6 +8,20 @@ RETURNS text LANGUAGE sql STABLE SET search_path = '' AS $function$
     END;
 $function$;
 
+CREATE FUNCTION plugin_trust.scope_identity_valid(
+    p_scope_type text,
+    p_scope_id text,
+    p_owner_tenant_id text
+)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = '' AS $function$
+    SELECT p_scope_type = 'SYSTEM'
+            AND p_scope_id = 'SYSTEM'
+            AND p_owner_tenant_id = 'SYSTEM'
+        OR p_scope_type = 'TENANT'
+            AND p_scope_id = p_owner_tenant_id
+        OR p_scope_type = 'CALLER';
+$function$;
+
 CREATE FUNCTION plugin_trust.scope_visible(
     p_scope_type text,
     p_scope_id text,
@@ -16,10 +30,12 @@ CREATE FUNCTION plugin_trust.scope_visible(
 RETURNS boolean LANGUAGE sql STABLE SET search_path = '' AS $function$
     SELECT plugin_trust.configured_setting('app.tenant_id') IS NOT NULL
         AND plugin_trust.configured_setting('app.caller_id') IS NOT NULL
+        AND plugin_trust.scope_identity_valid(p_scope_type, p_scope_id, p_owner_tenant_id)
         AND (
             p_scope_type = 'SYSTEM'
             OR p_scope_type = 'TENANT'
                 AND p_scope_id = plugin_trust.configured_setting('app.tenant_id')
+                AND p_owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
             OR p_scope_type = 'CALLER'
                 AND p_owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
                 AND p_scope_id = plugin_trust.configured_setting('app.caller_id')
@@ -32,12 +48,16 @@ CREATE FUNCTION plugin_trust.scope_writable(
     p_owner_tenant_id text
 )
 RETURNS boolean LANGUAGE sql STABLE SET search_path = '' AS $function$
-    SELECT CASE p_scope_type
+    SELECT plugin_trust.scope_identity_valid(p_scope_type, p_scope_id, p_owner_tenant_id)
+        AND CASE p_scope_type
         WHEN 'SYSTEM' THEN
-            plugin_trust.configured_setting('app.tenant_id') = 'SYSTEM'
+            p_scope_id = 'SYSTEM'
+            AND p_owner_tenant_id = 'SYSTEM'
+            AND plugin_trust.configured_setting('app.tenant_id') = 'SYSTEM'
             AND plugin_trust.configured_setting('app.caller_id') = 'SYSTEM'
         WHEN 'TENANT' THEN
             p_owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
+            AND p_scope_id = plugin_trust.configured_setting('app.tenant_id')
             AND plugin_trust.configured_setting('app.caller_id') = '*'
         WHEN 'CALLER' THEN
             p_owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
@@ -62,6 +82,9 @@ CREATE TABLE plugin_trust.scope_heads (
     scope_id text COLLATE "C" NOT NULL CHECK (scope_id <> ''),
     owner_tenant_id text COLLATE "C" NOT NULL CHECK (owner_tenant_id <> ''),
     trust_seq bigint NOT NULL DEFAULT 0 CHECK (trust_seq >= 0),
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    ),
     PRIMARY KEY (scope_type, scope_id, owner_tenant_id)
 );
 
@@ -79,7 +102,10 @@ CREATE TABLE plugin_trust.anchor_identities (
     not_after timestamptz NOT NULL,
     CHECK (not_before < not_after),
     CHECK (kind = 'ROOT' AND scope_type = 'SYSTEM' AND parent_anchor_id IS NULL
-        OR kind = 'SIGNING_KEY' AND parent_anchor_id IS NOT NULL)
+        OR kind = 'SIGNING_KEY' AND parent_anchor_id IS NOT NULL),
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    )
 );
 
 CREATE TABLE plugin_trust.request_receipts (
@@ -93,7 +119,10 @@ CREATE TABLE plugin_trust.request_receipts (
     trust_seq bigint NOT NULL CHECK (trust_seq >= 1),
     view_revision bigint NOT NULL CHECK (view_revision >= 1),
     result_source text COLLATE "C" NOT NULL,
-    created_at timestamptz NOT NULL
+    created_at timestamptz NOT NULL,
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    )
 );
 
 CREATE TABLE plugin_trust.policies (
@@ -119,7 +148,10 @@ CREATE TABLE plugin_trust.policies (
     payload_hash text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(payload_hash)),
     created_at timestamptz NOT NULL,
     UNIQUE (scope_type, scope_id, owner_tenant_id, policy_id, policy_version),
-    UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq)
+    UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq),
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    )
 );
 
 CREATE TABLE plugin_trust.anchors (
@@ -153,7 +185,10 @@ CREATE TABLE plugin_trust.anchors (
         OR state <> 'RETIRING'),
     CHECK (state = 'REVOKED' AND revocation_id IS NOT NULL
         OR state <> 'REVOKED' AND revocation_id IS NULL),
-    UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq)
+    UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq),
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    )
 );
 
 CREATE TABLE plugin_trust.revocations (
@@ -191,7 +226,10 @@ CREATE TABLE plugin_trust.revocations (
         AND plugin_trust.is_digest(anchor_fingerprint)
         OR subject_type = 'POLICY'
         AND plugin_id IS NULL AND artifact_digest IS NULL AND anchor_fingerprint IS NULL),
-    UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq)
+    UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq),
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    )
 );
 
 CREATE TABLE plugin_trust.events (
@@ -212,7 +250,10 @@ CREATE TABLE plugin_trust.events (
     payload_jcs bytea NOT NULL,
     payload_hash text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(payload_hash)),
     PRIMARY KEY (scope_type, scope_id, owner_tenant_id, trust_seq),
-    UNIQUE (event_id)
+    UNIQUE (event_id),
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    )
 );
 
 CREATE TABLE plugin_trust.audit_records (
@@ -227,7 +268,10 @@ CREATE TABLE plugin_trust.audit_records (
     actor_id text COLLATE "C" NOT NULL CHECK (actor_id <> ''),
     action text COLLATE "C" NOT NULL,
     request_digest text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(request_digest)),
-    occurred_at timestamptz NOT NULL
+    occurred_at timestamptz NOT NULL,
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    )
 );
 
 CREATE TABLE plugin_trust.outbox (
@@ -239,7 +283,10 @@ CREATE TABLE plugin_trust.outbox (
     lease_owner text COLLATE "C",
     lease_epoch bigint NOT NULL DEFAULT 0 CHECK (lease_epoch >= 0),
     lease_expires_at timestamptz,
-    published_at timestamptz
+    published_at timestamptz,
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    )
 );
 
 CREATE TABLE plugin_trust.views (
@@ -260,7 +307,12 @@ CREATE TABLE plugin_trust.views (
     registry_signature text COLLATE "C" NOT NULL,
     issued_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,
-    PRIMARY KEY (view_revision, context_scope_type, context_scope_id, owner_tenant_id)
+    PRIMARY KEY (view_revision, context_scope_type, context_scope_id, owner_tenant_id),
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(
+            context_scope_type, context_scope_id, owner_tenant_id
+        )
+    )
 );
 
 CREATE TABLE plugin_trust.revocation_index_entries (
@@ -281,6 +333,11 @@ CREATE TABLE plugin_trust.revocation_index_entries (
     PRIMARY KEY (
         view_revision, context_scope_type, context_scope_id,
         owner_tenant_id, revocation_id
+    ),
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(
+            context_scope_type, context_scope_id, owner_tenant_id
+        )
     )
 );
 
@@ -290,7 +347,10 @@ CREATE TABLE plugin_trust.consumer_cursors (
     scope_id text COLLATE "C" NOT NULL,
     owner_tenant_id text COLLATE "C" NOT NULL,
     last_applied_seq bigint NOT NULL DEFAULT 0 CHECK (last_applied_seq >= 0),
-    PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id)
+    PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id),
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    )
 );
 
 CREATE TABLE plugin_trust.consumer_inbox (
@@ -302,7 +362,10 @@ CREATE TABLE plugin_trust.consumer_inbox (
     event_id text COLLATE "C" NOT NULL,
     payload_hash text COLLATE "C" NOT NULL,
     PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id, trust_seq),
-    UNIQUE (consumer_name, owner_tenant_id, event_id)
+    UNIQUE (consumer_name, owner_tenant_id, event_id),
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    )
 );
 
 CREATE TABLE plugin_trust.consumer_gaps (
@@ -314,7 +377,10 @@ CREATE TABLE plugin_trust.consumer_gaps (
     expected_seq bigint NOT NULL,
     event_id text COLLATE "C" NOT NULL,
     payload_hash text COLLATE "C" NOT NULL,
-    PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id, observed_seq)
+    PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id, observed_seq),
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    )
 );
 
 CREATE TABLE plugin_trust.consumer_conflicts (
@@ -326,7 +392,10 @@ CREATE TABLE plugin_trust.consumer_conflicts (
     event_id text COLLATE "C" NOT NULL,
     payload_hash text COLLATE "C" NOT NULL,
     reason_code text COLLATE "C" NOT NULL,
-    PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id, observed_seq)
+    PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id, observed_seq),
+    CONSTRAINT scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    )
 );
 
 DO $roles$

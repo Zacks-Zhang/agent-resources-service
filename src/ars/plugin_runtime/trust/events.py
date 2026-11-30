@@ -35,9 +35,14 @@ class TrustEventStore:
                     """
                     SELECT trust_seq FROM plugin_trust.scope_heads
                     WHERE scope_type = :scope_type AND scope_id = :scope_id
+                      AND owner_tenant_id = :owner_tenant_id
                     """
                 ),
-                {"scope_type": scope.scope_type.value, "scope_id": scope.scope_id},
+                {
+                    "scope_type": scope.scope_type.value,
+                    "scope_id": scope.scope_id,
+                    "owner_tenant_id": owner_tenant_id,
+                },
             )
         ).scalar_one_or_none()
         if head is None:
@@ -50,6 +55,7 @@ class TrustEventStore:
                     """
                     SELECT trust_seq, payload_source FROM plugin_trust.events
                     WHERE scope_type = :scope_type AND scope_id = :scope_id
+                      AND owner_tenant_id = :owner_tenant_id
                       AND trust_seq > :after_seq
                     ORDER BY trust_seq LIMIT :limit
                     """
@@ -57,6 +63,7 @@ class TrustEventStore:
                 {
                     "scope_type": scope.scope_type.value,
                     "scope_id": scope.scope_id,
+                    "owner_tenant_id": owner_tenant_id,
                     "after_seq": after_seq,
                     "limit": limit,
                 },
@@ -65,10 +72,11 @@ class TrustEventStore:
         events = [json.loads(row[1]) for row in rows]
         expected = after_seq + 1
         for row, _event in zip(rows, events, strict=True):
-            if row[0] != expected:
+            if row[0] != expected or row[0] > head:
                 raise SequenceConflict()
             expected += 1
-        if not events and after_seq != head:
+        coverage_end = min(head, after_seq + limit)
+        if (not events and after_seq != head) or (events and cast(int, rows[-1][0]) < coverage_end):
             raise SequenceConflict()
         return events
 
@@ -135,6 +143,7 @@ class TrustConsumerRepository:
                     SELECT last_applied_seq FROM plugin_trust.consumer_cursors
                     WHERE consumer_name = :consumer_name
                       AND scope_type = :scope_type AND scope_id = :scope_id
+                      AND owner_tenant_id = :owner_tenant_id
                     FOR UPDATE
                     """
                 ),
@@ -149,6 +158,7 @@ class TrustConsumerRepository:
                     FROM plugin_trust.consumer_inbox
                     WHERE consumer_name = :consumer_name
                       AND scope_type = :scope_type AND scope_id = :scope_id
+                      AND owner_tenant_id = :owner_tenant_id
                       AND (trust_seq = :trust_seq OR event_id = :event_id)
                     """
                 ),
@@ -228,6 +238,7 @@ class TrustConsumerRepository:
                 UPDATE plugin_trust.consumer_cursors SET last_applied_seq = :expected
                 WHERE consumer_name = :consumer_name
                   AND scope_type = :scope_type AND scope_id = :scope_id
+                  AND owner_tenant_id = :owner_tenant_id
                   AND last_applied_seq = :expected_minus_one
                 """
             ),
@@ -241,6 +252,7 @@ class TrustConsumerRepository:
                 DELETE FROM plugin_trust.consumer_gaps
                 WHERE consumer_name = :consumer_name
                   AND scope_type = :scope_type AND scope_id = :scope_id
+                  AND owner_tenant_id = :owner_tenant_id
                   AND observed_seq = :trust_seq
                 """
             ),

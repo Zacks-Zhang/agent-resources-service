@@ -358,15 +358,17 @@ def _event(sequence: int, *, revision: int = 2, subject: str = "plugin-a") -> di
 def consumer_revocation() -> dict[str, Any]:
     consumer = TrustEventConsumer()
     consumer.observe_view(2)
-    consumer.apply(_event(1))
+    consumer.apply(_event(1), owner_tenant_id="SYSTEM")
     return {"consumer": consumer}
 
 
 @when("an older duplicate, stale positive view, or same sequence with different payload arrives")
 def duplicate_or_old(trust_state: dict[str, Any]) -> None:
     consumer = trust_state["consumer"]
-    trust_state["duplicate"] = consumer.apply(_event(1))
-    trust_state["conflict"] = consumer.apply(_event(1, subject="plugin-b"))
+    trust_state["duplicate"] = consumer.apply(_event(1), owner_tenant_id="SYSTEM")
+    trust_state["conflict"] = consumer.apply(
+        _event(1, subject="plugin-b"), owner_tenant_id="SYSTEM"
+    )
     with pytest.raises(TrustUnavailable):
         consumer.observe_view(1)
 
@@ -392,7 +394,9 @@ def gap_consumer() -> dict[str, Any]:
 
 @when("it receives a later sequence")
 def receives_later(trust_state: dict[str, Any]) -> None:
-    trust_state["gap"] = trust_state["consumer"].apply(_event(3, revision=3))
+    trust_state["gap"] = trust_state["consumer"].apply(
+        _event(3, revision=3), owner_tenant_id="SYSTEM"
+    )
 
 
 @then("the event is recorded as a gap and not applied")
@@ -404,9 +408,12 @@ def gap_recorded(trust_state: dict[str, Any]) -> None:
 @then("bounded replay applies each contiguous page once")
 def replay_page(trust_state: dict[str, Any]) -> None:
     consumer = trust_state["consumer"]
-    assert consumer.apply(_event(1)).status is EventStatus.APPLIED
-    assert consumer.apply(_event(2)).status is EventStatus.APPLIED
-    assert consumer.apply(_event(3, revision=3)).status is EventStatus.APPLIED
+    assert consumer.apply(_event(1), owner_tenant_id="SYSTEM").status is EventStatus.APPLIED
+    assert consumer.apply(_event(2), owner_tenant_id="SYSTEM").status is EventStatus.APPLIED
+    assert (
+        consumer.apply(_event(3, revision=3), owner_tenant_id="SYSTEM").status
+        is EventStatus.APPLIED
+    )
     assert consumer.pending_gap is None
 
 
@@ -414,7 +421,7 @@ def replay_page(trust_state: dict[str, Any]) -> None:
 def other_scope() -> None:
     consumer = TrustEventConsumer()
     other = {**_event(1), "scope_type": "CALLER", "scope_id": "caller-b"}
-    assert consumer.apply(other).status is EventStatus.APPLIED
+    assert consumer.apply(other, owner_tenant_id="tenant-a").status is EventStatus.APPLIED
 
 
 def _index_and_view(revision: int, issued: datetime = AT):
@@ -501,7 +508,7 @@ def no_positive_cache(trust_state: dict[str, Any]) -> None:
     assert (
         cache.get(
             key,
-            view_revision=2,
+            view_fence=(2, "sha256:" + "d" * 64),
             revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
             now=AT,
         )
@@ -526,7 +533,7 @@ def old_positive() -> dict[str, Any]:
     cache.put(
         key,
         TrustDecision.trusted(("key-a",)),
-        view_revision=2,
+        view_fence=(2, "sha256:" + "d" * 64),
         revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
         valid_until=AT + timedelta(minutes=1),
     )
@@ -537,7 +544,7 @@ def old_positive() -> dict[str, Any]:
 def current_revocation(trust_state: dict[str, Any]) -> None:
     trust_state["cached"] = trust_state["cache"].get(
         trust_state["key"],
-        view_revision=3,
+        view_fence=(3, "sha256:" + "e" * 64),
         revocation_watermark=(("SYSTEM", "SYSTEM", 3),),
         now=AT,
     )

@@ -160,7 +160,7 @@ class TrustViewGuard:
 @dataclass(frozen=True, slots=True)
 class _CacheEntry:
     decision: TrustDecision
-    view_revision: int
+    view_fence: tuple[int, str]
     revocation_watermark: tuple[tuple[str, str, int], ...]
     valid_until: datetime
 
@@ -178,14 +178,14 @@ class TrustDecisionCache:
         key: DecisionCacheKey,
         decision: TrustDecision,
         *,
-        view_revision: int,
+        view_fence: tuple[int, str],
         revocation_watermark: tuple[tuple[str, str, int], ...],
         valid_until: datetime,
     ) -> None:
         with self._lock:
             self._entries[key] = _CacheEntry(
                 decision,
-                view_revision,
+                view_fence,
                 tuple(sorted(revocation_watermark)),
                 valid_until,
             )
@@ -197,7 +197,7 @@ class TrustDecisionCache:
         self,
         key: DecisionCacheKey,
         *,
-        view_revision: int,
+        view_fence: tuple[int, str],
         revocation_watermark: tuple[tuple[str, str, int], ...],
         now: datetime,
     ) -> TrustDecision | None:
@@ -205,7 +205,7 @@ class TrustDecisionCache:
             entry = self._entries.get(key)
             if (
                 entry is None
-                or entry.view_revision != view_revision
+                or entry.view_fence != view_fence
                 or entry.revocation_watermark != tuple(sorted(revocation_watermark))
                 or now >= entry.valid_until
             ):
@@ -230,7 +230,7 @@ class _ConsumerScope:
 
 class TrustEventConsumer:
     def __init__(self) -> None:
-        self._scopes: dict[tuple[str, str], _ConsumerScope] = {}
+        self._scopes: dict[tuple[str, str, str], _ConsumerScope] = {}
         self._trust_view_revision = 0
 
     @property
@@ -253,7 +253,9 @@ class TrustEventConsumer:
             raise TrustUnavailable("view_revision did not advance")
         self._trust_view_revision = revision
 
-    def apply(self, event: dict[str, Any]) -> EventResult:
+    def apply(self, event: dict[str, Any], *, owner_tenant_id: str) -> EventResult:
+        if not owner_tenant_id:
+            return EventResult(EventStatus.INVALID, reason="tenant context invalid")
         try:
             validated = validate_event(event)
         except TrustContractError:
@@ -261,7 +263,11 @@ class TrustEventConsumer:
         self._trust_view_revision = max(
             self._trust_view_revision, cast(int, validated["trust_view_revision"])
         )
-        key = (cast(str, validated["scope_type"]), cast(str, validated["scope_id"]))
+        key = (
+            owner_tenant_id,
+            cast(str, validated["scope_type"]),
+            cast(str, validated["scope_id"]),
+        )
         state = self._scopes.setdefault(key, _ConsumerScope())
         classified = self._classify(state, validated)
         if classified is not None:

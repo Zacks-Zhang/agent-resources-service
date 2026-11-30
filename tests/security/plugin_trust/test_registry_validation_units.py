@@ -126,21 +126,25 @@ async def test_policy_signer_allowed_anchor_and_lineage_branches(
 
     monkeypatch.setattr(validator, "_current_anchors", current)
     with pytest.raises(TrustContractError):
-        await validator._validate_policy_anchors({**system_policy, "signer_anchor_id": "missing"})
+        await validator._validate_policy_anchors(
+            {**system_policy, "signer_anchor_id": "missing"}, "SYSTEM"
+        )
 
     tenant_policy = {**_policy("TENANT", "tenant-a"), "allowed_anchor_ids": ["key-a"]}
     with pytest.raises(TrustContractError):
-        await validator._validate_policy_anchors({**tenant_policy, "signer_anchor_id": "root"})
-    await validator._validate_policy_anchors(tenant_policy)
+        await validator._validate_policy_anchors(
+            {**tenant_policy, "signer_anchor_id": "root"}, "tenant-a"
+        )
+    await validator._validate_policy_anchors(tenant_policy, "tenant-a")
 
     with pytest.raises(TrustContractError):
         await validator._validate_policy_anchors(
-            {**system_policy, "allowed_anchor_ids": ["missing"]}
+            {**system_policy, "allowed_anchor_ids": ["missing"]}, "SYSTEM"
         )
 
     validator.session = cast(AsyncSession, ScalarSession(1))
     with pytest.raises(TrustContractError):
-        await validator._validate_policy_anchors(system_policy)
+        await validator._validate_policy_anchors(system_policy, "SYSTEM")
 
     version_three = {
         **system_policy,
@@ -148,14 +152,14 @@ async def test_policy_signer_allowed_anchor_and_lineage_branches(
         "supersedes_revision": 2,
     }
     with pytest.raises(TrustContractError):
-        await validator._validate_policy_anchors(version_three)
+        await validator._validate_policy_anchors(version_three, "SYSTEM")
 
     version_two = {
         **system_policy,
         "policy_version": 2,
         "supersedes_revision": 1,
     }
-    await validator._validate_policy_anchors(version_two)
+    await validator._validate_policy_anchors(version_two, "SYSTEM")
 
 
 @pytest.mark.asyncio
@@ -173,14 +177,16 @@ async def test_revocation_subject_validation_is_kind_exact(
     await validator._validate_revocation_subject(
         _revocation(
             "ARTIFACT", "plugin-a", plugin_id="plugin-a", artifact_digest="sha256:" + "a" * 64
-        )
+        ),
+        "SYSTEM",
     )
     await validator._validate_revocation_subject(
         _revocation(
             "SIGNING_KEY",
             "key-a",
             anchor_fingerprint="sha256:" + "2" * 64,
-        )
+        ),
+        "SYSTEM",
     )
     invalid = _revocation(
         "SIGNING_KEY",
@@ -188,4 +194,4 @@ async def test_revocation_subject_validation_is_kind_exact(
         anchor_fingerprint="sha256:" + "f" * 64,
     )
     with pytest.raises(TrustContractError):
-        await validator._validate_revocation_subject(invalid)
+        await validator._validate_revocation_subject(invalid, "SYSTEM")

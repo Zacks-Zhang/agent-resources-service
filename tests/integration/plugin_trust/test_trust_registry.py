@@ -289,7 +289,7 @@ async def test_published_view_revision_cache_and_verifier_only_evaluation(
                 context=context,
             )
         ).code is DecisionCode.TRUSTED
-        assert verifier.view_calls == calls_after_first_artifact
+        assert verifier.view_calls == calls_after_first_artifact + 1
 
         other_digest = _artifact()
         other_digest["artifact_digest"] = "sha256:" + "b" * 64
@@ -300,7 +300,7 @@ async def test_published_view_revision_cache_and_verifier_only_evaluation(
                 context=context,
             )
         ).code is DecisionCode.TRUSTED
-        assert verifier.view_calls == calls_after_first_artifact + 1
+        assert verifier.view_calls == calls_after_first_artifact + 2
 
         missing_signature = await service.evaluate(
             artifact=_artifact(),
@@ -324,7 +324,7 @@ async def test_published_view_revision_cache_and_verifier_only_evaluation(
             context=context,
         )
         assert revoked.code is DecisionCode.ARTIFACT_REVOKED
-        assert verifier.view_calls == calls_before + 1
+        assert verifier.view_calls == calls_before + 2
 
 
 @pytest.mark.asyncio

@@ -12,6 +12,8 @@
 - `trust_seq` 只在 `(scope_type, scope_id, owner_tenant_id)` 内连续；相同 caller ID 在不同
   tenant 下不共享序号、视图、撤销索引或 consumer 状态；`trust_view_revision` 是注册表级
   fence，不能当作六域事件的全局顺序。
+- SYSTEM、TENANT、CALLER 的 scope tuple 在数据库和 RLS 中采用同一 canonical 规则；replay
+  非空页尾部短读、损坏 view/index 或 decision cache 前的签名失效均 fail-closed。
 - 策略取 SYSTEM、TENANT、CALLER 的交集，撤销取并集；下层策略不能恢复上层撤销。
   SUSPENDED、WITHDRAWN、未知、过期和无法验证都不能产生正信任。
 

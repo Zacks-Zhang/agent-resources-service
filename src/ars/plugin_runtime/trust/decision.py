@@ -62,12 +62,13 @@ class TrustDecisionService:
         envelope, evidence = inputs
         now = context.now
         await self._set_context(context)
-        view, revision, payload_hash = await self._view_metadata(context)
+        accepted, revision, payload_hash = await self._view_metadata(context, now=now)
+        view = accepted.payload
         cache_key = self._cache_key(context, envelope, evidence, view)
         watermark = self._watermark(view)
         cached = self._decisions.get(
             cache_key,
-            view_revision=revision,
+            view_fence=(revision, payload_hash),
             revocation_watermark=watermark,
             now=now,
         )
@@ -84,12 +85,6 @@ class TrustDecisionService:
             self._remember_verified(verified_key, cached_view)
         else:
             accepted, snapshot = cached_view
-            TrustViewGuard(self.verifier).accept(
-                snapshot.view,
-                snapshot.index,
-                local_revision=revision - 1,
-                now=now,
-            )
         decision = PluginTrustEvaluator.evaluate(
             TrustEvaluation(
                 envelope,
@@ -104,7 +99,7 @@ class TrustDecisionService:
             self._decisions.put(
                 cache_key,
                 decision,
-                view_revision=revision,
+                view_fence=(revision, payload_hash),
                 revocation_watermark=watermark,
                 valid_until=self._decision_valid_until(snapshot, now),
             )
@@ -124,15 +119,29 @@ class TrustDecisionService:
             return None
         return envelope, evidence
 
-    async def _view_metadata(self, context: EvaluationContext) -> tuple[dict[str, Any], int, str]:
+    async def _view_metadata(
+        self, context: EvaluationContext, *, now: datetime
+    ) -> tuple[AcceptedTrustView, int, str]:
         row = (
             await self.session.execute(
                 text(
                     """
-                    SELECT head.view_revision, view.payload_source, view.payload_hash
+                    SELECT
+                      head.view_revision,
+                      view.payload_source,
+                      view.payload_hash,
+                      view.revocation_index_payload_source,
+                      view.revocation_index_ref,
+                      view.revocation_index_digest
                     FROM plugin_trust.registry_heads head
                     LEFT JOIN LATERAL (
-                        SELECT payload_source, payload_hash, view_revision
+                        SELECT
+                          payload_source,
+                          payload_hash,
+                          view_revision,
+                          revocation_index_payload_source,
+                          revocation_index_ref,
+                          revocation_index_digest
                         FROM plugin_trust.views
                         WHERE context_scope_type = 'CALLER'
                           AND context_scope_id = :caller_id
@@ -149,11 +158,24 @@ class TrustDecisionService:
         if row is None or row[1] is None:
             raise TrustUnavailable("signed view unavailable")
         head_revision = cast(int, row[0])
-        view = json.loads(row[1])
-        revision = cast(int, view["view_revision"])
+        try:
+            view = json.loads(row[1])
+        except (TypeError, ValueError):
+            raise TrustUnavailable("signed view contract") from None
+        if not isinstance(view, dict):
+            raise TrustUnavailable("signed view contract")
+        revision = view.get("view_revision")
+        if isinstance(revision, bool) or not isinstance(revision, int):
+            raise TrustUnavailable("signed view contract")
         if revision != head_revision or row[2] != digest_value(view):
             raise TrustUnavailable("signed view revision is stale or corrupt")
-        return view, revision, cast(str, row[2])
+        index = self._index_from_payload(row[3], revision)
+        if row[4] != index.ref or row[5] != index.digest:
+            raise TrustUnavailable("revocation index digest mismatch")
+        accepted = TrustViewGuard(self.verifier).accept(
+            view, index, local_revision=revision - 1, now=now
+        )
+        return accepted, revision, cast(str, row[2])
 
     async def _load_and_verify(
         self,
@@ -215,13 +237,7 @@ class TrustDecisionService:
         if row[1] != expected_revision or row[3] != expected_hash:
             raise TrustUnavailable("signed view revision changed")
         view = json.loads(row[2])
-        index_payload = json.loads(row[4])
-        if index_payload.get("view_revision") != row[1] or index_payload.get("schema_version") != 1:
-            raise TrustUnavailable("revocation index revision mismatch")
-        revocations = index_payload.get("revocations")
-        if not isinstance(revocations, list):
-            raise TrustUnavailable("revocation index contract")
-        index = RevocationIndex.build(revocations, cast(int, row[1]))
+        index = self._index_from_payload(row[4], cast(int, row[1]))
         policies = [json.loads(item) for item in row[5]]
         anchors = [json.loads(item) for item in row[6]]
         heads = json.loads(row[7])
@@ -235,8 +251,26 @@ class TrustDecisionService:
         accepted = TrustViewGuard(self.verifier).accept(
             view, index, local_revision=cast(int, row[1]) - 1, now=now
         )
-        snapshot = ViewSnapshot(view, index, policies, anchors, revocations, heads)
+        snapshot = ViewSnapshot(view, index, policies, anchors, list(index.revocations), heads)
         return accepted, snapshot
+
+    @staticmethod
+    def _index_from_payload(payload_source: str, revision: int) -> RevocationIndex:
+        try:
+            payload = json.loads(payload_source)
+        except (TypeError, ValueError):
+            raise TrustUnavailable("revocation index contract") from None
+        if not isinstance(payload, dict):
+            raise TrustUnavailable("revocation index contract")
+        if payload.get("view_revision") != revision or payload.get("schema_version") != 1:
+            raise TrustUnavailable("revocation index revision mismatch")
+        revocations = payload.get("revocations")
+        if not isinstance(revocations, list):
+            raise TrustUnavailable("revocation index contract")
+        try:
+            return RevocationIndex.build(revocations, revision)
+        except (TrustContractError, ValueError):
+            raise TrustUnavailable("revocation index contract") from None
 
     @staticmethod
     def _watermark(view: Mapping[str, Any]) -> tuple[tuple[str, str, int], ...]:

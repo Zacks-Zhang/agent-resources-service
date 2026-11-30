@@ -8,6 +8,7 @@ import pytest
 from contract.plugin_trust.test_trust_evaluation import (
     AT,
     _anchor,
+    _anchors,
     _artifact,
     _policy,
     _revocation,
@@ -27,13 +28,17 @@ from ars.plugin_runtime.trust import (
     TrustUnavailable,
 )
 from ars.plugin_runtime.trust import decision as decision_module
-from ars.plugin_runtime.trust._view_builder import ViewSnapshot
+from ars.plugin_runtime.trust._view_builder import ViewBuilder, ViewSnapshot
 from ars.plugin_runtime.trust.contracts import digest_value
 from ars.plugin_runtime.trust.models import AcceptedTrustView, DecisionCacheKey
 
 
 class Verifier(SignatureVerifier):
+    def __init__(self) -> None:
+        self.view_calls = 0
+
     def verify_registry_view(self, payload: dict[str, Any], signature: str) -> bool:
+        self.view_calls += 1
         return signature == "header.payload.signature"
 
     def verify_policy(self, policy: dict[str, Any], signer_anchor_id: str, signature: str) -> bool:
@@ -55,6 +60,15 @@ class OneRowSession:
     async def execute(self, statement, parameters):
         del statement, parameters
         return Result(self.row)
+
+
+class SequencedSession:
+    def __init__(self, rows: list[tuple[Any, ...] | None]) -> None:
+        self.rows = rows
+
+    async def execute(self, statement, parameters):
+        del statement, parameters
+        return Result(self.rows.pop(0))
 
 
 def _index_and_view():
@@ -136,6 +150,21 @@ async def test_decision_reader_rejects_missing_stale_and_hash_mismatched_views()
             context=context,
         )
 
+    for payload in ("not-json", "[]", "{}", json.dumps({"view_revision": True})):
+        malformed = TrustDecisionService(
+            cast(
+                AsyncSession,
+                OneRowSession((2, payload, "sha256:" + "0" * 64)),
+            ),
+            Verifier(),
+        )
+        with pytest.raises(TrustUnavailable, match="signed view contract"):
+            await malformed.evaluate(
+                artifact=_artifact(),
+                signatures=[ArtifactSignature("key-a", "EdDSA")],
+                context=context,
+            )
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -164,9 +193,7 @@ async def test_decision_reader_rejects_malformed_envelope_before_cache_key(
 
 @pytest.mark.asyncio
 async def test_decision_reader_rejects_malformed_signature_evidence() -> None:
-    _, view = _index_and_view()
-    metadata = (2, json.dumps(view), digest_value(view))
-    service = TrustDecisionService(cast(AsyncSession, OneRowSession(metadata)), Verifier())
+    service = TrustDecisionService(cast(AsyncSession, OneRowSession(None)), Verifier())
 
     decision = await service.evaluate(
         artifact=_artifact(),
@@ -201,6 +228,100 @@ def _full_row(index: RevocationIndex, view: dict[str, Any]):
         [],
         "[]",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corruption", ["signature", "index_ref", "stored_index_ref"])
+async def test_corrupted_same_revision_view_is_rejected_before_decision_cache(
+    corruption: str,
+) -> None:
+    _, view = _index_and_view()
+    index = RevocationIndex.build(
+        [
+            _revocation(
+                "ARTIFACT",
+                "plugin-a",
+                plugin_id="plugin-a",
+                artifact_digest="sha256:" + "b" * 64,
+            )
+        ],
+        2,
+    )
+    view = {
+        **view,
+        "revocation_index_ref": index.ref,
+        "revocation_index_digest": index.digest,
+    }
+    policies = [_policy("SYSTEM", "SYSTEM")]
+    anchors = _anchors()
+    view["anchor_states"] = ViewBuilder._anchor_states(anchors)
+    valid_snapshot = (
+        2,
+        2,
+        json.dumps(view),
+        digest_value(view),
+        json.dumps(index.payload),
+        [json.dumps(item) for item in policies],
+        [json.dumps(item) for item in anchors],
+        json.dumps(view["scope_revisions"]),
+    )
+    metadata = (
+        2,
+        json.dumps(view),
+        digest_value(view),
+        json.dumps(index.payload),
+        index.ref,
+        index.digest,
+    )
+    corrupt_view = dict(view)
+    if corruption == "signature":
+        corrupt_view["registry_signature"] = "corrupt.signature.evidence"
+    elif corruption == "index_ref":
+        corrupt_view["revocation_index_ref"] = "plugin-trust:revocation-index:999"
+    corrupt_metadata = [
+        2,
+        json.dumps(corrupt_view),
+        digest_value(corrupt_view),
+        json.dumps(index.payload),
+        index.ref,
+        index.digest,
+    ]
+    if corruption == "stored_index_ref":
+        corrupt_metadata[4] = "plugin-trust:revocation-index:999"
+    session = SequencedSession(
+        [None, None, metadata, valid_snapshot, None, None, tuple(corrupt_metadata)]
+    )
+    verifier = Verifier()
+    service = TrustDecisionService(cast(AsyncSession, session), verifier)
+
+    first = await service.evaluate(
+        artifact=_artifact(),
+        signatures=[ArtifactSignature("key-a", "EdDSA")],
+        context=_context(),
+    )
+    assert first.code is DecisionCode.TRUSTED
+    calls_after_first = verifier.view_calls
+
+    with pytest.raises(TrustUnavailable):
+        await service.evaluate(
+            artifact=_artifact(),
+            signatures=[ArtifactSignature("key-a", "EdDSA")],
+            context=_context(),
+        )
+    if corruption == "signature":
+        assert verifier.view_calls > calls_after_first
+
+
+def test_index_payload_contract_rejects_invalid_json_and_revocations() -> None:
+    with pytest.raises(TrustUnavailable, match="contract"):
+        TrustDecisionService._index_from_payload("not-json", 2)
+    with pytest.raises(TrustUnavailable, match="contract"):
+        TrustDecisionService._index_from_payload("[]", 2)
+    with pytest.raises(TrustUnavailable, match="contract"):
+        TrustDecisionService._index_from_payload(
+            json.dumps({"schema_version": 1, "view_revision": 2, "revocations": [{}]}),
+            2,
+        )
 
 
 @pytest.mark.asyncio
@@ -275,19 +396,35 @@ def test_decision_cache_rejects_invalid_capacity_and_evicts_oldest() -> None:
     cache.put(
         first,
         decision,
-        view_revision=1,
+        view_fence=(1, "sha256:" + "9" * 64),
         revocation_watermark=(),
         valid_until=AT + timedelta(minutes=1),
     )
     cache.put(
         second,
         decision,
-        view_revision=1,
+        view_fence=(1, "sha256:" + "9" * 64),
         revocation_watermark=(),
         valid_until=AT + timedelta(minutes=1),
     )
-    assert cache.get(first, view_revision=1, revocation_watermark=(), now=AT) is None
-    assert cache.get(second, view_revision=1, revocation_watermark=(), now=AT) == decision
+    assert (
+        cache.get(
+            first,
+            view_fence=(1, "sha256:" + "9" * 64),
+            revocation_watermark=(),
+            now=AT,
+        )
+        is None
+    )
+    assert (
+        cache.get(
+            second,
+            view_fence=(1, "sha256:" + "9" * 64),
+            revocation_watermark=(),
+            now=AT,
+        )
+        == decision
+    )
 
 
 def test_decision_cache_validity_uses_policy_anchor_and_future_revocation() -> None:
