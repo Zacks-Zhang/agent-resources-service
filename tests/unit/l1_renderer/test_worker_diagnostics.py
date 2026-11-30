@@ -95,7 +95,7 @@ def test_serve_once_general_os_error_is_sanitized(
 ) -> None:
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: object(),
+        lambda limits: _capabilities(),
     )
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker._handle",
