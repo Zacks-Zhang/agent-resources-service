@@ -23,7 +23,7 @@ L1Renderer 的 contract：
 
 L1Renderer 支持 async context manager。close() 幂等；第一次 close 会拒绝所有新调用、使排队 job 返回 unavailable、向当前 worker 的进程组发送 SIGKILL 并等待回收。已经开始的并发调用按取消/close 语义结束，不得在 close 后启动新 worker。
 
-Linux 额外要求进程树由可信的 PID 1 init/reaper 托管。启动检测解析 `/proc/1/exe` 的真实路径，只有可执行文件 basename 在显式 allowlist、真实父目录属于可信系统目录、文件为 root 所有的普通文件且 group/world 不可写时才缓存 ready 身份。`/proc/1/comm` 与 `cmdline` 只保留作诊断，绝不能单独授予 ready。缓存包含真实路径、device、inode、mode 和 uid；`__aenter__`、`parse_yaml`、`compile`、`render` 在 spawn 前重新读取同一内核路径并要求完整身份不变。身份缺失、变化或不可信时固定返回 unavailable，不启动 worker，也不产生 child/PGID；close 仍幂等。worker 在进入 `_handle` 前再次执行 fresh detect。非 Linux 开发环境不要求 PID 1 reaper。
+Linux 额外要求进程树由可信的 PID 1 init/reaper 托管。启动检测解析 `/proc/1/exe` 的真实路径，只有可执行文件 basename 在显式 allowlist、真实父目录属于可信系统目录、文件为 root 所有的普通文件且 group/world 不可写时才缓存 ready 身份。`/proc/1/comm` 与 `cmdline` 只保留作诊断，绝不能单独授予 ready。缓存包含真实路径、device、inode、mode 和 uid；`__aenter__`、`parse_yaml`、`compile`、`render` 在 spawn 前重新读取同一内核路径并要求完整身份不变。身份缺失、变化或不可信时固定返回 unavailable，不启动 worker，也不产生 child/PGID；close 仍幂等。worker 在进入 `_handle` 前再次执行 fresh detect。GitHub-hosted runner 的测试适配只替换 capability 的读取来源，生产缓存身份 verifier 仍执行；真实 PID 1 断言只在显式 Docker `--init`/no-init 证据中成立。非 Linux 开发环境不要求 PID 1 reaper。
 
 parse_yaml 接受 UTF-8 str 或 bytes。非法 UTF-8、surrogate 或其他非文本输入返回 invalid_config。
 

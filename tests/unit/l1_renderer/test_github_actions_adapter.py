@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
-from integration.l1_renderer.ci_adapter import install_github_actions_pid1_adapter
+from integration.l1_renderer.ci_adapter import _SYNTHETIC_PID1, install_github_actions_pid1_adapter
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, supervisor
+from ars.plugin_runtime.l1.renderer import reaper as reaper_module
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability
 
 
@@ -47,6 +49,33 @@ async def test_ci_adapter_is_inert_off_github_and_production_gate_stays_strict(
 
     monkeypatch.setattr(supervisor.asyncio, "create_subprocess_exec", unexpected_spawn)
     assert not install_github_actions_pid1_adapter(monkeypatch, actual_ready=False)
+    renderer = L1Renderer()
+    with pytest.raises(RendererError) as error:
+        await renderer.parse_yaml("value: must-not-run\n")
+    await renderer.close()
+
+    assert error.value.code is ErrorCode.UNAVAILABLE
+    assert spawn_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_ci_adapter_keeps_production_reaper_identity_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert install_github_actions_pid1_adapter(monkeypatch, actual_ready=False)
+    monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
+    changed = replace(_SYNTHETIC_PID1, device=1)
+    monkeypatch.setattr(reaper_module, "detect_pid1_reaper", lambda: changed)
+    spawn_calls = 0
+
+    async def unexpected_spawn(*args: object, **kwargs: object) -> Any:
+        nonlocal spawn_calls
+        del args, kwargs
+        spawn_calls += 1
+        raise AssertionError("changed PID1 identity must block spawn")
+
+    monkeypatch.setattr(supervisor.asyncio, "create_subprocess_exec", unexpected_spawn)
     renderer = L1Renderer()
     with pytest.raises(RendererError) as error:
         await renderer.parse_yaml("value: must-not-run\n")
