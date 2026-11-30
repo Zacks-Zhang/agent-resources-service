@@ -14,6 +14,9 @@
   fence，不能当作六域事件的全局顺序。
 - SYSTEM、TENANT、CALLER 的 scope tuple 在数据库和 RLS 中采用同一 canonical 规则；replay
   非空页尾部短读、损坏 view/index 或 decision cache 前的签名失效均 fail-closed。
+- request receipt 以 owner tenant 分域；派生 audit/outbox/view/index/consumer 事实通过含
+  owner/scope/identity 的复合外键绑定上游。replay 必须同时匹配持久 digest、JCS bytes、
+  payload scope/seq 与 SQL row identity。
 - 策略取 SYSTEM、TENANT、CALLER 的交集，撤销取并集；下层策略不能恢复上层撤销。
   SUSPENDED、WITHDRAWN、未知、过期和无法验证都不能产生正信任。
 

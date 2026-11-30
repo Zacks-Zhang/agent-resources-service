@@ -71,7 +71,7 @@ async def test_postgres_consumer_gap_duplicate_and_conflict_do_not_advance(
         ).status is EventStatus.DUPLICATE
 
         conflict = deepcopy(events[1])
-        conflict["event_id"] = "different-event-id"
+        conflict["subject_id"] = "different-subject"
         result = await consumer.deliver(conflict, owner_tenant_id="SYSTEM")
         assert result.status is EventStatus.INTEGRITY_CONFLICT
         assert result.expected == EXPECTED_CONFLICT_SEQUENCE

@@ -349,6 +349,24 @@ def test_consumer_rejects_missing_owner_tenant_context() -> None:
     assert result.status is EventStatus.INVALID
 
 
+def test_consumer_rejects_noncanonical_scope_identity_without_advancing_state() -> None:
+    consumer = TrustEventConsumer()
+    consumer.observe_view(4)
+    invalid_events = (
+        {**_event(revision=5), "scope_id": "tenant-a"},
+        {**_event(revision=5), "scope_id": "SYSTEM"},
+        {**_event(revision=5), "scope_type": "TENANT", "scope_id": "tenant-a"},
+    )
+
+    for index, event in enumerate(invalid_events):
+        event["event_id"] = f"invalid-scope-{index}"
+        assert consumer.apply(event, owner_tenant_id="tenant-b").status is EventStatus.INVALID
+
+    assert consumer.trust_view_revision == VIEW_REVISION_FOUR
+    assert consumer.last_applied == 0
+    assert consumer.pending_gap is None
+
+
 def test_gap_blocks_one_scope_and_replay_applies_contiguous_pages_once() -> None:
     consumer = TrustEventConsumer()
     consumer.observe_view(3)

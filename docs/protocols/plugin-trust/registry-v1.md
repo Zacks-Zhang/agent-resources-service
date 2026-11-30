@@ -13,7 +13,8 @@
   outbox、audit、signed view 和派生撤销索引；`publish_view` 是持有 signer 的权威侧入口。
 - `TrustDecisionService`：消费已发布 signed view，只持有 verifier，不持有 signer；它先从
   head/view 元数据校验 revision、签名、内容寻址索引和 payload hash，之后才查询有界 decision
-  cache，并按 view payload hash 使用已验证 snapshot。
+  cache，并按 view payload hash 使用已验证 snapshot。每个 `(tenant_id, caller_id)` 保存本次
+  service 生命周期内已观察的最高 revision；更低的自洽 view 一律 fail-closed，不能恢复已观察撤销。
 - `PluginTrustEvaluator`：只读取已验证 view 对应的 policy、anchor、revocation 和 artifact
   signature evidence，返回封闭的 `TrustDecision`。
 - `RevocationIndex`：生成并校验内容寻址撤销索引。
@@ -21,7 +22,8 @@
 - `TrustDecisionCache`：按完整 caller、plugin、digest、signer 集、runtime 和 policy digest
   缓存结论；revision/watermark 变化后旧正缓存不可命中。
 - `TrustEventStore`、`TrustConsumerRepository` 和 `TrustEventConsumer`：分页 replay、
-  去重、seq identity 校验、gap 暂停和单 scope 单调应用。
+  去重、seq identity 校验、gap 暂停和单 scope 单调应用；持久 replay 同时核验 row identity、
+  payload scope/seq、RFC8785 JCS bytes 和 digest。
 
 `TrustRegistry` 不自行 commit。每次写入使用调用方事务中的 savepoint；任何一步失败都会回滚
 该次 mutation，不会留下单独提交的 fact、head、event、outbox、audit、view 或 receipt。
@@ -40,7 +42,7 @@
 | `scope_heads` | `(scope_type, scope_id, owner_tenant_id)` 内的连续 `trust_seq`；每个 scoped 表同时用 `scope_identity_canonical` 固化 SYSTEM、TENANT、CALLER 元组的唯一合法关系。 |
 | `policies`、`anchors`、`revocations` | 追加式权威事实；保存原始 payload、JCS bytes 和 payload digest。 |
 | `anchor_identities` | 固定 anchor 的 scope、kind、fingerprint、parent 和有效时间，阻止同一 ID 改写身份。 |
-| `request_receipts` | `request_id` 对应的语义 digest 和原结果；精确重放不再产生副作用。 |
+| `request_receipts` | `(owner_tenant_id, request_id)` 对应的语义 digest 和原结果；SYSTEM、tenant 与不同 tenant 的 request 命名空间互相独立。 |
 | `events`、`outbox` | 同事务 event payload 与待发布记录。 |
 | `audit_records` | 与 event、scope、revision、actor 和 request digest 关联的追加式审计。 |
 | `views`、`revocation_index_entries` | 已签名 view 快照及该 view 实际包含的撤销条目。 |
@@ -48,8 +50,8 @@
 
 一次 mutation 的顺序为：
 
-1. 在 transaction-scoped advisory lock 下检查 `request_id` receipt；语义相同的重放直接返回，
-   request 相同而 operation、scope 或 payload 不同的请求拒绝。
+1. 在按 `owner_tenant_id + request_id` 分域的 transaction-scoped advisory lock 下检查 receipt；
+   语义相同的重放直接返回，同一 owner 内 request 相同而 operation、scope 或 payload 不同的请求拒绝。
 2. 校验 F02 schema、scope、anchor parent/immutability 与合法状态迁移、policy
    signer/allowed anchors/线性版本，以及 key/root revocation 与已注册 anchor identity 的精确
    绑定。`STAGED` 可以进入 `ACTIVE`/`RETIRING`，`ACTIVE` 可以进入 `RETIRING`，两者可转为
@@ -58,8 +60,9 @@
 3. 锁定 `registry_heads` 并递增全局 `view_revision`，再对目标 scope 加锁并递增连续
    `trust_seq`。policy/revocation payload 中的 `trust_seq` 必须等于分配值。
 4. 在同一 savepoint 内写 fact、event、outbox、audit、request receipt。若已有有效 policy，
-   再由 `RegistrySigner` 生成 view signature，写入 signed view、完整内容寻址撤销索引和可查询
-   entries。需要某 caller 的消费视图时，权威侧显式调用 `publish_view`；消费方
+   再由 `RegistrySigner` 生成 view signature，先写 `(view_revision, owner_tenant_id)` revision
+   记录，再写 signed view、完整内容寻址撤销索引和可查询 entries。需要某 caller 的消费视图时，
+   权威侧显式调用 `publish_view`；消费方
    `TrustDecisionService` 不接受 signer。
 5. 退出 savepoint 后才由调用方提交。数据库错误归并为无敏感正文的固定异常；并发失败者不会
    获得真实事件中的连续 seq。
@@ -131,6 +134,8 @@ event 的 `trust_seq` 只在 `(scope_type, scope_id, owner_tenant_id)` 连续，
 - 从 `last_applied + 1` 开始逐页 replay；遇到首条缺口或无法证明保留边界时失败关闭。
 - replay 页即使非空，其最后返回的 seq 也必须覆盖本次查询应有的
   `min(stored_head, after_seq + limit)` 边界；尾部短读同样失败关闭。
+- replay 返回前对每行校验 SQL row 的 `trust_seq`、payload 内 scope/seq、持久 `payload_hash`、
+  `payload_jcs` 与重新 canonicalize 的 bytes/source；任一篡改均失败关闭并禁止写入 consumer inbox。
 - 已应用 seq 没有 inbox 证据：拒绝并记录冲突，不能把“查不到”当作未发生。
 - 更低或更旧的 event/view 不能让本地取消撤销状态。正缓存键包含 tenant/caller、plugin、
   artifact digest、envelope signer set、实际 signature `(anchor_id, algorithm)` 集、trust level、
@@ -158,11 +163,17 @@ event 的 `trust_seq` 只在 `(scope_type, scope_id, owner_tenant_id)` 连续，
 - TENANT 事实只对相同 tenant 的 caller 可见；TENANT 管理写要求 caller context 为 `*`。
 - CALLER 事实只对同一 tenant + caller 可见和可写。
 - 内存 `TrustEventConsumer` 的 cursor、event identity 和 gap 状态以
-  `(owner_tenant_id, scope_type, scope_id)` 为键；持久化 consumer 的 cursor/inbox/gap/conflict
-  查询也显式绑定 `owner_tenant_id`。
+  `(owner_tenant_id, scope_type, scope_id)` 为键，并复用持久层 canonical scope 规则；持久化
+  consumer 的 cursor/inbox/gap/conflict 查询也显式绑定 `owner_tenant_id`。
 - 缺少、空或不完整 context 时 RLS 返回零行，跨 scope 写入被 `WITH CHECK` 拒绝。
 - `plugin_trust_app` 只有读权限；`plugin_trust_admin` 只获得运行所需 DML，事实表不可更新或
   删除。迁移角色与应用角色不继承。
+
+event 来源事实通过含 `owner_tenant_id` 与 scope/seq/event identity 的复合外键约束
+audit/outbox/request receipt/consumer 证据；view 通过 `view_revisions` 保留历史 revision 上游，
+revocation index 同时指向 view 和实际 revocation；consumer cursor 指向 scope head，
+inbox/gap/conflict 指向 cursor 与 event。孤立派生行、跨 tenant 引用及非法 inbox digest 均由
+PostgreSQL 拒绝。
 
 ## 迁移和回滚
 
@@ -182,6 +193,13 @@ uv run python -m migrations._runner \
 漂移失败。回滚应用代码可以恢复旧调用方；已提交的 policy、anchor、revocation、event、audit
 和 consumer 证据不得删除回退。删除安全事实、复用旧 view 或恢复历史 verified 会重新打开
 撤销窗口，禁止作为回滚手段。需要纠正事实时追加新 policy/anchor/revocation。
+
+## Gherkin 验收路径
+
+`features/kernel/plugin_trust.feature` 的 13 个场景均绑定真实 PostgreSQL 16 fixture。最近三个
+原子性、RLS 和并发场景使用对应集成测试；前十个场景各自额外执行与其主题对应的真实
+`TrustRegistry`/`TrustDecisionService`/`TrustEventStore`/`TrustConsumerRepository` 路径。
+内存 evaluator/consumer 断言只补充纯逻辑边界，不单独构成 PostgreSQL/registry 验收证据。
 
 ## 文档影响
 

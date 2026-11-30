@@ -105,11 +105,14 @@ CREATE TABLE plugin_trust.anchor_identities (
         OR kind = 'SIGNING_KEY' AND parent_anchor_id IS NOT NULL),
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
-    )
+    ),
+    CONSTRAINT anchor_identity_scope_fk FOREIGN KEY (
+        scope_type, scope_id, owner_tenant_id
+    ) REFERENCES plugin_trust.scope_heads (scope_type, scope_id, owner_tenant_id)
 );
 
 CREATE TABLE plugin_trust.request_receipts (
-    request_id text COLLATE "C" PRIMARY KEY CHECK (request_id <> ''),
+    request_id text COLLATE "C" NOT NULL CHECK (request_id <> ''),
     scope_type text COLLATE "C" NOT NULL CHECK (scope_type IN ('SYSTEM', 'TENANT', 'CALLER')),
     scope_id text COLLATE "C" NOT NULL CHECK (scope_id <> ''),
     owner_tenant_id text COLLATE "C" NOT NULL CHECK (owner_tenant_id <> ''),
@@ -120,6 +123,7 @@ CREATE TABLE plugin_trust.request_receipts (
     view_revision bigint NOT NULL CHECK (view_revision >= 1),
     result_source text COLLATE "C" NOT NULL,
     created_at timestamptz NOT NULL,
+    PRIMARY KEY (owner_tenant_id, request_id),
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
     )
@@ -151,7 +155,9 @@ CREATE TABLE plugin_trust.policies (
     UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq),
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
-    )
+    ),
+    CONSTRAINT policy_scope_fk FOREIGN KEY (scope_type, scope_id, owner_tenant_id)
+        REFERENCES plugin_trust.scope_heads (scope_type, scope_id, owner_tenant_id)
 );
 
 CREATE TABLE plugin_trust.anchors (
@@ -188,7 +194,9 @@ CREATE TABLE plugin_trust.anchors (
     UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq),
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
-    )
+    ),
+    CONSTRAINT anchor_scope_fk FOREIGN KEY (scope_type, scope_id, owner_tenant_id)
+        REFERENCES plugin_trust.scope_heads (scope_type, scope_id, owner_tenant_id)
 );
 
 CREATE TABLE plugin_trust.revocations (
@@ -227,9 +235,12 @@ CREATE TABLE plugin_trust.revocations (
         OR subject_type = 'POLICY'
         AND plugin_id IS NULL AND artifact_digest IS NULL AND anchor_fingerprint IS NULL),
     UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq),
+    UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq, revocation_id),
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
-    )
+    ),
+    CONSTRAINT revocation_scope_fk FOREIGN KEY (scope_type, scope_id, owner_tenant_id)
+        REFERENCES plugin_trust.scope_heads (scope_type, scope_id, owner_tenant_id)
 );
 
 CREATE TABLE plugin_trust.events (
@@ -253,7 +264,23 @@ CREATE TABLE plugin_trust.events (
     UNIQUE (event_id),
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
-    )
+    ),
+    UNIQUE (scope_type, scope_id, owner_tenant_id, trust_seq, event_id),
+    CONSTRAINT event_scope_fk FOREIGN KEY (scope_type, scope_id, owner_tenant_id)
+        REFERENCES plugin_trust.scope_heads (scope_type, scope_id, owner_tenant_id)
+);
+
+CREATE TABLE plugin_trust.view_revisions (
+    view_revision bigint NOT NULL CHECK (view_revision >= 1),
+    owner_tenant_id text COLLATE "C" NOT NULL CHECK (owner_tenant_id <> ''),
+    PRIMARY KEY (view_revision, owner_tenant_id)
+);
+
+ALTER TABLE plugin_trust.request_receipts
+ADD CONSTRAINT request_receipt_event_fk FOREIGN KEY (
+    scope_type, scope_id, owner_tenant_id, trust_seq, event_id
+) REFERENCES plugin_trust.events (
+    scope_type, scope_id, owner_tenant_id, trust_seq, event_id
 );
 
 CREATE TABLE plugin_trust.audit_records (
@@ -271,6 +298,11 @@ CREATE TABLE plugin_trust.audit_records (
     occurred_at timestamptz NOT NULL,
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    ),
+    CONSTRAINT audit_source_event_fk FOREIGN KEY (
+        scope_type, scope_id, owner_tenant_id, trust_seq, event_id
+    ) REFERENCES plugin_trust.events (
+        scope_type, scope_id, owner_tenant_id, trust_seq, event_id
     )
 );
 
@@ -286,6 +318,11 @@ CREATE TABLE plugin_trust.outbox (
     published_at timestamptz,
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    ),
+    CONSTRAINT outbox_source_event_fk FOREIGN KEY (
+        scope_type, scope_id, owner_tenant_id, trust_seq, event_id
+    ) REFERENCES plugin_trust.events (
+        scope_type, scope_id, owner_tenant_id, trust_seq, event_id
     )
 );
 
@@ -312,7 +349,9 @@ CREATE TABLE plugin_trust.views (
         plugin_trust.scope_identity_valid(
             context_scope_type, context_scope_id, owner_tenant_id
         )
-    )
+    ),
+    CONSTRAINT views_revision_fk FOREIGN KEY (view_revision, owner_tenant_id)
+        REFERENCES plugin_trust.view_revisions (view_revision, owner_tenant_id)
 );
 
 CREATE TABLE plugin_trust.revocation_index_entries (
@@ -329,6 +368,7 @@ CREATE TABLE plugin_trust.revocation_index_entries (
     artifact_digest text COLLATE "C",
     anchor_fingerprint text COLLATE "C",
     effective_at timestamptz NOT NULL,
+    fact_owner_tenant_id text COLLATE "C" NOT NULL,
     trust_seq bigint NOT NULL,
     PRIMARY KEY (
         view_revision, context_scope_type, context_scope_id,
@@ -338,6 +378,21 @@ CREATE TABLE plugin_trust.revocation_index_entries (
         plugin_trust.scope_identity_valid(
             context_scope_type, context_scope_id, owner_tenant_id
         )
+    ),
+    CONSTRAINT fact_scope_identity_canonical CHECK (
+        plugin_trust.scope_identity_valid(
+            scope_type, scope_id, fact_owner_tenant_id
+        )
+    ),
+    CONSTRAINT revocation_index_view_fk FOREIGN KEY (
+        view_revision, context_scope_type, context_scope_id, owner_tenant_id
+    ) REFERENCES plugin_trust.views (
+        view_revision, context_scope_type, context_scope_id, owner_tenant_id
+    ),
+    CONSTRAINT revocation_index_revocation_fk FOREIGN KEY (
+        scope_type, scope_id, fact_owner_tenant_id, trust_seq, revocation_id
+    ) REFERENCES plugin_trust.revocations (
+        scope_type, scope_id, owner_tenant_id, trust_seq, revocation_id
     )
 );
 
@@ -350,7 +405,9 @@ CREATE TABLE plugin_trust.consumer_cursors (
     PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id),
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
-    )
+    ),
+    CONSTRAINT consumer_cursor_scope_fk FOREIGN KEY (scope_type, scope_id, owner_tenant_id)
+        REFERENCES plugin_trust.scope_heads (scope_type, scope_id, owner_tenant_id)
 );
 
 CREATE TABLE plugin_trust.consumer_inbox (
@@ -360,11 +417,21 @@ CREATE TABLE plugin_trust.consumer_inbox (
     owner_tenant_id text COLLATE "C" NOT NULL,
     trust_seq bigint NOT NULL,
     event_id text COLLATE "C" NOT NULL,
-    payload_hash text COLLATE "C" NOT NULL,
+    payload_hash text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(payload_hash)),
     PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id, trust_seq),
     UNIQUE (consumer_name, owner_tenant_id, event_id),
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    ),
+    CONSTRAINT consumer_inbox_cursor_fk FOREIGN KEY (
+        consumer_name, scope_type, scope_id, owner_tenant_id
+    ) REFERENCES plugin_trust.consumer_cursors (
+        consumer_name, scope_type, scope_id, owner_tenant_id
+    ),
+    CONSTRAINT consumer_inbox_event_fk FOREIGN KEY (
+        scope_type, scope_id, owner_tenant_id, trust_seq, event_id
+    ) REFERENCES plugin_trust.events (
+        scope_type, scope_id, owner_tenant_id, trust_seq, event_id
     )
 );
 
@@ -376,10 +443,20 @@ CREATE TABLE plugin_trust.consumer_gaps (
     observed_seq bigint NOT NULL,
     expected_seq bigint NOT NULL,
     event_id text COLLATE "C" NOT NULL,
-    payload_hash text COLLATE "C" NOT NULL,
+    payload_hash text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(payload_hash)),
     PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id, observed_seq),
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    ),
+    CONSTRAINT consumer_gap_cursor_fk FOREIGN KEY (
+        consumer_name, scope_type, scope_id, owner_tenant_id
+    ) REFERENCES plugin_trust.consumer_cursors (
+        consumer_name, scope_type, scope_id, owner_tenant_id
+    ),
+    CONSTRAINT consumer_gap_event_fk FOREIGN KEY (
+        scope_type, scope_id, owner_tenant_id, observed_seq, event_id
+    ) REFERENCES plugin_trust.events (
+        scope_type, scope_id, owner_tenant_id, trust_seq, event_id
     )
 );
 
@@ -390,11 +467,21 @@ CREATE TABLE plugin_trust.consumer_conflicts (
     owner_tenant_id text COLLATE "C" NOT NULL,
     observed_seq bigint NOT NULL,
     event_id text COLLATE "C" NOT NULL,
-    payload_hash text COLLATE "C" NOT NULL,
+    payload_hash text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(payload_hash)),
     reason_code text COLLATE "C" NOT NULL,
     PRIMARY KEY (consumer_name, scope_type, scope_id, owner_tenant_id, observed_seq),
     CONSTRAINT scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(scope_type, scope_id, owner_tenant_id)
+    ),
+    CONSTRAINT consumer_conflict_cursor_fk FOREIGN KEY (
+        consumer_name, scope_type, scope_id, owner_tenant_id
+    ) REFERENCES plugin_trust.consumer_cursors (
+        consumer_name, scope_type, scope_id, owner_tenant_id
+    ),
+    CONSTRAINT consumer_conflict_event_fk FOREIGN KEY (
+        scope_type, scope_id, owner_tenant_id, observed_seq, event_id
+    ) REFERENCES plugin_trust.events (
+        scope_type, scope_id, owner_tenant_id, trust_seq, event_id
     )
 );
 
@@ -440,6 +527,30 @@ BEGIN
 END;
 $rls$;
 
+ALTER TABLE plugin_trust.view_revisions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE plugin_trust.view_revisions FORCE ROW LEVEL SECURITY;
+CREATE POLICY caller_isolation ON plugin_trust.view_revisions FOR ALL TO plugin_trust_admin
+USING (
+    plugin_trust.configured_setting('app.tenant_id') IS NOT NULL
+    AND plugin_trust.configured_setting('app.caller_id') IS NOT NULL
+    AND (
+        owner_tenant_id = 'SYSTEM'
+        OR owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
+    )
+)
+WITH CHECK (
+    owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
+);
+CREATE POLICY caller_read ON plugin_trust.view_revisions FOR SELECT TO plugin_trust_app
+USING (
+    plugin_trust.configured_setting('app.tenant_id') IS NOT NULL
+    AND plugin_trust.configured_setting('app.caller_id') IS NOT NULL
+    AND (
+        owner_tenant_id = 'SYSTEM'
+        OR owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
+    )
+);
+
 ALTER TABLE plugin_trust.views ENABLE ROW LEVEL SECURITY;
 ALTER TABLE plugin_trust.views FORCE ROW LEVEL SECURITY;
 CREATE POLICY caller_isolation ON plugin_trust.views FOR ALL TO plugin_trust_admin
@@ -465,6 +576,7 @@ GRANT SELECT, INSERT ON plugin_trust.policies, plugin_trust.anchors, plugin_trus
 GRANT SELECT, INSERT ON plugin_trust.events, plugin_trust.audit_records TO plugin_trust_admin;
 GRANT SELECT, INSERT, UPDATE ON plugin_trust.outbox TO plugin_trust_admin;
 GRANT SELECT, INSERT, UPDATE ON plugin_trust.views TO plugin_trust_admin;
+GRANT SELECT, INSERT ON plugin_trust.view_revisions TO plugin_trust_admin;
 GRANT SELECT, INSERT ON plugin_trust.revocation_index_entries TO plugin_trust_admin;
 GRANT SELECT, INSERT, UPDATE ON plugin_trust.scope_heads, plugin_trust.consumer_cursors TO plugin_trust_admin;
 GRANT SELECT, INSERT ON plugin_trust.consumer_inbox, plugin_trust.consumer_conflicts TO plugin_trust_admin;

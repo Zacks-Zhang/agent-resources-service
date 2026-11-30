@@ -67,6 +67,13 @@ class TrustScope:
     def key(self) -> tuple[str, str]:
         return self.scope_type.value, self.scope_id
 
+    def canonical_for_owner(self, owner_tenant_id: str) -> bool:
+        if self.scope_type is TrustScopeType.SYSTEM:
+            return self.scope_id == "SYSTEM" and owner_tenant_id == "SYSTEM"
+        if self.scope_type is TrustScopeType.TENANT:
+            return self.scope_id == owner_tenant_id
+        return bool(owner_tenant_id)
+
 
 @dataclass(frozen=True, slots=True)
 class ArtifactSignature:

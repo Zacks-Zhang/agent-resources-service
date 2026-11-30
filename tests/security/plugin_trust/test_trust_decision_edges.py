@@ -325,6 +325,69 @@ def test_index_payload_contract_rejects_invalid_json_and_revocations() -> None:
 
 
 @pytest.mark.asyncio
+async def test_persistent_service_rejects_observed_revision_rollback() -> None:
+    policies = [_policy("SYSTEM", "SYSTEM")]
+    anchors = _anchors()
+    rev2_index, rev2_view = _index_and_view()
+    rev2_view["anchor_states"] = ViewBuilder._anchor_states(anchors)
+    rev1_index = RevocationIndex.build([], 1)
+    rev1_view = {
+        **rev2_view,
+        "view_revision": 1,
+        "scope_revisions": [{"scope_type": "SYSTEM", "scope_id": "SYSTEM", "trust_seq": 1}],
+        "revocation_watermark": [{"scope_type": "SYSTEM", "scope_id": "SYSTEM", "trust_seq": 1}],
+        "revocation_index_ref": rev1_index.ref,
+        "revocation_index_digest": rev1_index.digest,
+    }
+
+    def metadata(revision: int, view: dict[str, Any], index: RevocationIndex):
+        return (
+            revision,
+            json.dumps(view),
+            digest_value(view),
+            json.dumps(index.payload),
+            index.ref,
+            index.digest,
+        )
+
+    def snapshot(revision: int, view: dict[str, Any], index: RevocationIndex):
+        return (
+            revision,
+            revision,
+            json.dumps(view),
+            digest_value(view),
+            json.dumps(index.payload),
+            [json.dumps(item) for item in policies],
+            [json.dumps(item) for item in anchors],
+            json.dumps(view["scope_revisions"]),
+        )
+
+    session = SequencedSession(
+        [
+            None,
+            None,
+            metadata(2, rev2_view, rev2_index),
+            snapshot(2, rev2_view, rev2_index),
+            None,
+            None,
+            metadata(1, rev1_view, rev1_index),
+            snapshot(1, rev1_view, rev1_index),
+        ]
+    )
+    service = TrustDecisionService(cast(AsyncSession, session), Verifier())
+    request = {
+        "artifact": _artifact(),
+        "signatures": [ArtifactSignature("key-a", "EdDSA")],
+        "context": _context(),
+    }
+
+    first = await service.evaluate(**request)
+    assert first.code is DecisionCode.ARTIFACT_REVOKED
+    with pytest.raises(TrustUnavailable, match="revision cannot roll back|view_revision"):
+        await service.evaluate(**request)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["missing", "revision", "index", "contract", "facts"])
 async def test_decision_reader_snapshot_corruption_fails_closed(failure: str) -> None:
     index, view = _index_and_view()

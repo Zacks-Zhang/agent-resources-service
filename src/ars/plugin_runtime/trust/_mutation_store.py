@@ -132,10 +132,18 @@ class TrustMutationStore:
                 await set_context(self.session, context.tenant_id, context.caller_id)
                 await self.session.execute(
                     text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-                    {"key": f"plugin-trust-request:{command.request_id}"},
+                    {
+                        "key": (
+                            f"plugin-trust-request:{context.owner_tenant_id}:{command.request_id}"
+                        )
+                    },
                 )
                 replay = await existing_receipt(
-                    self.session, command.request_id, request_digest, command.operation
+                    self.session,
+                    command.request_id,
+                    request_digest,
+                    command.operation,
+                    context.owner_tenant_id,
                 )
                 if replay is not None:
                     return replay

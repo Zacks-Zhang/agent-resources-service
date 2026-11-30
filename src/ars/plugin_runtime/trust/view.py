@@ -260,13 +260,16 @@ class TrustEventConsumer:
             validated = validate_event(event)
         except TrustContractError:
             return EventResult(EventStatus.INVALID, reason="event contract rejected")
+        scope = TrustScope(cast(str, validated["scope_type"]), cast(str, validated["scope_id"]))
+        if not scope.canonical_for_owner(owner_tenant_id):
+            return EventResult(EventStatus.INVALID, reason="scope identity invalid")
         self._trust_view_revision = max(
             self._trust_view_revision, cast(int, validated["trust_view_revision"])
         )
         key = (
             owner_tenant_id,
-            cast(str, validated["scope_type"]),
-            cast(str, validated["scope_id"]),
+            scope.scope_type.value,
+            scope.scope_id,
         )
         state = self._scopes.setdefault(key, _ConsumerScope())
         classified = self._classify(state, validated)

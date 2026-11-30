@@ -4,6 +4,7 @@ import json
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from threading import RLock
 from typing import Any, cast
 
 from sqlalchemy import text
@@ -48,6 +49,8 @@ class TrustDecisionService:
         self._verified: OrderedDict[
             tuple[str, str, int, str], tuple[AcceptedTrustView, ViewSnapshot]
         ] = OrderedDict()
+        self._max_revisions: dict[tuple[str, str], int] = {}
+        self._revision_lock = RLock()
 
     async def evaluate(
         self,
@@ -63,6 +66,7 @@ class TrustDecisionService:
         now = context.now
         await self._set_context(context)
         accepted, revision, payload_hash = await self._view_metadata(context, now=now)
+        self._observe_revision(context, revision)
         view = accepted.payload
         cache_key = self._cache_key(context, envelope, evidence, view)
         watermark = self._watermark(view)
@@ -320,6 +324,14 @@ class TrustDecisionService:
         self._verified.move_to_end(key)
         if len(self._verified) > _MAX_VERIFIED_VIEWS:
             self._verified.popitem(last=False)
+
+    def _observe_revision(self, context: EvaluationContext, revision: int) -> None:
+        key = (context.tenant_id, context.caller_id)
+        with self._revision_lock:
+            previous = self._max_revisions.get(key, 0)
+            if revision < previous:
+                raise TrustUnavailable("view revision cannot roll back")
+            self._max_revisions[key] = revision
 
     @staticmethod
     def _decision_valid_until(snapshot: ViewSnapshot, now: datetime) -> datetime:

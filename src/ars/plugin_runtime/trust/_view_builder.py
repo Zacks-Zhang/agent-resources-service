@@ -177,6 +177,16 @@ class ViewBuilder:
         await self.session.execute(
             text(
                 """
+                INSERT INTO plugin_trust.view_revisions (view_revision, owner_tenant_id)
+                VALUES (:revision, :owner_tenant_id)
+                ON CONFLICT DO NOTHING
+                """
+            ),
+            values,
+        )
+        await self.session.execute(
+            text(
+                """
                 INSERT INTO plugin_trust.views (
                     view_revision, context_scope_type, context_scope_id,
                     owner_tenant_id, payload_source, payload_jcs, payload_hash,
@@ -214,12 +224,12 @@ class ViewBuilder:
                         view_revision, context_scope_type, context_scope_id,
                         owner_tenant_id, revocation_id, scope_type, scope_id,
                         subject_type, subject_id, plugin_id, artifact_digest,
-                        anchor_fingerprint, effective_at, trust_seq
+                        anchor_fingerprint, effective_at, fact_owner_tenant_id, trust_seq
                     ) VALUES (
                         :revision, :context_scope_type, :context_scope_id,
                         :owner_tenant_id, :revocation_id, :scope_type, :scope_id,
                         :subject_type, :subject_id, :plugin_id, :artifact_digest,
-                        :anchor_fingerprint, :effective_at, :trust_seq
+                        :anchor_fingerprint, :effective_at, :fact_owner_tenant_id, :trust_seq
                     ) ON CONFLICT DO NOTHING
                     """
                 ),
@@ -235,6 +245,9 @@ class ViewBuilder:
                     "anchor_fingerprint": item["anchor_fingerprint"],
                     "effective_at": datetime.fromisoformat(
                         item["effective_at"].replace("Z", "+00:00")
+                    ),
+                    "fact_owner_tenant_id": (
+                        "SYSTEM" if item["scope_type"] == "SYSTEM" else context.owner_tenant_id
                     ),
                     "trust_seq": item["trust_seq"],
                 },

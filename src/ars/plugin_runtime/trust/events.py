@@ -8,7 +8,9 @@ from sqlalchemy import text
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .contracts import digest_value, validate_event
+from ars.contracts.canonicalization import canonical_bytes
+
+from .contracts import TrustContractError, digest_value, validate_event
 from .errors import RegistryIntegrityError, SequenceConflict
 from .models import EventResult, EventStatus, TrustScope
 
@@ -53,7 +55,8 @@ class TrustEventStore:
             await self.session.execute(
                 text(
                     """
-                    SELECT trust_seq, payload_source FROM plugin_trust.events
+                    SELECT trust_seq, payload_source, payload_hash, payload_jcs
+                    FROM plugin_trust.events
                     WHERE scope_type = :scope_type AND scope_id = :scope_id
                       AND owner_tenant_id = :owner_tenant_id
                       AND trust_seq > :after_seq
@@ -69,16 +72,36 @@ class TrustEventStore:
                 },
             )
         )
-        events = [json.loads(row[1]) for row in rows]
         expected = after_seq + 1
-        for row, _event in zip(rows, events, strict=True):
+        events = []
+        for row in rows:
             if row[0] != expected or row[0] > head:
                 raise SequenceConflict()
+            events.append(self._validated_event(row, scope))
             expected += 1
         coverage_end = min(head, after_seq + limit)
         if (not events and after_seq != head) or (events and cast(int, rows[-1][0]) < coverage_end):
             raise SequenceConflict()
         return events
+
+    @staticmethod
+    def _validated_event(row: tuple[Any, ...], scope: TrustScope) -> dict[str, Any]:
+        try:
+            source = json.loads(row[1])
+            event = validate_event(source)
+        except (TrustContractError, TypeError, ValueError):
+            raise RegistryIntegrityError("XX001") from None
+        canonical = canonical_bytes(event)
+        if (
+            event["scope_type"] != scope.scope_type.value
+            or event["scope_id"] != scope.scope_id
+            or event["trust_seq"] != row[0]
+            or row[2] != digest_value(event)
+            or row[3] != canonical
+            or row[1] != canonical.decode("utf-8")
+        ):
+            raise RegistryIntegrityError("XX001")
+        return event
 
     @staticmethod
     def _check_replay_input(after_seq: int, limit: int) -> None:

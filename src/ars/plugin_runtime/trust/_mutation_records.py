@@ -156,7 +156,11 @@ async def insert_audit(
 
 
 async def existing_receipt(
-    session: AsyncSession, request_id: str, request_digest: str, operation: str
+    session: AsyncSession,
+    request_id: str,
+    request_digest: str,
+    operation: str,
+    owner_tenant_id: str,
 ) -> MutationResult | None:
     row = (
         (
@@ -164,10 +168,11 @@ async def existing_receipt(
                 text(
                     """
                 SELECT payload_digest, operation, result_source
-                FROM plugin_trust.request_receipts WHERE request_id = :request_id
+                FROM plugin_trust.request_receipts
+                WHERE owner_tenant_id = :owner_tenant_id AND request_id = :request_id
                 """
                 ),
-                {"request_id": request_id},
+                {"owner_tenant_id": owner_tenant_id, "request_id": request_id},
             )
         )
         .mappings()
@@ -192,8 +197,11 @@ async def remember_receipt(
 ) -> None:
     event = (
         await session.execute(
-            text("SELECT scope_type, scope_id FROM plugin_trust.events WHERE event_id = :event_id"),
-            {"event_id": result.event_id},
+            text(
+                "SELECT scope_type, scope_id FROM plugin_trust.events "
+                "WHERE owner_tenant_id = :owner_tenant_id AND event_id = :event_id"
+            ),
+            {"owner_tenant_id": metadata.owner_tenant_id, "event_id": result.event_id},
         )
     ).one()
     source = json.dumps(
