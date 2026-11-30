@@ -213,6 +213,8 @@ def _cache_key(caller: str = "caller-a") -> DecisionCacheKey:
         plugin_id="plugin-a",
         artifact_digest="sha256:" + "a" * 64,
         signer_anchor_ids=("key-a",),
+        signature_evidence=(("key-a", "EdDSA"),),
+        trust_level="REVIEWED_TRUSTED",
         runtime="L2_APKG",
         policy_digests=("sha256:" + "b" * 64,),
     )
@@ -222,17 +224,38 @@ def test_positive_cache_is_bound_to_revision_watermark_and_full_scope() -> None:
     cache = TrustDecisionCache()
     key = _cache_key()
     decision = TrustDecision.trusted(("key-a",))
-    cache.put(key, decision, view_revision=2, revocation_watermark=(("SYSTEM", "SYSTEM", 2),))
+    cache.put(
+        key,
+        decision,
+        view_revision=2,
+        revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
+        valid_until=NOW + timedelta(seconds=60),
+    )
 
     assert (
-        cache.get(key, view_revision=2, revocation_watermark=(("SYSTEM", "SYSTEM", 2),)) == decision
+        cache.get(
+            key,
+            view_revision=2,
+            revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
+            now=NOW,
+        )
+        == decision
     )
-    assert cache.get(key, view_revision=3, revocation_watermark=(("SYSTEM", "SYSTEM", 2),)) is None
+    assert (
+        cache.get(
+            key,
+            view_revision=3,
+            revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
+            now=NOW,
+        )
+        is None
+    )
     assert (
         cache.get(
             key,
             view_revision=2,
             revocation_watermark=(("SYSTEM", "SYSTEM", 3),),
+            now=NOW,
         )
         is None
     )
@@ -241,12 +264,21 @@ def test_positive_cache_is_bound_to_revision_watermark_and_full_scope() -> None:
             _cache_key("caller-b"),
             view_revision=2,
             revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
+            now=NOW,
         )
         is None
     )
 
     cache.invalidate_scope(TrustScope("SYSTEM", "SYSTEM"))
-    assert cache.get(key, view_revision=2, revocation_watermark=(("SYSTEM", "SYSTEM", 2),)) is None
+    assert (
+        cache.get(
+            key,
+            view_revision=2,
+            revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
+            now=NOW,
+        )
+        is None
+    )
 
 
 def _event(sequence: int = 1, *, revision: int = 2, subject: str = "plugin-a") -> dict[str, Any]:

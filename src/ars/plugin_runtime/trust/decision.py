@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any, cast
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ._time import event_time
 from ._view_builder import ViewBuilder, ViewSnapshot
 from .contracts import digest_value
 from .evaluation import PluginTrustEvaluator, TrustEvaluation
@@ -38,12 +39,10 @@ class TrustDecisionService:
         session: AsyncSession,
         verifier: SignatureVerifier,
         *,
-        now: Callable[[], datetime] | None = None,
         decision_cache: TrustDecisionCache | None = None,
     ) -> None:
         self.session = session
         self.verifier = verifier
-        self._clock = now or (lambda: datetime.now(UTC))
         self._decisions = decision_cache or TrustDecisionCache()
         self._verified: OrderedDict[
             tuple[str, str, int, str], tuple[AcceptedTrustView, ViewSnapshot]
@@ -56,14 +55,16 @@ class TrustDecisionService:
         signatures: Sequence[ArtifactSignature],
         context: EvaluationContext,
     ) -> TrustDecision:
-        now = self._clock()
+        now = context.now
+        await self._set_context(context)
         view, revision, payload_hash = await self._view_metadata(context)
-        cache_key = self._cache_key(context, artifact, view)
+        cache_key = self._cache_key(context, artifact, signatures, view)
         watermark = self._watermark(view)
         cached = self._decisions.get(
             cache_key,
             view_revision=revision,
             revocation_watermark=watermark,
+            now=now,
         )
         if cached is not None:
             return cached
@@ -94,12 +95,14 @@ class TrustDecisionService:
                 context,
             )
         )
-        self._decisions.put(
-            cache_key,
-            decision,
-            view_revision=revision,
-            revocation_watermark=watermark,
-        )
+        if decision.allowed:
+            self._decisions.put(
+                cache_key,
+                decision,
+                view_revision=revision,
+                revocation_watermark=watermark,
+                valid_until=self._decision_valid_until(snapshot, now),
+            )
         return decision
 
     async def _view_metadata(self, context: EvaluationContext) -> tuple[dict[str, Any], int, str]:
@@ -233,18 +236,24 @@ class TrustDecisionService:
     def _cache_key(
         context: EvaluationContext,
         artifact: Mapping[str, Any],
+        signatures: Sequence[ArtifactSignature],
         view: Mapping[str, Any],
     ) -> DecisionCacheKey:
         policy_digests = tuple(
             sorted(cast(str, item["policy_digest"]) for item in view["policy_digests"])
         )
         signers = tuple(sorted(cast(list[str], artifact["signer_key_ids"])))
+        evidence = tuple(
+            sorted((signature.anchor_id, signature.algorithm) for signature in signatures)
+        )
         return DecisionCacheKey(
             context.tenant_id,
             context.caller_id,
             cast(str, artifact["plugin_id"]),
             cast(str, artifact["artifact_digest"]),
             signers,
+            evidence,
+            context.trust_level.value,
             cast(str, artifact["runtime"]),
             policy_digests,
         )
@@ -258,3 +267,29 @@ class TrustDecisionService:
         self._verified.move_to_end(key)
         if len(self._verified) > _MAX_VERIFIED_VIEWS:
             self._verified.popitem(last=False)
+
+    @staticmethod
+    def _decision_valid_until(snapshot: ViewSnapshot, now: datetime) -> datetime:
+        candidates = [event_time(str(snapshot.view["expires_at"]))]
+        for policy in snapshot.policies:
+            if policy["valid_until"] is not None:
+                candidates.append(event_time(policy["valid_until"]))
+        for anchor in snapshot.anchors:
+            candidates.append(event_time(anchor["not_after"]))
+            if anchor["retire_at"] is not None:
+                candidates.append(event_time(anchor["retire_at"]))
+        for revocation in snapshot.revocations:
+            effective = event_time(revocation["effective_at"])
+            if effective > now:
+                candidates.append(effective)
+        return min(candidates)
+
+    async def _set_context(self, context: EvaluationContext) -> None:
+        await self.session.execute(
+            text("SELECT set_config('app.tenant_id', :tenant_id, true)"),
+            {"tenant_id": context.tenant_id},
+        )
+        await self.session.execute(
+            text("SELECT set_config('app.caller_id', :caller_id, true)"),
+            {"caller_id": context.caller_id},
+        )

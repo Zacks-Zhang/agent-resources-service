@@ -126,10 +126,14 @@ revision。consumer 对 scope 独立处理：
 - `seq > last_applied + 1`：记录 gap，事件不应用，但其他 scope 可继续。
 - 从 `last_applied + 1` 开始逐页 replay；遇到首条缺口或无法证明保留边界时失败关闭。
 - 已应用 seq 没有 inbox 证据：拒绝并记录冲突，不能把“查不到”当作未发生。
-- 更低或更旧的 event/view 不能让本地取消撤销状态。正缓存只在完整授权键、view revision 和
-  revocation watermark 完全匹配时命中；scope revision 变化即失效。决策缓存默认最多 4096
-  项，已验证 view 缓存最多 256 项，均淘汰最旧项；命中前仍读取 O(1) head/view 元数据并校验
-  view payload hash，避免长期历史导致无界增长或每次重建全部索引。
+- 更低或更旧的 event/view 不能让本地取消撤销状态。正缓存键包含 tenant/caller、plugin、
+  artifact digest、envelope signer set、实际 signature `(anchor_id, algorithm)` 集、trust level、
+  runtime 和 policy digests；证据缺失、换算法或降低 trust level 都产生 cache miss。
+- view revision 或 revocation watermark 变化即失效；每条正缓存还保存 policy/root/key 有效期、
+  retire/not-after、最近的未来 revocation 生效时间和 view expiry 的最小值，到达边界即失效。
+  否决不缓存，避免未来生效状态被旧 deny 卡住。决策缓存默认最多 4096 项，已验证 view 缓存最多
+  256 项，均淘汰最旧项；命中前仍读取 O(1) head/view 元数据并校验 view payload hash，避免长期
+  历史导致无界增长或每次重建全部索引。
 
 ## RLS 与最小权限
 

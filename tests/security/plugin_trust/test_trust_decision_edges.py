@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from typing import Any, cast
 
 import pytest
 from contract.plugin_trust.test_trust_evaluation import (
     AT,
+    _anchor,
     _artifact,
+    _policy,
     _revocation,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -192,10 +195,79 @@ def test_decision_cache_rejects_invalid_capacity_and_evicts_oldest() -> None:
     with pytest.raises(ValueError):
         TrustDecisionCache(0)
     cache = TrustDecisionCache(max_entries=1)
-    first = DecisionCacheKey("t", "c", "p1", "sha256:" + "1" * 64, ("k",), "L2_APKG", ("d",))
-    second = DecisionCacheKey("t", "c", "p2", "sha256:" + "2" * 64, ("k",), "L2_APKG", ("d",))
+    first = DecisionCacheKey(
+        "t",
+        "c",
+        "p1",
+        "sha256:" + "1" * 64,
+        ("k",),
+        (("k", "EdDSA"),),
+        "REVIEWED_TRUSTED",
+        "L2_APKG",
+        ("d",),
+    )
+    second = DecisionCacheKey(
+        "t",
+        "c",
+        "p2",
+        "sha256:" + "2" * 64,
+        ("k",),
+        (("k", "EdDSA"),),
+        "REVIEWED_TRUSTED",
+        "L2_APKG",
+        ("d",),
+    )
     decision = TrustDecision.trusted(("k",))
-    cache.put(first, decision, view_revision=1, revocation_watermark=())
-    cache.put(second, decision, view_revision=1, revocation_watermark=())
-    assert cache.get(first, view_revision=1, revocation_watermark=()) is None
-    assert cache.get(second, view_revision=1, revocation_watermark=()) == decision
+    cache.put(
+        first,
+        decision,
+        view_revision=1,
+        revocation_watermark=(),
+        valid_until=AT + timedelta(minutes=1),
+    )
+    cache.put(
+        second,
+        decision,
+        view_revision=1,
+        revocation_watermark=(),
+        valid_until=AT + timedelta(minutes=1),
+    )
+    assert cache.get(first, view_revision=1, revocation_watermark=(), now=AT) is None
+    assert cache.get(second, view_revision=1, revocation_watermark=(), now=AT) == decision
+
+
+def test_decision_cache_validity_uses_policy_anchor_and_future_revocation() -> None:
+    index, view = _index_and_view()
+    policy = {**_policy("SYSTEM", "SYSTEM"), "valid_until": None}
+    retiring = _anchor(
+        "root",
+        "sha256:" + "1" * 64,
+        parent=None,
+        state="RETIRING",
+    )
+    future = _revocation(
+        "ARTIFACT",
+        "plugin-a",
+        plugin_id="plugin-a",
+        artifact_digest="sha256:" + "b" * 64,
+        effective_at="2026-11-30T00:00:10Z",
+        trust_seq=3,
+    )
+    past = _revocation(
+        "ARTIFACT",
+        "plugin-a",
+        plugin_id="plugin-a",
+        artifact_digest="sha256:" + "c" * 64,
+        effective_at="2026-11-29T23:59:00Z",
+        trust_seq=2,
+    )
+    snapshot = ViewSnapshot(
+        view,
+        index,
+        [policy],
+        [retiring],
+        [past, future],
+        view["scope_revisions"],
+    )
+    valid_until = TrustDecisionService._decision_valid_until(snapshot, AT)
+    assert valid_until.isoformat().replace("+00:00", "Z") == "2026-11-30T00:00:10Z"

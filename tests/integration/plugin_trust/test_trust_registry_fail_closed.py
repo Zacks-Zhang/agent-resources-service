@@ -271,7 +271,7 @@ async def test_database_key_and_root_revocation_invalidate_decisions(
         registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
         await _seed(registry)
         await registry.publish_view(context)
-        service = TrustDecisionService(session, FakeVerifier(), now=lambda: AT)
+        service = TrustDecisionService(session, FakeVerifier())
         before = await service.evaluate(
             artifact=_artifact(),
             signatures=[ArtifactSignature("key-a", "EdDSA")],

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -20,6 +20,7 @@ from ars.plugin_runtime.trust import (
     TrustLevel,
     TrustRegistry,
     TrustScope,
+    TrustUnavailable,
 )
 
 AT = datetime(2026, 11, 30, 0, 0, 0, tzinfo=UTC)
@@ -133,7 +134,7 @@ async def test_registry_persists_fact_event_audit_index_and_signed_view(
         assert result.trust_seq == EXPECTED_EXTRA_SEQUENCE
         context = EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT)
         await registry.publish_view(context)
-        decision = await TrustDecisionService(session, FakeVerifier(), now=lambda: AT).evaluate(
+        decision = await TrustDecisionService(session, FakeVerifier()).evaluate(
             artifact=_artifact(),
             signatures=[ArtifactSignature("key-a", "EdDSA")],
             context=context,
@@ -272,7 +273,7 @@ async def test_published_view_revision_cache_and_verifier_only_evaluation(
         await _seed(registry)
         await registry.publish_view(context)
         verifier.view_calls = 0
-        service = TrustDecisionService(session, verifier, now=lambda: AT)
+        service = TrustDecisionService(session, verifier)
         first = await service.evaluate(
             artifact=_artifact(),
             signatures=[ArtifactSignature("key-a", "EdDSA")],
@@ -300,6 +301,19 @@ async def test_published_view_revision_cache_and_verifier_only_evaluation(
             )
         ).code is DecisionCode.TRUSTED
         assert verifier.view_calls == calls_after_first_artifact + 1
+
+        missing_signature = await service.evaluate(
+            artifact=_artifact(),
+            signatures=[],
+            context=context,
+        )
+        assert missing_signature.code is DecisionCode.SIGNATURE_DENIED
+        lower_level = await service.evaluate(
+            artifact=_artifact(),
+            signatures=[ArtifactSignature("key-a", "EdDSA")],
+            context=EvaluationContext("tenant-a", "caller-a", TrustLevel.UNTRUSTED, AT),
+        )
+        assert lower_level.code is DecisionCode.TRUST_LEVEL_DENIED
 
         await registry.revoke(_revocation(EXPECTED_EXTRA_SEQUENCE))
         await registry.publish_view(context)
@@ -334,3 +348,74 @@ async def test_view_signature_payload_normalizes_non_utc_time_to_z(plugin_trust_
         assert signer.payload is not None
         assert signer.payload["issued_at"] == "2026-11-30T00:00:00Z"
         assert signer.payload["expires_at"] == "2026-11-30T00:01:00Z"
+
+
+@pytest.mark.asyncio
+async def test_positive_decision_cache_expires_before_policy_end(
+    plugin_trust_postgres,
+) -> None:
+    policy_end = AT + timedelta(seconds=30)
+    context = EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT)
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+        await registry.register_anchor(
+            _anchor("root", "sha256:" + "0" * 64),
+            _meta("short-root"),
+        )
+        await registry.register_anchor(
+            _anchor("key-a", "sha256:" + "2" * 64, "root"),
+            _meta("short-key"),
+        )
+        policy = _policy(3)
+        policy["valid_until"] = policy_end.isoformat().replace("+00:00", "Z")
+        await registry.register_policy(policy, _meta("short-policy"))
+        await registry.publish_view(context)
+        service = TrustDecisionService(session, FakeVerifier())
+        first = await service.evaluate(
+            artifact=_artifact(),
+            signatures=[ArtifactSignature("key-a", "EdDSA")],
+            context=context,
+        )
+        assert first.code is DecisionCode.TRUSTED
+        later = EvaluationContext(
+            "tenant-a",
+            "caller-a",
+            TrustLevel.REVIEWED_TRUSTED,
+            AT + timedelta(seconds=31),
+        )
+        expired = await service.evaluate(
+            artifact=_artifact(),
+            signatures=[ArtifactSignature("key-a", "EdDSA")],
+            context=later,
+        )
+        assert expired.code is DecisionCode.POLICY_INACTIVE
+
+
+@pytest.mark.asyncio
+async def test_new_registry_revision_requires_refreshed_caller_view(
+    plugin_trust_postgres,
+) -> None:
+    context = EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT)
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+        await _seed(registry)
+        await registry.publish_view(context)
+        service = TrustDecisionService(session, FakeVerifier())
+        assert (
+            await service.evaluate(
+                artifact=_artifact(),
+                signatures=[ArtifactSignature("key-a", "EdDSA")],
+                context=context,
+            )
+        ).code is DecisionCode.TRUSTED
+        await registry.revoke(_revocation(EXPECTED_EXTRA_SEQUENCE))
+        with pytest.raises(TrustUnavailable, match="stale or corrupt"):
+            await service.evaluate(
+                artifact=_artifact(),
+                signatures=[ArtifactSignature("key-a", "EdDSA")],
+                context=context,
+            )

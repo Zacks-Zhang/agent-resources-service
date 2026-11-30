@@ -145,6 +145,8 @@ class DecisionCacheKey:
     plugin_id: str
     artifact_digest: str
     signer_anchor_ids: tuple[str, ...]
+    signature_evidence: tuple[tuple[str, str], ...]
+    trust_level: str
     runtime: str
     policy_digests: tuple[str, ...]
 

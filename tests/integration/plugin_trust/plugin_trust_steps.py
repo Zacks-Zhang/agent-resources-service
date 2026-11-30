@@ -473,16 +473,40 @@ def view_refused() -> None:
 @then("no cached positive decision is accepted")
 def no_positive_cache(trust_state: dict[str, Any]) -> None:
     key = DecisionCacheKey(
-        "tenant-a", "caller-a", "plugin-a", DIGEST, ("key-a",), "L2_APKG", ("sha256:" + "b" * 64,)
+        "tenant-a",
+        "caller-a",
+        "plugin-a",
+        DIGEST,
+        ("key-a",),
+        (("key-a", "EdDSA"),),
+        "REVIEWED_TRUSTED",
+        "L2_APKG",
+        ("sha256:" + "b" * 64,),
     )
     cache = TrustDecisionCache()
-    assert cache.get(key, view_revision=2, revocation_watermark=(("SYSTEM", "SYSTEM", 2),)) is None
+    assert (
+        cache.get(
+            key,
+            view_revision=2,
+            revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
+            now=AT,
+        )
+        is None
+    )
 
 
 @given("an artifact was previously verified under an older revision", target_fixture="trust_state")
 def old_positive() -> dict[str, Any]:
     key = DecisionCacheKey(
-        "tenant-a", "caller-a", "plugin-a", DIGEST, ("key-a",), "L2_APKG", ("sha256:" + "b" * 64,)
+        "tenant-a",
+        "caller-a",
+        "plugin-a",
+        DIGEST,
+        ("key-a",),
+        (("key-a", "EdDSA"),),
+        "REVIEWED_TRUSTED",
+        "L2_APKG",
+        ("sha256:" + "b" * 64,),
     )
     cache = TrustDecisionCache()
     cache.put(
@@ -490,6 +514,7 @@ def old_positive() -> dict[str, Any]:
         TrustDecision.trusted(("key-a",)),
         view_revision=2,
         revocation_watermark=(("SYSTEM", "SYSTEM", 2),),
+        valid_until=AT + timedelta(minutes=1),
     )
     return {"cache": cache, "key": key}
 
@@ -497,7 +522,10 @@ def old_positive() -> dict[str, Any]:
 @when("the current revision revokes its digest or signing chain")
 def current_revocation(trust_state: dict[str, Any]) -> None:
     trust_state["cached"] = trust_state["cache"].get(
-        trust_state["key"], view_revision=3, revocation_watermark=(("SYSTEM", "SYSTEM", 3),)
+        trust_state["key"],
+        view_revision=3,
+        revocation_watermark=(("SYSTEM", "SYSTEM", 3),),
+        now=AT,
     )
     trust_state["historical"] = _evaluate(
         policies=_policies(),

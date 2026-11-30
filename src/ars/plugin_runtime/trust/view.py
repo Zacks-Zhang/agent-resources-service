@@ -162,6 +162,7 @@ class _CacheEntry:
     decision: TrustDecision
     view_revision: int
     revocation_watermark: tuple[tuple[str, str, int], ...]
+    valid_until: datetime
 
 
 class TrustDecisionCache:
@@ -179,12 +180,14 @@ class TrustDecisionCache:
         *,
         view_revision: int,
         revocation_watermark: tuple[tuple[str, str, int], ...],
+        valid_until: datetime,
     ) -> None:
         with self._lock:
             self._entries[key] = _CacheEntry(
                 decision,
                 view_revision,
                 tuple(sorted(revocation_watermark)),
+                valid_until,
             )
             self._entries.move_to_end(key)
             if len(self._entries) > self._max_entries:
@@ -196,6 +199,7 @@ class TrustDecisionCache:
         *,
         view_revision: int,
         revocation_watermark: tuple[tuple[str, str, int], ...],
+        now: datetime,
     ) -> TrustDecision | None:
         with self._lock:
             entry = self._entries.get(key)
@@ -203,6 +207,7 @@ class TrustDecisionCache:
                 entry is None
                 or entry.view_revision != view_revision
                 or entry.revocation_watermark != tuple(sorted(revocation_watermark))
+                or now >= entry.valid_until
             ):
                 self._entries.pop(key, None)
                 return None

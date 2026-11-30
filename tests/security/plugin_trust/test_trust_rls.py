@@ -134,7 +134,7 @@ async def test_postgres_rls_and_least_privilege_isolate_trust_truth(plugin_trust
             ("policy-rls-tenant-a", "TENANT", "tenant-a"),
         ]
         context = EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT)
-        decision = await TrustDecisionService(session, FakeVerifier(), now=lambda: AT).evaluate(
+        decision = await TrustDecisionService(session, FakeVerifier()).evaluate(
             artifact={
                 "plugin_id": "plugin-a",
                 "version": "1.0.0",
