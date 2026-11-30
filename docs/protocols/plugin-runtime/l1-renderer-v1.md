@@ -1,0 +1,154 @@
+# L1 YAML/Jinja Renderer Protocol v1
+
+状态：v1 内部协议。适用范围是 F10/WP230 的 ars-l1-renderer 独立执行边界；不定义 HTTP executor、revision 发布或 L2 插件协议。
+
+## 成功标准
+
+- API 或 worker 主进程不解析 YAML、不构造 Jinja 模板、不执行 render()。
+- 每次 parse_yaml、compile、render 都在独立进程组中执行，失败不影响其他调用或 supervisor 实例。
+- wall、CPU、地址空间、文件、FD、输入、AST、输出和 IPC 都有硬上限；超时或超限销毁并回收进程组。
+- YAML 只有 JSON 兼容值，Jinja 只有文档列出的纯 JSON 能力，错误不包含源、路径、环境、堆栈或密钥。
+
+## Public API
+
+公开模块导出 CompiledTemplate、ErrorCode、L1Renderer、RendererError、RendererLimits、SandboxCapabilities 和 detect_sandbox_capabilities。
+
+L1Renderer 的 contract：
+
+- renderer = L1Renderer(limits: RendererLimits | None = None)
+- value = await renderer.parse_yaml(source: str | bytes) -> object
+- compiled = await renderer.compile(template: str) -> CompiledTemplate
+- text = await renderer.render(compiled: CompiledTemplate, input: object) -> str
+- await renderer.close()
+
+L1Renderer 支持 async context manager。close() 幂等；第一次 close 会拒绝所有新调用、使排队 job 返回 unavailable、向当前 worker 的进程组发送 SIGKILL 并等待回收。已经开始的并发调用按取消/close 语义结束，不得在 close 后启动新 worker。
+
+parse_yaml 接受 UTF-8 str 或 bytes。非法 UTF-8、surrogate 或其他非文本输入返回 invalid_config。
+
+compile 返回不可 JSON/pickle 序列化的 CompiledTemplate。公开属性只有 digest 和 ast_nodes；repr 隐藏模板源。模板源留在受保护对象内部，由 render 在同一 supervisor 实例中使用。
+
+render 的上下文规则固定为：
+
+- JSON object 的字符串键作为顶层变量暴露。
+- 完整 JSON 根始终绑定为 input；若 object 也含 input 键，保留完整的根绑定并覆盖同名字段。
+- 非 object 根只可通过 input 访问。
+- render 在独立 worker 中按 CompiledTemplate.digest 重算摘要并重新编译受审源。AST 不跨 IPC，因为 pickled AST/代码对象会扩大信任边界并绑定 Python 内部表示。
+
+### RendererLimits
+
+RendererLimits 是 frozen dataclass，只能从默认上限下调：
+
+| 字段 | 默认/最大 | 语义 |
+|---|---:|---|
+| wall_time_seconds | 2 s | 单次提交从入队开始的 monotonic deadline |
+| yaml_bytes | 256 KiB | YAML UTF-8 原始字节 |
+| yaml_depth | 32 | event 容器深度 |
+| yaml_nodes | 10000 | event 节点数 |
+| yaml_aliases | 128 | alias event 数 |
+| yaml_expanded_nodes | 50000 | 每次 alias 解引用都重复计入的后代访问数 |
+| template_bytes | 64 KiB | Jinja 源 UTF-8 字节 |
+| ast_nodes | 2000 | Jinja AST 节点 |
+| input_bytes | 1 MiB | 严格 JSON 输入 |
+| output_bytes | 1 MiB | render UTF-8 输出与 supervisor/worker 累计检查 |
+| cpu_seconds | 1 s | RLIMIT_CPU |
+| address_space_bytes | 128 MiB | Linux RLIMIT_AS |
+| file_bytes | 1 MiB | RLIMIT_FSIZE |
+| open_files | 16 | RLIMIT_NOFILE |
+| ipc_bytes | 1 MiB | worker stdout/NDJSON 累计 wire bytes |
+| queue_capacity | 64 | 等待执行的 job 槽位 |
+| queue_wait_seconds | 2 s | 从 submit 开始的独立排队 timer |
+
+任何字段增大越过默认硬上限都会抛 ValueError。模板或 artifact 不能提高 limits。
+
+## 错误合同
+
+RendererError.code 只取以下稳定值，str(error) 也只返回常量说明：
+
+| code | 条件 |
+|---|---|
+| invalid_config | 非文本/surrogate、YAML 类型或语法不允许、merge key、递归 alias、模板语法/AST 禁止项、StrictUndefined、digest 不符 |
+| resource_exhausted | 任一输入、YAML、AST、输出或 IPC 预算用尽，CPU/内存/文件/FD 限制触发，队列满 |
+| timeout | 排队前已越过全局 wall deadline，或 worker 执行越过剩余 wall deadline |
+| worker_crashed | 非零退出、外部 SIGKILL、缺失/畸形/多帧 IPC 或不符合响应状态机 |
+| unavailable | close 后新调用、排队 timer 到期、spawn 失败、supervisor draining |
+
+错误绝不包含原始 YAML、模板、输入、输出、宿主路径、环境变量、stderr 或 Python traceback。close 后所有新 public 调用先检查关闭状态，因此无论输入大小或类型都固定返回 unavailable。
+
+## 队列与并发
+
+supervisor 使用一个有界 asyncio.Queue 和一个消费者。每个 job 有两条 monotonic deadline：
+
+1. queue_deadline = submitted_at + queue_wait_seconds 由独立 call_later timer 执行。即使前序任务长期占用 worker，队列中的 job 到期时 future 也立即完成 unavailable；它之后被取出时只清理，不再执行。
+2. execution_deadline = submitted_at + wall_time_seconds 限制排队加执行总时长。执行开始后用剩余时间监控 worker。
+
+队列已满时 admission 立即返回 resource_exhausted。已取消或 abort 的 job 在 dequeue 时直接跳过。单 job 失败不替换、不缓存作为 revision，也不污染其他 supervisor 实例或仍持有的旧 CompiledTemplate。
+
+## Worker 和 IPC
+
+父进程只调用 asyncio.create_subprocess_exec(..., start_new_session=True, close_fds=True)。worker 使用隔离 Python -I 启动，cwd 为 /，环境仅保留固定的 locale/hash 设置。
+
+request 是一行有界 JSON，最多 2 * input_bytes + template_bytes + 64 KiB。响应是以换行分隔的 JSON frame：
+
+- {"event":"result","value":...}：parse 或 compile 的唯一终帧。
+- {"event":"start"}、零到多个 {"event":"chunk","data":"..."}、{"event":"end"}：render 状态机。
+- {"event":"error","code":"..."}：稳定错误终帧。
+
+supervisor 流式读取 stdout，累计 wire bytes 超过 ipc_bytes、render 累计输出超过 output_bytes、出现错误事件、额外帧、无终帧或畸形 JSON 时立即停止读取并杀进程组。stderr 同时并发 drain，但只丢弃，不进入异常或日志。worker 端也独立累计 render 输出，避免只依赖父进程事后检查。
+
+父进程先 kill 进程组、随后 wait 回收；异常/超时/close 后还验证 PID/PGID 不再存在、pipe FD 数量回到基线。SIGXCPU 由 worker 专用 handler 映射为 resource_exhausted；外部 SIGKILL 或非零退出映射为 worker_crashed。
+
+## YAML 规则
+
+1. 先以 SafeLoader event stream 计费源字节、深度、节点、alias 和 merge key。
+2. 通过 SafeLoader 节点图在构造 Python 值前计算 alias 解引用后的展开访问预算；每次复用都重走后代，不以全局 seen 集合跳过。active 栈检测直接或间接递归 alias。
+3. 构造后只接受 JSON 兼容 string、有限 number、bool、null、list 和键全为字符串的 object。
+4. 不注册自定义 constructor，不放宽 timestamp、binary、set、非字符串键或其他 SafeLoader 类型。
+
+## Jinja 规则
+
+环境固定为 SandboxedEnvironment + StrictUndefined + autoescape=False。默认 globals、filters、tests 全部清空后仅登记：
+
+- filters：default、join、length、lower、replace、trim、upper
+- tests：boolean、defined、mapping、none、number、sequence、string、undefined
+
+禁止 import/include/extends/from import/macro/call/set/with、函数调用、集合字面量、私有名、dunder 属性、私有/非字面量下标键。固定点路径和 JSON 数组常量下标可读取纯 JSON 值。模板不能访问文件、网络、子进程、Python 对象或构造动态集合。
+
+## Linux 资源保护
+
+生产目标为 Linux。worker 在读取并解码 request、完成 Jinja 相关模块预热后应用：
+
+- RLIMIT_CPU、RLIMIT_AS、RLIMIT_FSIZE、RLIMIT_NOFILE
+- PR_SET_NO_NEW_PRIVS
+- Classic BPF seccomp deny-list：socket/connect/...、open/openat/openat2、clone/fork/vfork/execve/execveat
+- start_new_session=True、独立进程组、close-on-exec/close_fds
+
+detect_sandbox_capabilities() 报告实现能力。Linux 6.10.14 arm64 的真实容器证据验证了 socket、file open、fork 均为 EPERM；该运行也验证 CPU 非零终止、内存限制、IPC 超限、PGID 和 FD 回收。
+
+以下控制当前没有实现，不得报告 PASS：
+
+- bubblewrap、user/PID/mount/network namespace、只读根、私有 tmp：UNCOVERED
+- host /proc 重新挂载、每执行单元 UID/GID：UNCOVERED
+- 完整 allowlist seccomp：当前是 deny-list；UNCOVERED
+- macOS 上的 Linux rlimit/namespace/seccomp：UNCOVERED，只可用于本地功能与进程组测试
+
+部署门禁必须拒绝缺少 Linux no_new_privs/seccomp 证据的 production profile。单靠 Jinja sandbox、非 root 或只读代码审查不能替代进程外资源保护。
+
+## 依赖
+
+- PyYAML：SafeLoader event/node 解析；不添加 constructor。
+- Jinja2：SandboxedEnvironment 和 AST；只使用显式 allowlist。
+- types-PyYAML：静态类型检查。
+- pytest-asyncio：真实异步 supervisor、cancel/close/queue 态机测试；已在 dev 依赖组中。
+
+依赖变更必须锁入 uv.lock，在 PR 中说明用途、许可证和安全约束。
+
+## 回滚
+
+renderer 没有持久状态或本地唯一事实。回滚时：
+
+1. 停止向新实例发送请求并对现有实例调用 close()，确保 worker/PGID 被回收。
+2. 将 L1 executor 路由切回上一个已验证 renderer 版本；旧 CompiledTemplate 不跨进程版本迁移，重新编译。
+3. 回退代码、依赖锁、协议文档和 CHANGELOG 到同一 release。
+4. 用真实 Linux child 重新运行 kill、rlimit、seccomp 和 FD/PGID 回收门禁后才恢复流量。
+
+损坏 revision 不能替换上一已验证指针；在途调用只按旧 revision 完成或被安全撤销。

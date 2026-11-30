@@ -1,0 +1,46 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from pytest_bdd import scenario
+
+pytest_plugins = ["integration.l1_renderer.test_steps"]
+
+FEATURE = str(
+    Path(__file__).resolve().parents[3] / "features" / "plugin_runtime" / "l1_renderer.feature"
+)
+
+
+@scenario(FEATURE, "A reviewed JSON-compatible template renders in an isolated worker")
+def test_successful_render_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "YAML alias and depth budgets reject adversarial structures")
+def test_yaml_budget_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Server-side template injection is rejected before rendering")
+def test_ssti_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Output over limit kills the render worker")
+def test_output_budget_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "CPU and memory limits terminate sandbox probes on Linux")
+def test_linux_resource_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "A crashed worker is isolated from later requests")
+def test_worker_crash_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Queue backpressure is bounded and a failed request does not poison isolation")
+def test_backpressure_scenario() -> None:
+    pass

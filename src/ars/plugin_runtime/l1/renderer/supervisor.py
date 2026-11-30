@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import signal
+import sys
+from dataclasses import dataclass, field
+
+from .errors import ErrorCode, RendererError
+from .ipc import (
+    IpcOverrun,
+    OutputOverrun,
+    ProtocolFailure,
+    WorkerExit,
+    drain_stderr,
+    read_response,
+)
+from .limits import RendererLimits
+from .models import CompiledTemplate, template_digest
+from .process import kill_process_group, reap_process, settle_exchange
+from .protocol import encode_request, require_json_value
+
+_CLEANUP_SECONDS = 1.0
+
+
+@dataclass(slots=True)
+class _Job:
+    operation: str
+    frame: bytes
+    future: asyncio.Future[object]
+    deadline: float
+    queue_deadline: float
+    abort: asyncio.Event = field(default_factory=asyncio.Event)
+    queued: bool = True
+    queue_timer: asyncio.TimerHandle | None = None
+
+
+class L1Renderer:
+    """A bounded supervisor for disposable YAML and Jinja worker processes."""
+
+    def __init__(
+        self,
+        limits: RendererLimits | None = None,
+        *,
+        _worker_command: tuple[str, ...] | None = None,
+    ) -> None:
+        self.limits = limits or RendererLimits()
+        self._queue: asyncio.Queue[_Job] = asyncio.Queue(maxsize=self.limits.queue_capacity)
+        self._consumer_task: asyncio.Task[None] | None = None
+        self._active_job: _Job | None = None
+        self._active_process: asyncio.subprocess.Process | None = None
+        self._closed = False
+        self._close_lock = asyncio.Lock()
+        self._worker_command = _worker_command or (
+            sys.executable,
+            "-I",
+            "-m",
+            "ars.plugin_runtime.l1.renderer.worker",
+        )
+
+    async def __aenter__(self) -> L1Renderer:
+        if self._closed:
+            raise RendererError(ErrorCode.UNAVAILABLE)
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        del exc_type, exc, traceback
+        await self.close()
+
+    async def parse_yaml(self, source: str | bytes) -> object:
+        self._require_open()
+        text = self._yaml_text(source)
+        return await self._submit("parse_yaml", {"source": text})
+
+    async def compile(self, template: str) -> CompiledTemplate:
+        self._require_open()
+        self._validate_template_size(template)
+        value = await self._submit("compile", {"source": template})
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"digest", "ast_nodes"}
+            or not isinstance(value["digest"], str)
+            or not isinstance(value["ast_nodes"], int)
+            or value["ast_nodes"] < 0
+            or value["digest"] != template_digest(template)
+        ):
+            raise RendererError(ErrorCode.WORKER_CRASHED)
+        return CompiledTemplate(
+            source=template,
+            digest=value["digest"],
+            ast_nodes=value["ast_nodes"],
+        )
+
+    async def render(self, compiled: CompiledTemplate, input_value: object) -> str:
+        self._require_open()
+        if not isinstance(compiled, CompiledTemplate):
+            raise RendererError(ErrorCode.INVALID_CONFIG)
+        source = compiled._source
+        self._validate_template_size(source)
+        require_json_value(input_value, limit=self.limits.input_bytes)
+        if template_digest(source) != compiled.digest:
+            raise RendererError(ErrorCode.INVALID_CONFIG)
+        value = await self._submit(
+            "render",
+            {
+                "source": source,
+                "digest": compiled.digest,
+                "input": input_value,
+            },
+        )
+        if not isinstance(value, str):
+            raise RendererError(ErrorCode.WORKER_CRASHED)
+        return value
+
+    async def close(self) -> None:
+        async with self._close_lock:
+            if self._closed:
+                await self._finish_consumer()
+                return
+            self._closed = True
+            self._fail_queued()
+            active_job = self._active_job
+            process = self._active_process
+            if active_job is not None:
+                active_job.abort.set()
+                self._reject(active_job, ErrorCode.UNAVAILABLE)
+            if process is not None:
+                kill_process_group(process)
+            if self._consumer_task is not None and self._active_job is None:
+                self._consumer_task.cancel()
+            await self._finish_consumer()
+            if process is not None:
+                await reap_process(process)
+
+    def _yaml_text(self, source: str | bytes) -> str:
+        if isinstance(source, bytes):
+            try:
+                text = source.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise RendererError(ErrorCode.INVALID_CONFIG) from error
+        elif isinstance(source, str):
+            text = source
+        else:
+            raise RendererError(ErrorCode.INVALID_CONFIG)
+        try:
+            size = len(text.encode("utf-8"))
+        except UnicodeEncodeError as error:
+            raise RendererError(ErrorCode.INVALID_CONFIG) from error
+        if size > self.limits.yaml_bytes:
+            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
+        return text
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RendererError(ErrorCode.UNAVAILABLE)
+
+    def _validate_template_size(self, source: object) -> None:
+        if not isinstance(source, str):
+            raise RendererError(ErrorCode.INVALID_CONFIG)
+        try:
+            size = len(source.encode("utf-8"))
+        except UnicodeEncodeError as error:
+            raise RendererError(ErrorCode.INVALID_CONFIG) from error
+        if size > self.limits.template_bytes:
+            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
+
+    async def _submit(self, operation: str, payload: dict[str, object]) -> object:
+        self._require_open()
+        if self._queue.full():
+            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
+        now = asyncio.get_running_loop().time()
+        job = _Job(
+            operation=operation,
+            frame=encode_request(operation, payload, self.limits),
+            future=asyncio.get_running_loop().create_future(),
+            deadline=now + self.limits.wall_time_seconds,
+            queue_deadline=now + self.limits.queue_wait_seconds,
+        )
+        job.future.add_done_callback(lambda future: self._abort_if_cancelled(job, future))
+        job.queue_timer = asyncio.get_running_loop().call_later(
+            self.limits.queue_wait_seconds,
+            self._expire_queued,
+            job,
+        )
+        self._queue.put_nowait(job)
+        self._ensure_consumer()
+        try:
+            return await job.future
+        except asyncio.CancelledError:
+            job.abort.set()
+            job.future.cancel()
+            raise
+
+    @staticmethod
+    def _abort_if_cancelled(job: _Job, future: asyncio.Future[object]) -> None:
+        if future.cancelled():
+            job.abort.set()
+
+    def _ensure_consumer(self) -> None:
+        if self._consumer_task is None or self._consumer_task.done():
+            self._consumer_task = asyncio.create_task(self._consume())
+
+    def _expire_queued(self, job: _Job) -> None:
+        if not job.queued or job.future.done():
+            return
+        job.abort.set()
+        self._reject(job, ErrorCode.UNAVAILABLE)
+
+    async def _consume(self) -> None:
+        while not self._closed:
+            job = await self._queue.get()
+            await self._process_job(job)
+        self._fail_queued()
+
+    async def _process_job(self, job: _Job) -> None:
+        job.queued = False
+        if job.queue_timer is not None:
+            job.queue_timer.cancel()
+        try:
+            await self._run_admitted_job(job)
+        finally:
+            self._queue.task_done()
+
+    async def _run_admitted_job(self, job: _Job) -> None:
+        if job.abort.is_set() or job.future.done():
+            return
+        if self._closed:
+            self._reject(job, ErrorCode.UNAVAILABLE)
+            return
+        now = asyncio.get_running_loop().time()
+        if now >= job.deadline:
+            self._reject(job, ErrorCode.TIMEOUT)
+            return
+        if now >= job.queue_deadline:
+            self._reject(job, ErrorCode.UNAVAILABLE)
+            return
+        self._active_job = job
+        try:
+            result = await self._execute(job)
+        except RendererError as error:
+            self._reject(job, error.code)
+        except Exception:
+            code = ErrorCode.UNAVAILABLE if self._closed else ErrorCode.WORKER_CRASHED
+            self._reject(job, code)
+        else:
+            if not job.future.done():
+                job.future.set_result(result)
+        finally:
+            self._active_job = None
+
+    @staticmethod
+    def _reject(job: _Job, code: ErrorCode) -> None:
+        if not job.future.done():
+            job.future.set_exception(RendererError(code))
+
+    def _fail_queued(self) -> None:
+        while True:
+            try:
+                job = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            job.queued = False
+            if job.queue_timer is not None:
+                job.queue_timer.cancel()
+            self._reject(job, ErrorCode.UNAVAILABLE)
+            self._queue.task_done()
+
+    async def _finish_consumer(self) -> None:
+        task = self._consumer_task
+        if task is None:
+            return
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        self._consumer_task = None
+        self._active_process = None
+
+    async def _execute(self, job: _Job) -> object:
+        environment = {
+            "PYTHONHASHSEED": "0",
+            "PYTHONIOENCODING": "utf-8",
+            "LANG": "C.UTF-8",
+        }
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *self._worker_command,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+                close_fds=True,
+                cwd="/",
+                env=environment,
+            )
+        except (OSError, ValueError) as error:
+            raise RendererError(ErrorCode.UNAVAILABLE) from error
+        self._active_process = process
+        exchange = asyncio.create_task(self._exchange(process, job.frame))
+        aborted = asyncio.create_task(job.abort.wait())
+        timeout = max(0.0, job.deadline - asyncio.get_running_loop().time())
+        try:
+            done, _ = await asyncio.wait(
+                {exchange, aborted},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if exchange in done:
+                try:
+                    result = await self._exchange_result(exchange)
+                except RendererError:
+                    if self._closed:
+                        raise RendererError(ErrorCode.UNAVAILABLE) from None
+                    raise
+                if self._closed:
+                    raise RendererError(ErrorCode.UNAVAILABLE)
+                return result
+            reason = ErrorCode.UNAVAILABLE if job.abort.is_set() else ErrorCode.TIMEOUT
+            kill_process_group(process)
+            await settle_exchange(process, exchange, _CLEANUP_SECONDS)
+            raise RendererError(reason)
+        finally:
+            aborted.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await aborted
+            if process.returncode is None:
+                await reap_process(process)
+            if self._active_process is process:
+                self._active_process = None
+
+    async def _exchange_result(self, exchange: asyncio.Task[object]) -> object:
+        try:
+            return await exchange
+        except IpcOverrun as error:
+            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED) from error
+        except OutputOverrun as error:
+            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED) from error
+        except WorkerExit as error:
+            if error.returncode == -signal.SIGXCPU:
+                raise RendererError(ErrorCode.RESOURCE_EXHAUSTED) from error
+            raise RendererError(ErrorCode.WORKER_CRASHED) from error
+        except (ProtocolFailure, BrokenPipeError) as error:
+            raise RendererError(ErrorCode.WORKER_CRASHED) from error
+
+    async def _exchange(self, process: asyncio.subprocess.Process, frame: bytes) -> object:
+        if process.stdin is None or process.stdout is None or process.stderr is None:
+            raise RendererError(ErrorCode.WORKER_CRASHED)
+        process.stdin.write(frame)
+        await process.stdin.drain()
+        process.stdin.close()
+        stdout = asyncio.create_task(
+            read_response(
+                process.stdout,
+                ipc_limit=self.limits.ipc_bytes,
+                output_limit=self.limits.output_bytes,
+            )
+        )
+        stderr = asyncio.create_task(drain_stderr(process.stderr))
+        waited = asyncio.create_task(process.wait())
+        try:
+            done, _ = await asyncio.wait({stdout, waited}, return_when=asyncio.FIRST_COMPLETED)
+            if stdout in done:
+                result = await stdout
+                await waited
+            else:
+                await waited
+                result = await stdout
+            await stderr
+            returncode = process.returncode
+            if returncode is not None and returncode != 0:
+                raise WorkerExit(returncode)
+            return result
+        finally:
+            for task in (stdout, stderr, waited):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stdout, stderr, waited, return_exceptions=True)

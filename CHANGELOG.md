@@ -8,6 +8,7 @@
 - 增加分支覆盖率、Ruff 复杂度与函数规模、模块大小、类型、依赖方向、Gherkin 和夜间变异测试门禁。
 
 ### 新增
+- 新增独立可杀死的 L1 YAML/Jinja renderer：每个 parse、compile、render 在独立进程组中执行，提供冻结下调 limits、严格 JSON/YAML/Jinja allowlist、有界 NDJSON IPC、队列/task deadline、稳定脱敏错误、幂等 close，以及 Linux rlimit、no_new_privs、seccomp network/file/fork-exec 保护；CompiledTemplate 隐藏源并以 digest 在 worker 内重编译，超时、崩溃、SIGKILL、输出/IPC 超限均等待进程组与 FD 回收。
 
 - 初始化 FastAPI 服务骨架，提供 `GET /health` 健康检查。
 - 添加 MIT 许可证。
