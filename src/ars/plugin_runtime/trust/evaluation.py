@@ -22,6 +22,7 @@ from .models import (
     TrustScope,
     TrustScopeType,
 )
+from .view import visible_anchor_ids_are_unique
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,10 +291,13 @@ def _validate_evaluation(
     | None
 ):
     try:
+        anchors = [validate_anchor(dict(item)) for item in request.anchors]
+        if not visible_anchor_ids_are_unique(anchors):
+            raise TrustContractError("anchor-identity")
         return (
             validate_envelope(dict(request.artifact)),
             [validate_policy(dict(item)) for item in request.policies],
-            [validate_anchor(dict(item)) for item in request.anchors],
+            anchors,
             [validate_revocation(dict(item)) for item in request.revocations],
         )
     except TrustContractError:

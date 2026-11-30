@@ -136,6 +136,7 @@ def _evaluate(**options: Any):
     revocations = options.get("revocations")
     signatures = options.get("signatures")
     artifact = options.get("artifact")
+    anchors = options.get("anchors")
     tenant = options.get("tenant", "tenant-a")
     caller = options.get("caller", "caller-a")
     trust_level = options.get("trust_level", TrustLevel.REVIEWED_TRUSTED)
@@ -156,11 +157,28 @@ def _evaluate(**options: Any):
                     anchors=["key-a"],
                 ),
             ],
-            _anchors(),
+            anchors if anchors is not None else _anchors(),
             revocations or [],
             EvaluationContext(tenant, caller, trust_level, AT),
         )
     )
+
+
+def test_duplicate_visible_anchor_ids_fail_closed() -> None:
+    anchors = [
+        *_anchors(),
+        _anchor(
+            "key-a",
+            "sha256:" + "f" * 64,
+            scope_type="CALLER",
+            scope_id="caller-a",
+        ),
+    ]
+
+    decision = _evaluate(anchors=anchors)
+
+    assert not decision.allowed
+    assert decision.code is DecisionCode.ENVELOPE_INVALID
 
 
 def test_policy_intersection_allows_only_the_common_runtime_algorithm_and_keys() -> None:

@@ -181,6 +181,25 @@ def test_signed_view_requires_fresh_revision_valid_signature_and_matching_index(
         invalid.accept(view, index, local_revision=0, now=NOW)
 
 
+def test_signed_view_rejects_duplicate_visible_anchor_ids() -> None:
+    index = RevocationIndex.build([_revocation()], 2)
+    view = _view(index=index)
+    ambiguous = {
+        **view,
+        "anchor_states": [
+            *view["anchor_states"],
+            {
+                "anchor_id": "root",
+                "public_key_fingerprint": "sha256:" + "2" * 64,
+                "state": "EXPIRED",
+            },
+        ],
+    }
+
+    with pytest.raises(TrustUnavailable, match="anchor"):
+        TrustViewGuard(FakeVerifier()).accept(ambiguous, index, local_revision=0, now=NOW)
+
+
 def test_local_view_store_never_rolls_back_after_observing_a_revision() -> None:
     guard = TrustViewGuard(FakeVerifier())
     first_index = RevocationIndex.build([_revocation()], 2)

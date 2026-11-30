@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from threading import RLock
@@ -46,6 +47,11 @@ class SignatureVerifier(Protocol):
 
 class RegistrySigner(Protocol):
     def sign_view(self, payload: dict[str, Any]) -> str: ...
+
+
+def visible_anchor_ids_are_unique(anchors: Sequence[Mapping[str, Any]]) -> bool:
+    anchor_ids = [cast(str, item["anchor_id"]) for item in anchors]
+    return len(anchor_ids) == len(set(anchor_ids))
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +133,8 @@ class TrustViewGuard:
             validated = validate_view(view)
         except TrustContractError:
             raise TrustUnavailable("view contract") from None
+        if not visible_anchor_ids_are_unique(validated["anchor_states"]):
+            raise TrustUnavailable("visible anchor identity is ambiguous")
         revision = cast(int, validated["view_revision"])
         floor = max(local_revision, self._local_revision)
         if revision < floor:

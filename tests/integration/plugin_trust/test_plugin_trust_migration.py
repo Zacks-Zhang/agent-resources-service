@@ -41,13 +41,49 @@ async def test_postgres16_migration_noop_roles_and_forced_rls(plugin_trust_postg
                       AND c.relname IN (
                         'policies', 'anchors', 'revocations', 'events', 'audit_records',
                         'view_revisions', 'revocation_sets', 'revocation_indexes',
-                        'revocation_index_entries'
+                        'revocation_set_memberships', 'revocation_index_entries'
                       )
                     """
                 )
             )
         ).one()
         assert result == (16, True, False, True, False, True, True)
+
+        membership_privileges = (
+            await session.execute(
+                text(
+                    """
+                    SELECT
+                      has_table_privilege(
+                        'plugin_trust_app',
+                        'plugin_trust.revocation_set_memberships',
+                        'SELECT'
+                      ),
+                      has_table_privilege(
+                        'plugin_trust_app',
+                        'plugin_trust.revocation_set_memberships',
+                        'INSERT'
+                      ),
+                      has_table_privilege(
+                        'plugin_trust_admin',
+                        'plugin_trust.revocation_set_memberships',
+                        'SELECT'
+                      ),
+                      has_table_privilege(
+                        'plugin_trust_admin',
+                        'plugin_trust.revocation_set_memberships',
+                        'INSERT'
+                      ),
+                      has_table_privilege(
+                        'plugin_trust_admin',
+                        'plugin_trust.revocation_set_memberships',
+                        'DELETE'
+                      )
+                    """
+                )
+            )
+        ).one()
+        assert membership_privileges == (True, False, True, True, False)
 
         roles = (
             await session.execute(

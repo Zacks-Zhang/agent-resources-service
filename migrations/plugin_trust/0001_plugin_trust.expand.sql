@@ -344,6 +344,17 @@ CREATE TABLE plugin_trust.revocation_sets (
     created_at timestamptz NOT NULL
 );
 
+CREATE TABLE plugin_trust.revocation_set_memberships (
+    owner_tenant_id text COLLATE "C" NOT NULL CHECK (owner_tenant_id <> ''),
+    set_digest text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(set_digest)),
+    created_at timestamptz NOT NULL,
+    PRIMARY KEY (owner_tenant_id, set_digest),
+    CONSTRAINT revocation_membership_set_fk FOREIGN KEY (set_digest)
+        REFERENCES plugin_trust.revocation_sets (set_digest)
+);
+CREATE INDEX revocation_membership_set_lookup
+    ON plugin_trust.revocation_set_memberships (set_digest);
+
 CREATE TABLE plugin_trust.revocation_indexes (
     index_digest text COLLATE "C" PRIMARY KEY CHECK (plugin_trust.is_digest(index_digest)),
     index_ref text COLLATE "C" NOT NULL,
@@ -396,6 +407,7 @@ CREATE INDEX views_revocation_index_lookup
     ON plugin_trust.views (revocation_index_digest);
 
 CREATE TABLE plugin_trust.revocation_index_entries (
+    owner_tenant_id text COLLATE "C" NOT NULL CHECK (owner_tenant_id <> ''),
     set_digest text COLLATE "C" NOT NULL CHECK (plugin_trust.is_digest(set_digest)),
     revocation_id text COLLATE "C" NOT NULL,
     scope_type text COLLATE "C" NOT NULL,
@@ -408,14 +420,24 @@ CREATE TABLE plugin_trust.revocation_index_entries (
     effective_at timestamptz NOT NULL,
     fact_owner_tenant_id text COLLATE "C" NOT NULL,
     trust_seq bigint NOT NULL,
-    PRIMARY KEY (set_digest, fact_owner_tenant_id, scope_type, scope_id, revocation_id),
+    PRIMARY KEY (
+        owner_tenant_id, set_digest, fact_owner_tenant_id,
+        scope_type, scope_id, revocation_id
+    ),
+    CHECK (
+        fact_owner_tenant_id = 'SYSTEM'
+        OR owner_tenant_id = fact_owner_tenant_id
+    ),
     CONSTRAINT fact_scope_identity_canonical CHECK (
         plugin_trust.scope_identity_valid(
             scope_type, scope_id, fact_owner_tenant_id
         )
     ),
-    CONSTRAINT revocation_index_set_fk FOREIGN KEY (set_digest)
-        REFERENCES plugin_trust.revocation_sets (set_digest),
+    CONSTRAINT revocation_entry_membership_fk FOREIGN KEY (
+        owner_tenant_id, set_digest
+    ) REFERENCES plugin_trust.revocation_set_memberships (
+        owner_tenant_id, set_digest
+    ),
     CONSTRAINT revocation_index_revocation_fk FOREIGN KEY (
         fact_owner_tenant_id, scope_type, scope_id, revocation_id, trust_seq
     ) REFERENCES plugin_trust.revocations (
@@ -613,6 +635,50 @@ USING (EXISTS (
       )
 ));
 
+ALTER TABLE plugin_trust.revocation_set_memberships ENABLE ROW LEVEL SECURITY;
+ALTER TABLE plugin_trust.revocation_set_memberships FORCE ROW LEVEL SECURITY;
+CREATE POLICY caller_isolation ON plugin_trust.revocation_set_memberships
+FOR ALL TO plugin_trust_admin
+USING (
+    plugin_trust.configured_setting('app.tenant_id') IS NOT NULL
+    AND plugin_trust.configured_setting('app.caller_id') IS NOT NULL
+    AND owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
+    AND EXISTS (
+        SELECT 1
+        FROM plugin_trust.revocation_indexes index
+        JOIN plugin_trust.views view
+          ON view.revocation_index_digest = index.index_digest
+        WHERE index.set_digest = revocation_set_memberships.set_digest
+          AND view.owner_tenant_id = revocation_set_memberships.owner_tenant_id
+          AND plugin_trust.scope_visible(
+            view.context_scope_type, view.context_scope_id, view.owner_tenant_id
+          )
+    )
+)
+WITH CHECK (
+    plugin_trust.configured_setting('app.tenant_id') IS NOT NULL
+    AND plugin_trust.configured_setting('app.caller_id') IS NOT NULL
+    AND owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
+);
+CREATE POLICY caller_read ON plugin_trust.revocation_set_memberships
+FOR SELECT TO plugin_trust_app
+USING (
+    plugin_trust.configured_setting('app.tenant_id') IS NOT NULL
+    AND plugin_trust.configured_setting('app.caller_id') IS NOT NULL
+    AND owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
+    AND EXISTS (
+        SELECT 1
+        FROM plugin_trust.revocation_indexes index
+        JOIN plugin_trust.views view
+          ON view.revocation_index_digest = index.index_digest
+        WHERE index.set_digest = revocation_set_memberships.set_digest
+          AND view.owner_tenant_id = revocation_set_memberships.owner_tenant_id
+          AND plugin_trust.scope_visible(
+            view.context_scope_type, view.context_scope_id, view.owner_tenant_id
+          )
+    )
+);
+
 ALTER TABLE plugin_trust.revocation_indexes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE plugin_trust.revocation_indexes FORCE ROW LEVEL SECURITY;
 CREATE POLICY caller_isolation ON plugin_trust.revocation_indexes FOR ALL TO plugin_trust_admin
@@ -639,29 +705,56 @@ USING (EXISTS (
 ALTER TABLE plugin_trust.revocation_index_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE plugin_trust.revocation_index_entries FORCE ROW LEVEL SECURITY;
 CREATE POLICY caller_isolation ON plugin_trust.revocation_index_entries FOR ALL TO plugin_trust_admin
-USING (EXISTS (
-    SELECT 1
-    FROM plugin_trust.revocation_indexes index
-    JOIN plugin_trust.views view ON view.revocation_index_digest = index.index_digest
-    WHERE index.set_digest = revocation_index_entries.set_digest
-      AND plugin_trust.scope_visible(
-        view.context_scope_type, view.context_scope_id, view.owner_tenant_id
-      )
-))
+USING (
+    plugin_trust.scope_visible(scope_type, scope_id, fact_owner_tenant_id)
+    AND (fact_owner_tenant_id = 'SYSTEM' OR owner_tenant_id = fact_owner_tenant_id)
+    AND EXISTS (
+        SELECT 1
+        FROM plugin_trust.revocation_set_memberships membership
+        JOIN plugin_trust.revocation_indexes index
+          ON index.set_digest = membership.set_digest
+        JOIN plugin_trust.views view
+          ON view.revocation_index_digest = index.index_digest
+        WHERE membership.owner_tenant_id = revocation_index_entries.owner_tenant_id
+          AND membership.set_digest = revocation_index_entries.set_digest
+          AND view.owner_tenant_id = revocation_index_entries.owner_tenant_id
+          AND plugin_trust.scope_visible(
+            view.context_scope_type, view.context_scope_id, view.owner_tenant_id
+          )
+    )
+)
 WITH CHECK (
     plugin_trust.configured_setting('app.tenant_id') IS NOT NULL
     AND plugin_trust.configured_setting('app.caller_id') IS NOT NULL
+    AND owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
+    AND (
+        fact_owner_tenant_id = 'SYSTEM'
+        OR fact_owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
+    )
+    AND plugin_trust.scope_visible(scope_type, scope_id, fact_owner_tenant_id)
 );
 CREATE POLICY caller_read ON plugin_trust.revocation_index_entries FOR SELECT TO plugin_trust_app
-USING (EXISTS (
-    SELECT 1
-    FROM plugin_trust.revocation_indexes index
-    JOIN plugin_trust.views view ON view.revocation_index_digest = index.index_digest
-    WHERE index.set_digest = revocation_index_entries.set_digest
-      AND plugin_trust.scope_visible(
-        view.context_scope_type, view.context_scope_id, view.owner_tenant_id
-      )
-));
+USING (
+    plugin_trust.configured_setting('app.tenant_id') IS NOT NULL
+    AND plugin_trust.configured_setting('app.caller_id') IS NOT NULL
+    AND owner_tenant_id = plugin_trust.configured_setting('app.tenant_id')
+    AND plugin_trust.scope_visible(scope_type, scope_id, fact_owner_tenant_id)
+    AND (fact_owner_tenant_id = 'SYSTEM' OR owner_tenant_id = fact_owner_tenant_id)
+    AND EXISTS (
+        SELECT 1
+        FROM plugin_trust.revocation_set_memberships membership
+        JOIN plugin_trust.revocation_indexes index
+          ON index.set_digest = membership.set_digest
+        JOIN plugin_trust.views view
+          ON view.revocation_index_digest = index.index_digest
+        WHERE membership.owner_tenant_id = revocation_index_entries.owner_tenant_id
+          AND membership.set_digest = revocation_index_entries.set_digest
+          AND view.owner_tenant_id = revocation_index_entries.owner_tenant_id
+          AND plugin_trust.scope_visible(
+            view.context_scope_type, view.context_scope_id, view.owner_tenant_id
+          )
+    )
+);
 
 REVOKE ALL ON SCHEMA plugin_trust FROM PUBLIC;
 GRANT USAGE ON SCHEMA plugin_trust TO plugin_trust_app, plugin_trust_admin;
@@ -674,6 +767,7 @@ GRANT SELECT, INSERT, UPDATE ON plugin_trust.outbox TO plugin_trust_admin;
 GRANT SELECT, INSERT, UPDATE ON plugin_trust.views TO plugin_trust_admin;
 GRANT SELECT, INSERT ON plugin_trust.view_revisions TO plugin_trust_admin;
 GRANT SELECT, INSERT ON plugin_trust.revocation_sets, plugin_trust.revocation_indexes TO plugin_trust_admin;
+GRANT SELECT, INSERT ON plugin_trust.revocation_set_memberships TO plugin_trust_admin;
 GRANT SELECT, INSERT ON plugin_trust.revocation_index_entries TO plugin_trust_admin;
 GRANT SELECT, INSERT, UPDATE ON plugin_trust.scope_heads, plugin_trust.consumer_cursors TO plugin_trust_admin;
 GRANT SELECT, INSERT ON plugin_trust.consumer_inbox, plugin_trust.consumer_conflicts TO plugin_trust_admin;

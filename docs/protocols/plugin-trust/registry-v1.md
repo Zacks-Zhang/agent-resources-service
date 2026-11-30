@@ -45,7 +45,7 @@
 | `request_receipts` | `(owner_tenant_id, request_id)` 对应的语义 digest 和原结果；SYSTEM、tenant 与不同 tenant 的 request 命名空间互相独立。 |
 | `events`、`outbox` | 同事务 event payload 与待发布记录。 |
 | `audit_records` | 与 event、scope、revision、actor 和 request digest 关联的追加式审计。 |
-| `views`、`revocation_indexes`、`revocation_sets`、`revocation_index_entries` | 已签名 view 保存内容寻址 index 引用；完整 index payload 按 digest 共享，revocation set 和 entries 跨 caller/revision 共享。 |
+| `views`、`revocation_indexes`、`revocation_sets`、`revocation_set_memberships`、`revocation_index_entries` | 已签名 view 保存内容寻址 index 引用；完整 index payload 和 set content 按 digest 共享；每个 owner tenant 通过 membership 生成自己的 entries，view 与 entries 的 RLS 按 owner 对齐。 |
 | `consumer_cursors`、`consumer_inbox`、`consumer_gaps`、`consumer_conflicts` | 多实例消费、幂等和缺口证据。 |
 
 一次 mutation 的顺序为：
@@ -62,8 +62,9 @@
    SYSTEM/TENANT/CALLER `scope_heads` 决定。policy/revocation payload 中的 `trust_seq` 必须等于分配值。
 4. 在同一 savepoint 内写 fact、event、outbox、audit、request receipt。若已有有效 policy，
    再由 `RegistrySigner` 生成 view signature，先写 `(view_revision, owner_tenant_id)` revision
-   记录，并按 index digest 共享写入完整 index payload、共享 revocation set/entries，再由 view
-   仅保存 index ref/digest。需要某 caller 的消费视图时，
+   记录，并按 index digest 共享写入完整 index payload、共享 revocation set content，再写入
+   `(owner_tenant_id, set_digest)` membership 和该 owner 的 entries，最后由 view 仅保存
+   index ref/digest。需要某 caller 的消费视图时，
    权威侧显式调用 `publish_view`；消费方
    `TrustDecisionService` 不接受 signer。
 5. 退出 savepoint 后才由调用方提交。数据库错误归并为无敏感正文的固定异常；并发失败者不会
@@ -123,13 +124,20 @@ index 重算 digest 一致、
 60 秒。相同 revision 的权威重签可以刷新签发/过期时间并以 payload hash 区分；更旧 revision
 不能覆盖本地状态。任何缺失、损坏或无法验证均返回 `trust_unavailable`。
 
+签名前从最终可见事实生成 `anchor_states` 后，若任一 `anchor_id` 出现多次，加载或发布直接
+fail closed，signer 调用数为 0；ACTIVE、EXPIRED、REVOKED 等状态都参与该唯一性检查。
+消费端也会在前置校验阶段拒绝含重复 anchor ID 的既有 view，不能用字典覆盖恢复信任。
+
 `revocation_sets` 以“去除 view revision 后的稳定 revocation 列表”计算 set digest，
-`revocation_index_entries` 只为每个 set 保存一份 revocation entries。`revocation_indexes` 以包含
+`revocation_set_memberships` 以 `(owner_tenant_id, set_digest)` 记录哪些 tenant 拥有该内容视图。
+`revocation_index_entries` 以 `(owner_tenant_id, set_digest, fact_owner_tenant_id, scope, id)`
+限定每个 tenant 的派生事实；SYSTEM 事实可出现在 tenant membership 下，但 tenant/caller 事实
+只能与其 fact owner 相同的 membership 组合。`revocation_indexes` 以包含
 view revision 的完整 F02 payload digest 为键，因此同一 caller set 在同一 revision 只保存一份，
 同一 `index_ref` 可对应不同 caller 内容的多个 digest，view 仅引用精确 digest；相同 set
-跨 revision 继续共享 entries。view 数量仍随 caller/revision 增长，但完整 payload
-不再按 caller 复制，只有新的 set digest 才写入 entries，因此实际 entry 写入为
-O(unique sets × R)，不由 C×V×R 放大。
+跨 revision 继续共享 content/index。view 数量仍随 caller/revision 增长，但完整 payload
+不再按 caller 复制；只有新的 `(owner_tenant_id, set_digest)` membership 才写入该 owner 的
+entries，因此实际 entry 写入为 O(unique owner-sets × R)，不由 C×V×R 放大。
 最新 caller view、view 到 index、index 到 set 三条读取路径分别使用 context/revision、
 index digest 和 set digest 索引；decision hot path 由数据库索引定位单个最新 view 与共享
 index，随后只计算该 caller 当前可见的策略、anchor 和撤销事实。
@@ -178,6 +186,9 @@ event 的 `trust_seq` 只在 `(scope_type, scope_id, owner_tenant_id)` 连续，
 - SYSTEM 事实对所有完整 caller context 只读可见。
 - TENANT 事实只对相同 tenant 的 caller 可见；TENANT 管理写要求 caller context 为 `*`。
 - CALLER 事实只对同一 tenant + caller 可见和可写。
+- 共享 `revocation_sets`/`revocation_indexes` 只承载内容；`revocation_set_memberships` 与
+  `revocation_index_entries` 必须匹配当前 tenant。SYSTEM fact 可在该 tenant 下再派生一份 entry，
+  但 tenant-b 不得读取 tenant-a membership 或 `fact_owner_tenant_id=tenant-a` 的 entry。
 - 内存 `TrustEventConsumer` 的 cursor、event identity 和 gap 状态以
   `(owner_tenant_id, scope_type, scope_id)` 为键，并复用持久层 canonical scope 规则；持久化
   consumer 的 cursor/inbox/gap/conflict 查询也显式绑定 `owner_tenant_id`。
@@ -187,7 +198,8 @@ event 的 `trust_seq` 只在 `(scope_type, scope_id, owner_tenant_id)` 连续，
 
 event 来源事实通过含 `owner_tenant_id` 与 scope/seq/event identity 的复合外键约束
 audit/outbox/request receipt/consumer 证据；view 通过 `view_revisions` 保留历史 revision 上游，
-revocation index 同时指向 view 和实际 revocation；consumer cursor 指向 scope head，
+并指向精确 revocation index，revocation index 指向 content set；owner membership 指向 content
+set，owner entries 指向该 membership 与实际 revocation。consumer cursor 指向 scope head，
 inbox/gap/conflict 指向 cursor 与 event。孤立派生行、跨 tenant 引用及非法 inbox digest 均由
 PostgreSQL 拒绝。
 

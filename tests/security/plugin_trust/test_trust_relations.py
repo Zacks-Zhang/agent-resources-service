@@ -26,6 +26,7 @@ from ars.plugin_runtime.trust import (
     DecisionCode,
     EvaluationContext,
     MutationMetadata,
+    TrustContractError,
     TrustDecisionService,
     TrustLevel,
     TrustRegistry,
@@ -46,10 +47,21 @@ FK_NAMES = {
     "consumer_inbox_cursor_fk",
     "consumer_inbox_event_fk",
     "outbox_source_event_fk",
+    "revocation_entry_membership_fk",
     "revocation_index_revocation_fk",
     "revocation_index_view_fk",
+    "revocation_membership_set_fk",
     "views_revision_fk",
 }
+
+
+class CountingSigner(FakeSigner):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def sign_view(self, payload: dict[str, Any]) -> str:
+        self.calls += 1
+        return super().sign_view(payload)
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -68,6 +80,7 @@ async def clean_relation_db(plugin_trust_postgres):
                       plugin_trust.consumer_conflicts, plugin_trust.consumer_gaps,
                       plugin_trust.consumer_inbox, plugin_trust.consumer_cursors,
                       plugin_trust.revocation_index_entries,
+                      plugin_trust.revocation_set_memberships,
                       plugin_trust.revocation_indexes, plugin_trust.revocation_sets,
                       plugin_trust.view_revisions, plugin_trust.views,
                       plugin_trust.outbox, plugin_trust.audit_records,
@@ -92,6 +105,7 @@ async def clean_relation_db(plugin_trust_postgres):
                       plugin_trust.consumer_conflicts, plugin_trust.consumer_gaps,
                       plugin_trust.consumer_inbox, plugin_trust.consumer_cursors,
                       plugin_trust.revocation_index_entries,
+                      plugin_trust.revocation_set_memberships,
                       plugin_trust.revocation_indexes, plugin_trust.revocation_sets,
                       plugin_trust.view_revisions, plugin_trust.views,
                       plugin_trust.outbox, plugin_trust.audit_records,
@@ -226,6 +240,71 @@ async def test_anchor_and_revocation_ids_are_owner_and_scope_qualified(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("conflict_scope_type", "conflict_scope_id", "conflict_tenant_id"),
+    [
+        ("SYSTEM", "SYSTEM", None),
+        ("TENANT", "tenant-a", "tenant-a"),
+    ],
+)
+@pytest.mark.parametrize("conflict_state", ["ACTIVE", "EXPIRED"])
+async def test_ambiguous_visible_anchor_ids_fail_before_signing(
+    plugin_trust_postgres,
+    conflict_scope_type: str,
+    conflict_scope_id: str,
+    conflict_tenant_id: str | None,
+    conflict_state: str,
+) -> None:
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        await _seed(TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT))
+
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "tenant-a", "caller-a"
+    ) as session:
+        await TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT).register_anchor(
+            _anchor(
+                "shared-anchor",
+                "sha256:" + "d" * 64,
+                parent="root",
+                scope_type="CALLER",
+                scope_id="caller-a",
+            ),
+            MutationMetadata("ambiguous-caller-anchor", "admin-1", AT, "tenant-a"),
+        )
+
+    context_tenant_id = conflict_tenant_id or "SYSTEM"
+    context_caller_id = "*" if conflict_scope_type == "TENANT" else "SYSTEM"
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, context_tenant_id, context_caller_id
+    ) as session:
+        await TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT).register_anchor(
+            _anchor(
+                "shared-anchor",
+                "sha256:" + "e" * 64,
+                parent="root",
+                state=conflict_state,
+                scope_type=conflict_scope_type,
+                scope_id=conflict_scope_id,
+            ),
+            MutationMetadata("ambiguous-conflict-anchor", "admin-1", AT, conflict_tenant_id),
+        )
+
+    signer = CountingSigner()
+    context = EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT)
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "tenant-a", "caller-a"
+    ) as session:
+        with pytest.raises(TrustContractError, match="plugin-trust-anchor"):
+            await TrustRegistry(session, signer, FakeVerifier(), now=lambda: AT).publish_view(
+                context
+            )
+
+    assert signer.calls == 0
+
+
+@pytest.mark.asyncio
 async def test_revocation_index_storage_is_shared_by_caller_and_revision(
     plugin_trust_postgres,
 ) -> None:
@@ -300,7 +379,8 @@ async def test_revocation_index_storage_is_shared_by_caller_and_revision(
                           (SELECT count(*) FROM caller_sets),
                           (SELECT count(*) FROM caller_indices),
                           (SELECT count(*) FROM plugin_trust.revocation_index_entries entry
-                           JOIN caller_sets set ON set.set_digest = entry.set_digest),
+                           JOIN caller_sets set ON set.set_digest = entry.set_digest
+                           WHERE entry.owner_tenant_id = 'tenant-a'),
                           (SELECT count(*) FROM caller_views),
                           (SELECT count(DISTINCT revocation_index_digest) FROM caller_views)
                         """
@@ -318,7 +398,8 @@ async def test_revocation_index_storage_is_shared_by_caller_and_revision(
                           AND indexname IN (
                             'views_context_lookup',
                             'views_revocation_index_lookup',
-                            'revocation_index_set_lookup'
+                            'revocation_index_set_lookup',
+                            'revocation_membership_set_lookup'
                           )
                         ORDER BY indexname
                         """
@@ -334,6 +415,7 @@ async def test_revocation_index_storage_is_shared_by_caller_and_revision(
     assert tuple(counts) == (1, 2, 3, 4, 2)
     assert lookup_indexes == [
         "revocation_index_set_lookup",
+        "revocation_membership_set_lookup",
         "views_context_lookup",
         "views_revocation_index_lookup",
     ]
@@ -418,6 +500,355 @@ async def test_revocation_index_ref_supports_distinct_caller_contents(
     assert rows[0][1] == rows[1][1]
     assert rows[0][2] != rows[1][2]
     assert rows[0][3] == rows[1][3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tenant_order",
+    [("tenant-a", "tenant-b"), ("tenant-b", "tenant-a")],
+)
+async def test_identical_revocation_sets_share_content_without_cross_tenant_entries(
+    plugin_trust_postgres, tenant_order: tuple[str, str]
+) -> None:
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        await _seed(TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT))
+
+    caller_id = "shared-caller"
+    for tenant_id in tenant_order:
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, tenant_id, caller_id
+        ) as session:
+            registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+            sequence = await registry.next_trust_seq(
+                TrustScope("CALLER", caller_id), tenant_id=tenant_id
+            )
+            revocation = _revocation(sequence)
+            revocation.update(
+                revocation_id="shared-revocation",
+                scope_type="CALLER",
+                scope_id=caller_id,
+                trust_seq=sequence,
+                request_id="shared-cross-tenant-request",
+            )
+            await registry.revoke(revocation, tenant_id=tenant_id)
+
+    for tenant_id in ("tenant-a", "tenant-b"):
+        context = EvaluationContext(tenant_id, caller_id, TrustLevel.REVIEWED_TRUSTED, AT)
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, tenant_id, caller_id
+        ) as session:
+            await TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT).publish_view(
+                context
+            )
+
+    engine = create_async_engine(
+        f"postgresql+asyncpg://ars_admin:{LOCAL_PASSWORD}"
+        f"@127.0.0.1:{plugin_trust_postgres.port}/{DATABASE}",
+        poolclass=NullPool,
+    )
+    try:
+        async with engine.connect() as connection:
+            memberships = (
+                await connection.execute(
+                    text(
+                        "SELECT owner_tenant_id, set_digest "
+                        "FROM plugin_trust.revocation_set_memberships "
+                        "WHERE owner_tenant_id IN ('tenant-a', 'tenant-b') "
+                        "ORDER BY owner_tenant_id"
+                    )
+                )
+            ).all()
+            entries = (
+                await connection.execute(
+                    text(
+                        "SELECT owner_tenant_id, set_digest, fact_owner_tenant_id "
+                        "FROM plugin_trust.revocation_index_entries "
+                        "WHERE owner_tenant_id IN ('tenant-a', 'tenant-b') "
+                        "ORDER BY owner_tenant_id"
+                    )
+                )
+            ).all()
+            views = (
+                await connection.execute(
+                    text(
+                        """
+                        WITH latest_views AS (
+                          SELECT *, row_number() OVER (
+                            PARTITION BY owner_tenant_id, context_scope_type,
+                                         context_scope_id
+                            ORDER BY view_revision DESC
+                          ) AS rank
+                          FROM plugin_trust.views
+                          WHERE context_scope_type = 'CALLER'
+                            AND owner_tenant_id IN ('tenant-a', 'tenant-b')
+                        )
+                        SELECT owner_tenant_id, revocation_index_digest
+                        FROM latest_views WHERE rank = 1
+                        ORDER BY owner_tenant_id
+                        """
+                    )
+                )
+            ).all()
+    finally:
+        await engine.dispose()
+
+    assert tuple(row[0] for row in memberships) == ("tenant-a", "tenant-b")
+    assert memberships[0][1] == memberships[1][1]
+    assert tuple(row[0] for row in entries) == ("tenant-a", "tenant-b")
+    assert all(row[0] == row[2] for row in entries)
+    assert entries[0][1] == entries[1][1] == memberships[0][1]
+    assert views[0][1] == views[1][1]
+
+    for tenant_id in ("tenant-a", "tenant-b"):
+        async with caller_transaction(
+            plugin_trust_postgres.app_factory, tenant_id, caller_id
+        ) as session:
+            app_entries = (
+                await session.execute(
+                    text(
+                        "SELECT owner_tenant_id, fact_owner_tenant_id "
+                        "FROM plugin_trust.revocation_index_entries"
+                    )
+                )
+            ).all()
+            app_memberships = (
+                await session.execute(
+                    text(
+                        "SELECT owner_tenant_id, set_digest "
+                        "FROM plugin_trust.revocation_set_memberships"
+                    )
+                )
+            ).all()
+        assert [tuple(row) for row in app_entries] == [(tenant_id, tenant_id)]
+        assert [tuple(row) for row in app_memberships] == [(tenant_id, memberships[0][1])]
+
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, tenant_id, caller_id
+        ) as session:
+            admin_entries = (
+                await session.execute(
+                    text(
+                        "SELECT owner_tenant_id, fact_owner_tenant_id "
+                        "FROM plugin_trust.revocation_index_entries"
+                    )
+                )
+            ).all()
+            admin_memberships = (
+                await session.execute(
+                    text(
+                        "SELECT owner_tenant_id, set_digest "
+                        "FROM plugin_trust.revocation_set_memberships"
+                    )
+                )
+            ).all()
+        assert [tuple(row) for row in admin_entries] == [(tenant_id, tenant_id)]
+        assert [tuple(row) for row in admin_memberships] == [(tenant_id, memberships[0][1])]
+
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "tenant-b", caller_id
+    ) as session:
+        with pytest.raises(DBAPIError, match="row-level security"):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "INSERT INTO plugin_trust.revocation_set_memberships "
+                        "(owner_tenant_id, set_digest, created_at) "
+                        "VALUES ('tenant-a', :set_digest, :created_at)"
+                    ),
+                    {"set_digest": memberships[0][1], "created_at": AT},
+                )
+
+    for tenant_id in ("tenant-a", "tenant-b"):
+        context = EvaluationContext(tenant_id, caller_id, TrustLevel.REVIEWED_TRUSTED, AT)
+        async with caller_transaction(
+            plugin_trust_postgres.app_factory, tenant_id, caller_id
+        ) as session:
+            decision = await TrustDecisionService(session, FakeVerifier()).evaluate(
+                artifact=_artifact(),
+                signatures=[ArtifactSignature("key-a", "EdDSA")],
+                context=context,
+            )
+        assert decision.code is DecisionCode.ARTIFACT_REVOKED
+
+
+@pytest.mark.asyncio
+async def test_identical_cross_tenant_revocation_sets_are_concurrency_safe(
+    plugin_trust_postgres,
+) -> None:
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        await _seed(TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT))
+
+    caller_id = "shared-caller"
+
+    async def revoke(tenant_id: str) -> None:
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, tenant_id, caller_id
+        ) as session:
+            revocation = _revocation(1)
+            revocation.update(
+                revocation_id="concurrent-shared-revocation",
+                scope_type="CALLER",
+                scope_id=caller_id,
+                trust_seq=1,
+                request_id="concurrent-shared-request",
+            )
+            await TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT).revoke(
+                revocation, tenant_id=tenant_id
+            )
+
+    await asyncio.gather(revoke("tenant-a"), revoke("tenant-b"))
+
+    async def publish(tenant_id: str) -> None:
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, tenant_id, caller_id
+        ) as session:
+            await TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT).publish_view(
+                EvaluationContext(tenant_id, caller_id, TrustLevel.REVIEWED_TRUSTED, AT)
+            )
+
+    await asyncio.gather(publish("tenant-a"), publish("tenant-b"))
+
+    engine = create_async_engine(
+        f"postgresql+asyncpg://ars_admin:{LOCAL_PASSWORD}"
+        f"@127.0.0.1:{plugin_trust_postgres.port}/{DATABASE}",
+        poolclass=NullPool,
+    )
+    try:
+        async with engine.connect() as connection:
+            memberships = (
+                await connection.execute(
+                    text(
+                        "SELECT owner_tenant_id, set_digest "
+                        "FROM plugin_trust.revocation_set_memberships "
+                        "WHERE owner_tenant_id IN ('tenant-a', 'tenant-b') "
+                        "ORDER BY owner_tenant_id"
+                    )
+                )
+            ).all()
+            entries = (
+                await connection.execute(
+                    text(
+                        "SELECT owner_tenant_id, fact_owner_tenant_id "
+                        "FROM plugin_trust.revocation_index_entries "
+                        "WHERE owner_tenant_id IN ('tenant-a', 'tenant-b') "
+                        "ORDER BY owner_tenant_id"
+                    )
+                )
+            ).all()
+            views = (
+                await connection.execute(
+                    text(
+                        """
+                        WITH latest_views AS (
+                          SELECT *, row_number() OVER (
+                            PARTITION BY owner_tenant_id, context_scope_type,
+                                         context_scope_id
+                            ORDER BY view_revision DESC
+                          ) AS rank
+                          FROM plugin_trust.views
+                          WHERE context_scope_type = 'CALLER'
+                            AND owner_tenant_id IN ('tenant-a', 'tenant-b')
+                        )
+                        SELECT owner_tenant_id, revocation_index_digest
+                        FROM latest_views WHERE rank = 1
+                        ORDER BY owner_tenant_id
+                        """
+                    )
+                )
+            ).all()
+    finally:
+        await engine.dispose()
+
+    assert [tuple(row[:2]) for row in memberships] == [
+        ("tenant-a", memberships[0][1]),
+        ("tenant-b", memberships[0][1]),
+    ]
+    assert [tuple(row) for row in entries] == [
+        ("tenant-a", "tenant-a"),
+        ("tenant-b", "tenant-b"),
+    ]
+    assert views[0][1] == views[1][1]
+
+
+@pytest.mark.asyncio
+async def test_partially_overlapping_revocation_sets_remain_owner_scoped(
+    plugin_trust_postgres,
+) -> None:
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        await _seed(TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT))
+
+    caller_id = "shared-caller"
+    for tenant_id, unique_id in (("tenant-a", "tenant-a-only"), ("tenant-b", "tenant-b-only")):
+        for revocation_id in ("shared-common", unique_id):
+            async with caller_transaction(
+                plugin_trust_postgres.admin_factory, tenant_id, caller_id
+            ) as session:
+                registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+                sequence = await registry.next_trust_seq(
+                    TrustScope("CALLER", caller_id), tenant_id=tenant_id
+                )
+                revocation = _revocation(sequence)
+                revocation.update(
+                    revocation_id=revocation_id,
+                    scope_type="CALLER",
+                    scope_id=caller_id,
+                    trust_seq=sequence,
+                    request_id=f"{tenant_id}-{revocation_id}",
+                )
+                await registry.revoke(revocation, tenant_id=tenant_id)
+
+    for tenant_id in ("tenant-a", "tenant-b"):
+        context = EvaluationContext(tenant_id, caller_id, TrustLevel.REVIEWED_TRUSTED, AT)
+        async with caller_transaction(
+            plugin_trust_postgres.admin_factory, tenant_id, caller_id
+        ) as session:
+            await TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT).publish_view(
+                context
+            )
+
+    for tenant_id in ("tenant-a", "tenant-b"):
+        async with caller_transaction(
+            plugin_trust_postgres.app_factory, tenant_id, caller_id
+        ) as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        WITH latest_views AS (
+                          SELECT *, row_number() OVER (
+                            PARTITION BY owner_tenant_id, context_scope_type,
+                                         context_scope_id
+                            ORDER BY view_revision DESC
+                          ) AS rank
+                          FROM plugin_trust.views
+                          WHERE context_scope_type = 'CALLER'
+                            AND owner_tenant_id = :tenant_id
+                            AND context_scope_id = :caller_id
+                        ), latest_set AS (
+                          SELECT index.set_digest
+                          FROM latest_views view
+                          JOIN plugin_trust.revocation_indexes index
+                            ON index.index_digest = view.revocation_index_digest
+                          WHERE view.rank = 1
+                        )
+                        SELECT owner_tenant_id, fact_owner_tenant_id, revocation_id
+                        FROM plugin_trust.revocation_index_entries
+                        WHERE owner_tenant_id = :tenant_id
+                          AND set_digest = (SELECT set_digest FROM latest_set)
+                        ORDER BY revocation_id
+                        """
+                    ),
+                    {"tenant_id": tenant_id, "caller_id": caller_id},
+                )
+            ).all()
+        assert [tuple(row[:2]) for row in rows] == [(tenant_id, tenant_id)] * 2
+        assert {row[2] for row in rows} == {"shared-common", f"{tenant_id}-only"}
 
 
 @pytest.mark.asyncio
@@ -577,6 +1008,22 @@ async def test_plugin_trust_derived_tables_have_scoped_foreign_keys(
         ) VALUES (
           :digest, 'plugin-trust:revocation-index:999', 999, :digest,
           '{}', '{}'::bytea, :digest, now()
+        )
+        """,
+        """
+        INSERT INTO plugin_trust.revocation_set_memberships (
+          owner_tenant_id, set_digest, created_at
+        ) VALUES ('SYSTEM', :digest, now())
+        """,
+        """
+        INSERT INTO plugin_trust.revocation_index_entries (
+          owner_tenant_id, set_digest, revocation_id, scope_type, scope_id,
+          subject_type, subject_id, plugin_id, artifact_digest, anchor_fingerprint,
+          effective_at, fact_owner_tenant_id, trust_seq
+        ) VALUES (
+          'SYSTEM', :digest, 'missing-revocation', 'SYSTEM', 'SYSTEM',
+          'ARTIFACT', 'plugin-a', 'plugin-a', :digest, NULL,
+          now(), 'SYSTEM', 1
         )
         """,
         """

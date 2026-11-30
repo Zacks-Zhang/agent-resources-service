@@ -12,8 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ars.contracts.canonicalization import canonical_bytes
 
 from ._time import zulu
-from .contracts import digest_value, validate_view
-from .view import RegistrySigner, RevocationIndex
+from .contracts import TrustContractError, digest_value, validate_view
+from .view import RegistrySigner, RevocationIndex, visible_anchor_ids_are_unique
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,7 +151,7 @@ class ViewBuilder:
 
     @staticmethod
     def _anchor_states(anchors: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [
+        states = [
             {
                 "anchor_id": item["anchor_id"],
                 "public_key_fingerprint": item["public_key_fingerprint"],
@@ -159,6 +159,9 @@ class ViewBuilder:
             }
             for item in sorted(anchors, key=lambda item: cast(str, item["anchor_id"]))
         ]
+        if not visible_anchor_ids_are_unique(states):
+            raise TrustContractError("plugin-trust-anchor")
+        return states
 
     async def _persist(
         self, view: dict[str, Any], index: RevocationIndex, context: ViewContext
@@ -179,22 +182,20 @@ class ViewBuilder:
             "index_payload_source": payload_text(index.payload),
             "index_payload_jcs": canonical_bytes(index.payload),
             "set_created_at": context.now,
+            "membership_owner_tenant_id": context.owner_tenant_id,
             "signature": view["registry_signature"],
             "issued_at": context.now,
             "expires_at": context.now + timedelta(seconds=60),
         }
-        inserted_set = cast(
-            CursorResult[Any],
-            await self.session.execute(
-                text(
-                    """
-                    INSERT INTO plugin_trust.revocation_sets (set_digest, created_at)
-                    VALUES (:set_digest, :set_created_at)
-                    ON CONFLICT DO NOTHING
-                    """
-                ),
-                values,
+        await self.session.execute(
+            text(
+                """
+                INSERT INTO plugin_trust.revocation_sets (set_digest, created_at)
+                VALUES (:set_digest, :set_created_at)
+                ON CONFLICT DO NOTHING
+                """
             ),
+            values,
         )
         await self.session.execute(
             text(
@@ -209,6 +210,21 @@ class ViewBuilder:
                 """
             ),
             values,
+        )
+        inserted_membership = cast(
+            CursorResult[Any],
+            await self.session.execute(
+                text(
+                    """
+                    INSERT INTO plugin_trust.revocation_set_memberships (
+                        owner_tenant_id, set_digest, created_at
+                    ) VALUES (
+                        :membership_owner_tenant_id, :set_digest, :set_created_at
+                    ) ON CONFLICT DO NOTHING
+                    """
+                ),
+                values,
+            ),
         )
         await self.session.execute(
             text(
@@ -249,18 +265,19 @@ class ViewBuilder:
             ),
             values,
         )
-        if inserted_set.rowcount == 0:
+        if inserted_membership.rowcount == 0:
             return
         for item in index.revocations:
             await self.session.execute(
                 text(
                     """
                     INSERT INTO plugin_trust.revocation_index_entries (
-                        set_digest, revocation_id, scope_type, scope_id,
+                        owner_tenant_id, set_digest, revocation_id, scope_type, scope_id,
                         subject_type, subject_id, plugin_id, artifact_digest,
                         anchor_fingerprint, effective_at, fact_owner_tenant_id, trust_seq
                     ) VALUES (
-                        :set_digest, :revocation_id, :scope_type, :scope_id,
+                        :membership_owner_tenant_id, :set_digest, :revocation_id,
+                        :scope_type, :scope_id,
                         :subject_type, :subject_id, :plugin_id, :artifact_digest,
                         :anchor_fingerprint, :effective_at, :fact_owner_tenant_id, :trust_seq
                     ) ON CONFLICT DO NOTHING

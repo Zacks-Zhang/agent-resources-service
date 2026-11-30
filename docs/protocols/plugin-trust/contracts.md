@@ -19,7 +19,9 @@
   payload scope/seq 与 SQL row identity。
 - anchor/revocation 的公开字符串 ID 以 owner tenant + scope 限定；view freshness 由适用的
   SYSTEM/TENANT/CALLER scope revision 共同决定，全局 view revision 只承担注册表线性化。
-  revocation index payload 与 revocation set entries 按 digest 共享，view 仅保存引用。
+  signer 调用前必须确认最终可见 `anchor_states` 的 `anchor_id` 唯一，停用事实也参与校验；
+  revocation index payload 与 set content 按 digest 共享，每个 tenant 另有 owner-qualified
+  membership 和 entries，view 只引用精确 index identity。
 - 策略取 SYSTEM、TENANT、CALLER 的交集，撤销取并集；下层策略不能恢复上层撤销。
   SUSPENDED、WITHDRAWN、未知、过期和无法验证都不能产生正信任。
 
