@@ -164,6 +164,7 @@ def test_initializer_combines_real_control_results(
         network_isolation=False,
         process_isolation=False,
         file_open_after_init_blocked=False,
+        pid1_reaper=True,
     )
     monkeypatch.setattr(sandbox, "detect_sandbox_capabilities", lambda: base)
     monkeypatch.setattr(sandbox, "apply_resource_limits", lambda limits: None)
@@ -189,6 +190,7 @@ def test_production_ready_requires_every_linux_control() -> None:
         network_isolation=True,
         process_isolation=True,
         file_open_after_init_blocked=True,
+        pid1_reaper=True,
     )
     assert base.production_ready
     assert not replace(base, seccomp=False).production_ready

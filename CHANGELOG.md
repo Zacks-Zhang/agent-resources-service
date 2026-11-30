@@ -10,6 +10,7 @@
 ### 新增
 - 新增独立可杀死的 L1 YAML/Jinja renderer：每个 parse、compile、render 在独立进程组中执行，提供冻结下调 limits、严格 JSON/YAML/Jinja allowlist、有界 NDJSON IPC、队列/task deadline、稳定脱敏错误、幂等 close，以及 Linux rlimit、no_new_privs、seccomp network/file/fork-exec 保护；CompiledTemplate 隐藏源并以 digest 在 worker 内重编译，超时、崩溃、SIGKILL、输出/IPC 超限均等待进程组与 FD 回收。
 - 返工 renderer 资源与生命周期边界：request 改为最终 payload 不超过 8 KiB 的 length-prefixed 流，严格 JSON 预检/重验输入深度与类型，禁止已知可放大的 Jinja AST、FilterBlock/capture 与 filter，queue 与 execution deadline 分离，所有清理路径无条件 kill PGID，Linux sandbox 控制缺失时 fail closed，CPU soft/hard rlimit 以 SIGXCPU cause=cpu 返回 resource_exhausted，并修复合法 quoted <<、YAML 大数、Jinja recursion 分类和真实 leader-child/PGID 回归。
+- Linux renderer 启动现在要求经验证的 PID 1 init/reaper，以回收 killed worker 遗留 orphan；supervisor 在 spawn 前和 worker 在 handle 前双重检查，无 init 固定 unavailable，close 保持幂等。协议明确拒绝共享进程 subreaper 方案，并要求 Docker 使用 --init 或 systemd/等价 reaper 作为 PID 1。
 
 - 初始化 FastAPI 服务骨架，提供 `GET /health` 健康检查。
 - 添加 MIT 许可证。

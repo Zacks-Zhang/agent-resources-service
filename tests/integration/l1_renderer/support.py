@@ -40,6 +40,7 @@ class LinuxSandboxReport:
     network_blocked: bool
     subprocess_blocked: bool
     file_open_blocked: bool
+    pid1_reaper: bool
 
 
 def run_sandbox_probe(resource: str) -> ProbeResult:
@@ -99,4 +100,5 @@ def inspect_linux_sandbox() -> LinuxSandboxReport:
         network_blocked=bool(report["network_blocked"]),
         subprocess_blocked=bool(report["subprocess_blocked"]),
         file_open_blocked=bool(report["file_open_blocked"]),
+        pid1_reaper=bool(capabilities["pid1_reaper"]),
     )

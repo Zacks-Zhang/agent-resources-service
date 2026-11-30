@@ -7,6 +7,7 @@ import resource
 from dataclasses import asdict, dataclass
 
 from .limits import RendererLimits
+from .reaper import detect_pid1_reaper
 
 _PR_SET_NO_NEW_PRIVS = 38
 _PR_GET_NO_NEW_PRIVS = 39
@@ -45,6 +46,7 @@ class SandboxCapabilities:
     network_isolation: bool
     process_isolation: bool
     file_open_after_init_blocked: bool
+    pid1_reaper: bool = False
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -58,6 +60,7 @@ class SandboxCapabilities:
                 self.cpu_limit,
                 self.no_new_privs,
                 self.seccomp,
+                self.pid1_reaper,
             )
         )
 
@@ -73,6 +76,7 @@ def _supports_seccomp() -> bool:
 
 def detect_sandbox_capabilities() -> SandboxCapabilities:
     linux = platform.system() == "Linux"
+    pid1_reaper = detect_pid1_reaper()
     seccomp = _supports_seccomp() and hasattr(ctypes, "CDLL")
     return SandboxCapabilities(
         platform=platform.system(),
@@ -87,6 +91,7 @@ def detect_sandbox_capabilities() -> SandboxCapabilities:
         network_isolation=seccomp,
         process_isolation=seccomp,
         file_open_after_init_blocked=seccomp,
+        pid1_reaper=pid1_reaper.ready,
     )
 
 
@@ -207,6 +212,7 @@ def apply_seccomp_filter() -> bool:
 
 def initialize_worker_sandbox(limits: RendererLimits) -> SandboxCapabilities:
     capabilities = detect_sandbox_capabilities()
+    pid1_reaper = detect_pid1_reaper()
     apply_resource_limits(limits)
     no_new_privs = apply_no_new_privs()
     seccomp = apply_seccomp_filter()
@@ -223,4 +229,5 @@ def initialize_worker_sandbox(limits: RendererLimits) -> SandboxCapabilities:
         network_isolation=seccomp,
         process_isolation=seccomp,
         file_open_after_init_blocked=seccomp,
+        pid1_reaper=pid1_reaper.ready,
     )

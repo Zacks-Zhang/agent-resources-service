@@ -54,6 +54,7 @@ def _capabilities() -> SandboxCapabilities:
         network_isolation=True,
         process_isolation=True,
         file_open_after_init_blocked=True,
+        pid1_reaper=True,
     )
 
 

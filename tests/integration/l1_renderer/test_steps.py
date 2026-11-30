@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import io
 import os
+import pathlib
 import signal
 import sys
 import unittest
@@ -19,6 +20,17 @@ from ars.plugin_runtime.l1.renderer.request import (
     RendererRequest,
     write_request,
 )
+
+_KNOWN_PID1_REAPERS = {
+    "catatonit",
+    "docker-init",
+    "dumb-init",
+    "init",
+    "runit",
+    "s6-svscan",
+    "systemd",
+    "tini",
+}
 
 
 @pytest.fixture
@@ -161,6 +173,15 @@ def probe_terminated(l1_state: dict[str, Any]) -> None:
         "cpu",
         "memory_exhausted",
     ]
+
+
+@given("a Linux runtime with a verified PID1 reaper")
+def verified_pid1_reaper(l1_state: dict[str, Any]) -> None:
+    if os.uname().sysname != "Linux":
+        raise unittest.SkipTest("Linux PID1 reaper verification")
+    name = _pid1_reaper_name()
+    assert name in _KNOWN_PID1_REAPERS
+    l1_state["pid1_reaper"] = name
 
 
 @given("a worker leader that forks a child inheriting stdout and exits")
@@ -368,6 +389,7 @@ worker.initialize_worker_sandbox = lambda limits: sandbox.SandboxCapabilities(
     network_isolation=False,
     process_isolation=False,
     file_open_after_init_blocked=False,
+    pid1_reaper=False,
 )
 raise SystemExit(worker.main())
 """
@@ -410,6 +432,24 @@ def _group_exists(pgid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def _pid1_reaper_name() -> str:
+    try:
+        comm = pathlib.Path("/proc/1/comm").read_text().strip()
+    except OSError:
+        return ""
+    if comm in _KNOWN_PID1_REAPERS:
+        return comm
+    try:
+        argv = pathlib.Path("/proc/1/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return comm
+    for item in argv:
+        name = pathlib.Path(item.decode(errors="replace")).name
+        if name in _KNOWN_PID1_REAPERS:
+            return name
+    return comm
 
 
 def _fd_count() -> int:
@@ -567,3 +607,59 @@ def depth_boundary_result(l1_state: dict[str, Any]) -> None:
     assert l1_state["shallow_compiled"] is not None
     assert not l1_state.get("deep_compiled", False)
     assert l1_state["depth_error"].code is ErrorCode.INVALID_CONFIG
+
+
+@given("a Linux runtime without a verified PID1 reaper")
+def missing_pid1_reaper(l1_state: dict[str, Any]) -> None:
+    if os.uname().sysname != "Linux":
+        raise unittest.SkipTest("Linux PID1 reaper missing path")
+    expected = os.environ.get("ARS_EXPECT_PID1_REAPER")
+    name = _pid1_reaper_name()
+    if name in _KNOWN_PID1_REAPERS:
+        raise unittest.SkipTest("Linux runtime has a known PID1 reaper")
+    assert expected == "missing"
+    l1_state["pid1_reaper"] = name
+
+
+@when("a marker worker request is submitted")
+def marker_worker_request(l1_state: dict[str, Any], tmp_path: Any) -> None:
+    marker = tmp_path / "worker-ran"
+    code = f"""
+import pathlib
+import sys
+pathlib.Path({str(marker)!r}).write_text("ran")
+sys.stdin.buffer.read()
+sys.stdout.write('{{"event":"result","value":"unexpected"}}\\n')
+sys.stdout.flush()
+"""
+    l1_state["marker"] = marker
+    l1_state["fd_baseline"] = _fd_count()
+
+    async def run() -> None:
+        renderer = L1Renderer(_worker_command=(sys.executable, "-c", code))
+        try:
+            l1_state["result"] = await renderer.parse_yaml("value: must-not-run\n")
+        except RendererError as error:
+            l1_state["error"] = error
+        for _ in range(2):
+            try:
+                await renderer.close()
+            except Exception as error:
+                l1_state.setdefault("close_errors", []).append(error)
+
+    asyncio.run(run())
+    l1_state["fd_after"] = _fd_count()
+
+
+@then("the request is unavailable before the marker worker can run")
+def marker_worker_unavailable(l1_state: dict[str, Any]) -> None:
+    assert "result" not in l1_state
+    assert l1_state["error"].code is ErrorCode.UNAVAILABLE
+    assert not l1_state["marker"].exists()
+
+
+@then("the marker remains absent with the FD baseline restored and close remains idempotent")
+def marker_worker_resources_clean(l1_state: dict[str, Any]) -> None:
+    assert not l1_state["marker"].exists()
+    assert l1_state["fd_after"] == l1_state["fd_baseline"]
+    assert not l1_state.get("close_errors")

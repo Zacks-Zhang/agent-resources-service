@@ -23,6 +23,8 @@ L1Renderer 的 contract：
 
 L1Renderer 支持 async context manager。close() 幂等；第一次 close 会拒绝所有新调用、使排队 job 返回 unavailable、向当前 worker 的进程组发送 SIGKILL 并等待回收。已经开始的并发调用按取消/close 语义结束，不得在 close 后启动新 worker。
 
+Linux 额外要求进程树由经验证的 PID 1 init/reaper 托管。L1Renderer 在构造时读取 /proc/1/comm 与 /proc/1/cmdline 并缓存检测结果；__aenter__、parse_yaml、compile、render 在 spawn 前检查。没有已知 reaper 时固定返回 unavailable，不启动 worker，也不产生 child/PGID；close 仍幂等。非 Linux 开发环境不要求 PID 1 reaper。
+
 parse_yaml 接受 UTF-8 str 或 bytes。非法 UTF-8、surrogate 或其他非文本输入返回 invalid_config。
 
 compile 返回不可 JSON/pickle 序列化的 CompiledTemplate。公开属性只有 digest 和 ast_nodes；repr 隐藏模板源。模板源留在受保护对象内部，由 render 在同一 supervisor 实例中使用。
@@ -100,7 +102,11 @@ request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。
 
 supervisor 流式读取 stdout，累计 wire bytes 超过 ipc_bytes、render 累计输出超过 output_bytes、出现错误事件、额外帧、无终帧或畸形 JSON 时立即停止读取并杀进程组。stderr 同时并发 drain，但只丢弃，不进入异常或日志。worker 端也独立累计 render 输出，避免只依赖父进程事后检查。
 
-父进程对成功、异常、超时、取消和 close 都无条件尝试 killpg(SIGKILL)，即使 leader 已先退出也不例外；随后 wait leader、等待 PGID 消失并确认 pipe FD 回落。真实 fork child 继承 stdout 的回归覆盖该路径。CPU soft limit 为 1 s，hard backstop 为 2 s；SIGXCPU handler 写入 cause=cpu 的 resource_exhausted 终帧后退出。外部 SIGKILL 或非零退出映射为 worker_crashed。
+父进程对成功、异常、超时、取消和 close 都无条件尝试 killpg(SIGKILL)，即使 leader 已先退出也不例外；随后 wait leader、等待 PGID 消失并确认 pipe FD 回落。该“PGID 最终消失”保证以经验证的 PID 1 reaper 为前置条件：worker 及其子进程被杀后，陌生 orphan 交由 PID 1 回收。没有该 reaper 时，协议不会宣称回收完成，而是在 spawn 前 unavailable。
+
+不允许由共享 supervisor 进程调用 PR_SET_CHILD_SUBREAPER 作为替代。该操作会接管非 renderer orphan，并与宿主其他 worker 的 waitpid/signal 语义冲突。per-operation proxy reaper 又无法在不扩大故障域和进程状态机的前提下满足最小实现，因此 v1 选择经检测的宿主 PID 1 reaper 前置条件。
+
+CPU soft limit 为 1 s，hard backstop 为 2 s；SIGXCPU handler 写入 cause=cpu 的 resource_exhausted 终帧后退出。外部 SIGKILL 或非零退出映射为 worker_crashed。
 
 ## YAML 规则
 
@@ -123,14 +129,19 @@ Jinja 3.1 不保证引擎内部绝对流式；本协议通过禁止已知 captur
 
 ## Linux 资源保护
 
-生产目标为 Linux。worker 在读取并解码 request、完成 Jinja 相关模块预热后应用：
+生产目标为 Linux。部署必须使本服务位于经验证的 PID 1 reaper 下。systemd 正常作为 PID 1 的发行版满足要求；Docker CLI 当前必须使用 docker run --init 启动，使容器的 PID 1 是 docker-init/tini。Kubernetes 或其他运行器必须明确验证其 PID 1 是下文认可的 init/reaper。
+
+认可的 PID 1 comm/executable 为 systemd、init、docker-init、tini、dumb-init、catatonit、s6-svscan、runit、runsvdir。检测是显式名称 allowlist；python、sh 或未知包装器不会被自动视为 reaper，也没有 force-degrade 环境开关。
+
+worker 在读取并解码 request、完成 Jinja 相关模块预热后应用：
 
 - RLIMIT_CPU soft 1 s、hard 2 s backstop，以及 RLIMIT_AS、RLIMIT_FSIZE、RLIMIT_NOFILE
 - PR_SET_NO_NEW_PRIVS
 - Classic BPF seccomp deny-list：socket/connect/...、open/openat/openat2、clone/fork/vfork/execve/execveat
 - start_new_session=True、独立进程组、close-on-exec/close_fds
+- PID 1 reaper capability；Linux 缺失时 worker 在 _handle 前返回 unavailable
 
-detect_sandbox_capabilities() 报告实现能力。Linux 6.10.14 arm64 的真实容器证据验证了 socket、file open、fork 均为 EPERM；该运行也验证 CPU 非零终止、内存限制、IPC 超限、PGID 和 FD 回收。
+detect_sandbox_capabilities() 与 --sandbox-report 报告 PID 1 reaper、rlimit、no_new_privs、seccomp 和文件/网络/进程隔离。Linux 6.10.14 arm64 的真实容器证据验证了 socket、file open、fork 均为 EPERM；该运行也验证 CPU 非零终止、内存限制、IPC 超限、PGID 和 FD 回收。普通 Linux 运行使用 docker run --init 和 --cap-drop ALL；无 init 反向探针必须确认 request 在 spawn 前 unavailable，且没有 child/PGID。
 
 以下控制当前没有实现，不得报告 PASS：
 
@@ -139,7 +150,7 @@ detect_sandbox_capabilities() 报告实现能力。Linux 6.10.14 arm64 的真实
 - 完整 allowlist seccomp：当前是 deny-list；UNCOVERED
 - macOS 上的 Linux rlimit/namespace/seccomp：UNCOVERED，只可用于本地功能与进程组测试
 
-Linux worker 自身强制 production fail-closed：rlimit、address space、CPU、no_new_privs、seccomp 任一未安装即返回 unavailable，且不执行 operation。非 Linux 可明确以开发降级运行，不暴露生产 force-degrade 开关。真实 arm64 Docker 条件 seccomp 拒绝 PR_GET_NO_NEW_PRIVS 的负向测试验证该门禁。
+Linux worker 自身强制 production fail-closed：PID 1 reaper、rlimit、address space、CPU、no_new_privs、seccomp 任一未安装即返回 unavailable，且不执行 operation。非 Linux 可明确以开发降级运行，不暴露生产 force-degrade 开关。真实 arm64 Docker 条件 seccomp 拒绝 PR_GET_NO_NEW_PRIVS 的负向测试验证该门禁。部署门禁也必须拒绝未知 PID 1；应用层遗漏 --init 时失败为 unavailable，而不是静默遗留 PGID。
 
 ## 依赖
 

@@ -46,7 +46,7 @@ def test_linux_resource_scenario() -> None:
     pass
 
 
-@scenario(FEATURE, "A worker leader exiting cannot leave a descendant process behind")
+@scenario(FEATURE, "Verified PID1 reaper enables leader-child cleanup")
 def test_leader_child_scenario() -> None:
     pass
 
@@ -83,4 +83,9 @@ def test_final_part_framing_scenario() -> None:
 
 @scenario(FEATURE, "Deep Jinja expression recursion is a stable configuration error")
 def test_jinja_recursion_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Linux without a verified PID1 reaper fails closed before spawn")
+def test_pid1_reaper_failure_scenario() -> None:
     pass

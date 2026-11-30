@@ -38,8 +38,9 @@ Feature: Killable L1 YAML and Jinja rendering
     And a sandbox probe exceeds memory limits
     Then each probe reports its specific resource exhausted cause
 
-  Scenario: A worker leader exiting cannot leave a descendant process behind
-    Given a worker leader that forks a child inheriting stdout and exits
+  Scenario: Verified PID1 reaper enables leader-child cleanup
+    Given a Linux runtime with a verified PID1 reaper
+    And a worker leader that forks a child inheriting stdout and exits
     When the renderer deadline expires
     Then the descendant and process group are gone
 
@@ -78,3 +79,9 @@ Feature: Killable L1 YAML and Jinja rendering
     Given a Jinja expression depth boundary
     When expressions with 50 and 75 parenthesis pairs are compiled
     Then the 50-level expression compiles and the 75-level expression is invalid config
+
+  Scenario: Linux without a verified PID1 reaper fails closed before spawn
+    Given a Linux runtime without a verified PID1 reaper
+    When a marker worker request is submitted
+    Then the request is unavailable before the marker worker can run
+    And the marker remains absent with the FD baseline restored and close remains idempotent

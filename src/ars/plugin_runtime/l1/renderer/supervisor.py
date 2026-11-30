@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import platform
 import signal
 import sys
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from .json_stream import validate_json_bytes
 from .limits import RendererLimits
 from .models import CompiledTemplate, template_digest
 from .process import kill_process_group, reap_process, settle_exchange
+from .reaper import detect_pid1_reaper
 from .request import RendererRequest, measure_utf8_text, write_request
 
 _CLEANUP_SECONDS = 1.0
@@ -51,6 +53,7 @@ class L1Renderer:
         self._active_process: asyncio.subprocess.Process | None = None
         self._closed = False
         self._close_lock = asyncio.Lock()
+        self._pid1_reaper = detect_pid1_reaper()
         self._worker_command = _worker_command or (
             sys.executable,
             "-I",
@@ -59,8 +62,7 @@ class L1Renderer:
         )
 
     async def __aenter__(self) -> L1Renderer:
-        if self._closed:
-            raise RendererError(ErrorCode.UNAVAILABLE)
+        self._require_available()
         return self
 
     async def __aexit__(self, exc_type: object, exc: object, traceback: object) -> None:
@@ -68,12 +70,12 @@ class L1Renderer:
         await self.close()
 
     async def parse_yaml(self, source: str | bytes) -> object:
-        self._require_open()
+        self._require_available()
         value = self._yaml_source(source)
         return await self._submit(RendererRequest("parse_yaml", source=value))
 
     async def compile(self, template: str) -> CompiledTemplate:
-        self._require_open()
+        self._require_available()
         self._validate_template_size(template)
         value = await self._submit(RendererRequest("compile", source=template))
         if (
@@ -92,7 +94,7 @@ class L1Renderer:
         )
 
     async def render(self, compiled: CompiledTemplate, input_value: object) -> str:
-        self._require_open()
+        self._require_available()
         if not isinstance(compiled, CompiledTemplate):
             raise RendererError(ErrorCode.INVALID_CONFIG)
         source = compiled._source
@@ -151,13 +153,18 @@ class L1Renderer:
         if self._closed:
             raise RendererError(ErrorCode.UNAVAILABLE)
 
+    def _require_available(self) -> None:
+        self._require_open()
+        if platform.system() == "Linux" and not self._pid1_reaper.ready:
+            raise RendererError(ErrorCode.UNAVAILABLE)
+
     def _validate_template_size(self, source: object) -> None:
         if not isinstance(source, str):
             raise RendererError(ErrorCode.INVALID_CONFIG)
         measure_utf8_text(source, limit=self.limits.template_bytes)
 
     async def _submit(self, request: RendererRequest) -> object:
-        self._require_open()
+        self._require_available()
         if self._queue.full():
             raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
         now = asyncio.get_running_loop().time()

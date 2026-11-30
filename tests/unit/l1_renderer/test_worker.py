@@ -74,6 +74,7 @@ def _capabilities(*, seccomp: bool = True) -> SandboxCapabilities:
         network_isolation=seccomp,
         process_isolation=seccomp,
         file_open_after_init_blocked=seccomp,
+        pid1_reaper=True,
     )
 
 
@@ -240,6 +241,7 @@ def test_linux_worker_fails_closed_when_required_controls_are_missing(
             network_isolation=False,
             process_isolation=False,
             file_open_after_init_blocked=False,
+            pid1_reaper=True,
         ),
     )
     called: list[bool] = []
