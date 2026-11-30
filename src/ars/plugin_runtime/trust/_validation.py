@@ -57,7 +57,8 @@ class RegistryValidator:
         if parent_id is None:
             return
         parent = anchors.get(cast(str, parent_id))
-        if parent is None or parent["state"] not in {"ACTIVE", "RETIRING"}:
+        terminal = value["state"] in {"REVOKED", "EXPIRED"}
+        if parent is None or (parent["state"] not in {"ACTIVE", "RETIRING"} and not terminal):
             raise TrustContractError("plugin-trust-anchor")
         rank = {"SYSTEM": 0, "TENANT": 1, "CALLER": 2}
         if rank[parent["scope_type"]] > rank[value["scope_type"]]:

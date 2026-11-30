@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ars.contracts.canonicalization import canonical_bytes
 
+from ._time import zulu
 from .contracts import digest_value, validate_view
 from .view import RegistrySigner, RevocationIndex
 
@@ -22,7 +23,6 @@ class ViewContext:
     tenant_id: str
     caller_id: str
     now: datetime
-    persist: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +53,8 @@ class ViewBuilder:
         unsigned = {
             "view_schema_version": 1,
             "view_revision": revision,
-            "issued_at": context.now.isoformat().replace("+00:00", "Z"),
-            "expires_at": (context.now + timedelta(seconds=60)).isoformat().replace("+00:00", "Z"),
+            "issued_at": zulu(context.now),
+            "expires_at": zulu(context.now + timedelta(seconds=60)),
             "scope_revisions": heads,
             "policy_digests": self._policy_digests(policies),
             "anchor_states": self._anchor_states(anchors),
@@ -64,8 +64,7 @@ class ViewBuilder:
         }
         signature = self.signer.sign_view(dict(unsigned))
         view = validate_view({**unsigned, "registry_signature": signature})
-        if context.persist:
-            await self._persist(view, index, context)
+        await self._persist(view, index, context)
         return ViewSnapshot(
             view,
             index,
@@ -170,6 +169,7 @@ class ViewBuilder:
             "payload_hash": digest_value(view),
             "index_ref": index.ref,
             "index_digest": index.digest,
+            "index_payload_source": payload_text(index.payload),
             "signature": view["registry_signature"],
             "issued_at": context.now,
             "expires_at": context.now + timedelta(seconds=60),
@@ -181,11 +181,13 @@ class ViewBuilder:
                     view_revision, context_scope_type, context_scope_id,
                     owner_tenant_id, payload_source, payload_jcs, payload_hash,
                     revocation_index_ref, revocation_index_digest,
-                    registry_signature, issued_at, expires_at
+                    revocation_index_payload_source, registry_signature,
+                    issued_at, expires_at
                 ) VALUES (
                     :revision, :context_scope_type, :context_scope_id,
                     :owner_tenant_id, :payload_source, :payload_jcs, :payload_hash,
-                    :index_ref, :index_digest, :signature, :issued_at, :expires_at
+                    :index_ref, :index_digest, :index_payload_source,
+                    :signature, :issued_at, :expires_at
                 ) ON CONFLICT DO NOTHING
                 """
             ),

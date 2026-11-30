@@ -1,6 +1,7 @@
 """Fail-closed plugin trust registry, views, revocations, and consumers."""
 
 from .contracts import TrustContractError
+from .decision import TrustDecisionService
 from .errors import (
     IdempotencyConflict,
     RegistryIntegrityError,
@@ -58,6 +59,7 @@ __all__ = [
     "SignatureVerifier",
     "TrustContractError",
     "TrustDecision",
+    "TrustDecisionService",
     "TrustConsumerRepository",
     "TrustDecisionCache",
     "TrustEventStore",

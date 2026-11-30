@@ -1,0 +1,260 @@
+from __future__ import annotations
+
+import json
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from typing import Any, cast
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ._view_builder import ViewBuilder, ViewSnapshot
+from .contracts import digest_value
+from .evaluation import PluginTrustEvaluator, TrustEvaluation
+from .models import (
+    AcceptedTrustView,
+    ArtifactSignature,
+    DecisionCacheKey,
+    EvaluationContext,
+    TrustDecision,
+)
+from .view import (
+    RevocationIndex,
+    SignatureVerifier,
+    TrustDecisionCache,
+    TrustUnavailable,
+    TrustViewGuard,
+)
+
+_MAX_VERIFIED_VIEWS = 256
+
+
+class TrustDecisionService:
+    """Read a registry-published view and evaluate without holding a signing key."""
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        verifier: SignatureVerifier,
+        *,
+        now: Callable[[], datetime] | None = None,
+        decision_cache: TrustDecisionCache | None = None,
+    ) -> None:
+        self.session = session
+        self.verifier = verifier
+        self._clock = now or (lambda: datetime.now(UTC))
+        self._decisions = decision_cache or TrustDecisionCache()
+        self._verified: OrderedDict[
+            tuple[str, str, int, str], tuple[AcceptedTrustView, ViewSnapshot]
+        ] = OrderedDict()
+
+    async def evaluate(
+        self,
+        *,
+        artifact: Mapping[str, Any],
+        signatures: Sequence[ArtifactSignature],
+        context: EvaluationContext,
+    ) -> TrustDecision:
+        now = self._clock()
+        view, revision, payload_hash = await self._view_metadata(context)
+        cache_key = self._cache_key(context, artifact, view)
+        watermark = self._watermark(view)
+        cached = self._decisions.get(
+            cache_key,
+            view_revision=revision,
+            revocation_watermark=watermark,
+        )
+        if cached is not None:
+            return cached
+
+        verified_key = (context.tenant_id, context.caller_id, revision, payload_hash)
+        cached_view = self._verified.get(verified_key)
+        if cached_view is None:
+            accepted, snapshot = await self._load_and_verify(
+                context, expected_revision=revision, expected_hash=payload_hash, now=now
+            )
+            cached_view = (accepted, snapshot)
+            self._remember_verified(verified_key, cached_view)
+        else:
+            accepted, snapshot = cached_view
+            TrustViewGuard(self.verifier).accept(
+                snapshot.view,
+                snapshot.index,
+                local_revision=revision - 1,
+                now=now,
+            )
+        decision = PluginTrustEvaluator.evaluate(
+            TrustEvaluation(
+                artifact,
+                signatures,
+                snapshot.policies,
+                snapshot.anchors,
+                list(accepted.revocations),
+                context,
+            )
+        )
+        self._decisions.put(
+            cache_key,
+            decision,
+            view_revision=revision,
+            revocation_watermark=watermark,
+        )
+        return decision
+
+    async def _view_metadata(self, context: EvaluationContext) -> tuple[dict[str, Any], int, str]:
+        row = (
+            await self.session.execute(
+                text(
+                    """
+                    SELECT head.view_revision, view.payload_source, view.payload_hash
+                    FROM plugin_trust.registry_heads head
+                    LEFT JOIN LATERAL (
+                        SELECT payload_source, payload_hash, view_revision
+                        FROM plugin_trust.views
+                        WHERE context_scope_type = 'CALLER'
+                          AND context_scope_id = :caller_id
+                          AND owner_tenant_id = :tenant_id
+                        ORDER BY view_revision DESC
+                        LIMIT 1
+                    ) view ON true
+                    WHERE head.singleton
+                    """
+                ),
+                {"caller_id": context.caller_id, "tenant_id": context.tenant_id},
+            )
+        ).one_or_none()
+        if row is None or row[1] is None:
+            raise TrustUnavailable("signed view unavailable")
+        head_revision = cast(int, row[0])
+        view = json.loads(row[1])
+        revision = cast(int, view["view_revision"])
+        if revision != head_revision or row[2] != digest_value(view):
+            raise TrustUnavailable("signed view revision is stale or corrupt")
+        return view, revision, cast(str, row[2])
+
+    async def _load_and_verify(
+        self,
+        context: EvaluationContext,
+        *,
+        expected_revision: int,
+        expected_hash: str,
+        now: datetime,
+    ) -> tuple[AcceptedTrustView, ViewSnapshot]:
+        row = (
+            await self.session.execute(
+                text(
+                    """
+                    WITH latest_anchors AS (
+                        SELECT DISTINCT ON (anchor_id)
+                          anchor_id, payload_source, record_revision
+                        FROM plugin_trust.anchors
+                        ORDER BY anchor_id, record_revision DESC
+                    ), latest_policies AS (
+                        SELECT DISTINCT ON (scope_type, scope_id, policy_id)
+                          payload_source, scope_type, scope_id, policy_id, policy_version
+                        FROM plugin_trust.policies
+                        ORDER BY scope_type, scope_id, policy_id, policy_version DESC
+                    ), selected_view AS (
+                        SELECT * FROM plugin_trust.views
+                        WHERE context_scope_type = 'CALLER'
+                          AND context_scope_id = :caller_id
+                          AND owner_tenant_id = :tenant_id
+                        ORDER BY view_revision DESC LIMIT 1
+                    )
+                    SELECT
+                      head.view_revision,
+                      view.view_revision,
+                      view.payload_source,
+                      view.payload_hash,
+                      view.revocation_index_payload_source,
+                      ARRAY(SELECT payload_source FROM latest_policies
+                        ORDER BY scope_type, scope_id, policy_id)::text[],
+                      ARRAY(SELECT payload_source FROM latest_anchors
+                        ORDER BY anchor_id)::text[],
+                      COALESCE((
+                        SELECT jsonb_agg(jsonb_build_object(
+                          'scope_type', scope_type,
+                          'scope_id', scope_id,
+                          'trust_seq', trust_seq
+                        ) ORDER BY scope_type, scope_id)::text
+                        FROM plugin_trust.scope_heads
+                      ), '[]')
+                    FROM plugin_trust.registry_heads head
+                    LEFT JOIN selected_view view ON true
+                    WHERE head.singleton
+                    """
+                ),
+                {"caller_id": context.caller_id, "tenant_id": context.tenant_id},
+            )
+        ).one_or_none()
+        if row is None or row[2] is None or row[1] != row[0]:
+            raise TrustUnavailable("signed view unavailable")
+        if row[1] != expected_revision or row[3] != expected_hash:
+            raise TrustUnavailable("signed view revision changed")
+        view = json.loads(row[2])
+        index_payload = json.loads(row[4])
+        if index_payload.get("view_revision") != row[1] or index_payload.get("schema_version") != 1:
+            raise TrustUnavailable("revocation index revision mismatch")
+        revocations = index_payload.get("revocations")
+        if not isinstance(revocations, list):
+            raise TrustUnavailable("revocation index contract")
+        index = RevocationIndex.build(revocations, cast(int, row[1]))
+        policies = [json.loads(item) for item in row[5]]
+        anchors = [json.loads(item) for item in row[6]]
+        heads = json.loads(row[7])
+        if (
+            view["policy_digests"] != ViewBuilder._policy_digests(policies)
+            or view["anchor_states"] != ViewBuilder._anchor_states(anchors)
+            or view["scope_revisions"] != heads
+            or view["revocation_watermark"] != heads
+        ):
+            raise TrustUnavailable("signed view facts changed")
+        accepted = TrustViewGuard(self.verifier).accept(
+            view, index, local_revision=cast(int, row[1]) - 1, now=now
+        )
+        snapshot = ViewSnapshot(view, index, policies, anchors, revocations, heads)
+        return accepted, snapshot
+
+    @staticmethod
+    def _watermark(view: Mapping[str, Any]) -> tuple[tuple[str, str, int], ...]:
+        return tuple(
+            sorted(
+                (
+                    cast(str, item["scope_type"]),
+                    cast(str, item["scope_id"]),
+                    cast(int, item["trust_seq"]),
+                )
+                for item in cast(list[dict[str, Any]], view["revocation_watermark"])
+            )
+        )
+
+    @staticmethod
+    def _cache_key(
+        context: EvaluationContext,
+        artifact: Mapping[str, Any],
+        view: Mapping[str, Any],
+    ) -> DecisionCacheKey:
+        policy_digests = tuple(
+            sorted(cast(str, item["policy_digest"]) for item in view["policy_digests"])
+        )
+        signers = tuple(sorted(cast(list[str], artifact["signer_key_ids"])))
+        return DecisionCacheKey(
+            context.tenant_id,
+            context.caller_id,
+            cast(str, artifact["plugin_id"]),
+            cast(str, artifact["artifact_digest"]),
+            signers,
+            cast(str, artifact["runtime"]),
+            policy_digests,
+        )
+
+    def _remember_verified(
+        self,
+        key: tuple[str, str, int, str],
+        value: tuple[AcceptedTrustView, ViewSnapshot],
+    ) -> None:
+        self._verified[key] = value
+        self._verified.move_to_end(key)
+        if len(self._verified) > _MAX_VERIFIED_VIEWS:
+            self._verified.popitem(last=False)

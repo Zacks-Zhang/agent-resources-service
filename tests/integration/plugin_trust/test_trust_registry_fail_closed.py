@@ -27,6 +27,7 @@ from ars.plugin_runtime.trust import (
     SequenceConflict,
     SignatureVerificationError,
     TrustContractError,
+    TrustDecisionService,
     TrustLevel,
     TrustRegistry,
     TrustScope,
@@ -145,7 +146,7 @@ async def test_missing_policy_view_fails_closed(plugin_trust_postgres) -> None:
     ) as session:
         registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
         with pytest.raises(TrustUnavailable, match="signed view"):
-            await registry.current_view(context)
+            await registry.publish_view(context)
 
 
 @pytest.mark.asyncio
@@ -269,7 +270,9 @@ async def test_database_key_and_root_revocation_invalidate_decisions(
     ) as session:
         registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
         await _seed(registry)
-        before = await registry.evaluate(
+        await registry.publish_view(context)
+        service = TrustDecisionService(session, FakeVerifier(), now=lambda: AT)
+        before = await service.evaluate(
             artifact=_artifact(),
             signatures=[ArtifactSignature("key-a", "EdDSA")],
             context=context,
@@ -283,9 +286,44 @@ async def test_database_key_and_root_revocation_invalidate_decisions(
             reason=reason,
         )
         await registry.revoke(revocation)
-        after = await registry.evaluate(
+        await registry.publish_view(context)
+        after = await service.evaluate(
             artifact=_artifact(),
             signatures=[ArtifactSignature("key-a", "EdDSA")],
             context=context,
         )
         assert after.code is expected
+
+
+@pytest.mark.asyncio
+async def test_terminal_child_can_record_state_after_root_revocation(
+    plugin_trust_postgres,
+) -> None:
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
+        root = _anchor("root", "sha256:" + "0" * 64)
+        key = _anchor("key-a", "sha256:" + "2" * 64, "root")
+        await registry.register_anchor(root, _meta("root-active"))
+        await registry.register_anchor(key, _meta("key-active"))
+        await registry.register_anchor(
+            {**root, "state": "REVOKED", "revocation_id": "revocation-root"},
+            _meta("root-revoked"),
+        )
+        await registry.register_anchor(
+            {**key, "state": "EXPIRED"},
+            _meta("key-expired"),
+        )
+        latest = (
+            await session.execute(
+                text(
+                    """
+                    SELECT state FROM plugin_trust.anchors
+                    WHERE anchor_id = 'key-a'
+                    ORDER BY record_revision DESC LIMIT 1
+                    """
+                )
+            )
+        ).scalar_one()
+        assert latest == "EXPIRED"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from integration.plugin_trust.runtime import FakeSigner, FakeVerifier, caller_transaction
@@ -15,6 +16,7 @@ from ars.plugin_runtime.trust import (
     MutationMetadata,
     SignatureVerificationError,
     TrustContractError,
+    TrustDecisionService,
     TrustLevel,
     TrustRegistry,
     TrustScope,
@@ -129,10 +131,12 @@ async def test_registry_persists_fact_event_audit_index_and_signed_view(
         result = await registry.revoke(_revocation(4))
         assert result.replayed is False
         assert result.trust_seq == EXPECTED_EXTRA_SEQUENCE
-        decision = await registry.evaluate(
+        context = EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT)
+        await registry.publish_view(context)
+        decision = await TrustDecisionService(session, FakeVerifier(), now=lambda: AT).evaluate(
             artifact=_artifact(),
             signatures=[ArtifactSignature("key-a", "EdDSA")],
-            context=EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT),
+            context=context,
         )
         assert not decision.allowed
         assert decision.code is DecisionCode.ARTIFACT_REVOKED
@@ -253,3 +257,80 @@ async def test_registry_rejects_bad_policy_signature_and_scope_sequence(
                 {**_anchor("bad", "sha256:" + "6" * 64), "scope_type": "CALLER"},
                 _meta("bad-anchor"),
             )
+
+
+@pytest.mark.asyncio
+async def test_published_view_revision_cache_and_verifier_only_evaluation(
+    plugin_trust_postgres,
+) -> None:
+    verifier = FakeVerifier()
+    context = EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT)
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        registry = TrustRegistry(session, FakeSigner(), verifier, now=lambda: AT)
+        await _seed(registry)
+        await registry.publish_view(context)
+        verifier.view_calls = 0
+        service = TrustDecisionService(session, verifier, now=lambda: AT)
+        first = await service.evaluate(
+            artifact=_artifact(),
+            signatures=[ArtifactSignature("key-a", "EdDSA")],
+            context=context,
+        )
+        assert first.code is DecisionCode.TRUSTED
+        calls_after_first_artifact = verifier.view_calls
+
+        assert (
+            await service.evaluate(
+                artifact=_artifact(),
+                signatures=[ArtifactSignature("key-a", "EdDSA")],
+                context=context,
+            )
+        ).code is DecisionCode.TRUSTED
+        assert verifier.view_calls == calls_after_first_artifact
+
+        other_digest = _artifact()
+        other_digest["artifact_digest"] = "sha256:" + "b" * 64
+        assert (
+            await service.evaluate(
+                artifact=other_digest,
+                signatures=[ArtifactSignature("key-a", "EdDSA")],
+                context=context,
+            )
+        ).code is DecisionCode.TRUSTED
+        assert verifier.view_calls == calls_after_first_artifact + 1
+
+        await registry.revoke(_revocation(EXPECTED_EXTRA_SEQUENCE))
+        await registry.publish_view(context)
+        calls_before = verifier.view_calls
+        revoked = await service.evaluate(
+            artifact=_artifact(),
+            signatures=[ArtifactSignature("key-a", "EdDSA")],
+            context=context,
+        )
+        assert revoked.code is DecisionCode.ARTIFACT_REVOKED
+        assert verifier.view_calls == calls_before + 1
+
+
+@pytest.mark.asyncio
+async def test_view_signature_payload_normalizes_non_utc_time_to_z(plugin_trust_postgres) -> None:
+    class CapturingSigner(FakeSigner):
+        payload: dict[str, Any] | None = None
+
+        def sign_view(self, payload: dict[str, Any]) -> str:
+            self.payload = payload
+            return super().sign_view(payload)
+
+    signer = CapturingSigner()
+    local_now = datetime(2026, 11, 30, 8, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    context = EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, local_now)
+    async with caller_transaction(
+        plugin_trust_postgres.admin_factory, "SYSTEM", "SYSTEM"
+    ) as session:
+        registry = TrustRegistry(session, signer, FakeVerifier(), now=lambda: local_now)
+        await _seed(registry)
+        await registry.publish_view(context)
+        assert signer.payload is not None
+        assert signer.payload["issued_at"] == "2026-11-30T00:00:00Z"
+        assert signer.payload["expires_at"] == "2026-11-30T00:01:00Z"

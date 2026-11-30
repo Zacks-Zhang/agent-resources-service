@@ -18,6 +18,7 @@ from ars.plugin_runtime.trust import (
     DecisionCode,
     EvaluationContext,
     MutationMetadata,
+    TrustDecisionService,
     TrustLevel,
     TrustRegistry,
     TrustScope,
@@ -111,6 +112,9 @@ async def test_postgres_rls_and_least_privilege_isolate_trust_truth(plugin_trust
         await _register_scope_policy(
             registry, "CALLER", "caller-b", tenant_id="tenant-a", suffix="rls-caller-b"
         )
+        await registry.publish_view(
+            EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT)
+        )
 
     async with caller_transaction(
         plugin_trust_postgres.app_factory, "tenant-a", "caller-a"
@@ -129,12 +133,8 @@ async def test_postgres_rls_and_least_privilege_isolate_trust_truth(plugin_trust
             ("policy-rls-system", "SYSTEM", "SYSTEM"),
             ("policy-rls-tenant-a", "TENANT", "tenant-a"),
         ]
-        registry = TrustRegistry(session, FakeSigner(), FakeVerifier(), now=lambda: AT)
-        accepted = await registry.current_view(
-            EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT)
-        )
-        assert accepted.view_revision > 0
-        decision = await registry.evaluate(
+        context = EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT)
+        decision = await TrustDecisionService(session, FakeVerifier(), now=lambda: AT).evaluate(
             artifact={
                 "plugin_id": "plugin-a",
                 "version": "1.0.0",
@@ -148,7 +148,7 @@ async def test_postgres_rls_and_least_privilege_isolate_trust_truth(plugin_trust
                 "signing_time": "2026-11-30T00:00:00Z",
             },
             signatures=[ArtifactSignature("rls-key", "EdDSA")],
-            context=EvaluationContext("tenant-a", "caller-a", TrustLevel.REVIEWED_TRUSTED, AT),
+            context=context,
         )
         assert decision.code is DecisionCode.TRUSTED
         with pytest.raises(DBAPIError, match="permission denied"):

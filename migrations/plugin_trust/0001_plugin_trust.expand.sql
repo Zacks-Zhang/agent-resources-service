@@ -256,6 +256,7 @@ CREATE TABLE plugin_trust.views (
     revocation_index_digest text COLLATE "C" NOT NULL CHECK (
         plugin_trust.is_digest(revocation_index_digest)
     ),
+    revocation_index_payload_source text COLLATE "C" NOT NULL,
     registry_signature text COLLATE "C" NOT NULL,
     issued_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,

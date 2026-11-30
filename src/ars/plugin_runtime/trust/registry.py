@@ -8,17 +8,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ._mutation_store import MutationCommand, TrustMutationStore
 from ._time import event_time
-from ._view_builder import ViewBuilder, ViewContext, ViewSnapshot
+from ._view_builder import ViewBuilder, ViewContext
 from .contracts import validate_anchor, validate_policy, validate_revocation
 from .errors import SignatureVerificationError
-from .evaluation import PluginTrustEvaluator, TrustEvaluation
 from .models import (
     AcceptedTrustView,
-    ArtifactSignature,
     EvaluationContext,
     MutationMetadata,
     MutationResult,
-    TrustDecision,
     TrustScope,
 )
 from .view import RegistrySigner, SignatureVerifier, TrustUnavailable, TrustViewGuard
@@ -104,9 +101,7 @@ class TrustRegistry:
             ),
         )
 
-    async def _accepted_snapshot(
-        self, context: EvaluationContext, *, persist: bool
-    ) -> tuple[AcceptedTrustView, ViewSnapshot]:
+    async def publish_view(self, context: EvaluationContext) -> AcceptedTrustView:
         now = self._clock()
         snapshot = await self._views.snapshot(
             ViewContext(
@@ -116,36 +111,11 @@ class TrustRegistry:
                 context.tenant_id,
                 context.caller_id,
                 now,
-                persist,
             )
         )
         if snapshot is None:
             raise TrustUnavailable("signed view unavailable")
-        guard = TrustViewGuard(self.verifier)
-        accepted = guard.accept(snapshot.view, snapshot.index, local_revision=0, now=now)
-        return accepted, snapshot
-
-    async def current_view(
-        self, context: EvaluationContext, *, persist: bool = False
-    ) -> AcceptedTrustView:
-        accepted, _ = await self._accepted_snapshot(context, persist=persist)
-        return accepted
-
-    async def evaluate(
-        self,
-        *,
-        artifact: Mapping[str, Any],
-        signatures: list[ArtifactSignature],
-        context: EvaluationContext,
-    ) -> TrustDecision:
-        accepted, snapshot = await self._accepted_snapshot(context, persist=False)
-        return PluginTrustEvaluator.evaluate(
-            TrustEvaluation(
-                artifact,
-                signatures,
-                snapshot.policies,
-                snapshot.anchors,
-                list(accepted.revocations),
-                context,
-            )
+        accepted = TrustViewGuard(self.verifier).accept(
+            snapshot.view, snapshot.index, local_revision=0, now=now
         )
+        return accepted

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from threading import RLock
@@ -53,6 +54,7 @@ class RevocationIndex:
     revocations: tuple[dict[str, Any], ...]
     ref: str
     digest: str
+    payload: dict[str, Any]
 
     @classmethod
     def build(
@@ -85,6 +87,7 @@ class RevocationIndex:
             revocations=ordered,
             ref=f"plugin-trust:revocation-index:{view_revision}",
             digest=digest_value(payload),
+            payload=payload,
         )
 
     def verify(
@@ -162,8 +165,11 @@ class _CacheEntry:
 
 
 class TrustDecisionCache:
-    def __init__(self) -> None:
-        self._entries: dict[DecisionCacheKey, _CacheEntry] = {}
+    def __init__(self, max_entries: int = 4096) -> None:
+        if isinstance(max_entries, bool) or max_entries < 1:
+            raise ValueError("max_entries must be positive")
+        self._entries: OrderedDict[DecisionCacheKey, _CacheEntry] = OrderedDict()
+        self._max_entries = max_entries
         self._lock = RLock()
 
     def put(
@@ -180,6 +186,9 @@ class TrustDecisionCache:
                 view_revision,
                 tuple(sorted(revocation_watermark)),
             )
+            self._entries.move_to_end(key)
+            if len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
 
     def get(
         self,
@@ -197,6 +206,7 @@ class TrustDecisionCache:
             ):
                 self._entries.pop(key, None)
                 return None
+            self._entries.move_to_end(key)
             return entry.decision
 
     def invalidate_scope(self, scope: TrustScope) -> None:

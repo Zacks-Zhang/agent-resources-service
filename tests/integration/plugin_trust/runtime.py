@@ -32,8 +32,10 @@ class FakeSigner:
 class FakeVerifier:
     def __init__(self, *, valid: bool = True) -> None:
         self.valid = valid
+        self.view_calls = 0
 
     def verify_registry_view(self, payload: dict[str, Any], signature: str) -> bool:
+        self.view_calls += 1
         return (
             self.valid and payload["view_revision"] > 0 and signature == "header.payload.signature"
         )

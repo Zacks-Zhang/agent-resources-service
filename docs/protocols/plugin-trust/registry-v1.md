@@ -10,9 +10,11 @@
 实现位于 `ars.plugin_runtime.trust`：
 
 - `TrustRegistry`：在调用方事务内追加 policy、anchor、revocation 事实，生成 event、
-  outbox、audit、signed view 和派生撤销索引。
-- `PluginTrustEvaluator`：只读取当前作用域内的 policy、anchor、revocation 和已验证的
-  artifact signature evidence，返回封闭的 `TrustDecision`。
+  outbox、audit、signed view 和派生撤销索引；`publish_view` 是持有 signer 的权威侧入口。
+- `TrustDecisionService`：消费已发布 signed view，只持有 verifier，不持有 signer；它先读取
+  O(1) head/view 元数据，再按 revision 使用有界已验证 view 缓存和完整决策缓存。
+- `PluginTrustEvaluator`：只读取已验证 view 对应的 policy、anchor、revocation 和 artifact
+  signature evidence，返回封闭的 `TrustDecision`。
 - `RevocationIndex`：生成并校验内容寻址撤销索引。
 - `TrustViewGuard`：检查 revision、签发/过期时间、60 秒最大陈旧时间、签名和索引 digest。
 - `TrustDecisionCache`：按完整 caller、plugin、digest、signer 集、runtime 和 policy digest
@@ -50,11 +52,14 @@
 2. 校验 F02 schema、scope、anchor parent/immutability 与合法状态迁移、policy
    signer/allowed anchors/线性版本，以及 key/root revocation 与已注册 anchor identity 的精确
    绑定。`STAGED` 可以进入 `ACTIVE`/`RETIRING`，`ACTIVE` 可以进入 `RETIRING`，两者可转为
-   `REVOKED`/`EXPIRED`；终止状态不能倒退。
+   `REVOKED`/`EXPIRED`；终止状态不能倒退。父 ROOT/key 已终止时，子 anchor 仍可记录
+   `REVOKED`/`EXPIRED` 终态，避免 root compromise 后历史停在 `ACTIVE`。
 3. 锁定 `registry_heads` 并递增全局 `view_revision`，再对目标 scope 加锁并递增连续
    `trust_seq`。policy/revocation payload 中的 `trust_seq` 必须等于分配值。
 4. 在同一 savepoint 内写 fact、event、outbox、audit、request receipt。若已有有效 policy，
-   再由 `RegistrySigner` 生成 view signature，写入 signed view 和 revocation index entries。
+   再由 `RegistrySigner` 生成 view signature，写入 signed view、完整内容寻址撤销索引和可查询
+   entries。需要某 caller 的消费视图时，权威侧显式调用 `publish_view`；消费方
+   `TrustDecisionService` 不接受 signer。
 5. 退出 savepoint 后才由调用方提交。数据库错误归并为无敏感正文的固定异常；并发失败者不会
    获得真实事件中的连续 seq。
 
@@ -98,8 +103,10 @@ digest = "sha256:" + SHA256(RFC8785_JCS_UTF8(payload))
 ref = "plugin-trust:revocation-index:<view_revision>"
 ```
 
-HEAD、policy、anchor、revocation 与 scope watermark 由一条 PostgreSQL 语句读取，使只读 app
-角色无需行锁权限也得到同一语句快照。`TrustViewGuard` 同时要求 view/index revision 一致、
+权威发布时，HEAD、policy、anchor、revocation 与 scope watermark 由一条 PostgreSQL 语句
+读取，使只读 app 角色无需行锁权限也得到同一语句快照。消费方先读取 head 与最新 caller view
+的 revision/hash 元数据；未命中有界缓存时才用第二条同语义快照读取 view、索引和最新 facts。
+若第二条快照 revision 改变则 fail-closed。`TrustViewGuard` 同时要求 view/index revision 一致、
 index 重算 digest 一致、
 `revocation_index_ref/digest` 与 index 一致、view 未过期、签发时间不晚于当前时间且陈旧不超过
 60 秒。任何缺失、损坏或无法验证均返回 `trust_unavailable`。
@@ -120,7 +127,9 @@ revision。consumer 对 scope 独立处理：
 - 从 `last_applied + 1` 开始逐页 replay；遇到首条缺口或无法证明保留边界时失败关闭。
 - 已应用 seq 没有 inbox 证据：拒绝并记录冲突，不能把“查不到”当作未发生。
 - 更低或更旧的 event/view 不能让本地取消撤销状态。正缓存只在完整授权键、view revision 和
-  revocation watermark 完全匹配时命中；scope revision 变化即失效。
+  revocation watermark 完全匹配时命中；scope revision 变化即失效。决策缓存默认最多 4096
+  项，已验证 view 缓存最多 256 项，均淘汰最旧项；命中前仍读取 O(1) head/view 元数据并校验
+  view payload hash，避免长期历史导致无界增长或每次重建全部索引。
 
 ## RLS 与最小权限
 
