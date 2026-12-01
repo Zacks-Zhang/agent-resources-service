@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from typing import Any
 
 import pytest
+from integration.l1_renderer import ci_adapter
 from integration.l1_renderer.ci_adapter import _SYNTHETIC_PID1, install_github_actions_pid1_adapter
 
-from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, supervisor
+from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, process, supervisor
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability
 
 
@@ -83,3 +85,16 @@ async def test_ci_adapter_keeps_production_reaper_identity_verification(
 
     assert error.value.code is ErrorCode.UNAVAILABLE
     assert spawn_calls == 0
+
+
+def test_ci_adapter_synthesizes_pidfd_only_when_hosted_linux_lacks_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(ci_adapter.sys, "platform", "linux")
+    monkeypatch.delattr(os, "pidfd_open", raising=False)
+
+    assert install_github_actions_pid1_adapter(monkeypatch, actual_ready=False)
+    descriptor = process._open_pidfd(123)
+    assert descriptor >= 0
+    os.close(descriptor)

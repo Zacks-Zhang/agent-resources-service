@@ -55,16 +55,30 @@ def github_actions_without_real_reaper() -> bool:
     return os.environ.get("GITHUB_ACTIONS") == "true" and not detect_pid1_reaper().ready
 
 
+def _pidfd_is_available() -> bool:
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is None:
+        return False
+    try:
+        descriptor = int(pidfd_open(os.getpid()))
+    except OSError:
+        return False
+    os.close(descriptor)
+    return True
+
+
 def install_github_actions_pid1_adapter(
     monkeypatch: pytest.MonkeyPatch,
     *,
     actual_ready: bool | None = None,
 ) -> bool:
-    """Install a CI-host-only PID1 seam for behavior tests.
+    """Install CI-host-only PID1 and pidfd seams for behavior tests.
 
-    GitHub-hosted runners do not provide a production reaper. This adapter is
-    deliberately absent from production code and is gated only by the CI
-    platform's GITHUB_ACTIONS marker plus an actually unusable PID1.
+    GitHub-hosted runners do not provide a production reaper or a usable
+    pidfd API. These adapters are deliberately absent from production code and
+    are gated only by the CI platform's GITHUB_ACTIONS marker plus an actually
+    unusable PID1. A synthetic GROUP descriptor is sufficient only for hosted
+    behavior tests; production Linux continues to require a real pidfd.
     """
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return False
@@ -74,6 +88,18 @@ def install_github_actions_pid1_adapter(
 
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
     monkeypatch.setattr(sandbox, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
+    if sys.platform.startswith("linux") and not _pidfd_is_available():
+
+        def synthetic_pidfd_open(pid: int) -> int:
+            del pid
+            return os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+
+        monkeypatch.setattr(
+            os,
+            "pidfd_open",
+            synthetic_pidfd_open,
+            raising=False,
+        )
 
     original_init = L1Renderer.__init__
 
