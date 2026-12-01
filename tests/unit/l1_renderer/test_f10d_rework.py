@@ -102,6 +102,7 @@ async def test_pid1_identity_cache_is_revalidated_before_spawn(
         30,
         40,
         "proc",
+        readiness_nonce="0" * 32,
     )
     match changed_field:
         case "executable_path":
@@ -154,6 +155,7 @@ async def test_execute_revalidates_pid1_identity_at_the_spawn_boundary(
         30,
         40,
         "proc",
+        readiness_nonce="0" * 32,
     )
     changed = replace(cached, inode=21)
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")

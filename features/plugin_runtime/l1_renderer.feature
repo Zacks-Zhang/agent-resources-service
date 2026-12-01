@@ -122,6 +122,16 @@ Feature: Killable L1 YAML and Jinja rendering
     When the trusted launcher starts a renderer service
     Then the non-root service parses YAML with a launcher-bound identity and no child remains
 
+  Scenario: Trusted launcher monitor detects a PID1 executable change
+    Given a trusted launcher identity monitor bound to docker-init
+    When PID1 changes executable identity without changing namespace or starttime
+    Then the launcher monitor rejects the cached identity as unavailable
+
+  Scenario: Active close preserves a continuously reused process group
+    Given a renderer consumer owns cleanup while PGID 4242 remains reused
+    When concurrent and repeated close calls wait for consumer cleanup
+    Then close makes no stale PGID calls and does not expose cleanup errors
+
   Scenario: Active close has one consumer-owned reap
     Given an active renderer whose consumer owns process cleanup
     When two close calls run concurrently

@@ -76,7 +76,23 @@ def test_linux_pid1_detection_uses_proc_identity(monkeypatch: pytest.MonkeyPatch
     ready = detect_pid1_reaper()
     assert ready.required and ready.ready
     assert ready.matched_reaper == "docker-init"
-    assert ready.identity == ("/usr/sbin/docker-init", 10, 20, 0o100755, 0, 30, 40)
+    expected_nonce = reaper_module._direct_readiness_nonce(
+        reaper_module._ExecutableIdentity(
+            "docker-init", "/usr/sbin/docker-init", 10, 20, 0o100755, 0
+        ),
+        30,
+        40,
+    )
+    assert ready.identity == (
+        "/usr/sbin/docker-init",
+        10,
+        20,
+        0o100755,
+        0,
+        30,
+        40,
+        expected_nonce,
+    )
 
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.reaper._read_pid1_identity",
@@ -121,6 +137,28 @@ def test_pid1_starttime_parse_accepts_numeric_and_rejects_malformed(
     assert reaper_module.pid1_starttime() == _PID1_STARTTIME
 
     monkeypatch.setattr(Path, "read_text", lambda self: stat_line("not-an-int"))
+    assert reaper_module.pid1_starttime() is None
+
+
+def test_pid_namespace_stat_failure_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        Path,
+        "stat",
+        lambda self: (_ for _ in ()).throw(OSError("namespace unavailable")),
+    )
+    assert reaper_module.pid_namespace_inode() is None
+
+
+def test_invalid_utf8_comm_is_diagnostic_and_starttime_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def invalid_utf8(self: Path) -> str:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")
+
+    monkeypatch.setattr(Path, "read_text", invalid_utf8)
+    identity = reaper_module._read_pid1_identity()
+
+    assert identity.comm == ""
     assert reaper_module.pid1_starttime() is None
 
 

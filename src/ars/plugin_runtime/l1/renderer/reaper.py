@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
 import stat
@@ -50,9 +51,11 @@ class Pid1ReaperCapability:
     pid1_starttime: int | None = None
     source: str | None = None
     identity_fd: int | None = None
+    readiness_nonce: str | None = None
+    monitor_socket_name: str | None = None
 
     @property
-    def identity(self) -> tuple[str, int, int, int, int, int, int] | None:
+    def executable_identity(self) -> tuple[str, int, int, int, int, int, int] | None:
         if (
             not self.ready
             or self.executable_path is None
@@ -74,6 +77,13 @@ class Pid1ReaperCapability:
             self.pid1_starttime,
         )
 
+    @property
+    def identity(self) -> tuple[str, int, int, int, int, int, int, str] | None:
+        executable = self.executable_identity
+        if executable is None or self.readiness_nonce is None:
+            return None
+        return (*executable, self.readiness_nonce)
+
     def as_dict(self) -> dict[str, object]:
         return {
             "required": self.required,
@@ -88,6 +98,7 @@ class Pid1ReaperCapability:
             "pid_namespace_inode": self.pid_namespace_inode,
             "pid1_starttime": self.pid1_starttime,
             "source": self.source,
+            "readiness_nonce": self.readiness_nonce,
         }
 
 
@@ -118,7 +129,7 @@ def pid_namespace_inode() -> int | None:
 def pid1_starttime() -> int | None:
     try:
         value = Path("/proc/1/stat").read_text()
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     fields = value.rsplit(")", 1)[-1].strip().split()
     if len(fields) <= _PID1_STARTTIME_FIELD_INDEX:
@@ -127,6 +138,23 @@ def pid1_starttime() -> int | None:
         return int(fields[_PID1_STARTTIME_FIELD_INDEX])
     except ValueError:
         return None
+
+
+def _direct_readiness_nonce(
+    executable: _ExecutableIdentity,
+    namespace_inode: int,
+    starttime: int,
+) -> str:
+    fields = (
+        executable.path,
+        executable.device,
+        executable.inode,
+        executable.mode,
+        executable.uid,
+        namespace_inode,
+        starttime,
+    )
+    return hashlib.sha256(":".join(map(str, fields)).encode("ascii")).hexdigest()
 
 
 def known_pid1_reaper(comm: str, argv0: str) -> str | None:
@@ -143,7 +171,7 @@ def known_pid1_reaper(comm: str, argv0: str) -> str | None:
 def _read_pid1_identity() -> _Pid1Identity:
     try:
         comm = Path("/proc/1/comm").read_text().strip()
-    except OSError:
+    except (OSError, UnicodeError):
         comm = ""
     try:
         raw = Path("/proc/1/cmdline").read_bytes()
@@ -201,6 +229,11 @@ def detect_pid1_reaper() -> Pid1ReaperCapability:
     namespace_inode = pid_namespace_inode()
     starttime = pid1_starttime()
     ready = executable is not None and namespace_inode is not None and starttime is not None
+    readiness_nonce = (
+        _direct_readiness_nonce(executable, namespace_inode, starttime)
+        if executable is not None and namespace_inode is not None and starttime is not None
+        else None
+    )
     return Pid1ReaperCapability(
         required=True,
         ready=ready,
@@ -214,6 +247,7 @@ def detect_pid1_reaper() -> Pid1ReaperCapability:
         pid_namespace_inode=namespace_inode,
         pid1_starttime=starttime,
         source="proc" if ready else None,
+        readiness_nonce=readiness_nonce,
     )
 
 

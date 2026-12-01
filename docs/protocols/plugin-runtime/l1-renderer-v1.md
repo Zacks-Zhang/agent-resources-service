@@ -21,9 +21,9 @@ L1Renderer 的 contract：
 - text = await renderer.render(compiled: CompiledTemplate, input: object) -> str
 - await renderer.close()
 
-L1Renderer 支持 async context manager。close() 幂等；第一次 close 会拒绝所有新调用、使排队 job 返回 unavailable、设置当前 job 的 abort 并等待 consumer。consumer 是整个 worker 生命周期唯一的 process/PGID reap owner；close 不在 consumer 完成后再对旧 `process.pid` kill、wait 或探测 PGID，因此不会命中复用后的无关进程组。已经开始的并发调用按取消/close 语义结束，不得在 close 后启动新 worker。
+L1Renderer 支持 async context manager。close() 幂等；第一次 close 会拒绝所有新调用、使排队 job 返回 unavailable、设置当前 job 的 abort 并等待 consumer。consumer 是整个 worker 生命周期唯一的 process/PGID reap owner；close 不在 consumer 完成后再对旧 `process.pid` kill、wait 或探测 PGID，因此不会命中复用后的无关进程组。并发和重复 close 只等待同一 consumer，consumer 的内部清理错误不会作为异常穿透 public close。已经开始的并发调用按取消/close 语义结束，不得在 close 后启动新 worker。
 
-Linux 额外要求进程树由可信的 PID 1 init/reaper 托管。直接读取路径解析 `/proc/1/exe` 的真实文件，只有可执行文件 basename 在显式 allowlist、真实父目录属于可信系统目录、文件为 root 所有的普通文件且 group/world 不可写时才缓存 ready 身份。root PID1 与不同 UID 的服务必须通过 trusted launcher：launcher 在 root 权限下降前读取并校验同一 PID1，生成 root-owned、fully sealed memfd 身份，再降权并 exec 服务。身份绑定可执行文件 path/device/inode/mode/uid、当前 PID namespace inode、PID1 starttime 和 readiness nonce；服务与 worker 通过继承 FD 重验完整身份。`/proc/1/comm` 与 `cmdline` 只保留作诊断，绝不能单独授予 ready。缓存或传递身份缺失、变化、命名空间/starttime 复用或不可信时固定返回 unavailable，不启动 worker，也不产生 child/PGID；close 仍幂等。worker 在进入 `_handle` 前再次执行 fresh detect。GitHub-hosted runner 的测试适配只替换 capability 的读取来源，生产缓存身份 verifier 仍执行；真实 PID 1 断言只在显式 Docker `--init`/no-init 证据中成立。非 Linux 开发环境不要求 PID 1 reaper。
+Linux 额外要求进程树由可信的 PID 1 init/reaper 托管。直接读取路径解析 `/proc/1/exe` 的真实文件，只有可执行文件 basename 在显式 allowlist、真实父目录属于可信系统目录、文件为 root 所有的普通文件且 group/world 不可写时才缓存 ready 身份。root PID1 与不同 UID 的服务必须通过 trusted launcher：launcher 在 root 权限下降前校验同一 PID1，启动一个 root-owned identity monitor，并把 root-owned、fully sealed memfd 身份交给服务。memfd 绑定可执行文件 path/device/inode/mode/uid、当前 PID namespace inode、PID1 starttime、launcher readiness nonce 和 monitor 的 abstract Unix socket 名称；monitor 启动必须经 readiness pipe 确认后才能降权并 exec 服务。服务每次重验都连接该 nonce 对应的 monitor；客户端用 `SO_PEERCRED` 要求 monitor 为 root，monitor 同时用 `SO_PEERCRED` 要求调用者为 launcher 指定的服务 UID，并重新解析 `/proc/1/exe`，而不是复用静态 payload。PID1 在 namespace/starttime 不变时 exec 到新的可执行文件也会使 monitor 返回 unavailable。服务退出时关闭继承的 lifetime pipe，monitor 随即退出。`/proc/1/comm` 与 `cmdline` 只保留作诊断，绝不能单独授予 ready。缓存或传递身份缺失、monitor readiness 失败、monitor 退出、PID namespace/starttime 复用或可执行文件身份变化时固定返回 unavailable，不启动 worker，也不产生 child/PGID；close 仍幂等。worker 在进入 `_handle` 前再次执行 fresh detect。GitHub-hosted runner 的测试适配只替换 capability 的读取来源，生产缓存身份 verifier 仍执行；真实 PID 1 断言只在显式 Docker `--init`/no-init 证据中成立。非 Linux 开发环境不要求 PID 1 reaper。
 
 parse_yaml 接受 UTF-8 str 或 bytes。非法 UTF-8、surrogate 或其他非文本输入返回 invalid_config。
 
@@ -133,9 +133,9 @@ Jinja 3.1 不保证引擎内部绝对流式；本协议通过禁止已知 captur
 
 生产目标为 Linux。部署必须使本服务位于可信的 PID 1 reaper 下。systemd 正常作为 PID 1 的发行版满足要求；Docker CLI 必须使用 `docker run --init` 启动，使容器的 PID 1 是 docker-init/tini（当前实测 `/usr/sbin/docker-init`）。Kubernetes 或其他运行器必须明确验证其 PID 1 是下文认可的 init/reaper。
 
-PID1 为 root、服务为非 root 时，部署必须先用 trusted launcher 启动服务。最小命令形态为 `python -m ars.plugin_runtime.l1.renderer.launcher --uid <uid> --gid <gid> -- <service-command>`；launcher 可以运行在 root PID1 下，并在读取身份后丢弃 supplementary groups、切换 gid/uid、启用 no_new_privs。该场景要求 launcher 阶段具备执行其目标降权所需的系统管理能力（通常为 CAP_SETGID/CAP_SETUID）；renderer 本身不需要这些 capability。sealed identity FD 必须继续传给 renderer worker，任何缺失、截断、未封存、owner 非 root 或 namespace/starttime 不匹配的传递身份都 fail closed。
+PID1 为 root、服务为非 root 时，部署必须先用 trusted launcher 启动服务。最小命令形态为 `python -m ars.plugin_runtime.l1.renderer.launcher --uid <uid> --gid <gid> -- <service-command>`；launcher 在 root PID1 下读取身份、启动并等待 root identity monitor ready，再丢弃 supplementary groups、切换 gid/uid、启用 no_new_privs 并 exec 服务。该场景要求 launcher 阶段具备执行其目标降权所需的系统管理能力（通常为 CAP_SETGID/CAP_SETUID），但不要求服务具备读取 `/proc/1/exe` 或 `CAP_SYS_PTRACE` 的权限；renderer 本身不需要这些 launcher capability。sealed identity FD 必须继续传给 renderer worker，任何缺失、截断、未封存、owner 非 root、monitor 不可达或 namespace/starttime/当前 executable 不匹配的传递身份都 fail closed。
 
-认可的可执行文件 basename 为 systemd、init、docker-init、tini、dumb-init、catatonit、s6-svscan、runit、runsvdir。其 `exe` 解析后的真实父目录必须精确属于 `/bin`、`/sbin`、`/usr/bin`、`/usr/sbin`、`/usr/lib/systemd`、`/dev` 或 `/command`。可执行文件必须是 root 所有的普通文件，不能带 `(deleted)`，且 mode 的 group/world write 位必须为零。python、sh、名称伪装或不可信目录中的同名程序都不会被视为 reaper，也没有 force-degrade 环境开关。构造时缓存 path/device/inode/mode/uid、PID namespace inode 和 PID1 starttime；每次 spawn 前重新 stat 并比较完整身份，PID 1 exec、namespace 变化或文件身份变化后返回 unavailable。
+认可的可执行文件 basename 为 systemd、init、docker-init、tini、dumb-init、catatonit、s6-svscan、runit、runsvdir。其 `exe` 解析后的真实父目录必须精确属于 `/bin`、`/sbin`、`/usr/bin`、`/usr/sbin`、`/usr/lib/systemd`、`/dev` 或 `/command`。可执行文件必须是 root 所有的普通文件，不能带 `(deleted)`，且 mode 的 group/world write 位必须为零。python、sh、名称伪装或不可信目录中的同名程序都不会被视为 reaper，也没有 force-degrade 环境开关。直接读取路径在构造时缓存 path/device/inode/mode/uid、PID namespace inode 和 PID1 starttime，并在每次 spawn 前重新读取当前 `/proc/1/exe` 后比较完整身份；trusted-launcher 路径把静态缓存作为 monitor 签发基线，每次重验由 root monitor fresh 读取当前 executable 后比较，因此 PID 1 exec、namespace 变化、starttime 变化或文件身份变化后均返回 unavailable。
 
 worker 在读取并解码 request、完成 Jinja 相关模块预热后应用：
 
@@ -145,7 +145,7 @@ worker 在读取并解码 request、完成 Jinja 相关模块预热后应用：
 - start_new_session=True、独立进程组、close-on-exec/close_fds
 - PID 1 reaper capability；Linux 缺失时 worker 在 _handle 前返回 unavailable
 
-detect_sandbox_capabilities() 与 --sandbox-report 报告 PID 1 reaper、rlimit、no_new_privs、seccomp 和文件/网络/进程隔离。Linux 6.10.14 arm64 的真实容器证据验证了 socket、file open、fork 均为 EPERM；root docker-init + UID 1000 trusted-launcher 服务与 worker 路径验证了 sealed identity 继承、完整身份重验和正常解析。普通 root Linux 运行使用 docker run --init 和 --cap-drop ALL；launcher 非 root 部署只对 launcher 阶段增加目标降权所需的系统管理能力，服务与 worker 运行在非 root UID。无 init 反向探针必须确认 request 在 spawn 前不可用且没有 child/PGID。
+detect_sandbox_capabilities() 与 --sandbox-report 报告 PID 1 reaper、rlimit、no_new_privs、seccomp 和文件/网络/进程隔离。Linux 6.10.14 arm64 的真实容器证据验证了 socket、file open、fork 均为 EPERM；root docker-init + UID 1000 trusted-launcher 服务与 worker 路径验证了 root monitor readiness、sealed identity 继承、PID namespace/starttime/executable 绑定、完整身份重验和正常解析。普通 root Linux 运行使用 docker run --init 和 --cap-drop ALL；launcher 非 root 部署只对 launcher 阶段增加目标降权所需的系统管理能力，服务与 worker 运行在非 root UID。无 init 反向探针必须确认 request 在 spawn 前不可用且没有 child/PGID。
 
 以下控制当前没有实现，不得报告 PASS：
 

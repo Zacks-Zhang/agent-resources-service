@@ -254,7 +254,7 @@ class L1Renderer:
         if task is None:
             return
         with contextlib.suppress(asyncio.CancelledError):
-            await task
+            await asyncio.gather(task, return_exceptions=True)
         self._consumer_task = None
         self._active_process = None
 

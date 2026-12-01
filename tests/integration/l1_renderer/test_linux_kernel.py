@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from pathlib import Path
 
 import pytest
 from integration.l1_renderer.ci_adapter import github_actions_without_real_reaper
@@ -12,6 +13,7 @@ from ars.plugin_runtime.l1.renderer.limits import MAX_OPEN_FILES
 from ars.plugin_runtime.l1.renderer.reaper import detect_pid1_reaper
 
 _NONROOT_ID = 1000
+_READINESS_NONCE_LENGTH = 32
 
 
 @pytest.mark.skipif(os.uname().sysname != "Linux", reason="real Linux kernel check")
@@ -74,6 +76,11 @@ async def test_linux_pid1_reaper_gate() -> None:
     reason="root Linux PID1 with a non-root launcher probe is required",
 )
 def test_trusted_launcher_supports_root_pid1_with_nonroot_service() -> None:
+    pid1_executable = Path("/proc/1/exe").resolve(strict=True)
+    assert Path("/proc/1").stat().st_uid == 0
+    assert pid1_executable.stat().st_uid == 0
+    assert pid1_executable.name == "docker-init"
+
     report = run_nonroot_launcher_probe()
 
     assert report["uid"] == _NONROOT_ID
@@ -87,3 +94,4 @@ def test_trusted_launcher_supports_root_pid1_with_nonroot_service() -> None:
     assert isinstance(capability, dict)
     assert capability["ready"] is True
     assert capability["source"] == "trusted-launcher"
+    assert len(capability["readiness_nonce"]) == _READINESS_NONCE_LENGTH

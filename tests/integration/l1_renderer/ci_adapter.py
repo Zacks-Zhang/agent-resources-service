@@ -23,6 +23,8 @@ _SYNTHETIC_PID1 = Pid1ReaperCapability(
     pid_namespace_inode=30,
     pid1_starttime=40,
     source="github-actions-test",
+    readiness_nonce="0" * 32,
+    monitor_socket_name="ars-l1-pid1-monitor-" + "0" * 32,
 )
 _WORKER_BOOTSTRAP = """
 from ars.plugin_runtime.l1.renderer import sandbox, worker
@@ -41,6 +43,8 @@ capability = Pid1ReaperCapability(
     pid_namespace_inode=30,
     pid1_starttime=40,
     source="github-actions-test",
+    readiness_nonce="0" * 32,
+    monitor_socket_name="ars-l1-pid1-monitor-" + "0" * 32,
 )
 sandbox.detect_pid1_reaper = lambda: capability
 raise SystemExit(worker.main())

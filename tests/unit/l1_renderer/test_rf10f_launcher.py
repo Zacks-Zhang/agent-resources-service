@@ -18,6 +18,7 @@ from ars.plugin_runtime.l1.renderer import (
     L1Renderer,
     RendererError,
     RendererLimits,
+    identity_monitor,
     launcher,
     reaper,
     supervisor,
@@ -57,6 +58,8 @@ def _capability() -> reaper.Pid1ReaperCapability:
         pid_namespace_inode=_NAMESPACE_INODE,
         pid1_starttime=_PID1_STARTTIME,
         source="proc",
+        readiness_nonce="0" * _READINESS_NONCE_LENGTH,
+        monitor_socket_name="ars-l1-pid1-monitor-" + "0" * _READINESS_NONCE_LENGTH,
     )
 
 
@@ -299,6 +302,7 @@ def test_rf10f_detect_launcher_identity_reads_inherited_sealed_fd(
     monkeypatch.setenv(reaper.PID1_IDENTITY_FD_ENV, "9")
     monkeypatch.setattr(launcher, "_read_payload", lambda fd: {"fd": fd})
     monkeypatch.setattr(launcher, "_launcher_capability", lambda payload, fd: capability)
+    monkeypatch.setattr(launcher.identity_monitor, "query", lambda name: b"{}\n")
 
     assert launcher.detect_launcher_identity() is capability
 
@@ -314,6 +318,49 @@ def test_rf10f_detect_launcher_identity_fails_closed_for_bad_transport(
     assert not capability.ready
     assert capability.source == "trusted-launcher"
     assert capability.identity_fd == -1
+
+
+@pytest.mark.parametrize("raw_fd", ["9" * 100, "", "-1"])
+def test_rf10f_detect_launcher_identity_rejects_invalid_fd_encoding(
+    raw_fd: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(reaper.PID1_IDENTITY_FD_ENV, raw_fd)
+
+    capability = launcher.detect_launcher_identity()
+
+    assert not capability.ready
+    assert capability.source == "trusted-launcher"
+
+
+def test_rf10f_monitor_identity_change_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sealed = _capability()
+    assert sealed.inode is not None
+    changed = replace(sealed, inode=sealed.inode + 1)
+    answers = iter([sealed, changed])
+    monkeypatch.setenv(reaper.PID1_IDENTITY_FD_ENV, str(_IDENTITY_FD))
+    monkeypatch.setattr(launcher, "_read_payload", lambda fd: {})
+    monkeypatch.setattr(launcher, "_launcher_capability", lambda payload, fd: next(answers))
+    monkeypatch.setattr(identity_monitor, "query", lambda name: b"{}\n")
+
+    capability = launcher.detect_launcher_identity()
+
+    assert not capability.ready
+
+
+def test_rf10f_invalid_sealed_identity_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(reaper.PID1_IDENTITY_FD_ENV, str(_IDENTITY_FD))
+    monkeypatch.setattr(launcher, "_read_payload", lambda fd: {})
+    monkeypatch.setattr(launcher, "_launcher_capability", lambda payload, fd: None)
+
+    capability = launcher.detect_launcher_identity()
+
+    assert not capability.ready
+    assert capability.identity_fd == _IDENTITY_FD
 
 
 @pytest.mark.parametrize(("uid", "gid"), [(0, 1000), (1000, 0)])
@@ -421,7 +468,12 @@ def test_rf10f_main_executes_target_after_installing_identity(
     monkeypatch.setattr(
         launcher,
         "install_trusted_identity",
-        lambda capability: events.append(("install", capability)) or 9,
+        lambda capability, payload: events.append(("install", capability)) or 9,
+    )
+    monkeypatch.setattr(
+        launcher.identity_monitor,
+        "start_monitor",
+        lambda *args, **kwargs: events.append(("monitor", kwargs)) or 10,
     )
     monkeypatch.setattr(
         launcher,
@@ -448,7 +500,7 @@ def test_rf10f_main_executes_target_after_installing_identity(
     )
 
     assert code == 0
-    assert [event[0] for event in events] == ["detect", "install", "drop", "exec"]
+    assert [event[0] for event in events] == ["detect", "install", "monitor", "drop", "exec"]
     command = cast(tuple[str, list[str], dict[str, str]], events[-1][1])
     assert command[1] == ["python", "-c", "pass"]
 
@@ -588,7 +640,7 @@ def test_rf10f_direct_proc_identity_requires_namespace_and_starttime(
     capability = reaper.detect_pid1_reaper()
 
     assert capability.ready
-    assert capability.identity == (
+    assert capability.executable_identity == (
         "/usr/sbin/docker-init",
         10,
         20,
@@ -597,6 +649,7 @@ def test_rf10f_direct_proc_identity_requires_namespace_and_starttime(
         _NAMESPACE_INODE,
         _PID1_STARTTIME,
     )
+    assert capability.readiness_nonce is not None
     assert capability.source == "proc"
 
 

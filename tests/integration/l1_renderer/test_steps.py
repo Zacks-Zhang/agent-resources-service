@@ -10,6 +10,7 @@ import stat
 import sys
 import time
 import unittest
+from dataclasses import replace
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import Any, cast
@@ -24,6 +25,7 @@ from ars.plugin_runtime.l1.renderer import (
     L1Renderer,
     RendererError,
     RendererLimits,
+    identity_monitor,
     sandbox,
     supervisor,
 )
@@ -1015,6 +1017,103 @@ def trusted_launcher_succeeds(l1_state: dict[str, Any]) -> None:
     assert report["children_after"] == []
     assert capability["ready"] is True
     assert capability["source"] == "trusted-launcher"
+
+
+@given("a trusted launcher identity monitor bound to docker-init")
+def trusted_monitor_context(l1_state: dict[str, Any]) -> None:
+    l1_state["expected_monitor_identity"] = reaper_module.Pid1ReaperCapability(
+        required=True,
+        ready=True,
+        pid1_comm="docker-init",
+        matched_reaper="docker-init",
+        executable_path="/usr/sbin/docker-init",
+        device=10,
+        inode=20,
+        mode=0o100755,
+        uid=0,
+        pid_namespace_inode=30,
+        pid1_starttime=40,
+        source="proc",
+        readiness_nonce="0" * 32,
+        monitor_socket_name=identity_monitor.socket_name("0" * 32),
+    )
+
+
+@when("PID1 changes executable identity without changing namespace or starttime")
+def trusted_monitor_exec_change(l1_state: dict[str, Any]) -> None:
+    expected = l1_state["expected_monitor_identity"]
+    l1_state["monitor_response"] = identity_monitor.response_for(
+        replace(expected, inode=expected.inode + 1),
+        expected,
+        b"ready\n",
+    )
+
+
+@then("the launcher monitor rejects the cached identity as unavailable")
+def trusted_monitor_fails_closed(l1_state: dict[str, Any]) -> None:
+    assert l1_state["monitor_response"] == b"UNAVAILABLE\n"
+
+
+@given("a renderer consumer owns cleanup while PGID 4242 remains reused")
+def continuously_reused_group_context(l1_state: dict[str, Any]) -> None:
+    l1_state["continuous_reuse_probe"] = True
+
+
+@when("concurrent and repeated close calls wait for consumer cleanup")
+def concurrent_reused_group_close(
+    monkeypatch: pytest.MonkeyPatch,
+    l1_state: dict[str, Any],
+) -> None:
+    assert l1_state["continuous_reuse_probe"] is True
+    stale_calls: list[tuple[int, int]] = []
+
+    async def run() -> None:
+        renderer = L1Renderer()
+        loop = asyncio.get_running_loop()
+        job = _Job(
+            request=RendererRequest("parse_yaml", source="value: ok\n"),
+            future=loop.create_future(),
+            queue_deadline=loop.time() + 1,
+            execution_deadline=loop.time() + 1,
+        )
+        renderer._active_job = job
+        renderer._active_process = cast(Any, SimpleNamespace(pid=4242))
+
+        async def consumer_owns_cleanup() -> None:
+            await asyncio.sleep(0)
+            renderer._active_process = None
+            raise process_module.ProcessGroupCleanupError("internal cleanup detail")
+
+        def reused_group_exists(pgid: int) -> bool:
+            stale_calls.append((pgid, 0))
+            return True
+
+        def stale_kill(pgid: int, sig: int) -> None:
+            stale_calls.append((pgid, sig))
+
+        renderer._consumer_task = asyncio.create_task(consumer_owns_cleanup())
+        monkeypatch.setattr(process_module, "process_group_exists", reused_group_exists)
+        monkeypatch.setattr(process_module.os, "killpg", stale_kill)
+        first = asyncio.create_task(renderer.close())
+        second = asyncio.create_task(renderer.close())
+        await asyncio.gather(first, second)
+        await renderer.close()
+        with pytest.raises(RendererError) as rejected:
+            await job.future
+        l1_state["continuous_reuse_error"] = rejected.value.code
+        l1_state["continuous_reuse_active"] = renderer._active_process is not None
+        l1_state["continuous_reuse_consumer"] = renderer._consumer_task is not None
+
+    asyncio.run(run())
+    l1_state["continuous_reuse_calls"] = stale_calls
+
+
+@then("close makes no stale PGID calls and does not expose cleanup errors")
+def continuously_reused_group_is_safe(l1_state: dict[str, Any]) -> None:
+    assert l1_state["continuous_reuse_calls"] == []
+    assert l1_state["continuous_reuse_error"] is ErrorCode.UNAVAILABLE
+    assert l1_state["continuous_reuse_active"] is False
+    assert l1_state["continuous_reuse_consumer"] is False
 
 
 @given("an active renderer whose consumer owns process cleanup")

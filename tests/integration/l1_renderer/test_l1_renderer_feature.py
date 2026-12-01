@@ -126,6 +126,16 @@ def test_trusted_launcher_nonroot_scenario() -> None:
     pass
 
 
+@scenario(FEATURE, "Trusted launcher monitor detects a PID1 executable change")
+def test_trusted_launcher_monitor_change_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Active close preserves a continuously reused process group")
+def test_active_close_reused_group_scenario() -> None:
+    pass
+
+
 @scenario(FEATURE, "Active close has one consumer-owned reap")
 def test_active_close_single_owner_scenario() -> None:
     pass

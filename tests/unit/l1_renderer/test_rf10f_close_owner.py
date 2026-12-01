@@ -10,6 +10,7 @@ import pytest
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
 from ars.plugin_runtime.l1.renderer import process as process_module
+from ars.plugin_runtime.l1.renderer.process import ProcessGroupCleanupError
 from ars.plugin_runtime.l1.renderer.request import RendererRequest
 from ars.plugin_runtime.l1.renderer.supervisor import _Job
 
@@ -91,3 +92,75 @@ async def test_rf10f_active_close_has_one_kill_owner_and_no_internal_error(
     assert kill_calls == [(worker_pid, signal.SIGKILL)]
     with pytest.raises(ProcessLookupError):
         original_killpg(worker_pid, 0)
+
+
+@pytest.mark.asyncio
+async def test_rf10f_continuously_reused_group_is_never_touched_by_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    renderer = L1Renderer()
+    loop = asyncio.get_running_loop()
+    job = _Job(
+        request=RendererRequest("parse_yaml", source="value: ok\n"),
+        future=loop.create_future(),
+        queue_deadline=loop.time() + 1,
+        execution_deadline=loop.time() + 1,
+    )
+    renderer._active_job = job
+    renderer._active_process = cast(Any, SimpleNamespace(pid=4242))
+    started = asyncio.Event()
+    release = asyncio.Event()
+    stale_calls: list[tuple[int, int]] = []
+
+    async def consumer_owns_cleanup() -> None:
+        started.set()
+        await release.wait()
+        renderer._active_process = None
+
+    def continuously_reused(pgid: int) -> bool:
+        stale_calls.append((pgid, 0))
+        return True
+
+    renderer._consumer_task = asyncio.create_task(consumer_owns_cleanup())
+    monkeypatch.setattr(process_module, "process_group_exists", continuously_reused)
+    first_close = asyncio.create_task(renderer.close())
+    second_close = asyncio.create_task(renderer.close())
+    await started.wait()
+    release.set()
+    await asyncio.gather(first_close, second_close)
+
+    with pytest.raises(RendererError) as rejected:
+        await job.future
+    assert rejected.value.code is ErrorCode.UNAVAILABLE
+    assert stale_calls == []
+    assert renderer._active_process is None
+    assert renderer._consumer_task is None
+
+
+@pytest.mark.asyncio
+async def test_rf10f_public_close_does_not_leak_consumer_cleanup_error() -> None:
+    renderer = L1Renderer()
+    loop = asyncio.get_running_loop()
+    job = _Job(
+        request=RendererRequest("parse_yaml", source="value: ok\n"),
+        future=loop.create_future(),
+        queue_deadline=loop.time() + 1,
+        execution_deadline=loop.time() + 1,
+    )
+    renderer._active_job = job
+    renderer._active_process = cast(Any, SimpleNamespace(pid=4242))
+
+    async def failed_consumer_cleanup() -> None:
+        await asyncio.sleep(0)
+        raise ProcessGroupCleanupError("renderer-owned cleanup failed")
+
+    renderer._consumer_task = asyncio.create_task(failed_consumer_cleanup())
+
+    await renderer.close()
+    await renderer.close()
+
+    with pytest.raises(RendererError) as rejected:
+        await job.future
+    assert rejected.value.code is ErrorCode.UNAVAILABLE
+    assert renderer._active_process is None
+    assert renderer._consumer_task is None

@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import identity_monitor
 from .reaper import (
     PID1_IDENTITY_FD_ENV,
     Pid1ReaperCapability,
@@ -46,6 +47,7 @@ _REQUIRED_KEYS = frozenset(
         "pid_namespace_inode",
         "pid1_starttime",
         "readiness_nonce",
+        "monitor_socket_name",
     }
 )
 
@@ -61,9 +63,16 @@ def _unavailable(*, identity_fd: int | None = None) -> Pid1ReaperCapability:
     )
 
 
-def _identity_payload(capability: Pid1ReaperCapability) -> bytes:
+def _identity_payload(
+    capability: Pid1ReaperCapability,
+    *,
+    readiness_nonce: str | None = None,
+    monitor_name: str | None = None,
+) -> bytes:
     if not capability.required or not capability.ready or capability.identity is None:
         raise RuntimeError("trusted launcher requires a ready PID1 reaper identity")
+    nonce = readiness_nonce or secrets.token_hex(16)
+    monitor_socket_name = monitor_name or identity_monitor.socket_name(nonce)
     payload = {
         "schema_version": _SCHEMA_VERSION,
         "ready": True,
@@ -75,15 +84,20 @@ def _identity_payload(capability: Pid1ReaperCapability) -> bytes:
         "uid": capability.uid,
         "pid_namespace_inode": capability.pid_namespace_inode,
         "pid1_starttime": capability.pid1_starttime,
-        "readiness_nonce": secrets.token_hex(16),
+        "readiness_nonce": nonce,
+        "monitor_socket_name": monitor_socket_name,
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
 
 
-def install_trusted_identity(capability: Pid1ReaperCapability) -> int:
+def install_trusted_identity(
+    capability: Pid1ReaperCapability,
+    *,
+    payload: bytes | None = None,
+) -> int:
     if platform.system() != "Linux" or not hasattr(os, "memfd_create"):
         raise RuntimeError("trusted launcher identity requires Linux memfd support")
-    payload = _identity_payload(capability)
+    payload = payload or _identity_payload(capability)
     if len(payload) > _MAX_IDENTITY_BYTES:
         raise RuntimeError("trusted launcher identity exceeds its fixed byte budget")
     flags = getattr(os, "MFD_ALLOW_SEALING", 0)
@@ -128,6 +142,7 @@ def _positive_plain_int(value: object) -> bool:
 
 def _launcher_capability(payload: dict[str, Any], fd: int) -> Pid1ReaperCapability | None:
     nonce = payload["readiness_nonce"]
+    monitor_name = payload["monitor_socket_name"]
     header_invalid = (
         not _positive_plain_int(payload["schema_version"])
         or payload["schema_version"] != _SCHEMA_VERSION
@@ -136,6 +151,7 @@ def _launcher_capability(payload: dict[str, Any], fd: int) -> Pid1ReaperCapabili
         or not isinstance(nonce, str)
         or len(nonce) != _READINESS_NONCE_LENGTH
         or any(character not in "0123456789abcdef" for character in nonce)
+        or monitor_name != identity_monitor.socket_name(nonce)
     )
     integer_keys = (
         "device",
@@ -190,6 +206,8 @@ def _launcher_capability(payload: dict[str, Any], fd: int) -> Pid1ReaperCapabili
         pid1_starttime=payload["pid1_starttime"],
         source="trusted-launcher",
         identity_fd=fd,
+        readiness_nonce=nonce,
+        monitor_socket_name=monitor_name,
     )
 
 
@@ -199,8 +217,15 @@ def detect_launcher_identity() -> Pid1ReaperCapability:
     try:
         fd = int(raw_fd) if raw_fd is not None and raw_fd.isdecimal() else -1
         payload = _read_payload(fd)
-        capability = _launcher_capability(payload, fd)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        sealed = _launcher_capability(payload, fd)
+        if sealed is None or sealed.monitor_socket_name is None:
+            raise ValueError("sealed launcher identity is invalid")
+        monitored_payload = json.loads(identity_monitor.query(sealed.monitor_socket_name))
+        monitored = _launcher_capability(monitored_payload, fd)
+        capability = (
+            monitored if monitored is not None and monitored.identity == sealed.identity else None
+        )
+    except (OSError, OverflowError, ValueError, TypeError, UnicodeError, KeyError):
         capability = None
     return capability if capability is not None else _unavailable(identity_fd=fd)
 
@@ -239,7 +264,21 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.pop(PID1_IDENTITY_FD_ENV, None)
     try:
         identity = detect_pid1_reaper()
-        install_trusted_identity(identity)
+        nonce = secrets.token_hex(16)
+        monitor_name = identity_monitor.socket_name(nonce)
+        payload = _identity_payload(
+            identity,
+            readiness_nonce=nonce,
+            monitor_name=monitor_name,
+        )
+        identity_fd = install_trusted_identity(identity, payload=payload)
+        identity_monitor.start_monitor(
+            identity,
+            payload,
+            monitor_name,
+            allowed_uid=args.uid,
+            identity_fd=identity_fd,
+        )
         _drop_privileges(args.uid, args.gid)
         os.execvpe(command[0], command, os.environ)
     except (OSError, RuntimeError, ValueError) as error:
