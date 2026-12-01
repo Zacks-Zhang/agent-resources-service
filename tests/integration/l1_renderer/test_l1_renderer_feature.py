@@ -109,3 +109,13 @@ def test_inherited_rlimit_scenario() -> None:
 @scenario(FEATURE, "Missing execution deadline cannot spawn or leak a worker")
 def test_missing_deadline_scenario() -> None:
     pass
+
+
+@scenario(FEATURE, "Slow PID1 revalidation cannot cross the execution deadline and spawn")
+def test_slow_revalidation_deadline_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "PID1 revalidation before the deadline still executes")
+def test_revalidation_before_deadline_scenario() -> None:
+    pass

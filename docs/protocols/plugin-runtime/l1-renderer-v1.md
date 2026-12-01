@@ -42,7 +42,7 @@ RendererLimits 是 frozen dataclass，只能从默认上限下调：
 
 | 字段 | 默认/最大 | 语义 |
 |---|---:|---|
-| wall_time_seconds | 2 s | job 从 dequeue 开始执行的独立 monotonic deadline |
+| wall_time_seconds | 2 s | job 从 dequeue 开始的独立 monotonic deadline；排队后的同步预检与 PID1 身份重验消耗同一预算 |
 | yaml_bytes | 256 KiB | YAML UTF-8 原始字节 |
 | yaml_depth | 32 | event 容器深度 |
 | yaml_nodes | 10000 | event 节点数 |
@@ -71,7 +71,7 @@ RendererError.code 只取以下稳定值，str(error) 也只返回常量说明�
 |---|---|
 | invalid_config | 非文本/surrogate、YAML 类型或语法不允许、merge key、递归 alias、模板语法/AST 禁止项、StrictUndefined、digest 不符 |
 | resource_exhausted | 任一输入、YAML、AST、输出或 IPC 预算用尽，CPU/内存/文件/FD 限制触发，队列满 |
-| timeout | worker 执行越过自身 wall deadline |
+| timeout | job 从 dequeue 起越过 wall deadline，包括 spawn 前同步身份重验期间到期 |
 | worker_crashed | 非零退出、外部 SIGKILL、缺失/畸形/多帧 IPC 或不符合响应状态机 |
 | unavailable | close 后新调用、排队 timer 到期、spawn 失败、supervisor draining |
 
@@ -92,7 +92,7 @@ supervisor 使用一个有界 asyncio.Queue 和一个消费者。每个 job 有�
 
 父进程只调用 asyncio.create_subprocess_exec(..., start_new_session=True, close_fds=True)。worker 使用隔离 Python -I 启动，cwd 为 /，环境仅保留固定的 locale/hash 设置。
 
-`_execute` 在调用 create_subprocess_exec 前读取并验证 execution_deadline。直接执行缺失 deadline 固定返回 worker_crashed，已经过期固定返回 timeout；两条路径都不 spawn。spawn 成功后，process、exchange、abort waiter、stderr drain、pipe 与 active-process 状态都处于同一无条件 finally 范围；exchange 或 abort task 创建中途异常也会杀进程组、取消任务、关闭 pipe 并清空 active 状态。
+`_execute` 在调用 create_subprocess_exec 前读取并验证 execution_deadline。直接执行缺失 deadline 固定返回 worker_crashed；初次检查已过期或在同步 PID1 身份重验返回后再次检查发现已过期，均固定返回 timeout。第二次检查位于身份重验之后、任何 process/task 创建之前，因此慢身份重验跨过 deadline 也保持 zero-spawn。spawn 成功后，process、exchange、abort waiter、stderr drain、pipe 与 active-process 状态都处于同一无条件 finally 范围；exchange 或 abort task 创建中途异常也会杀进程组、取消任务、关闭 pipe 并清空 active 状态。
 
 request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。header 最大 16 KiB；part 行格式为 S <bytes> 或 I <bytes>，后接恰好该长度的原始字节。S 可重复分块且允许合法空源 S 0，I 只允许 render 且不能为空，最终以 Z 结束。8 KiB 是编码完成后的最终 S/I payload bytes 上限，不含 part header；source 编码在 UTF-8 codepoint 边界切分，JSON string 按最坏 6 字节转义上界切片，因此非 ASCII source 或 C0 control escape 不会产生超长 part。父进程不创建完整 JSON/UTF-8 copy；render JSON 先做无物化严格预检，再由流式 encoder 重验。header/part 之外的累计 wire bytes 仍受 IPC 总预算约束。
 

@@ -8,6 +8,7 @@ import resource
 import signal
 import stat
 import sys
+import time
 import unittest
 from pathlib import PurePosixPath
 from types import SimpleNamespace
@@ -876,6 +877,106 @@ def missing_deadline_execution(l1_state: dict[str, Any]) -> None:
 def missing_deadline_clean(l1_state: dict[str, Any]) -> None:
     observed = l1_state["deadline_observation"]
     assert l1_state["deadline_spawn_calls"] == 0
+    assert observed["active_process"] is None
+    assert observed["leaked_tasks"] == []
+    assert observed["fd_delta"] == 0
+
+
+@given("PID1 identity revalidation crosses a short execution deadline")
+def slow_revalidation_crosses_deadline(l1_state: dict[str, Any]) -> None:
+    l1_state["revalidation_probe"] = {
+        "revalidation_seconds": 0.08,
+        "wall_time_seconds": 0.02,
+        "worker_command": (sys.executable, "-c", "import time; time.sleep(30)"),
+    }
+
+
+@given("PID1 identity revalidation finishes before the execution deadline")
+def slow_revalidation_finishes_before_deadline(l1_state: dict[str, Any]) -> None:
+    l1_state["revalidation_probe"] = {
+        "revalidation_seconds": 0.01,
+        "wall_time_seconds": 2.0,
+        "worker_command": None,
+    }
+
+
+@when("the admitted renderer job attempts execution")
+def run_admitted_job_after_revalidation(
+    monkeypatch: pytest.MonkeyPatch,
+    l1_state: dict[str, Any],
+) -> None:
+    probe = l1_state["revalidation_probe"]
+    revalidation_seconds = probe["revalidation_seconds"]
+    wall_time_seconds = probe["wall_time_seconds"]
+    worker_command = probe["worker_command"]
+    original_spawn = asyncio.create_subprocess_exec
+    spawn_calls = 0
+
+    async def recording_spawn(*args: object, **kwargs: object) -> object:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        return await cast(Any, original_spawn)(*args, **kwargs)
+
+    def slow_identity_verification(
+        cached: object,
+        detector: object | None = None,
+    ) -> bool:
+        del cached, detector
+        time.sleep(revalidation_seconds)
+        return True
+
+    monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(supervisor, "verify_pid1_reaper_identity", slow_identity_verification)
+    monkeypatch.setattr(supervisor.asyncio, "create_subprocess_exec", recording_spawn)
+
+    async def run() -> None:
+        renderer = L1Renderer(
+            RendererLimits(wall_time_seconds=wall_time_seconds),
+            _worker_command=worker_command,
+        )
+        loop = asyncio.get_running_loop()
+        job = _Job(
+            request=RendererRequest("parse_yaml", source="value: ok\n"),
+            future=loop.create_future(),
+            queue_deadline=loop.time() + 3,
+        )
+        baseline_tasks = set(asyncio.all_tasks())
+        baseline_fds = _fd_count()
+        observed: dict[str, object] = {}
+        try:
+            await renderer._run_admitted_job(job)
+            try:
+                observed["result"] = job.future.result()
+            except RendererError as error:
+                observed["code"] = error.code
+            observed.update(
+                active_process=renderer._active_process,
+                leaked_tasks=[task for task in asyncio.all_tasks() if task not in baseline_tasks],
+                fd_delta=_fd_count() - baseline_fds,
+            )
+        finally:
+            await renderer.close()
+        l1_state["revalidation_observation"] = observed
+
+    asyncio.run(run())
+    l1_state["revalidation_spawn_calls"] = spawn_calls
+
+
+@then("execution times out before spawning and leaves no process, task, pipe, or FD behind")
+def slow_revalidation_is_zero_spawn(l1_state: dict[str, Any]) -> None:
+    observed = l1_state["revalidation_observation"]
+    assert observed["code"] is ErrorCode.TIMEOUT
+    assert l1_state["revalidation_spawn_calls"] == 0
+    assert observed["active_process"] is None
+    assert observed["leaked_tasks"] == []
+    assert observed["fd_delta"] == 0
+
+
+@then("the admitted renderer job returns its parse result")
+def revalidation_before_deadline_succeeds(l1_state: dict[str, Any]) -> None:
+    observed = l1_state["revalidation_observation"]
+    assert observed["result"] == {"value": "ok"}
+    assert l1_state["revalidation_spawn_calls"] == 1
     assert observed["active_process"] is None
     assert observed["leaked_tasks"] == []
     assert observed["fd_delta"] == 0

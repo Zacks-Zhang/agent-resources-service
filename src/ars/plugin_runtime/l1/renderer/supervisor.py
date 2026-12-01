@@ -271,6 +271,8 @@ class L1Renderer:
         if asyncio.get_running_loop().time() >= deadline:
             raise RendererError(ErrorCode.TIMEOUT)
         self._require_available()
+        if asyncio.get_running_loop().time() >= deadline:
+            raise RendererError(ErrorCode.TIMEOUT)
         environment = {
             "PYTHONHASHSEED": "0",
             "PYTHONIOENCODING": "utf-8",
