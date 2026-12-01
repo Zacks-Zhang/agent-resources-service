@@ -23,6 +23,8 @@ L1Renderer 的 contract：
 
 L1Renderer 支持 async context manager。close() 幂等；第一次 close 会拒绝所有新调用、使排队 job 返回 unavailable、设置当前 job 的 abort 并等待 consumer。consumer 是整个 worker 生命周期唯一的 process/PGID reap owner；close 不在 consumer 完成后再对旧 `process.pid` kill、wait 或探测 PGID，因此不会命中复用后的无关进程组。并发和重复 close 只等待同一 consumer，consumer 的内部清理错误不会作为异常穿透 public close。已经开始的并发调用按取消/close 语义结束，不得在 close 后启动新 worker。
 
+构造 L1Renderer 不执行 PID1/monitor I/O。Linux identity 在首次 `async with` 或首个 admitted execution 中通过受 deadline 约束的线程解析，随后每个 spawn 前再做 fresh identity 重验；因此暂停或重启中的 monitor 不会在同步构造函数或 asyncio event loop 线程里造成阻塞。
+
 Linux 额外要求进程树由可信的 PID 1 init/reaper 托管。直接读取路径解析 `/proc/1/exe` 的真实文件，只有可执行文件 basename 在显式 allowlist、真实父目录属于可信系统目录、文件为 root 所有的普通文件且 group/world 不可写时才缓存 ready 身份。root PID1 与不同 UID 的服务必须通过 trusted launcher：launcher 在 root 权限下降前校验同一 PID1，启动一个 root-owned identity monitor，并把 root-owned、fully sealed memfd 身份交给服务。memfd 绑定可执行文件 path/device/inode/mode/uid、当前 PID namespace inode、PID1 starttime、launcher readiness nonce 和 monitor 的 abstract Unix socket 名称；monitor 启动必须经 readiness pipe 确认后才能降权并 exec 服务。服务每次重验都连接该 nonce 对应的 monitor；客户端用 `SO_PEERCRED` 要求 monitor 为 root，monitor 同时用 `SO_PEERCRED` 要求调用者为 launcher 指定的服务 UID，并重新解析 `/proc/1/exe`，而不是复用静态 payload。PID1 在 namespace/starttime 不变时 exec 到新的可执行文件也会使 monitor 返回 unavailable。服务退出时关闭继承的 lifetime pipe，monitor 随即退出。`/proc/1/comm` 与 `cmdline` 只保留作诊断，绝不能单独授予 ready。缓存或传递身份缺失、monitor readiness 失败、monitor 退出、PID namespace/starttime 复用或可执行文件身份变化时固定返回 unavailable，不启动 worker，也不产生 child/PGID；close 仍幂等。worker 在进入 `_handle` 前再次执行 fresh detect。GitHub-hosted runner 的测试适配只替换 capability 的读取来源，生产缓存身份 verifier 仍执行；真实 PID 1 断言只在显式 Docker `--init`/no-init 证据中成立。非 Linux 开发环境不要求 PID 1 reaper。
 
 parse_yaml 接受 UTF-8 str 或 bytes。非法 UTF-8、surrogate 或其他非文本输入返回 invalid_config。
@@ -102,7 +104,7 @@ request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。
 - {"event":"start"}、零到多个 {"event":"chunk","data":"..."}、{"event":"end"}：render 状态机。
 - {"event":"error","code":"..."}：稳定错误终帧；内部可选 cause 只允许 cpu 或 memory_exhausted。
 
-supervisor 流式读取 stdout，累计 wire bytes 超过 ipc_bytes、render 累计输出超过 output_bytes、出现错误事件、额外帧、无终帧或畸形 JSON 时立即停止读取并杀进程组。stderr 同时并发 drain，但只丢弃，不进入异常或日志。worker 端也独立累计 render 输出，避免只依赖父进程事后检查。
+supervisor 流式读取 stdout，累计 wire bytes 超过 ipc_bytes、render 累计输出超过 output_bytes、出现错误事件、额外帧、无终帧或畸形 JSON 时立即停止读取并杀进程组。响应缓冲使用 bytearray 并从上一次已扫描位置继续查找换行，单个最大帧的累积、查找和切分保持线性，不在每个 8 KiB read 后复制并重扫全部前缀。stderr 同时并发 drain，但只丢弃，不进入异常或日志。worker 端也独立累计 render 输出，避免只依赖父进程事后检查。
 
 process/settle cleanup 对成功、异常、超时、取消和 close 都执行唯一的 killpg(SIGKILL)、wait leader、PGID 消失等待和 pipe FD 检查，即使 leader 已先退出也不例外。close 只负责 fencing 与等待 consumer，不再另做一次 stale process/PGID 回收。该“PGID 最终消失”保证以经验证的 PID 1 reaper 为前置条件：worker 及其子进程被杀后，陌生 orphan 交由 PID 1 回收。没有该 reaper 时，协议不会宣称回收完成，而是在 spawn 前 unavailable。
 

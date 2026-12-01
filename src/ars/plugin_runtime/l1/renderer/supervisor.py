@@ -8,7 +8,8 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any
 
-from .availability import verify_renderer_available
+from . import request as renderer_request
+from .availability import resolve_renderer_capability, verify_renderer_available
 from .errors import ErrorCode, RendererError
 from .execution import cleanup_execution
 from .ipc import (
@@ -28,13 +29,18 @@ from .queue_state import (
     fail_queued,
     purge_inactive_queued,
 )
-from .reaper import PID1_IDENTITY_FD_ENV, detect_pid1_reaper, verify_pid1_reaper_identity
-from .request import RendererRequest, measure_utf8_text, write_request
+from .reaper import (
+    PID1_IDENTITY_FD_ENV,
+    Pid1ReaperCapability,
+    detect_pid1_reaper,
+    verify_pid1_reaper_identity,
+)
+from .request import write_request
 
 
 @dataclass(slots=True)
 class _Job:
-    request: RendererRequest
+    request: renderer_request.RendererRequest
     future: asyncio.Future[object]
     queue_deadline: float
     execution_deadline: float | None = None
@@ -59,7 +65,7 @@ class L1Renderer:
         self._active_process: asyncio.subprocess.Process | None = None
         self._closed = False
         self._close_lock = asyncio.Lock()
-        self._pid1_reaper = detect_pid1_reaper()
+        self._pid1_reaper: Pid1ReaperCapability | None = None
         self._worker_command = _worker_command or (
             sys.executable,
             "-I",
@@ -77,13 +83,13 @@ class L1Renderer:
 
     async def parse_yaml(self, source: str | bytes) -> object:
         self._require_cached_available()
-        value = self._yaml_source(source)
-        return await self._submit(RendererRequest("parse_yaml", source=value))
+        value = renderer_request.normalize_yaml_source(source, self.limits)
+        return await self._submit(renderer_request.RendererRequest("parse_yaml", source=value))
 
     async def compile(self, template: str) -> CompiledTemplate:
         self._require_cached_available()
-        self._validate_template_size(template)
-        value = await self._submit(RendererRequest("compile", source=template))
+        renderer_request.validate_template_source(template, self.limits)
+        value = await self._submit(renderer_request.RendererRequest("compile", source=template))
         if (
             not isinstance(value, dict)
             or set(value) != {"digest", "ast_nodes"}
@@ -104,7 +110,7 @@ class L1Renderer:
         if not isinstance(compiled, CompiledTemplate):
             raise RendererError(ErrorCode.INVALID_CONFIG)
         source = compiled._source
-        self._validate_template_size(source)
+        renderer_request.validate_template_source(source, self.limits)
         validate_json_bytes(
             input_value,
             limit=self.limits.input_bytes,
@@ -113,7 +119,7 @@ class L1Renderer:
         if template_digest(source) != compiled.digest:
             raise RendererError(ErrorCode.INVALID_CONFIG)
         value = await self._submit(
-            RendererRequest(
+            renderer_request.RendererRequest(
                 "render",
                 source=source,
                 digest=compiled.digest,
@@ -139,28 +145,29 @@ class L1Renderer:
                 self._consumer_task.cancel()
             await self._finish_consumer()
 
-    def _yaml_source(self, source: str | bytes) -> str | bytes:
-        if isinstance(source, bytes):
-            if len(source) > self.limits.yaml_bytes:
-                raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
-            return source
-        elif isinstance(source, str):
-            measure_utf8_text(source, limit=self.limits.yaml_bytes)
-            return source
-        else:
-            raise RendererError(ErrorCode.INVALID_CONFIG)
-
     def _require_open(self) -> None:
         if self._closed:
             raise RendererError(ErrorCode.UNAVAILABLE)
 
     def _require_cached_available(self) -> None:
         self._require_open()
-        if platform.system() == "Linux" and not self._pid1_reaper.ready:
+        if (
+            platform.system() == "Linux"
+            and self._pid1_reaper is not None
+            and not self._pid1_reaper.ready
+        ):
             raise RendererError(ErrorCode.UNAVAILABLE)
 
     async def _verify_available(self, deadline: float | None = None) -> None:
         self._require_cached_available()
+        if platform.system() == "Linux" and self._pid1_reaper is None:
+            self._pid1_reaper = await resolve_renderer_capability(
+                deadline,
+                detector=detect_pid1_reaper,
+            )
+            self._require_cached_available()
+        if self._pid1_reaper is None:
+            return
         await verify_renderer_available(
             self._pid1_reaper,
             deadline,
@@ -168,12 +175,7 @@ class L1Renderer:
             verifier=verify_pid1_reaper_identity,
         )
 
-    def _validate_template_size(self, source: object) -> None:
-        if not isinstance(source, str):
-            raise RendererError(ErrorCode.INVALID_CONFIG)
-        measure_utf8_text(source, limit=self.limits.template_bytes)
-
-    async def _submit(self, request: RendererRequest) -> object:
+    async def _submit(self, request: renderer_request.RendererRequest) -> object:
         self._require_cached_available()
         purge_inactive_queued(self._queue)
         if self._queue.full():
@@ -275,7 +277,7 @@ class L1Renderer:
         if asyncio.get_running_loop().time() >= deadline:
             raise RendererError(ErrorCode.TIMEOUT)
         self._require_open()
-        identity_fd = self._pid1_reaper.identity_fd
+        identity_fd = self._pid1_reaper.identity_fd if self._pid1_reaper is not None else None
         environment = {
             "PYTHONHASHSEED": "0",
             "PYTHONIOENCODING": "utf-8",
@@ -354,7 +356,7 @@ class L1Renderer:
     async def _exchange(
         self,
         process: asyncio.subprocess.Process,
-        request: RendererRequest,
+        request: renderer_request.RendererRequest,
     ) -> object:
         tasks: list[asyncio.Task[Any]] = []
         try:
@@ -393,6 +395,5 @@ class L1Renderer:
             return result
         finally:
             for task in tasks:
-                if not task.done():
-                    task.cancel()
+                task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)

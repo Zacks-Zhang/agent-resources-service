@@ -79,7 +79,9 @@ def test_trusted_launcher_supports_root_pid1_with_nonroot_service() -> None:
     pid1_executable = Path("/proc/1/exe").resolve(strict=True)
     assert Path("/proc/1").stat().st_uid == 0
     assert pid1_executable.stat().st_uid == 0
-    assert pid1_executable.name == "docker-init"
+    capability = detect_pid1_reaper()
+    assert capability.ready
+    assert capability.uid == 0
 
     report = run_nonroot_launcher_probe()
 

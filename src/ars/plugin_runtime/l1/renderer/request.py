@@ -45,6 +45,23 @@ def measure_utf8_text(value: str, *, limit: int) -> int:
     return total
 
 
+def normalize_yaml_source(source: str | bytes, limits: RendererLimits) -> str | bytes:
+    if isinstance(source, bytes):
+        if len(source) > limits.yaml_bytes:
+            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
+        return source
+    if isinstance(source, str):
+        measure_utf8_text(source, limit=limits.yaml_bytes)
+        return source
+    raise RendererError(ErrorCode.INVALID_CONFIG)
+
+
+def validate_template_source(source: object, limits: RendererLimits) -> None:
+    if not isinstance(source, str):
+        raise RendererError(ErrorCode.INVALID_CONFIG)
+    measure_utf8_text(source, limit=limits.template_bytes)
+
+
 def _header(request: RendererRequest, limits: RendererLimits) -> bytes:
     value: dict[str, object] = {
         "version": REQUEST_VERSION,

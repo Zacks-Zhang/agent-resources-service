@@ -43,6 +43,21 @@ def _test_capability() -> Pid1ReaperCapability:
     )
 
 
+def test_rf10i_constructor_does_not_run_blocking_pid1_detection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
+
+    def unexpected_detection() -> Pid1ReaperCapability:
+        raise AssertionError("constructor must defer PID1 detection")
+
+    monkeypatch.setattr(supervisor, "detect_pid1_reaper", unexpected_detection)
+
+    renderer = L1Renderer()
+
+    assert renderer._pid1_reaper is None
+
+
 @pytest.mark.asyncio
 async def test_rf10i_non_linux_skips_pid1_identity_revalidation(
     monkeypatch: pytest.MonkeyPatch,
@@ -62,6 +77,41 @@ async def test_rf10i_non_linux_skips_pid1_identity_revalidation(
         detector=unexpected_detector,
         verifier=unexpected_call,
     )
+    assert (
+        await availability.resolve_renderer_capability(
+            None,
+            detector=lambda: capability,
+        )
+        is capability
+    )
+
+
+@pytest.mark.asyncio
+async def test_rf10i_capability_resolution_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(availability.platform, "system", lambda: "Linux")
+
+    def failing_detector() -> Pid1ReaperCapability:
+        raise RuntimeError("internal detector error")
+
+    with pytest.raises(RendererError) as failed:
+        await availability.resolve_renderer_capability(None, detector=failing_detector)
+    assert failed.value.code is ErrorCode.UNAVAILABLE
+
+    with pytest.raises(RendererError) as invalid:
+        await availability.resolve_renderer_capability(
+            None,
+            detector=lambda: cast(Any, object()),
+        )
+    assert invalid.value.code is ErrorCode.UNAVAILABLE
+
+    with pytest.raises(RendererError) as expired:
+        await availability.resolve_renderer_capability(
+            asyncio.get_running_loop().time(),
+            detector=_test_capability,
+        )
+    assert expired.value.code is ErrorCode.TIMEOUT
 
 
 async def _run_revalidation_probe(

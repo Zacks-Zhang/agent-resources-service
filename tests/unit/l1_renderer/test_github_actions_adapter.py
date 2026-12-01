@@ -65,6 +65,7 @@ async def test_ci_adapter_keeps_production_reaper_identity_verification(
     assert install_github_actions_pid1_adapter(monkeypatch, actual_ready=False)
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
     renderer = L1Renderer()
+    await renderer.__aenter__()
     changed = replace(_SYNTHETIC_PID1, device=1)
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: changed)
     spawn_calls = 0

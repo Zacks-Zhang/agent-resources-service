@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import pickle
 import signal
 from typing import cast
 
 import pytest
 
+from ars.plugin_runtime.l1.renderer import ipc as ipc_module
 from ars.plugin_runtime.l1.renderer import sandbox
 from ars.plugin_runtime.l1.renderer.errors import ErrorCode, RendererError
 from ars.plugin_runtime.l1.renderer.ipc import (
@@ -47,6 +49,43 @@ async def test_ipc_accepts_result_and_chunked_render_frames() -> None:
         b'{"event":"end"}\n'
     )
     assert rendered == "onetwo"
+
+
+@pytest.mark.asyncio
+async def test_ipc_large_frame_scans_from_the_previous_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    find_starts: list[int] = []
+
+    class RecordingBuffer:
+        def __init__(self) -> None:
+            self.data = bytearray()
+
+        def extend(self, data: bytes) -> None:
+            self.data.extend(data)
+
+        def find(self, sub: bytes, start: int = 0) -> int:
+            find_starts.append(start)
+            return self.data.find(sub, start)
+
+        def __delitem__(self, item: slice) -> None:
+            del self.data[item]
+
+        def __getitem__(self, item: slice) -> bytes:
+            return bytes(self.data[item])
+
+        def __len__(self) -> int:
+            return len(self.data)
+
+    buffer = RecordingBuffer()
+    monkeypatch.setattr(ipc_module, "bytearray", lambda: buffer, raising=False)
+    value = "x" * (32 * 1024)
+    data = json.dumps({"event": "result", "value": value}).encode() + b"\n"
+
+    result = await _response(data, ipc=len(data))
+
+    assert result == value
+    assert find_starts[:5] == [0, 8192, 16384, 24576, 32768]
 
 
 @pytest.mark.asyncio

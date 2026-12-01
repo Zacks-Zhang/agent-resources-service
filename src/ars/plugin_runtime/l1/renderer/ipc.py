@@ -90,15 +90,18 @@ async def read_response(
     output_limit: int,
 ) -> object:
     total = 0
-    buffer = b""
+    buffer = bytearray()
+    scan_from = 0
     state = _ResponseState()
     while data := await stream.read(READ_SIZE):
         total += len(data)
         if total > ipc_limit:
             raise IpcOverrun
-        buffer += data
-        while b"\n" in buffer:
-            line, buffer = buffer.split(b"\n", 1)
+        buffer.extend(data)
+        while (newline := buffer.find(b"\n", scan_from)) >= 0:
+            line = bytes(buffer[:newline])
+            del buffer[: newline + 1]
+            scan_from = 0
             if state.finished:
                 raise ProtocolFailure
             try:
@@ -106,6 +109,7 @@ async def read_response(
             except ValueError as error:
                 raise ProtocolFailure from error
             _consume_frame(frame, state, output_limit)
+        scan_from = len(buffer)
     if buffer or not state.finished:
         raise ProtocolFailure
     return "".join(state.output) if state.started else state.result

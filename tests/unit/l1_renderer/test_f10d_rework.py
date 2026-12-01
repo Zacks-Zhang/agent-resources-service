@@ -120,6 +120,7 @@ async def test_pid1_identity_cache_is_revalidated_before_spawn(
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: cached)
     renderer = L1Renderer()
+    await renderer.__aenter__()
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: changed)
     spawn_calls = 0
 
@@ -161,6 +162,7 @@ async def test_execute_revalidates_pid1_identity_at_the_spawn_boundary(
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: cached)
     renderer = L1Renderer()
+    await renderer.__aenter__()
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: changed)
     spawn_calls = 0
 
@@ -496,6 +498,10 @@ async def test_process_is_cleaned_when_exchange_or_abort_task_creation_fails(
             raise RuntimeError("task creation failed")
         return cast(Any, original_create_task)(coro, *args, **kwargs)
 
+    async def verified(deadline: float | None = None) -> None:
+        del deadline
+
+    monkeypatch.setattr(renderer, "_verify_available", verified)
     monkeypatch.setattr(supervisor.asyncio, "create_task", failing_create_task)
     observed: dict[str, object] = {}
     try:
