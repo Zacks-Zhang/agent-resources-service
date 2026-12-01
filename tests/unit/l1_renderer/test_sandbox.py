@@ -170,10 +170,16 @@ def test_initializer_combines_real_control_results(
     monkeypatch.setattr(sandbox, "apply_resource_limits", lambda limits: None)
     monkeypatch.setattr(sandbox, "apply_no_new_privs", lambda: True)
     monkeypatch.setattr(sandbox, "apply_seccomp_filter", lambda: True)
+
+    def unexpected_pid1_probe() -> None:
+        raise AssertionError("sandbox initializer must reuse detected capability")
+
+    monkeypatch.setattr(sandbox, "detect_pid1_reaper", unexpected_pid1_probe)
     result = sandbox.initialize_worker_sandbox(RendererLimits())
     assert result.no_new_privs
     assert result.seccomp
     assert result.network_isolation
+    assert result.pid1_reaper
 
 
 def test_production_ready_requires_every_linux_control() -> None:

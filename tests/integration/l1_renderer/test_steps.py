@@ -39,16 +39,6 @@ from ars.plugin_runtime.l1.renderer.request import (
 )
 from ars.plugin_runtime.l1.renderer.supervisor import _Job
 
-_KNOWN_PID1_REAPERS = {
-    "catatonit",
-    "docker-init",
-    "dumb-init",
-    "init",
-    "runit",
-    "s6-svscan",
-    "systemd",
-    "tini",
-}
 _STRICT_NOFILE_SOFT = 8
 _NONROOT_ID = 1000
 
@@ -205,7 +195,7 @@ def verified_pid1_reaper(l1_state: dict[str, Any]) -> None:
             "GitHub-host PID1 is not a production reaper; use explicit Docker --init"
         )
     name = _pid1_reaper_name()
-    assert name in _KNOWN_PID1_REAPERS
+    assert name in reaper_module.KNOWN_PID1_REAPERS
     l1_state["pid1_reaper"] = name
 
 
@@ -631,7 +621,7 @@ def missing_pid1_reaper(l1_state: dict[str, Any]) -> None:
         )
     expected = os.environ.get("ARS_EXPECT_PID1_REAPER")
     name = _pid1_reaper_name()
-    if name in _KNOWN_PID1_REAPERS:
+    if name in reaper_module.KNOWN_PID1_REAPERS:
         raise unittest.SkipTest("Linux runtime has a known PID1 reaper")
     assert expected == "missing"
     l1_state["pid1_reaper"] = name

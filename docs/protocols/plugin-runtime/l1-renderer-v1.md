@@ -148,6 +148,8 @@ worker 在读取并解码 request、完成 Jinja 相关模块预热后应用：
 - start_new_session=True、独立进程组、close-on-exec/close_fds
 - PID 1 reaper capability；Linux 缺失时 worker 在 _handle 前返回 unavailable
 
+worker sandbox 初始化对 PID1 capability 只检测一次，并从同一次检测结果派生 sandbox report 与 fail-closed 判定；trusted-launcher 路径不会在同一 worker 内重复发起 monitor 握手。
+
 detect_sandbox_capabilities() 与 --sandbox-report 报告 PID 1 reaper、rlimit、no_new_privs、seccomp 和文件/网络/进程隔离。Linux 6.10.14 arm64 的真实容器证据验证了 socket、file open、fork 均为 EPERM；root docker-init + UID 1000 trusted-launcher 服务与 worker 路径验证了 root monitor readiness、sealed identity 继承、PID namespace/starttime/executable 绑定、完整身份重验和正常解析。普通 root Linux 运行使用 docker run --init 和 --cap-drop ALL；launcher 非 root 部署只对 launcher 阶段增加目标降权所需的系统管理能力，服务与 worker 运行在非 root UID。无 init 反向探针必须确认 request 在 spawn 前不可用且没有 child/PGID。
 
 以下控制当前没有实现，不得报告 PASS：

@@ -215,7 +215,6 @@ def apply_seccomp_filter() -> bool:
 
 def initialize_worker_sandbox(limits: RendererLimits) -> SandboxCapabilities:
     capabilities = detect_sandbox_capabilities()
-    pid1_reaper = detect_pid1_reaper()
     apply_resource_limits(limits)
     no_new_privs = apply_no_new_privs()
     seccomp = apply_seccomp_filter()
@@ -232,5 +231,5 @@ def initialize_worker_sandbox(limits: RendererLimits) -> SandboxCapabilities:
         network_isolation=seccomp,
         process_isolation=seccomp,
         file_open_after_init_blocked=seccomp,
-        pid1_reaper=pid1_reaper.ready,
+        pid1_reaper=capabilities.pid1_reaper,
     )
