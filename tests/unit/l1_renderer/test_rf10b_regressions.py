@@ -38,7 +38,7 @@ def test_render_generate_recursion_is_invalid_config(monkeypatch: pytest.MonkeyP
     digest = template_digest(source)
 
     class RecursiveTemplate:
-        def generate(self, **context):
+        def generate(self, context):
             del context
             raise RecursionError("too deep")
             yield ""
@@ -50,3 +50,19 @@ def test_render_generate_recursion_is_invalid_config(monkeypatch: pytest.MonkeyP
     with pytest.raises(RendererError) as error:
         list(render_template(source, {"value": "x"}, digest, RendererLimits()))
     assert error.value.code is ErrorCode.INVALID_CONFIG
+
+
+def test_top_level_self_key_is_a_normal_context_value() -> None:
+    source = "{{ value }}"
+    digest = template_digest(source)
+
+    rendered = list(
+        render_template(
+            source,
+            {"self": "reserved-looking but legal", "value": "ok"},
+            digest,
+            RendererLimits(),
+        )
+    )
+
+    assert rendered == ["ok"]

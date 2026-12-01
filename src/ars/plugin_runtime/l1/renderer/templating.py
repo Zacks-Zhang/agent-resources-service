@@ -137,7 +137,7 @@ def render_template(
         raise RendererError(ErrorCode.INVALID_CONFIG)
     context = _context(root)
     try:
-        for chunk in template.generate(**context):
+        for chunk in template.generate(context):
             if not isinstance(chunk, str):
                 raise RendererError(ErrorCode.INVALID_CONFIG)
             yield chunk

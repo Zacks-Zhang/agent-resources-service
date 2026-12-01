@@ -69,7 +69,8 @@ def render_json_template(l1_renderer: L1Renderer, l1_state: dict[str, Any]) -> N
         async with l1_renderer:
             compiled = await l1_renderer.compile("{{ name }} & {{ note }}")
             l1_state["result"] = await l1_renderer.render(
-                compiled, {"name": "Ada", "note": "<bounded>"}
+                compiled,
+                {"name": "Ada", "note": "<bounded>", "self": "legal-json-key"},
             )
 
     asyncio.run(run())

@@ -118,7 +118,7 @@ def test_render_rejects_compiled_digest_drift_and_non_text_chunks(
     digest = template_digest(source)
 
     class FakeTemplate:
-        def generate(self, **context):
+        def generate(self, context):
             del context
             yield 1
 

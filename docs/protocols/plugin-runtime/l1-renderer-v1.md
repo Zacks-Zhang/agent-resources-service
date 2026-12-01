@@ -35,6 +35,7 @@ render 的上下文规则固定为：
 
 - JSON object 的字符串键作为顶层变量暴露。
 - 完整 JSON 根始终绑定为 input；若 object 也含 input 键，保留完整的根绑定并覆盖同名字段。
+- JSON 根对象以位置参数构造 Jinja context，因此键名 `self` 与其他合法字符串键一样可用，不参与 Python 方法参数绑定。
 - 非 object 根只可通过 input 访问。
 - render 在独立 worker 中按 CompiledTemplate.digest 重算摘要并重新编译受审源。AST 不跨 IPC，因为 pickled AST/代码对象会扩大信任边界并绑定 Python 内部表示。
 
