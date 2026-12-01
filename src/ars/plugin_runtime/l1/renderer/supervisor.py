@@ -1,27 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import platform
-import signal
 import sys
 from dataclasses import dataclass, field
-from typing import Any
 
 from . import request as renderer_request
 from .availability import resolve_renderer_capability, verify_renderer_available
 from .errors import ErrorCode, RendererError
+from .exchange_outcome import await_exchange_outcome, exchange_result
 from .execution import cleanup_execution
-from .ipc import (
-    IpcOverrun,
-    OutputOverrun,
-    ProtocolFailure,
-    WorkerExit,
-    drain_stderr,
-    read_response,
-)
+from .ipc import ProtocolFailure, WorkerExit, drain_stderr, read_response
 from .json_stream import validate_json_bytes
 from .limits import RendererLimits
 from .models import CompiledTemplate, template_digest
+from .process import (
+    ProcessGroupSentinel,
+    spawn_owned_worker,
+)
+from .process import (
+    read_worker_exit as process_read_worker_exit,
+)
 from .queue_state import (
     abort_if_cancelled,
     discard_queued,
@@ -286,79 +287,51 @@ class L1Renderer:
         if identity_fd is not None:
             environment[PID1_IDENTITY_FD_ENV] = str(identity_fd)
         process: asyncio.subprocess.Process | None = None
+        owner: ProcessGroupSentinel | None = None
         exchange: asyncio.Task[object] | None = None
         aborted: asyncio.Task[bool] | None = None
+        status_read: int | None = None
         try:
-            process = await asyncio.create_subprocess_exec(
-                *self._worker_command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-                close_fds=True,
-                cwd="/",
-                env=environment,
-                pass_fds=(identity_fd,) if identity_fd is not None else (),
+            process, owner, status_read = await spawn_owned_worker(
+                self._worker_command,
+                environment,
+                identity_fd,
             )
             self._active_process = process
-            exchange = asyncio.create_task(self._exchange(process, job.request))
+            exchange = asyncio.create_task(self._exchange(process, job.request, status_read))
             aborted = asyncio.create_task(job.abort.wait())
-            return await self._await_exchange_outcome(exchange, aborted, job, deadline)
+            return await await_exchange_outcome(
+                exchange,
+                aborted,
+                job.abort,
+                deadline,
+                self._is_closed,
+            )
         except (OSError, ValueError) as error:
             raise RendererError(ErrorCode.UNAVAILABLE) from error
         finally:
             try:
-                await cleanup_execution(process, exchange, aborted)
+                await cleanup_execution(process, owner, exchange, aborted)
             finally:
+                if status_read is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(status_read)
                 if process is not None:
                     self._active_process = None
 
-    async def _await_exchange_outcome(
-        self,
-        exchange: asyncio.Task[object],
-        aborted: asyncio.Task[bool],
-        job: _Job,
-        deadline: float,
-    ) -> object:
-        timeout = max(0.0, deadline - asyncio.get_running_loop().time())
-        done, _ = await asyncio.wait(
-            {exchange, aborted},
-            timeout=timeout,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if exchange not in done:
-            reason = ErrorCode.UNAVAILABLE if job.abort.is_set() else ErrorCode.TIMEOUT
-            raise RendererError(reason)
-        try:
-            result = await self._exchange_result(exchange)
-        except RendererError:
-            if self._closed:
-                raise RendererError(ErrorCode.UNAVAILABLE) from None
-            raise
-        if self._closed:
-            raise RendererError(ErrorCode.UNAVAILABLE)
-        return result
-
     async def _exchange_result(self, exchange: asyncio.Task[object]) -> object:
-        try:
-            return await exchange
-        except IpcOverrun as error:
-            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED) from error
-        except OutputOverrun as error:
-            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED) from error
-        except WorkerExit as error:
-            if error.returncode == -signal.SIGXCPU:
-                raise RendererError(ErrorCode.RESOURCE_EXHAUSTED) from error
-            raise RendererError(ErrorCode.WORKER_CRASHED) from error
-        except (ProtocolFailure, BrokenPipeError) as error:
-            raise RendererError(ErrorCode.WORKER_CRASHED) from error
+        return await exchange_result(exchange)
+
+    def _is_closed(self) -> bool:
+        return self._closed
 
     async def _exchange(
         self,
         process: asyncio.subprocess.Process,
         request: renderer_request.RendererRequest,
+        status_fd: int | None = None,
     ) -> object:
-        tasks: list[asyncio.Task[Any]] = []
+        tasks: list[asyncio.Task[object]] = []
         try:
             if process.stdin is None or process.stdout is None or process.stderr is None:
                 raise RendererError(ErrorCode.WORKER_CRASHED)
@@ -374,26 +347,39 @@ class L1Renderer:
             tasks.append(stdout)
             stderr = asyncio.create_task(drain_stderr(process.stderr))
             tasks.append(stderr)
-            waited = asyncio.create_task(process.wait())
-            tasks.append(waited)
-            done, _ = await asyncio.wait(
-                {writer, stdout},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if writer in done and writer.exception() is not None:
-                await writer
-            if stdout in done:
-                result = await stdout
+            if status_fd is None:
+                worker_exit = asyncio.create_task(self._wait_process_status(process))
             else:
-                await writer
-                result = await stdout
-            await waited
-            await stderr
-            returncode = process.returncode
-            if returncode is not None and returncode != 0:
+                worker_exit = asyncio.create_task(process_read_worker_exit(status_fd))
+            tasks.append(worker_exit)
+            try:
+                done, _ = await asyncio.wait(
+                    {writer, stdout},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if writer in done and writer.exception() is not None:
+                    await writer
+                if stdout in done:
+                    result = await stdout
+                else:
+                    await writer
+                    result = await stdout
+            except (ProtocolFailure, BrokenPipeError):
+                returncode = await worker_exit
+                if returncode != 0:
+                    raise WorkerExit(returncode) from None
+                raise
+            returncode = await worker_exit
+            if returncode != 0:
                 raise WorkerExit(returncode)
+            await stderr
             return result
         finally:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    @staticmethod
+    async def _wait_process_status(process: asyncio.subprocess.Process) -> int:
+        await process.wait()
+        return 0 if process.returncode is None else process.returncode

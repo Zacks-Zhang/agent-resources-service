@@ -32,6 +32,7 @@ _READINESS_NONCE_LENGTH = 32
 _NONROOT_ID = 1000
 _IDENTITY_FD = 9
 _LAUNCHER_UNAVAILABLE_EXIT = 2
+_EXPECTED_PASS_FD_COUNT = 3
 
 
 @dataclass(frozen=True)
@@ -587,7 +588,9 @@ async def test_rf10f_supervisor_passes_launcher_identity_to_worker(
     await renderer.close()
 
     assert error.value.code is ErrorCode.UNAVAILABLE
-    assert seen["pass_fds"] == (9,)
+    pass_fds = cast(tuple[int, ...], seen["pass_fds"])
+    assert _IDENTITY_FD in pass_fds
+    assert len(pass_fds) == _EXPECTED_PASS_FD_COUNT
     environment = cast(dict[str, str], seen["env"])
     assert environment[reaper.PID1_IDENTITY_FD_ENV] == "9"
 

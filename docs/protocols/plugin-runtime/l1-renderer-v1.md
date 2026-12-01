@@ -93,7 +93,7 @@ supervisor 使用一个有界 asyncio.Queue 和一个消费者。每个 job 有�
 
 ## Worker 和 IPC
 
-父进程只调用 asyncio.create_subprocess_exec(..., start_new_session=True, close_fds=True)。worker 使用隔离 Python -I 启动，cwd 为 /，环境仅保留固定的 locale/hash 设置。
+父进程只调用 asyncio.create_subprocess_exec(..., start_new_session=True, close_fds=True)。每个 execution 先启动可信 group sentinel；sentinel 成为 PID/PGID owner，随后 fork 并 exec 实际 worker，立即关闭自己持有的 stdin/stdout/stderr。worker 和所有后代继承独立 presence FD，sentinel 自身持续存活到 cleanup。worker 退出状态经只由 sentinel 持有的专用 status FD 返回，stdout 的 result/error 帧与进程退出状态不混合。sentinel、worker 都使用隔离 Python/runtime；cwd 为 /，worker 环境仅保留固定的 locale/hash 设置和可选 sealed PID1 identity FD。
 
 `_execute` 在调用 create_subprocess_exec 前读取并验证 execution_deadline。直接执行缺失 deadline 固定返回 worker_crashed；初次检查已过期或在 PID1 身份重验返回后再次检查发现已过期，均固定返回 timeout。public 请求先做不阻塞的缓存 readiness 检查；真正的 fresh monitor 重验只在 admitted execution 的 spawn 边界执行一次，并在线程中运行最多 1 s 的同步 Unix socket 查询，由同一 execution deadline 限定等待，因此慢或暂停 monitor 不会阻塞 asyncio event loop 上的无关协程，跨过 deadline 仍保持 zero-spawn。身份重验返回后、任何 process/task 创建前还会检查 job abort 与 future completion，调用方在重验窗口内取消的 job 固定 zero-spawn。spawn 成功后，process、exchange、abort waiter、stderr drain、pipe 与 active-process 状态都处于同一无条件 finally 范围；exchange 或 abort task 创建中途异常也会杀进程组、取消任务、关闭 pipe 并清空 active 状态。
 
@@ -109,7 +109,7 @@ request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。
 
 supervisor 流式读取 stdout，累计 wire bytes 超过 ipc_bytes、render 累计输出超过 output_bytes、出现错误事件、额外帧、无终帧或畸形 JSON 时立即停止读取并杀进程组。响应缓冲使用 bytearray 并从上一次已扫描位置继续查找换行，单个最大帧的累积、查找和切分保持线性，不在每个 8 KiB read 后复制并重扫全部前缀。stderr 同时并发 drain，但只丢弃，不进入异常或日志。worker 端也独立累计 render 输出，避免只依赖父进程事后检查。
 
-process/settle cleanup 对成功、异常、超时、取消和 close 都执行唯一的 killpg(SIGKILL)、wait leader、PGID 消失等待和 pipe FD 检查，即使 leader 已先退出也不例外。close 只负责 fencing 与等待 consumer，不再另做一次 stale process/PGID 回收。该“PGID 最终消失”保证以经验证的 PID 1 reaper 为前置条件：worker 及其子进程被杀后，陌生 orphan 交由 PID 1 回收。没有该 reaper 时，协议不会宣称回收完成，而是在 spawn 前 unavailable。
+process/settle cleanup 对成功、异常、超时、取消和 close 都只有一个 consumer-owned owner。Linux 上经 pidfd 绑定 sentinel 身份；仅当 pidfd 仍证明同一 sentinel 存活时，才向该 sentinel 的 PGID 发送一次 SIGKILL。sentinel 在完整 cleanup 前不会退出，因此 worker/leader 先退出不会使 PGID 数值提前失效或被复用。发送唯一信号后等待 sentinel，再等待 worker/后代继承的 presence FD EOF，并关闭 status/presence/pidfd。presence EOF 不是单独信任来源：它只证明执行组成员的继承 FD 已关闭，杀组授权来自 pidfd-bound sentinel；reap 后也不再对数值 PGID 做 `killpg(..., 0)` 探测，避免把复用后的无关组误报成残留。pidfd liveness 失败时绝不向旧 PGID 发信号，仍会取消 exchange、单独回收 sentinel process object、关闭全部 control FD，并抛出 `ProcessGroupCleanupError`。close 只负责 fencing 与等待 consumer，不做第二次 kill/wait/PGID 探测。
 
 不允许由共享 supervisor 进程调用 PR_SET_CHILD_SUBREAPER 作为替代。该操作会接管非 renderer orphan，并与宿主其他 worker 的 waitpid/signal 语义冲突。per-operation proxy reaper 又无法在不扩大故障域和进程状态机的前提下满足最小实现，因此 v1 选择经检测的宿主 PID 1 reaper 前置条件。
 

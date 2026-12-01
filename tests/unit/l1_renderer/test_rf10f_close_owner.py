@@ -117,12 +117,11 @@ async def test_rf10f_continuously_reused_group_is_never_touched_by_close(
         await release.wait()
         renderer._active_process = None
 
-    def continuously_reused(pgid: int) -> bool:
-        stale_calls.append((pgid, 0))
-        return True
+    def stale_kill(pgid: int, sig: int) -> None:
+        stale_calls.append((pgid, sig))
 
     renderer._consumer_task = asyncio.create_task(consumer_owns_cleanup())
-    monkeypatch.setattr(process_module, "process_group_exists", continuously_reused)
+    monkeypatch.setattr(process_module.os, "killpg", stale_kill)
     first_close = asyncio.create_task(renderer.close())
     second_close = asyncio.create_task(renderer.close())
     await started.wait()

@@ -1120,15 +1120,10 @@ def concurrent_reused_group_close(
             renderer._active_process = None
             raise process_module.ProcessGroupCleanupError("internal cleanup detail")
 
-        def reused_group_exists(pgid: int) -> bool:
-            stale_calls.append((pgid, 0))
-            return True
-
         def stale_kill(pgid: int, sig: int) -> None:
             stale_calls.append((pgid, sig))
 
         renderer._consumer_task = asyncio.create_task(consumer_owns_cleanup())
-        monkeypatch.setattr(process_module, "process_group_exists", reused_group_exists)
         monkeypatch.setattr(process_module.os, "killpg", stale_kill)
         first = asyncio.create_task(renderer.close())
         second = asyncio.create_task(renderer.close())
