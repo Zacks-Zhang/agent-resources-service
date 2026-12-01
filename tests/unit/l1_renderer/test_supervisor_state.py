@@ -20,7 +20,10 @@ from ars.plugin_runtime.l1.renderer.ipc import WorkerExit
 from ars.plugin_runtime.l1.renderer.models import template_digest
 from ars.plugin_runtime.l1.renderer.queue_state import fail_queued, purge_inactive_queued
 from ars.plugin_runtime.l1.renderer.request import RendererRequest
+from ars.plugin_runtime.l1.renderer.sentinel import SENTINEL_EXEC_FAILED
 from ars.plugin_runtime.l1.renderer.supervisor import _Job
+
+_NONZERO_WORKER_EXIT = 73
 
 
 def _command(code: str) -> tuple[str, ...]:
@@ -266,6 +269,56 @@ async def test_spawn_value_error_and_exchange_result_signal(
     with pytest.raises(RendererError) as cpu:
         await renderer._exchange_result(cpu_exit)
     assert cpu.value.code is ErrorCode.RESOURCE_EXHAUSTED
+
+    async def raise_exec_failed() -> object:
+        raise WorkerExit(SENTINEL_EXEC_FAILED)
+
+    exec_failed = asyncio.create_task(raise_exec_failed())
+    await asyncio.sleep(0)
+    with pytest.raises(RendererError) as unavailable:
+        await renderer._exchange_result(exec_failed)
+    assert unavailable.value.code is ErrorCode.UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_exchange_preserves_nonzero_exit_when_write_breaks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    renderer = L1Renderer()
+    release = asyncio.Event()
+
+    async def broken_write(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise BrokenPipeError
+
+    async def pending_read(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        await release.wait()
+        return None
+
+    async def drained(stream: object) -> None:
+        del stream
+
+    async def nonzero_status(fd: int) -> int:
+        del fd
+        return _NONZERO_WORKER_EXIT
+
+    monkeypatch.setattr(supervisor_module, "write_request", broken_write)
+    monkeypatch.setattr(supervisor_module, "read_response", pending_read)
+    monkeypatch.setattr(supervisor_module, "drain_stderr", drained)
+    monkeypatch.setattr(supervisor_module, "process_read_worker_exit", nonzero_status)
+    process = SimpleNamespace(stdin=object(), stdout=object(), stderr=object())
+    try:
+        with pytest.raises(WorkerExit) as error:
+            await renderer._exchange(
+                cast(Any, process),
+                RendererRequest("parse_yaml", source="value: ok\n"),
+                status_fd=1,
+            )
+        assert error.value.returncode == _NONZERO_WORKER_EXIT
+    finally:
+        release.set()
+        await renderer.close()
 
 
 @pytest.mark.asyncio
