@@ -462,7 +462,15 @@ async def test_startup_deadline_and_linux_anchor_gate_fail_closed(
     with pytest.raises(OSError, match="anchors disappeared"):
         process_module._require_startup_anchors(_owner(pidfd=None))
     with pytest.raises(OSError, match="anchors disappeared"):
-        process_module._require_startup_anchors(_owner(pidfd=_PIDFD, keeper_pidfd=None))
+        process_module._require_startup_anchors(
+            ProcessGroupSentinel(
+                _SENTINEL_PID,
+                -1,
+                _PIDFD,
+                keeper_pid=_KEEPER_PID,
+                keeper_pidfd=None,
+            )
+        )
 
     liveness = iter((False, True, False))
     monkeypatch.setattr(process_module, "_pidfd_is_live", lambda fd: next(liveness))
