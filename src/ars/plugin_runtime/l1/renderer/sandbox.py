@@ -81,12 +81,9 @@ def detect_sandbox_capabilities(
 ) -> SandboxCapabilities:
     linux = platform.system() == "Linux"
     execution_ready = execution_namespace_ready()
-    host_pid1_ready = detect_pid1_reaper().ready
-    pid1_ready = (
-        execution_ready
-        if require_execution_namespace and linux
-        else execution_ready or host_pid1_ready
-    )
+    pid1_ready = execution_ready
+    if not require_execution_namespace:
+        pid1_ready = execution_ready or detect_pid1_reaper().ready
     seccomp = _supports_seccomp() and hasattr(ctypes, "CDLL")
     return SandboxCapabilities(
         platform=platform.system(),

@@ -203,6 +203,31 @@ def test_worker_execution_namespace_cannot_be_replaced_by_host_pid1_readiness(
     assert not worker_capability.pid1_reaper
 
 
+def test_worker_execution_namespace_does_not_probe_host_pid1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sandbox.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(sandbox, "execution_namespace_ready", lambda: True)
+    detector_calls: list[None] = []
+
+    def unexpected_host_probe() -> None:
+        detector_calls.append(None)
+        raise AssertionError("worker namespace path must not probe host PID1")
+
+    monkeypatch.setattr(sandbox, "detect_pid1_reaper", unexpected_host_probe)
+    monkeypatch.setattr(sandbox, "apply_resource_limits", lambda limits: None)
+    monkeypatch.setattr(sandbox, "apply_no_new_privs", lambda: True)
+    monkeypatch.setattr(sandbox, "apply_seccomp_filter", lambda: True)
+
+    capability = sandbox.initialize_worker_sandbox(
+        RendererLimits(),
+        require_execution_namespace=True,
+    )
+
+    assert capability.pid1_reaper
+    assert detector_calls == []
+
+
 def test_production_ready_requires_every_linux_control() -> None:
     base = sandbox.SandboxCapabilities(
         platform="Linux",
