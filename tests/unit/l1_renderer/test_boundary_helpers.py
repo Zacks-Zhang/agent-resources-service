@@ -482,6 +482,25 @@ async def test_startup_deadline_and_linux_anchor_gate_fail_closed(
     process_module._require_startup_anchors(_owner(pidfd=_PIDFD, keeper_pidfd=_PIDFD + 1))
 
 
+@pytest.mark.asyncio
+async def test_startup_anchor_gate_is_inert_off_linux(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(process_module.sys, "platform", "darwin")
+    owner = _owner(pidfd=None)
+    process_module._require_startup_anchors(owner)
+
+    process_module._bind_and_verify_startup_anchors(
+        owner,
+        _KEEPER_PID,
+        asyncio.get_running_loop().time() + 1,
+    )
+
+    assert owner.keeper_pid == _KEEPER_PID
+    assert owner.keeper_pidfd is None
+    assert owner.execution_namespace_inode is None
+
+
 def test_pidfd_signal_api_lookup_fallback_and_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
