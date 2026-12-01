@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import sys
+from pathlib import Path
 from typing import cast
 
 import pytest
 
-from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
+from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, RendererLimits
 from ars.plugin_runtime.l1.renderer import execution as execution_module
 from ars.plugin_runtime.l1.renderer import process as process_module
 from ars.plugin_runtime.l1.renderer.execution import cleanup_execution
-from ars.plugin_runtime.l1.renderer.process import ProcessGroupSentinel
+from ars.plugin_runtime.l1.renderer.process import ProcessGroupSentinel, wait_process_group_gone
+
+_DESCENDANT_COUNT = 3
+_ZOMBIE_CHILD_COUNT = 32
 
 
 def _fd_count() -> int:
@@ -26,6 +31,126 @@ def _children(pid: int) -> list[int]:
         return []
     with open(path, encoding="ascii") as stream:
         return [int(value) for value in stream.read().split()]
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _descendant_tree_command(pid_file: Path) -> tuple[str, ...]:
+    code = f"""
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.stdin.buffer.readline()
+worker_pid = os.getpid()
+child_pid = os.fork()
+if child_pid == 0:
+    grandchild_pid = os.fork()
+    if grandchild_pid == 0:
+        time.sleep(30)
+        os._exit(0)
+    Path({str(pid_file)!r}).write_text(
+        f"{{worker_pid}} {{os.getpid()}} {{grandchild_pid}}",
+        encoding="ascii",
+    )
+    time.sleep(30)
+    os._exit(0)
+time.sleep(30)
+"""
+    return (sys.executable, "-c", code)
+
+
+def _timeout_tree_command(pid_file: Path) -> tuple[str, ...]:
+    code = f"""
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.stdin.buffer.readline()
+worker_pid = os.getpid()
+read_fd, write_fd = os.pipe()
+child_pid = os.fork()
+if child_pid == 0:
+    os.close(read_fd)
+    grandchild_pid = os.fork()
+    if grandchild_pid == 0:
+        os.close(write_fd)
+        time.sleep(30)
+        os._exit(0)
+    os.write(write_fd, f"{{os.getpid()}} {{grandchild_pid}}".encode("ascii"))
+    os.close(write_fd)
+    time.sleep(30)
+    os._exit(0)
+os.close(write_fd)
+child_info = os.read(read_fd, 128).decode("ascii").split()
+os.close(read_fd)
+zombie_pids = []
+for _ in range({_ZOMBIE_CHILD_COUNT}):
+    zombie_pid = os.fork()
+    if zombie_pid == 0:
+        os._exit(0)
+    zombie_pids.append(zombie_pid)
+Path({str(pid_file)!r}).write_text(
+    " ".join(str(pid) for pid in [worker_pid, *child_info, *zombie_pids]),
+    encoding="ascii",
+)
+time.sleep(30)
+"""
+    return (sys.executable, "-c", code)
+
+
+async def _wait_recorded_pids(path: Path, expected: int) -> list[int]:
+    for _ in range(200):
+        if path.exists():
+            try:
+                values = [int(value) for value in path.read_text().split()]
+            except (OSError, ValueError):
+                pass
+            else:
+                if len(values) == expected and all(_pid_exists(pid) for pid in values):
+                    return values
+        await asyncio.sleep(0.01)
+    raise AssertionError("descendant process tree did not start")
+
+
+async def _wait_descendant_tree(path: Path) -> tuple[int, int, int]:
+    values = await _wait_recorded_pids(path, _DESCENDANT_COUNT)
+    return cast(tuple[int, int, int], tuple(values))
+
+
+async def _wait_active_pid(renderer: L1Renderer) -> int:
+    for _ in range(200):
+        process = renderer._active_process
+        if process is not None:
+            return process.pid
+        await asyncio.sleep(0.01)
+    raise AssertionError("worker did not start")
+
+
+async def _kill_leftover_group(pgid: int) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pgid, signal.SIGKILL)
+    for _ in range(200):
+        if not _group_exists(pgid):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("test cleanup could not remove process group")
 
 
 def test_close_on_exec_pipe_uses_pipe2_when_available(
@@ -110,6 +235,61 @@ async def test_spawn_boundary_failure_closes_pipes_and_kills_sentinel(
 
     assert len(kill_calls) == 1
     assert kill_calls[0][1] is signal.SIGKILL
+    assert _fd_count() == baseline_fds
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(os, "uname") or os.uname().sysname != "Linux",
+    reason="real Linux process-group polling requires /proc and killpg",
+)
+async def test_linux_group_gone_does_not_trust_presence_eof() -> None:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(30)",
+        start_new_session=True,
+    )
+    presence_read, presence_write = os.pipe()
+    os.close(presence_write)
+    owner = ProcessGroupSentinel(
+        process.pid,
+        presence_read,
+        process_module._open_pidfd(process.pid),
+    )
+    try:
+        assert not await wait_process_group_gone(owner, timeout_seconds=0.05)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        await process.wait()
+        owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(os, "uname") or os.uname().sysname != "Linux",
+    reason="Linux pidfd is a production identity prerequisite",
+)
+async def test_linux_missing_pidfd_fails_request_and_reaps_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    baseline_fds = _fd_count()
+    monkeypatch.setattr(
+        process_module,
+        "_open_pidfd",
+        lambda pid: (_ for _ in ()).throw(OSError(process_module.errno.ENOTSUP)),
+    )
+    renderer = L1Renderer(_worker_command=(sys.executable, "-c", "import time; time.sleep(30)"))
+
+    with pytest.raises(RendererError) as error:
+        await renderer.parse_yaml("value: pidfd\n")
+    await renderer.close()
+    await renderer.close()
+
+    assert error.value.code is ErrorCode.UNAVAILABLE, repr(error.value.__cause__)
+    assert renderer._active_process is None
+    assert renderer._consumer_task is None
     assert _fd_count() == baseline_fds
 
 
@@ -207,8 +387,114 @@ async def test_concurrent_and_repeated_close_observably_reap_once(
     await renderer.close()
 
     assert rejected.value.code is ErrorCode.UNAVAILABLE
-    assert kill_calls == [(sentinel_pid, signal.SIGKILL)]
+    assert kill_calls[0] == (sentinel_pid, signal.SIGKILL)
+    assert all(call == (sentinel_pid, 0) for call in kill_calls[1:])
+    if sys.platform.startswith("linux"):
+        assert any(signum == 0 for _, signum in kill_calls)
+    else:
+        assert len(kill_calls) == 1
     assert renderer._active_process is None
     assert renderer._active_job is None
     assert renderer._consumer_task is None
     assert _fd_count() == baseline_fds
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(os, "uname") or os.uname().sysname != "Linux",
+    reason="real sentinel-only kill and descendant inspection require Linux",
+)
+async def test_direct_sentinel_death_still_kills_bound_group(
+    tmp_path: Path,
+) -> None:
+    baseline_fds = _fd_count()
+    renderer = L1Renderer(
+        RendererLimits(wall_time_seconds=0.5),
+        _worker_command=_descendant_tree_command(tmp_path / "tree"),
+    )
+    call = asyncio.create_task(renderer.parse_yaml("value: tree\n"))
+    sentinel_pid = await _wait_active_pid(renderer)
+    worker_pid, child_pid, grandchild_pid = await _wait_descendant_tree(tmp_path / "tree")
+
+    os.kill(sentinel_pid, signal.SIGKILL)
+    try:
+        with pytest.raises(RendererError) as public_error:
+            await asyncio.wait_for(call, timeout=3)
+        before_close = {
+            "fds": _fd_count(),
+            "worker": _pid_exists(worker_pid),
+            "child": _pid_exists(child_pid),
+            "grandchild": _pid_exists(grandchild_pid),
+            "group": _group_exists(sentinel_pid),
+        }
+        close_errors: list[Exception] = []
+        for _ in range(2):
+            try:
+                await renderer.close()
+            except Exception as error:
+                close_errors.append(error)
+        after_close = {
+            "fds": _fd_count(),
+            "worker": _pid_exists(worker_pid),
+            "child": _pid_exists(child_pid),
+            "grandchild": _pid_exists(grandchild_pid),
+            "group": _group_exists(sentinel_pid),
+        }
+    finally:
+        await _kill_leftover_group(sentinel_pid)
+        await renderer.close()
+
+    assert before_close == {
+        "fds": baseline_fds,
+        "worker": False,
+        "child": False,
+        "grandchild": False,
+        "group": False,
+    }
+    assert after_close == before_close
+    assert close_errors == []
+    assert public_error.value.code is ErrorCode.TIMEOUT
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(os, "uname") or os.uname().sysname != "Linux",
+    reason="multi-level process-group disappearance requires Linux",
+)
+async def test_timeout_waits_for_multilevel_descendants_to_disappear(
+    tmp_path: Path,
+) -> None:
+    baseline_fds = _fd_count()
+    renderer = L1Renderer(
+        RendererLimits(wall_time_seconds=0.5),
+        _worker_command=_timeout_tree_command(tmp_path / "tree"),
+    )
+    call = asyncio.create_task(renderer.parse_yaml("value: tree\n"))
+    sentinel_pid = await _wait_active_pid(renderer)
+    pids = await _wait_recorded_pids(tmp_path / "tree", _ZOMBIE_CHILD_COUNT + 3)
+
+    try:
+        with pytest.raises(RendererError) as public_error:
+            await asyncio.wait_for(call, timeout=3)
+        before_close = {
+            "fds": _fd_count(),
+            "pids": [_pid_exists(pid) for pid in pids],
+            "group": _group_exists(sentinel_pid),
+        }
+        await renderer.close()
+        after_close = {
+            "fds": _fd_count(),
+            "pids": [_pid_exists(pid) for pid in pids],
+            "group": _group_exists(sentinel_pid),
+        }
+    finally:
+        await _kill_leftover_group(sentinel_pid)
+        await renderer.close()
+
+    assert public_error.value.code is ErrorCode.TIMEOUT
+    assert before_close == {
+        "fds": baseline_fds,
+        "pids": [False] * len(pids),
+        "group": False,
+    }
+    assert after_close == before_close

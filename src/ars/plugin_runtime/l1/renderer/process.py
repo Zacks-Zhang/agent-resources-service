@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import os
-import select
 import signal
 import struct
 import sys
@@ -76,6 +76,7 @@ while True:
 """
 
 GROUP_WAIT_SECONDS = 1.0
+GROUP_POLL_SECONDS = 0.01
 _STATUS_BYTES = 4
 SENTINEL_EXEC_FAILED = -(2**31)
 
@@ -91,19 +92,6 @@ class ProcessGroupSentinel:
     pidfd: int | None
     signal_sent: bool = field(default=False, init=False)
     closed: bool = field(default=False, init=False)
-
-    def sentinel_is_live(self) -> bool:
-        if self.pidfd is not None:
-            poller = select.poll()
-            poller.register(self.pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
-            return not poller.poll(0)
-        if _presence_closed_now(self.presence_fd):
-            return False
-        try:
-            os.kill(self.sentinel_pid, 0)
-        except (ProcessLookupError, PermissionError):
-            return False
-        return True
 
     def close(self) -> None:
         if self.closed:
@@ -121,12 +109,22 @@ def bind_process_group(
 ) -> ProcessGroupSentinel:
     try:
         os.set_blocking(presence_fd, False)
-        pidfd = os.pidfd_open(process.pid) if hasattr(os, "pidfd_open") else None
+        if sys.platform.startswith("linux"):
+            pidfd = _open_pidfd(process.pid)
+        else:
+            pidfd = None
     except BaseException:
         with contextlib.suppress(OSError):
             os.close(presence_fd)
         raise
     return ProcessGroupSentinel(process.pid, presence_fd, pidfd)
+
+
+def _open_pidfd(pid: int) -> int:
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is None:
+        raise OSError(errno.ENOTSUP, "Linux renderer requires pidfd support")
+    return int(pidfd_open(pid))
 
 
 def _close_on_exec_pipe() -> tuple[int, int]:
@@ -189,22 +187,17 @@ async def spawn_owned_worker(
         raise
 
 
-def _presence_closed_now(fd: int) -> bool:
-    try:
-        return os.read(fd, 1) == b""
-    except BlockingIOError:
-        return False
-    except OSError as error:
-        raise ProcessGroupCleanupError("process-group presence pipe failed") from error
-
-
 def kill_owned_process_group(owner: ProcessGroupSentinel) -> None:
     if owner.signal_sent:
         return
-    if not owner.sentinel_is_live():
-        raise ProcessGroupCleanupError("process-group sentinel disappeared before cleanup")
+    if owner.closed:
+        raise ProcessGroupCleanupError("process-group owner closed before cleanup")
+    if sys.platform.startswith("linux") and owner.pidfd is None:
+        raise ProcessGroupCleanupError("Linux process-group owner is not pidfd-bound")
     try:
         os.killpg(owner.sentinel_pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     except OSError as error:
         raise ProcessGroupCleanupError("renderer process group could not be killed") from error
     owner.signal_sent = True
@@ -235,11 +228,32 @@ async def _wait_presence_closed(fd: int, timeout_seconds: float) -> bool:
         loop.remove_reader(fd)
 
 
+async def _wait_linux_process_group_gone(pgid: int, timeout_seconds: float) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, timeout_seconds)
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError as error:
+            raise ProcessGroupCleanupError("process group could not be inspected") from error
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(GROUP_POLL_SECONDS, remaining))
+
+
 async def wait_process_group_gone(
     owner: ProcessGroupSentinel,
     *,
     timeout_seconds: float = GROUP_WAIT_SECONDS,
 ) -> bool:
+    if sys.platform.startswith("linux"):
+        if owner.pidfd is None:
+            raise ProcessGroupCleanupError("Linux process-group owner is not pidfd-bound")
+        if not await _wait_linux_process_group_gone(owner.sentinel_pid, timeout_seconds):
+            return False
     return await _wait_presence_closed(owner.presence_fd, timeout_seconds)
 
 
@@ -287,23 +301,29 @@ async def settle_exchange(
             kill_owned_process_group(owner)
         except Exception as error:
             kill_error = error
-            if owner.sentinel_is_live():
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
         with contextlib.suppress(ChildProcessError):
             await process.wait()
         if kill_error is not None:
             exchange.cancel()
             await asyncio.gather(exchange, return_exceptions=True)
+        else:
+            try:
+                await asyncio.wait_for(asyncio.shield(exchange), timeout_seconds)
+            except (TimeoutError, asyncio.CancelledError):
+                exchange.cancel()
+                await asyncio.gather(exchange, return_exceptions=True)
+            except Exception:
+                pass
+        group_gone = await wait_process_group_gone(owner)
+        if kill_error is not None:
+            if not group_gone:
+                raise ProcessGroupCleanupError(
+                    "process group survived a failed cleanup attempt"
+                ) from kill_error
             raise kill_error
-        try:
-            await asyncio.wait_for(asyncio.shield(exchange), timeout_seconds)
-        except (TimeoutError, asyncio.CancelledError):
-            exchange.cancel()
-            await asyncio.gather(exchange, return_exceptions=True)
-        except Exception:
-            pass
-        if not await wait_process_group_gone(owner):
+        if not group_gone:
             raise ProcessGroupCleanupError("process group did not terminate")
     finally:
         owner.close()
@@ -319,14 +339,18 @@ async def reap_process(
             kill_owned_process_group(owner)
         except Exception as error:
             kill_error = error
-            if owner.sentinel_is_live():
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
         with contextlib.suppress(ChildProcessError):
             await process.wait()
+        group_gone = await wait_process_group_gone(owner)
         if kill_error is not None:
+            if not group_gone:
+                raise ProcessGroupCleanupError(
+                    "process group survived a failed cleanup attempt"
+                ) from kill_error
             raise kill_error
-        if not await wait_process_group_gone(owner):
+        if not group_gone:
             raise ProcessGroupCleanupError("process group did not terminate")
     finally:
         owner.close()
