@@ -40,6 +40,15 @@ def test_close_on_exec_pipe_uses_pipe2_when_available(
     assert process_module._close_on_exec_pipe() == (10, 11)
 
 
+def test_close_on_exec_pipe_falls_back_when_pipe2_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(process_module.os, "pipe2", None, raising=False)
+    monkeypatch.setattr(process_module.os, "pipe", lambda: (12, 13))
+
+    assert process_module._close_on_exec_pipe() == (12, 13)
+
+
 @pytest.mark.asyncio
 async def test_cleanup_requires_the_owned_group_and_closes_empty_cases(
     monkeypatch: pytest.MonkeyPatch,
