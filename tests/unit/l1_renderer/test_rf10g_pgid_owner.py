@@ -5,6 +5,7 @@ import contextlib
 import os
 import signal
 import sys
+import time
 from pathlib import Path
 from typing import cast
 
@@ -15,7 +16,11 @@ from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError,
 from ars.plugin_runtime.l1.renderer import execution as execution_module
 from ars.plugin_runtime.l1.renderer import process as process_module
 from ars.plugin_runtime.l1.renderer.execution import cleanup_execution
-from ars.plugin_runtime.l1.renderer.process import ProcessGroupSentinel, wait_process_group_gone
+from ars.plugin_runtime.l1.renderer.process import (
+    ProcessGroupSentinel,
+    reap_process,
+    wait_process_group_gone,
+)
 
 _DESCENDANT_COUNT = 3
 _ZOMBIE_CHILD_COUNT = 32
@@ -205,9 +210,14 @@ async def test_cleanup_requires_the_owned_group_and_closes_empty_cases(
 
 @pytest.mark.asyncio
 async def test_spawn_boundary_failure_closes_pipes_and_kills_sentinel(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    renderer = L1Renderer(_worker_command=(sys.executable, "-c", "import time; time.sleep(30)"))
+    marker = tmp_path / "bind-failure-worker-ran"
+    worker = f"Path({str(marker)!r}).write_text('ran')"
+    renderer = L1Renderer(
+        _worker_command=(sys.executable, "-c", "from pathlib import Path\n" + worker)
+    )
     baseline_fds = _fd_count()
     kill_calls: list[tuple[int, int]] = []
     original_killpg = process_module.os.killpg
@@ -216,8 +226,12 @@ async def test_spawn_boundary_failure_closes_pipes_and_kills_sentinel(
         kill_calls.append((pgid, signum))
         original_killpg(pgid, signum)
 
-    def fail_bind(process: object, presence_fd: int) -> ProcessGroupSentinel:
-        del process, presence_fd
+    def fail_bind(
+        process: object,
+        presence_fd: int,
+        keeper_pid: int,
+    ) -> ProcessGroupSentinel:
+        del process, presence_fd, keeper_pid
         raise RuntimeError("bind failed")
 
     monkeypatch.setattr(process_module.os, "killpg", recording_killpg)
@@ -234,8 +248,40 @@ async def test_spawn_boundary_failure_closes_pipes_and_kills_sentinel(
         )
     await renderer.close()
 
-    assert len(kill_calls) == 1
-    assert kill_calls[0][1] is signal.SIGKILL
+    assert kill_calls == []
+    assert not marker.exists()
+    assert _fd_count() == baseline_fds
+
+
+@pytest.mark.asyncio
+async def test_authorization_failure_after_bind_reaps_waiting_sentinel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = tmp_path / "authorization-failure-worker-ran"
+    baseline_fds = _fd_count()
+    monkeypatch.setattr(
+        process_module,
+        "_authorize_sentinel",
+        lambda fd: (_ for _ in ()).throw(OSError("authorization failed")),
+    )
+
+    with pytest.raises(OSError, match="authorization failed"):
+        await process_module.spawn_owned_worker(
+            (
+                sys.executable,
+                "-c",
+                "from pathlib import Path\n" + f"Path({str(marker)!r}).write_text('ran')",
+            ),
+            {
+                "PYTHONHASHSEED": "0",
+                "PYTHONIOENCODING": "utf-8",
+                "LANG": "C.UTF-8",
+            },
+            None,
+        )
+
+    assert not marker.exists()
     assert _fd_count() == baseline_fds
 
 
@@ -253,10 +299,13 @@ async def test_linux_group_gone_does_not_trust_presence_eof() -> None:
     )
     presence_read, presence_write = os.pipe()
     os.close(presence_write)
+    pidfd = process_module._open_pidfd(process.pid)
     owner = ProcessGroupSentinel(
         process.pid,
         presence_read,
-        process_module._open_pidfd(process.pid),
+        pidfd,
+        keeper_pid=process.pid,
+        keeper_pidfd=pidfd,
     )
     try:
         assert not await wait_process_group_gone(owner, timeout_seconds=0.05)
@@ -292,6 +341,85 @@ async def test_linux_missing_pidfd_fails_request_and_reaps_sentinel(
     assert renderer._active_process is None
     assert renderer._consumer_task is None
     assert _fd_count() == baseline_fds
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(os, "uname") or os.uname().sysname != "Linux",
+    reason="Linux pidfd authorization ordering requires kernel process groups",
+)
+@pytest.mark.parametrize(
+    "error",
+    [OSError(process_module.errno.ENOTSUP), PermissionError()],
+)
+async def test_pidfd_failure_precedes_worker_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: OSError,
+) -> None:
+    marker = tmp_path / "worker-ran"
+    baseline_fds = _fd_count()
+    worker = f"Path({str(marker)!r}).write_text('ran'); raise SystemExit(0)"
+    renderer = L1Renderer(
+        _worker_command=(sys.executable, "-c", "from pathlib import Path\n" + worker)
+    )
+
+    def delayed_pidfd_failure(pid: int) -> int:
+        del pid
+        time.sleep(0.2)
+        raise error
+
+    monkeypatch.setattr(process_module, "_open_pidfd", delayed_pidfd_failure)
+    with pytest.raises(RendererError) as public_error:
+        await renderer.parse_yaml("value: must-not-run\n")
+    await renderer.close()
+    await renderer.close()
+
+    assert public_error.value.code is ErrorCode.UNAVAILABLE
+    assert not marker.exists()
+    assert renderer._active_process is None
+    assert renderer._consumer_task is None
+    assert _fd_count() == baseline_fds
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(os, "uname")
+    or os.uname().sysname != "Linux"
+    or github_actions_without_real_reaper(),
+    reason="dead-sentinel PGID reuse regression requires Linux pidfd",
+)
+async def test_dead_sentinel_and_presence_eof_never_touch_numeric_pgid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(30)",
+        start_new_session=True,
+    )
+    pidfd = process_module._open_pidfd(process.pid)
+    presence_read, presence_write = os.pipe()
+    os.close(presence_write)
+    owner = ProcessGroupSentinel(
+        process.pid,
+        presence_read,
+        pidfd,
+        keeper_pid=process.pid,
+        keeper_pidfd=pidfd,
+    )
+    os.kill(process.pid, signal.SIGKILL)
+    await process.wait()
+
+    pgid_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        process_module.os,
+        "killpg",
+        lambda pgid, signum: pgid_calls.append((pgid, signum)),
+    )
+    await reap_process(process, owner)
+
+    assert pgid_calls == []
 
 
 @pytest.mark.asyncio

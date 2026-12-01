@@ -4,81 +4,31 @@ import asyncio
 import contextlib
 import errno
 import os
+import select
 import signal
 import struct
 import sys
 from dataclasses import dataclass, field
 
-SENTINEL_PROGRAM = r"""
-import argparse
-import os
-import signal
-import struct
-
-SENTINEL_EXEC_FAILED = -(2**31)
-parser = argparse.ArgumentParser()
-parser.add_argument("--status-fd", type=int, required=True)
-parser.add_argument("--presence-fd", type=int, required=True)
-parser.add_argument("command", nargs=argparse.REMAINDER)
-args = parser.parse_args()
-command = args.command[1:] if args.command and args.command[0] == "--" else args.command
-if not command:
-    raise SystemExit(2)
-try:
-    exec_read, exec_write = os.pipe2(os.O_CLOEXEC)
-except AttributeError:
-    exec_read, exec_write = os.pipe()
-pid = os.fork()
-if pid == 0:
-    os.close(exec_read)
-    os.close(args.status_fd)
-    os.set_inheritable(args.presence_fd, True)
-    try:
-        os.execvpe(command[0], command, os.environ.copy())
-    except BaseException:
-        os.write(exec_write, b"E")
-        os._exit(127)
-os.close(exec_write)
-for descriptor in (0, 1, 2):
-    try:
-        os.close(descriptor)
-    except OSError:
-        pass
-while True:
-    try:
-        _, raw_status = os.waitpid(pid, 0)
-        break
-    except InterruptedError:
-        continue
-status = os.waitstatus_to_exitcode(raw_status)
-try:
-    if os.read(exec_read, 2):
-        status = SENTINEL_EXEC_FAILED
-except OSError:
-    pass
-finally:
-    os.close(exec_read)
-try:
-    view = memoryview(struct.pack("!i", status))
-    while view:
-        written = os.write(args.status_fd, view)
-        if written <= 0:
-            break
-        view = view[written:]
-except OSError:
-    pass
-try:
-    os.close(args.status_fd)
-except OSError:
-    pass
-while True:
-    signal.pause()
-"""
+from .sentinel import (
+    _STATUS_BYTES,
+    SENTINEL_PROGRAM,
+    _authorize_sentinel,
+    _close_on_exec_pipe,
+    _read_keeper_pid,
+    _read_worker_started,
+)
 
 GROUP_WAIT_SECONDS = 1.0
 GROUP_POLL_SECONDS = 0.01
-_STATUS_BYTES = 4
-SENTINEL_EXEC_FAILED = -(2**31)
+AUTHORIZATION_SHUTDOWN_SECONDS = 1.0
+
+
+def _close_descriptors(*descriptors: int | None) -> None:
+    for descriptor in descriptors:
+        if descriptor is not None:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
 
 
 class ProcessGroupCleanupError(RuntimeError):
@@ -90,14 +40,18 @@ class ProcessGroupSentinel:
     sentinel_pid: int
     presence_fd: int
     pidfd: int | None
+    keeper_pid: int = -1
+    keeper_pidfd: int | None = None
     signal_sent: bool = field(default=False, init=False)
+    group_known_absent: bool = field(default=False, init=False)
+    group_identity_unknown: bool = field(default=False, init=False)
     closed: bool = field(default=False, init=False)
 
     def close(self) -> None:
         if self.closed:
             return
         self.closed = True
-        for descriptor in (self.pidfd, self.presence_fd):
+        for descriptor in (self.pidfd, self.keeper_pidfd, self.presence_fd):
             if descriptor is not None and descriptor >= 0:
                 with contextlib.suppress(OSError):
                     os.close(descriptor)
@@ -106,18 +60,31 @@ class ProcessGroupSentinel:
 def bind_process_group(
     process: asyncio.subprocess.Process,
     presence_fd: int,
+    keeper_pid: int,
 ) -> ProcessGroupSentinel:
     try:
         os.set_blocking(presence_fd, False)
         if sys.platform.startswith("linux"):
             pidfd = _open_pidfd(process.pid)
+            try:
+                keeper_pidfd = _open_pidfd(keeper_pid)
+            except BaseException:
+                os.close(pidfd)
+                raise
         else:
             pidfd = None
+            keeper_pidfd = None
     except BaseException:
         with contextlib.suppress(OSError):
             os.close(presence_fd)
         raise
-    return ProcessGroupSentinel(process.pid, presence_fd, pidfd)
+    return ProcessGroupSentinel(
+        process.pid,
+        presence_fd,
+        pidfd,
+        keeper_pid=keeper_pid,
+        keeper_pidfd=keeper_pidfd,
+    )
 
 
 def _open_pidfd(pid: int) -> int:
@@ -127,24 +94,22 @@ def _open_pidfd(pid: int) -> int:
     return int(pidfd_open(pid))
 
 
-def _close_on_exec_pipe() -> tuple[int, int]:
-    pipe2 = getattr(os, "pipe2", None)
-    if pipe2 is None:
-        return os.pipe()
-    return pipe2(os.O_CLOEXEC)
-
-
 async def spawn_owned_worker(
     command: tuple[str, ...],
     environment: dict[str, str],
     identity_fd: int | None,
 ) -> tuple[asyncio.subprocess.Process, ProcessGroupSentinel, int]:
     status_read = status_write = presence_read = presence_write = None
+    authorization_read = authorization_write = None
+    startup_report_read = startup_report_write = None
     process: asyncio.subprocess.Process | None = None
+    owner: ProcessGroupSentinel | None = None
     try:
         status_read, status_write = _close_on_exec_pipe()
         presence_read, presence_write = _close_on_exec_pipe()
-        inherited = [status_write, presence_write]
+        authorization_read, authorization_write = _close_on_exec_pipe()
+        startup_report_read, startup_report_write = _close_on_exec_pipe()
+        inherited = [status_write, presence_write, authorization_read, startup_report_write]
         if identity_fd is not None:
             inherited.append(identity_fd)
         process = await asyncio.create_subprocess_exec(
@@ -156,6 +121,10 @@ async def spawn_owned_worker(
             str(status_write),
             "--presence-fd",
             str(presence_write),
+            "--authorization-fd",
+            str(authorization_read),
+            "--startup-report-fd",
+            str(startup_report_write),
             "--",
             *command,
             stdin=asyncio.subprocess.PIPE,
@@ -171,20 +140,77 @@ async def spawn_owned_worker(
         status_write = None
         os.close(presence_write)
         presence_write = None
-        owner = bind_process_group(process, presence_read)
+        os.close(authorization_read)
+        authorization_read = None
+        os.close(startup_report_write)
+        startup_report_write = None
+        keeper_pid = _read_keeper_pid(startup_report_read)
+        owner = bind_process_group(process, presence_read, keeper_pid)
         presence_read = None
+        _authorize_sentinel(authorization_write)
+        os.close(authorization_write)
+        authorization_write = None
+        _read_worker_started(startup_report_read)
+        os.close(startup_report_read)
+        startup_report_read = None
         return process, owner, status_read
     except BaseException:
-        for descriptor in (status_read, status_write, presence_read, presence_write):
-            if descriptor is not None:
-                with contextlib.suppress(OSError):
-                    os.close(descriptor)
+        _close_descriptors(
+            status_read,
+            status_write,
+            presence_read,
+            presence_write,
+            authorization_read,
+            authorization_write,
+            startup_report_read,
+            startup_report_write,
+        )
         if process is not None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            with contextlib.suppress(ChildProcessError):
-                await process.wait()
+            if owner is not None:
+                with contextlib.suppress(Exception):
+                    await reap_process(process, owner)
+            else:
+                try:
+                    await asyncio.wait_for(process.wait(), AUTHORIZATION_SHUTDOWN_SECONDS)
+                except TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
+                    with contextlib.suppress(ChildProcessError):
+                        await process.wait()
+            if owner is None:
+                with contextlib.suppress(ChildProcessError):
+                    await process.wait()
         raise
+
+
+def _pidfd_is_live(fd: int) -> bool:
+    poller = select.poll()
+    poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    return not poller.poll(0)
+
+
+def _presence_closed_now(fd: int) -> bool:
+    try:
+        readable, _, _ = select.select([fd], [], [], 0)
+        if not readable:
+            return False
+        chunk = os.read(fd, 1)
+        if chunk == b"":
+            return True
+        raise ProcessGroupCleanupError("process-group presence pipe carried data")
+    except (OSError, ValueError) as error:
+        raise ProcessGroupCleanupError("process-group presence pipe failed") from error
+
+
+def _owned_group_may_exist(owner: ProcessGroupSentinel) -> bool:
+    if not sys.platform.startswith("linux"):
+        return not _presence_closed_now(owner.presence_fd)
+    if owner.keeper_pidfd is not None and _pidfd_is_live(owner.keeper_pidfd):
+        return True
+    if _presence_closed_now(owner.presence_fd):
+        return False
+    owner.group_identity_unknown = True
+    raise ProcessGroupCleanupError("process-group keeper disappeared while descendants remain")
 
 
 def kill_owned_process_group(owner: ProcessGroupSentinel) -> None:
@@ -192,8 +218,11 @@ def kill_owned_process_group(owner: ProcessGroupSentinel) -> None:
         return
     if owner.closed:
         raise ProcessGroupCleanupError("process-group owner closed before cleanup")
-    if sys.platform.startswith("linux") and owner.pidfd is None:
-        raise ProcessGroupCleanupError("Linux process-group owner is not pidfd-bound")
+    if sys.platform.startswith("linux") and owner.keeper_pidfd is None:
+        raise ProcessGroupCleanupError("Linux process-group keeper is not pidfd-bound")
+    if not _owned_group_may_exist(owner):
+        owner.group_known_absent = True
+        return
     try:
         os.killpg(owner.sentinel_pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -249,9 +278,13 @@ async def wait_process_group_gone(
     *,
     timeout_seconds: float = GROUP_WAIT_SECONDS,
 ) -> bool:
+    if owner.group_known_absent:
+        return True
+    if owner.group_identity_unknown:
+        raise ProcessGroupCleanupError("process-group identity is no longer trustworthy")
     if sys.platform.startswith("linux"):
-        if owner.pidfd is None:
-            raise ProcessGroupCleanupError("Linux process-group owner is not pidfd-bound")
+        if owner.keeper_pidfd is None:
+            raise ProcessGroupCleanupError("Linux process-group keeper is not pidfd-bound")
         if not await _wait_linux_process_group_gone(owner.sentinel_pid, timeout_seconds):
             return False
     return await _wait_presence_closed(owner.presence_fd, timeout_seconds)

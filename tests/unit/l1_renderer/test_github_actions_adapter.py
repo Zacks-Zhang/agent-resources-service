@@ -97,4 +97,5 @@ def test_ci_adapter_synthesizes_pidfd_only_when_hosted_linux_lacks_it(
     assert install_github_actions_pid1_adapter(monkeypatch, actual_ready=False)
     descriptor = process._open_pidfd(123)
     assert descriptor >= 0
+    assert process._pidfd_is_live(descriptor)
     os.close(descriptor)

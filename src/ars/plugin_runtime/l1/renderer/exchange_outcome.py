@@ -6,7 +6,7 @@ from collections.abc import Callable
 
 from .errors import ErrorCode, RendererError
 from .ipc import IpcOverrun, OutputOverrun, ProtocolFailure, WorkerExit
-from .process import SENTINEL_EXEC_FAILED
+from .sentinel import SENTINEL_EXEC_FAILED
 
 
 async def await_exchange_outcome(

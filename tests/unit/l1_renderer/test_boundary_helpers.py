@@ -7,6 +7,7 @@ import os
 import pickle
 import signal
 import struct
+import sys
 from collections.abc import Callable
 from typing import cast
 
@@ -39,6 +40,7 @@ from ars.plugin_runtime.l1.renderer.protocol import MAX_REQUEST_BYTES, encode_re
 
 EXPECTED_AST_NODES = 3
 _SENTINEL_PID = 321
+_KEEPER_PID = 322
 _PIDFD = 77
 _WORKER_EXIT_STATUS = 7
 
@@ -162,7 +164,13 @@ def _owner(
     presence_fd: int = -1,
     pidfd: int | None = None,
 ) -> ProcessGroupSentinel:
-    return ProcessGroupSentinel(pid, presence_fd, pidfd)
+    return ProcessGroupSentinel(
+        pid,
+        presence_fd,
+        pidfd,
+        keeper_pid=pid,
+        keeper_pidfd=pidfd,
+    )
 
 
 def _production_open_pidfd() -> Callable[[int], int]:
@@ -172,17 +180,27 @@ def _production_open_pidfd() -> Callable[[int], int]:
     )
 
 
+def _production_pidfd_is_live() -> Callable[[int], bool]:
+    return cast(
+        Callable[[int], bool],
+        getattr(process_module._pidfd_is_live, "__wrapped__", process_module._pidfd_is_live),
+    )
+
+
 def test_bind_and_kill_owned_group_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     read_fd, write_fd = os.pipe()
     process = _FakeProcess(pid=_SENTINEL_PID)
     monkeypatch.setattr(process_module, "_open_pidfd", _production_open_pidfd())
     monkeypatch.setattr(process_module.sys, "platform", "linux")
+    monkeypatch.setattr(process_module, "_pidfd_is_live", lambda fd: True)
     monkeypatch.setattr(process_module.os, "set_blocking", lambda fd, value: None)
     monkeypatch.setattr(process_module.os, "pidfd_open", lambda pid: _PIDFD, raising=False)
     monkeypatch.setattr(process_module.os, "close", lambda fd: None)
-    owner = bind_process_group(cast(asyncio.subprocess.Process, process), read_fd)
+    owner = bind_process_group(cast(asyncio.subprocess.Process, process), read_fd, _KEEPER_PID)
     assert owner.sentinel_pid == _SENTINEL_PID
     assert owner.pidfd == _PIDFD
+    assert owner.keeper_pid == _KEEPER_PID
+    assert owner.keeper_pidfd == _PIDFD
 
     kill_calls: list[tuple[int, int]] = []
     monkeypatch.setattr(
@@ -197,7 +215,7 @@ def test_bind_and_kill_owned_group_fail_closed(monkeypatch: pytest.MonkeyPatch) 
     owner.close()
     assert owner.closed
 
-    missing = _owner(pid=322, pidfd=_PIDFD)
+    missing = _owner(pid=_KEEPER_PID, pidfd=_PIDFD)
     monkeypatch.setattr(
         process_module.os,
         "killpg",
@@ -275,6 +293,142 @@ def test_linux_group_cleanup_requires_pidfd(monkeypatch: pytest.MonkeyPatch) -> 
     asyncio.run(run())
 
 
+def test_pidfd_liveness_and_presence_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    events = iter(([], [(1, 1)]))
+
+    class Poll:
+        def register(self, descriptor: int, mask: int) -> None:
+            assert descriptor == _PIDFD
+            assert (
+                mask
+                == process_module.select.POLLIN
+                | process_module.select.POLLHUP
+                | process_module.select.POLLERR
+            )
+
+        def poll(self, timeout: int) -> list[tuple[int, int]]:
+            assert timeout == 0
+            return next(events)
+
+    monkeypatch.setattr(process_module, "_pidfd_is_live", _production_pidfd_is_live())
+    monkeypatch.setattr(process_module.select, "poll", Poll)
+    assert process_module._pidfd_is_live(_PIDFD)
+    assert not process_module._pidfd_is_live(_PIDFD)
+
+    read_fd, write_fd = os.pipe()
+    try:
+        assert not process_module._presence_closed_now(read_fd)
+        os.write(write_fd, b"x")
+        with pytest.raises(ProcessGroupCleanupError, match="carried data"):
+            process_module._presence_closed_now(read_fd)
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+    read_fd, write_fd = os.pipe()
+    os.close(write_fd)
+    try:
+        assert process_module._presence_closed_now(read_fd)
+    finally:
+        os.close(read_fd)
+
+    with pytest.raises(ProcessGroupCleanupError, match="presence pipe failed"):
+        process_module._presence_closed_now(-1)
+
+
+def test_sentinel_authorization_requires_one_byte(monkeypatch: pytest.MonkeyPatch) -> None:
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(process_module.os, "write", lambda fd, data: 0)
+    with pytest.raises(OSError, match="authorization write was incomplete"):
+        process_module._authorize_sentinel(write_fd)
+    os.close(read_fd)
+    os.close(write_fd)
+
+
+def test_startup_report_validates_keeper_pid_and_worker_marker() -> None:
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, struct.pack("!i", _KEEPER_PID) + b"W")
+    os.close(write_fd)
+    assert process_module._read_keeper_pid(read_fd) == _KEEPER_PID
+    process_module._read_worker_started(read_fd)
+    os.close(read_fd)
+
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, struct.pack("!i", 1))
+    os.close(write_fd)
+    with pytest.raises(OSError, match="invalid keeper"):
+        process_module._read_keeper_pid(read_fd)
+    os.close(read_fd)
+
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b"\0\0")
+    os.close(write_fd)
+    with pytest.raises(OSError, match="before reporting its keeper"):
+        process_module._read_keeper_pid(read_fd)
+    os.close(read_fd)
+
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b"F")
+    os.close(write_fd)
+    with pytest.raises(OSError, match="did not start its worker"):
+        process_module._read_worker_started(read_fd)
+    os.close(read_fd)
+
+    read_fd, write_fd = os.pipe()
+    os.close(write_fd)
+    with pytest.raises(OSError, match="did not start its worker"):
+        process_module._read_worker_started(read_fd)
+    os.close(read_fd)
+
+
+def test_keeper_loss_with_live_presence_fails_closed_without_group_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    owner = _owner(presence_fd=read_fd, pidfd=_PIDFD)
+    monkeypatch.setattr(process_module.sys, "platform", "linux")
+    monkeypatch.setattr(process_module, "_pidfd_is_live", lambda fd: False)
+    pgid_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        process_module.os,
+        "killpg",
+        lambda pgid, signum: pgid_calls.append((pgid, signum)),
+    )
+    try:
+        with pytest.raises(ProcessGroupCleanupError, match="keeper disappeared"):
+            kill_owned_process_group(owner)
+        assert owner.group_identity_unknown
+        with pytest.raises(ProcessGroupCleanupError, match="no longer trustworthy"):
+            asyncio.run(wait_process_group_gone(owner, timeout_seconds=0))
+        assert pgid_calls == []
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_keeper_loss_with_presence_eof_marks_group_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    os.close(write_fd)
+    owner = _owner(presence_fd=read_fd, pidfd=_PIDFD)
+    monkeypatch.setattr(process_module.sys, "platform", "linux")
+    monkeypatch.setattr(process_module, "_pidfd_is_live", lambda fd: False)
+
+    def unexpected_group_probe(pgid: int, signum: int) -> None:
+        del pgid, signum
+        raise AssertionError("known-absent group must not be probed")
+
+    monkeypatch.setattr(process_module.os, "killpg", unexpected_group_probe)
+    try:
+        kill_owned_process_group(owner)
+        assert owner.group_known_absent
+        assert not owner.signal_sent
+        assert asyncio.run(wait_process_group_gone(owner, timeout_seconds=0))
+    finally:
+        os.close(read_fd)
+
+
 def test_bind_failure_closes_presence_fd(monkeypatch: pytest.MonkeyPatch) -> None:
     read_fd, write_fd = os.pipe()
     monkeypatch.setattr(
@@ -283,7 +437,7 @@ def test_bind_failure_closes_presence_fd(monkeypatch: pytest.MonkeyPatch) -> Non
         lambda fd, value: (_ for _ in ()).throw(OSError("set blocking failed")),
     )
     with pytest.raises(OSError, match="set blocking failed"):
-        bind_process_group(cast(asyncio.subprocess.Process, _FakeProcess()), read_fd)
+        bind_process_group(cast(asyncio.subprocess.Process, _FakeProcess()), read_fd, _KEEPER_PID)
     with pytest.raises(OSError):
         os.fstat(read_fd)
     os.close(write_fd)
@@ -294,7 +448,11 @@ def test_non_linux_bind_uses_presence_only(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(process_module.sys, "platform", "darwin")
     monkeypatch.setattr(process_module.os, "set_blocking", lambda fd, value: None)
 
-    owner = bind_process_group(cast(asyncio.subprocess.Process, _FakeProcess()), read_fd)
+    owner = bind_process_group(
+        cast(asyncio.subprocess.Process, _FakeProcess()),
+        read_fd,
+        _KEEPER_PID,
+    )
 
     assert owner.pidfd is None
     owner.close()
@@ -311,7 +469,7 @@ def test_bind_linux_without_pidfd_fails_and_closes_presence(
     monkeypatch.delattr(process_module.os, "pidfd_open", raising=False)
 
     with pytest.raises(OSError) as error:
-        bind_process_group(cast(asyncio.subprocess.Process, _FakeProcess()), read_fd)
+        bind_process_group(cast(asyncio.subprocess.Process, _FakeProcess()), read_fd, _KEEPER_PID)
 
     assert error.value.errno == errno.ENOTSUP
     with pytest.raises(OSError):
@@ -332,11 +490,85 @@ def test_bind_linux_pidfd_failure_closes_presence(monkeypatch: pytest.MonkeyPatc
     )
 
     with pytest.raises(PermissionError):
-        bind_process_group(cast(asyncio.subprocess.Process, _FakeProcess()), read_fd)
+        bind_process_group(cast(asyncio.subprocess.Process, _FakeProcess()), read_fd, _KEEPER_PID)
 
     with pytest.raises(OSError):
         os.fstat(read_fd)
     os.close(write_fd)
+
+
+def test_bind_linux_keeper_pidfd_failure_closes_both_descriptors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    original_close = os.close
+    closed: list[int] = []
+
+    def open_pidfd(pid: int) -> int:
+        if pid == _SENTINEL_PID:
+            return _PIDFD
+        raise PermissionError()
+
+    def record_close(descriptor: int) -> None:
+        closed.append(descriptor)
+        if descriptor != _PIDFD:
+            original_close(descriptor)
+
+    monkeypatch.setattr(process_module.sys, "platform", "linux")
+    monkeypatch.setattr(process_module.os, "set_blocking", lambda fd, value: None)
+    monkeypatch.setattr(process_module, "_open_pidfd", open_pidfd)
+    monkeypatch.setattr(process_module.os, "close", record_close)
+    try:
+        with pytest.raises(PermissionError):
+            bind_process_group(
+                cast(asyncio.subprocess.Process, _FakeProcess(pid=_SENTINEL_PID)),
+                read_fd,
+                _KEEPER_PID,
+            )
+        assert closed == [_PIDFD, read_fd]
+    finally:
+        original_close(write_fd)
+
+
+@pytest.mark.asyncio
+async def test_spawn_timeout_after_missing_keeper_kills_and_reaps_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class WaitingProcess:
+        pid = _SENTINEL_PID
+        returncode: int | None = None
+        killed = False
+
+        def kill(self) -> None:
+            self.killed = True
+
+        async def wait(self) -> int:
+            if not self.killed:
+                await asyncio.Event().wait()
+            self.returncode = 0
+            return 0
+
+    waiting = WaitingProcess()
+
+    async def spawn(*args: object, **kwargs: object) -> WaitingProcess:
+        del args, kwargs
+        return waiting
+
+    def missing_keeper(fd: int) -> int:
+        del fd
+        raise OSError("keeper report missing")
+
+    monkeypatch.setattr(process_module.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(process_module, "_read_keeper_pid", missing_keeper)
+    monkeypatch.setattr(process_module, "AUTHORIZATION_SHUTDOWN_SECONDS", 0.001)
+    with pytest.raises(OSError, match="keeper report missing"):
+        await process_module.spawn_owned_worker(
+            (sys.executable, "-c", "pass"),
+            {},
+            None,
+        )
+
+    assert waiting.killed
 
 
 def test_presence_wait_observes_eof_timeout_and_errors(

@@ -101,11 +101,19 @@ def install_github_actions_pid1_adapter(
         original_pidfd_open = process._open_pidfd
 
         @functools.wraps(original_pidfd_open)
-        def synthetic_pidfd_open(pid: int) -> int:
-            del pid
+        def synthetic_pidfd_open(pid: int, flags: int = 0) -> int:
+            del pid, flags
             return os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
 
         monkeypatch.setattr(process, "_open_pidfd", synthetic_pidfd_open)
+        original_pidfd_is_live = process._pidfd_is_live
+
+        @functools.wraps(original_pidfd_is_live)
+        def synthetic_pidfd_is_live(fd: int) -> bool:
+            del fd
+            return True
+
+        monkeypatch.setattr(process, "_pidfd_is_live", synthetic_pidfd_is_live)
 
     original_init = L1Renderer.__init__
 
