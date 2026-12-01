@@ -604,6 +604,16 @@ def test_bind_keeper_records_pidfd_after_leader_binding(
     assert owner.keeper_pidfd == _PIDFD + 1
 
 
+def test_bind_keeper_non_linux_records_pid_without_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = _owner(pidfd=None, keeper_pidfd=None)
+    monkeypatch.setattr(group_module.sys, "platform", "darwin")
+    bind_keeper_process_group(owner, _KEEPER_PID)
+    assert owner.keeper_pid == _KEEPER_PID
+    assert owner.keeper_pidfd is None
+
+
 @pytest.mark.asyncio
 async def test_spawn_timeout_after_missing_keeper_kills_and_reaps_sentinel(
     monkeypatch: pytest.MonkeyPatch,
