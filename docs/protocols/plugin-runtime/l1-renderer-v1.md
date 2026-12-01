@@ -91,7 +91,7 @@ supervisor 使用一个有界 asyncio.Queue 和一个消费者。每个 job 有�
 
 每次 admission 先原子清理 done、cancelled、abort 或已过 queue_deadline 的项；timer 和取消路径也主动移除对应项。清理时每个已出队项先 `task_done()`，保留项重新入队，因此 `unfinished_tasks` 与 `queue.join()` 不漂移。只有仍可能执行的 live queue item 占 capacity；队列满时 admission 立即返回 resource_exhausted。已取消或 abort 的 job 即使已由 consumer 取出，也不会执行。单 job 失败不替换、不缓存作为 revision，也不污染其他 supervisor 实例或仍持有的旧 CompiledTemplate。
 
-admission deadline 与 execution deadline 分别是 queue_wait_seconds 和 wall_time_seconds。worker 生命周期结束后的 cleanup 是独立、有界阶段：Linux cleanup 对 outer/keeper 使用不可变 pidfd 信号，随后关闭父端 transport/pipes、等待 process reap 与 presence EOF；exchange 取消、两次 process wait 和 presence EOF 各有明确 timeout，已建立 execution 的总附加预算仍不超过 5 s。public 调用在 deadline 之外最多再附加该 cleanup budget；v1 不提供独立 total deadline。close 等待同一 consumer/reap owner，不重复领取第二份 cleanup budget。
+admission deadline 与 execution deadline 分别是 queue_wait_seconds 和 wall_time_seconds。worker 生命周期结束后的 cleanup 是独立、有界阶段：Linux cleanup 的组所有权终止信号只通过 outer/keeper 的不可变 pidfd 发出，随后关闭父端 transport/pipes、等待 process reap 与 presence EOF；每次 process.wait 超时后仍可对尚未 reap 的直接 outer child 调 process.kill()，该操作不是 killpg，也不依赖可复用的数字 PGID。exchange 取消、两次 process wait 和 presence EOF 各有明确 timeout，已建立 execution 的总附加预算仍不超过 5 s。public 调用在 deadline 之外最多再附加该 cleanup budget；v1 不提供独立 total deadline。close 等待同一 consumer/reap owner，不重复领取第二份 cleanup budget。
 
 ## Worker 和 IPC
 
@@ -113,9 +113,9 @@ request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。
 
 supervisor 流式读取 stdout，累计 wire bytes 超过 ipc_bytes、render 累计输出超过 output_bytes、出现错误事件、额外帧、无终帧或畸形 JSON 时立即停止读取并杀进程组。响应缓冲使用 bytearray 并从上一次已扫描位置继续查找换行，单个最大帧的累积、查找和切分保持线性，不在每个 8 KiB read 后复制并重扫全部前缀。stderr 同时并发 drain，但只丢弃，不进入异常或日志。worker 端也独立累计 render 输出，避免只依赖父进程事后检查。
 
-process/settle cleanup 对成功、异常、超时、取消和 close 都只有一个 consumer-owned owner。Linux 清理只使用不可变 pidfd 信号：先向 inner keeper pidfd 发 SIGKILL，使 PID namespace owner destruction 回收 worker/后代；再向仍 live 的 outer pidfd 发 SIGKILL。探活与信号之间任意 anchor 退出都不会退化为数字 PGID，因为代码从不调用 killpg。pidfd_send_signal 的 ESRCH 视为进程已退出；pidfd API 缺失、PermissionError 或其他控制错误显式失败。父进程在 authorization 前记录 keeper 的 PID namespace inode；presence EOF 后 cleanup 只读扫描 /proc 中同 inode 的成员直到清空，再确认执行树已消失。因此 outer 单独死亡但 keeper 存活、或 keeper 单独死亡但 outer 仍存在时都能进入有界清理，也不存在裸 PGID 复用窗口。
+process/settle cleanup 对成功、异常、超时、取消和 close 都只有一个 consumer-owned owner。Linux cleanup 的组所有权终止信号只使用不可变 pidfd 信号：先向 inner keeper pidfd 发 SIGKILL，使 PID namespace owner destruction 回收 worker/后代；再向仍 live 的 outer pidfd 发 SIGKILL。探活与信号之间任意 anchor 退出都不会退化为数字 PGID，因为代码从不调用 killpg。该约束针对组所有权终止；process.wait 超时后的直接 outer child fallback 见下。pidfd_send_signal 的 ESRCH 视为进程已退出；pidfd API 缺失、PermissionError 或其他控制错误显式失败。父进程在 authorization 前记录 keeper 的 PID namespace inode；presence EOF 后 cleanup 只读扫描 /proc 中同 inode 的成员直到清空，再确认执行树已消失。因此 outer 单独死亡但 keeper 存活、或 keeper 单独死亡但 outer 仍存在时都能进入有界清理，也不存在裸 PGID 复用窗口。
 
-outer 与 keeper pidfd 都报 HUP 时，内层 PID namespace init 已被销毁，kernel 会销毁该 namespace 的全部剩余成员。cleanup 将该状态标记为 namespace-owner-destroyed，只等待 waiter/后代继承的 presence FD EOF；它不对数字 PGID 发信号或做存在性探测，而是按已记录的 PID namespace inode 只读检查剩余成员。存在可信 anchor 时，pidfd SIGKILL 后 cleanup 先取消 exchange、关闭父端 subprocess transport/pipes，再 wait/reap outer，并等待 presence EOF。每次 process.wait() 都由明确 timeout 限定；首次超时会再次 process.kill()、关闭 transport 并做一次有界等待，仍不能回收时显式抛出 ProcessGroupCleanupError，绝不无界等待。Linux 实现没有 identity-unknown 或 numeric-PGID fallback。
+outer 与 keeper pidfd 都报 HUP 时，内层 PID namespace init 已被销毁，kernel 会销毁该 namespace 的全部剩余成员。cleanup 将该状态标记为 namespace-owner-destroyed，只等待 waiter/后代继承的 presence FD EOF；它不对数字 PGID 发信号或做存在性探测，而是按已记录的 PID namespace inode 只读检查剩余成员。存在可信 anchor 时，pidfd SIGKILL 后 cleanup 先取消 exchange、关闭父端 subprocess transport/pipes，再 wait/reap outer，并等待 presence EOF。每次 process.wait() 都由明确 timeout 限定；首次超时会再次对尚未 reap 的直接 outer child 调 process.kill()，关闭 transport 并做一次有界等待，仍不能回收时显式抛出 ProcessGroupCleanupError，绝不无界等待。该 fallback 不是 killpg，也不查找或使用数字 PGID。Linux 实现没有 identity-unknown 或 numeric-PGID fallback。
 
 不允许由共享 supervisor 进程调用 PR_SET_CHILD_SUBREAPER 作为替代。该操作会接管非 renderer orphan，并与宿主其他 worker 的 waitpid/signal 语义冲突。per-operation proxy reaper 又无法在不扩大故障域和进程状态机的前提下满足最小实现，因此 v1 选择经检测的宿主 PID 1 reaper 前置条件。
 
