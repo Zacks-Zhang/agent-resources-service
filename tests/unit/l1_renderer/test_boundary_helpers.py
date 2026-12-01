@@ -7,6 +7,7 @@ import os
 import pickle
 import signal
 import struct
+from collections.abc import Callable
 from typing import cast
 
 import pytest
@@ -164,9 +165,17 @@ def _owner(
     return ProcessGroupSentinel(pid, presence_fd, pidfd)
 
 
+def _production_open_pidfd() -> Callable[[int], int]:
+    return cast(
+        Callable[[int], int],
+        getattr(process_module._open_pidfd, "__wrapped__", process_module._open_pidfd),
+    )
+
+
 def test_bind_and_kill_owned_group_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     read_fd, write_fd = os.pipe()
     process = _FakeProcess(pid=_SENTINEL_PID)
+    monkeypatch.setattr(process_module, "_open_pidfd", _production_open_pidfd())
     monkeypatch.setattr(process_module.sys, "platform", "linux")
     monkeypatch.setattr(process_module.os, "set_blocking", lambda fd, value: None)
     monkeypatch.setattr(process_module.os, "pidfd_open", lambda pid: _PIDFD, raising=False)
@@ -296,6 +305,7 @@ def test_bind_linux_without_pidfd_fails_and_closes_presence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(process_module, "_open_pidfd", _production_open_pidfd())
     monkeypatch.setattr(process_module.sys, "platform", "linux")
     monkeypatch.setattr(process_module.os, "set_blocking", lambda fd, value: None)
     monkeypatch.delattr(process_module.os, "pidfd_open", raising=False)
@@ -311,6 +321,7 @@ def test_bind_linux_without_pidfd_fails_and_closes_presence(
 
 def test_bind_linux_pidfd_failure_closes_presence(monkeypatch: pytest.MonkeyPatch) -> None:
     read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(process_module, "_open_pidfd", _production_open_pidfd())
     monkeypatch.setattr(process_module.sys, "platform", "linux")
     monkeypatch.setattr(process_module.os, "set_blocking", lambda fd, value: None)
     monkeypatch.setattr(

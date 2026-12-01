@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from typing import Any, cast
 
 import pytest
+from integration.l1_renderer.ci_adapter import github_actions_without_real_reaper
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, RendererLimits
 
@@ -72,6 +73,8 @@ def _fd_count() -> int:
 def _assert_process_group_gone(pid: int) -> None:
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+    if github_actions_without_real_reaper():
+        return
     with pytest.raises(ProcessLookupError):
         os.killpg(pid, 0)
 

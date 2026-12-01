@@ -72,7 +72,7 @@ async def test_linux_pid1_reaper_gate() -> None:
 
 
 @pytest.mark.skipif(
-    os.uname().sysname != "Linux" or os.geteuid() != 0,
+    os.uname().sysname != "Linux" or os.geteuid() != 0 or github_actions_without_real_reaper(),
     reason="root Linux PID1 with a non-root launcher probe is required",
 )
 def test_trusted_launcher_supports_root_pid1_with_nonroot_service() -> None:

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from integration.l1_renderer.ci_adapter import github_actions_without_real_reaper
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
 from ars.plugin_runtime.l1.renderer import process as process_module
@@ -90,8 +91,9 @@ async def test_rf10f_active_close_has_one_kill_owner_and_no_internal_error(
     assert rejected.value.code is ErrorCode.UNAVAILABLE
     assert renderer._active_process is None
     assert kill_calls == [(worker_pid, signal.SIGKILL)]
-    with pytest.raises(ProcessLookupError):
-        original_killpg(worker_pid, 0)
+    if not github_actions_without_real_reaper():
+        with pytest.raises(ProcessLookupError):
+            original_killpg(worker_pid, 0)
 
 
 @pytest.mark.asyncio

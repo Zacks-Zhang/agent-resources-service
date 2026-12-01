@@ -1026,6 +1026,8 @@ def revalidation_before_deadline_succeeds(l1_state: dict[str, Any]) -> None:
 
 @given("root Linux PID1 and a launcher target UID 1000 GID 1000")
 def trusted_launcher_context(l1_state: dict[str, Any]) -> None:
+    if github_actions_without_real_reaper():
+        raise unittest.SkipTest("real root PID1 is unavailable on GitHub-hosted Linux")
     l1_state["launcher_target"] = {"uid": 1000, "gid": 1000}
 
 

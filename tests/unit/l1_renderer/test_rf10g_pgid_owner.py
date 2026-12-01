@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from integration.l1_renderer.ci_adapter import github_actions_without_real_reaper
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, RendererLimits
 from ars.plugin_runtime.l1.renderer import execution as execution_module
@@ -389,7 +390,7 @@ async def test_concurrent_and_repeated_close_observably_reap_once(
     assert rejected.value.code is ErrorCode.UNAVAILABLE
     assert kill_calls[0] == (sentinel_pid, signal.SIGKILL)
     assert all(call == (sentinel_pid, 0) for call in kill_calls[1:])
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") and not github_actions_without_real_reaper():
         assert any(signum == 0 for _, signum in kill_calls)
     else:
         assert len(kill_calls) == 1
@@ -401,7 +402,9 @@ async def test_concurrent_and_repeated_close_observably_reap_once(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(
-    not hasattr(os, "uname") or os.uname().sysname != "Linux",
+    not hasattr(os, "uname")
+    or os.uname().sysname != "Linux"
+    or github_actions_without_real_reaper(),
     reason="real sentinel-only kill and descendant inspection require Linux",
 )
 async def test_direct_sentinel_death_still_kills_bound_group(
@@ -458,7 +461,9 @@ async def test_direct_sentinel_death_still_kills_bound_group(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(
-    not hasattr(os, "uname") or os.uname().sysname != "Linux",
+    not hasattr(os, "uname")
+    or os.uname().sysname != "Linux"
+    or github_actions_without_real_reaper(),
     reason="multi-level process-group disappearance requires Linux",
 )
 async def test_timeout_waits_for_multilevel_descendants_to_disappear(

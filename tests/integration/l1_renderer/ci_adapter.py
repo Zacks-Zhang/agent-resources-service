@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from ars.plugin_runtime.l1.renderer import L1Renderer, sandbox, supervisor
+from ars.plugin_runtime.l1.renderer import L1Renderer, process, sandbox, supervisor
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability, detect_pid1_reaper
 
 _SYNTHETIC_PID1 = Pid1ReaperCapability(
@@ -88,18 +88,24 @@ def install_github_actions_pid1_adapter(
 
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
     monkeypatch.setattr(sandbox, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
-    if sys.platform.startswith("linux") and not _pidfd_is_available():
 
+    async def presence_only_group_gone(
+        owner: process.ProcessGroupSentinel,
+        *,
+        timeout_seconds: float = process.GROUP_WAIT_SECONDS,
+    ) -> bool:
+        return await process._wait_presence_closed(owner.presence_fd, timeout_seconds)
+
+    monkeypatch.setattr(process, "wait_process_group_gone", presence_only_group_gone)
+    if sys.platform.startswith("linux") and not _pidfd_is_available():
+        original_pidfd_open = process._open_pidfd
+
+        @functools.wraps(original_pidfd_open)
         def synthetic_pidfd_open(pid: int) -> int:
             del pid
             return os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
 
-        monkeypatch.setattr(
-            os,
-            "pidfd_open",
-            synthetic_pidfd_open,
-            raising=False,
-        )
+        monkeypatch.setattr(process, "_open_pidfd", synthetic_pidfd_open)
 
     original_init = L1Renderer.__init__
 
