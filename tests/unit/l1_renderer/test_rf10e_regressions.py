@@ -59,6 +59,18 @@ def test_rf10i_constructor_does_not_run_blocking_pid1_detection(
 
 
 @pytest.mark.asyncio
+async def test_rf10i_non_linux_availability_needs_no_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(supervisor.platform, "system", lambda: "Darwin")
+    renderer = L1Renderer()
+
+    await renderer._verify_available()
+
+    assert renderer._pid1_reaper is None
+
+
+@pytest.mark.asyncio
 async def test_rf10i_non_linux_skips_pid1_identity_revalidation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
