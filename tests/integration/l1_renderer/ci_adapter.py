@@ -167,14 +167,15 @@ def install_github_actions_pid1_adapter(
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return False
     ready = detect_pid1_reaper().ready if actual_ready is None else actual_ready
-    if ready:
+    namespace_available = _execution_namespace_is_available()
+    if ready and namespace_available:
         return False
 
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
     monkeypatch.setattr(sandbox, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
     monkeypatch.setattr(process_module, "verify_execution_namespace_init", lambda pid: None)
     monkeypatch.setattr(process_module, "execution_namespace_inode", lambda pid: -1)
-    if not _execution_namespace_is_available():
+    if not namespace_available:
         _install_namespace_free_adapter(monkeypatch)
 
     async def presence_only_group_gone(

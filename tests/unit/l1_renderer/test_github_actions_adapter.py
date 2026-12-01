@@ -93,6 +93,22 @@ async def test_ci_adapter_keeps_production_reaper_identity_verification(
     assert spawn_calls == 0
 
 
+@pytest.mark.asyncio
+async def test_ci_adapter_runs_when_hosted_pid1_ready_but_namespace_is_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(ci_adapter, "_execution_namespace_is_available", lambda: False)
+
+    assert install_github_actions_pid1_adapter(monkeypatch, actual_ready=True)
+    renderer = L1Renderer()
+    async with renderer:
+        assert await renderer.parse_yaml("value: hosted-namespace\n") == {
+            "value": "hosted-namespace"
+        }
+
+
 def test_ci_adapter_synthesizes_pidfd_only_when_hosted_linux_lacks_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
