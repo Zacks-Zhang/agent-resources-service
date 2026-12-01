@@ -108,6 +108,7 @@ def test_rf10f_install_identity_uses_sealed_inheritable_memfd(
         assert os.environ[reaper.PID1_IDENTITY_FD_ENV] == str(fd)
     finally:
         os.close(fd)
+        monkeypatch.delenv(reaper.PID1_IDENTITY_FD_ENV, raising=False)
 
 
 def test_rf10f_install_identity_rejects_platform_budget_and_short_write(
@@ -415,25 +416,10 @@ def test_rf10f_drop_privileges_fails_when_system_drop_fails(
         launcher._drop_privileges(_NONROOT_ID, _NONROOT_ID)
 
 
-def test_rf10f_drop_privileges_accepts_already_matching_nonroot(
+def test_rf10f_drop_privileges_rejects_nonroot_launcher(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(launcher.os, "geteuid", lambda: _NONROOT_ID)
-    monkeypatch.setattr(launcher.os, "getegid", lambda: _NONROOT_ID)
-    monkeypatch.setattr(launcher.os, "getuid", lambda: _NONROOT_ID)
-    monkeypatch.setattr(launcher.os, "getgid", lambda: _NONROOT_ID)
-    monkeypatch.setattr(launcher, "apply_no_new_privs", lambda: True)
-
-    launcher._drop_privileges(_NONROOT_ID, _NONROOT_ID)
-
-
-def test_rf10f_drop_privileges_rejects_nonroot_mismatch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(launcher.os, "geteuid", lambda: _NONROOT_ID)
-    monkeypatch.setattr(launcher.os, "getegid", lambda: _NONROOT_ID)
-    monkeypatch.setattr(launcher.os, "getuid", lambda: 1001)
-    monkeypatch.setattr(launcher.os, "getgid", lambda: _NONROOT_ID)
 
     with pytest.raises(PermissionError, match="must start as root"):
         launcher._drop_privileges(_NONROOT_ID, _NONROOT_ID)
@@ -442,15 +428,27 @@ def test_rf10f_drop_privileges_rejects_nonroot_mismatch(
 def test_rf10f_drop_privileges_requires_effective_and_no_new_privs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    euid = iter([_NONROOT_ID, 1001])
+    class Libc:
+        @staticmethod
+        def setresgid(gid: int, effective: int, saved: int) -> int:
+            del gid, effective, saved
+            return 0
+
+        @staticmethod
+        def setresuid(uid: int, effective: int, saved: int) -> int:
+            del uid, effective, saved
+            return 0
+
+    euid = iter([0, 1001])
+    monkeypatch.setattr(launcher.os, "setgroups", lambda groups: None)
+    monkeypatch.setattr(launcher.ctypes, "CDLL", lambda *args, **kwargs: Libc())
     monkeypatch.setattr(launcher.os, "geteuid", lambda: next(euid))
     monkeypatch.setattr(launcher.os, "getegid", lambda: _NONROOT_ID)
-    monkeypatch.setattr(launcher.os, "getuid", lambda: _NONROOT_ID)
-    monkeypatch.setattr(launcher.os, "getgid", lambda: _NONROOT_ID)
     with pytest.raises(PermissionError, match="did not take effect"):
         launcher._drop_privileges(_NONROOT_ID, _NONROOT_ID)
 
-    monkeypatch.setattr(launcher.os, "geteuid", lambda: _NONROOT_ID)
+    euid = iter([0, _NONROOT_ID])
+    monkeypatch.setattr(launcher.os, "geteuid", lambda: next(euid))
     monkeypatch.setattr(launcher, "apply_no_new_privs", lambda: False)
     with pytest.raises(PermissionError, match="no_new_privs"):
         launcher._drop_privileges(_NONROOT_ID, _NONROOT_ID)
@@ -460,6 +458,7 @@ def test_rf10f_main_executes_target_after_installing_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[tuple[str, object]] = []
+    monkeypatch.setattr(launcher.os, "geteuid", lambda: 0)
     monkeypatch.setattr(
         launcher,
         "detect_pid1_reaper",
@@ -509,6 +508,7 @@ def test_rf10f_main_returns_unavailable_without_internal_text(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setattr(launcher.os, "geteuid", lambda: 0)
     monkeypatch.setattr(
         launcher,
         "detect_pid1_reaper",
@@ -521,6 +521,24 @@ def test_rf10f_main_returns_unavailable_without_internal_text(
     assert code == _LAUNCHER_UNAVAILABLE_EXIT
     assert "RuntimeError" in captured.err
     assert "socket=/secret" not in captured.err
+
+
+def test_rf10f_main_rejects_nonroot_start_before_detection(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(launcher.os, "geteuid", lambda: _NONROOT_ID)
+
+    def unexpected_detection() -> reaper.Pid1ReaperCapability:
+        raise AssertionError("non-root launcher must fail before detector I/O")
+
+    monkeypatch.setattr(launcher, "detect_pid1_reaper", unexpected_detection)
+
+    code = launcher.main(["--uid", str(_NONROOT_ID), "--gid", str(_NONROOT_ID), "--", "python"])
+
+    captured = capsys.readouterr()
+    assert code == _LAUNCHER_UNAVAILABLE_EXIT
+    assert "PermissionError" in captured.err
 
 
 def test_rf10f_main_requires_target_command() -> None:

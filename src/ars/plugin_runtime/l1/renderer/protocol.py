@@ -73,9 +73,24 @@ def encode_frame(value: dict[str, object]) -> bytes:
     return json_bytes(value, limit=MAX_IPC_BYTES) + b"\n"
 
 
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("non-finite worker frame number")
+    return number
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"invalid worker frame constant: {value}")
+
+
 def decode_frame(line: bytes) -> dict[str, Any]:
     try:
-        value = json.loads(line)
+        value = json.loads(
+            line,
+            parse_float=_finite_float,
+            parse_constant=_reject_constant,
+        )
     except (UnicodeError, json.JSONDecodeError, ValueError) as error:
         raise ValueError("malformed worker frame") from error
     if not isinstance(value, dict):

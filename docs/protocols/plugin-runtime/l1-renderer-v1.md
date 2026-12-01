@@ -105,6 +105,8 @@ request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。
 - {"event":"start"}、零到多个 {"event":"chunk","data":"..."}、{"event":"end"}：render 状态机。
 - {"event":"error","code":"..."}：稳定错误终帧；内部可选 cause 只允许 cpu 或 memory_exhausted。
 
+响应 decoder 对 worker 输出执行与非有限 JSON 预检相同的数值约束，拒绝 `NaN`、`Infinity` 和溢出为无穷的指数数字，避免损坏或自定义 worker 把非 JSON 值返回给 public API。
+
 supervisor 流式读取 stdout，累计 wire bytes 超过 ipc_bytes、render 累计输出超过 output_bytes、出现错误事件、额外帧、无终帧或畸形 JSON 时立即停止读取并杀进程组。响应缓冲使用 bytearray 并从上一次已扫描位置继续查找换行，单个最大帧的累积、查找和切分保持线性，不在每个 8 KiB read 后复制并重扫全部前缀。stderr 同时并发 drain，但只丢弃，不进入异常或日志。worker 端也独立累计 render 输出，避免只依赖父进程事后检查。
 
 process/settle cleanup 对成功、异常、超时、取消和 close 都执行唯一的 killpg(SIGKILL)、wait leader、PGID 消失等待和 pipe FD 检查，即使 leader 已先退出也不例外。close 只负责 fencing 与等待 consumer，不再另做一次 stale process/PGID 回收。该“PGID 最终消失”保证以经验证的 PID 1 reaper 为前置条件：worker 及其子进程被杀后，陌生 orphan 交由 PID 1 回收。没有该 reaper 时，协议不会宣称回收完成，而是在 spawn 前 unavailable。
@@ -136,7 +138,7 @@ Jinja 3.1 不保证引擎内部绝对流式；本协议通过禁止已知 captur
 
 生产目标为 Linux。部署必须使本服务位于可信的 PID 1 reaper 下。systemd 正常作为 PID 1 的发行版满足要求；Docker CLI 必须使用 `docker run --init` 启动，使容器的 PID 1 是 docker-init/tini（当前实测 `/usr/sbin/docker-init`）。Kubernetes 或其他运行器必须明确验证其 PID 1 是下文认可的 init/reaper。
 
-PID1 为 root、服务为非 root 时，部署必须先用 trusted launcher 启动服务。最小命令形态为 `python -m ars.plugin_runtime.l1.renderer.launcher --uid <uid> --gid <gid> -- <service-command>`；launcher 在 root PID1 下读取身份、启动并等待 root identity monitor ready，再丢弃 supplementary groups、切换 gid/uid、启用 no_new_privs 并 exec 服务。该场景要求 launcher 阶段具备执行其目标降权所需的系统管理能力（通常为 CAP_SETGID/CAP_SETUID），但不要求服务具备读取 `/proc/1/exe` 或 `CAP_SYS_PTRACE` 的权限；renderer 本身不需要这些 launcher capability。sealed identity FD 必须继续传给 renderer worker，任何缺失、截断、未封存、owner 非 root、monitor 不可达或 namespace/starttime/当前 executable 不匹配的传递身份都 fail closed。
+PID1 为 root、服务为非 root 时，部署必须先用 trusted launcher 启动服务。最小命令形态为 `python -m ars.plugin_runtime.l1.renderer.launcher --uid <uid> --gid <gid> -- <service-command>`；launcher 必须以 root 启动，在 root PID1 下读取身份、启动并等待 root identity monitor ready，再丢弃 supplementary groups、切换 gid/uid、启用 no_new_privs 并 exec 服务。已经以非 root 运行的 launcher 会明确启动失败，避免产生 owner 非 root、monitor peer 非 root 的不可用身份。该场景要求 launcher 阶段具备执行其目标降权所需的系统管理能力（通常为 CAP_SETGID/CAP_SETUID），但不要求服务具备读取 `/proc/1/exe` 或 `CAP_SYS_PTRACE` 的权限；renderer 本身不需要这些 launcher capability。sealed identity FD 必须继续传给 renderer worker，任何缺失、截断、未封存、owner 非 root、monitor 不可达或 namespace/starttime/当前 executable 不匹配的传递身份都 fail closed。
 
 认可的可执行文件 basename 为 systemd、init、docker-init、tini、dumb-init、catatonit、s6-svscan、runit、runsvdir。其 `exe` 解析后的真实父目录必须精确属于 `/bin`、`/sbin`、`/usr/bin`、`/usr/sbin`、`/usr/lib/systemd`、`/dev` 或 `/command`。可执行文件必须是 root 所有的普通文件，不能带 `(deleted)`，且 mode 的 group/world write 位必须为零。python、sh、名称伪装或不可信目录中的同名程序都不会被视为 reaper，也没有 force-degrade 环境开关。直接读取路径在构造时缓存 path/device/inode/mode/uid、PID namespace inode 和 PID1 starttime，并在每次 spawn 前重新读取当前 `/proc/1/exe` 后比较完整身份；trusted-launcher 路径把静态缓存作为 monitor 签发基线，每次重验由 root monitor fresh 读取当前 executable 后比较，因此 PID 1 exec、namespace 变化、starttime 变化或文件身份变化后均返回 unavailable。
 

@@ -18,6 +18,8 @@ from ars.plugin_runtime.l1.renderer.protocol import (
     require_json_value,
 )
 
+_POSITIVE_FLOAT = 1.5
+
 
 def test_default_and_lowered_limits_are_frozen_and_round_trip() -> None:
     default = RendererLimits()
@@ -159,8 +161,16 @@ def test_response_decoder_and_number_validation() -> None:
         decode_frame(b"not-json")
     with pytest.raises(ValueError):
         decode_frame(b"[]")
+    for frame in (
+        b'{"event":"result","value":NaN}',
+        b'{"event":"result","value":Infinity}',
+        b'{"event":"result","value":1e400}',
+    ):
+        with pytest.raises(ValueError):
+            decode_frame(frame)
+    assert decode_frame(b'{"event":"result","value":1.5}')["value"] == _POSITIVE_FLOAT
     assert finite_number(1)
-    assert finite_number(1.5)
+    assert finite_number(_POSITIVE_FLOAT)
     assert not finite_number(True)
     assert not finite_number(float("nan"))
     assert not finite_number("1")

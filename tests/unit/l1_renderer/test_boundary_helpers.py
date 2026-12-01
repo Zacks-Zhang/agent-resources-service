@@ -185,6 +185,10 @@ async def test_process_settlement_and_reaping_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.process.os.killpg",
+        lambda pgid, sig: None,
+    )
+    monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.process.process_group_exists",
         lambda pgid: False,
     )

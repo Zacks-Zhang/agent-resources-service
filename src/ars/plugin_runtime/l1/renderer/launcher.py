@@ -233,15 +233,12 @@ def detect_launcher_identity() -> Pid1ReaperCapability:
 def _drop_privileges(uid: int, gid: int) -> None:
     if uid <= 0 or gid <= 0:
         raise ValueError("trusted launcher target uid/gid must be non-root")
-    if os.geteuid() == 0:
-        os.setgroups([])
-        libc = ctypes.CDLL(None, use_errno=True)
-        if libc.setresgid(gid, gid, gid) != 0 or libc.setresuid(uid, uid, uid) != 0:
-            raise OSError(ctypes.get_errno(), "trusted launcher privilege drop failed")
-    elif os.getuid() != uid or os.getgid() != gid:
-        raise PermissionError(
-            "trusted launcher must start as root or already use the target uid/gid"
-        )
+    if os.geteuid() != 0:
+        raise PermissionError("trusted launcher must start as root")
+    os.setgroups([])
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.setresgid(gid, gid, gid) != 0 or libc.setresuid(uid, uid, uid) != 0:
+        raise OSError(ctypes.get_errno(), "trusted launcher privilege drop failed")
     if os.geteuid() != uid or os.getegid() != gid:
         raise PermissionError("trusted launcher privilege drop did not take effect")
     if not apply_no_new_privs():
@@ -263,6 +260,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("a target command is required after --")
     os.environ.pop(PID1_IDENTITY_FD_ENV, None)
     try:
+        if os.geteuid() != 0:
+            raise PermissionError("trusted launcher must start as root")
         identity = detect_pid1_reaper()
         nonce = secrets.token_hex(16)
         monitor_name = identity_monitor.socket_name(nonce)
