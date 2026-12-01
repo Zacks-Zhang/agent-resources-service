@@ -7,7 +7,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from integration.l1_renderer.ci_adapter import github_actions_without_real_reaper
@@ -25,6 +25,7 @@ from ars.plugin_runtime.l1.renderer.process_group import (
 
 _DESCENDANT_COUNT = 3
 _MIN_HEARTBEATS = 3
+_POST_AUTH_DEADLINE_SECONDS = 1.5
 _PUBLIC_CLEANUP_SECONDS = 2
 _SENTINEL_CHILD_COUNT = 2
 _ZOMBIE_CHILD_COUNT = 32
@@ -195,6 +196,64 @@ time.sleep(30)
 """
     monkeypatch.setattr(process_module, "SENTINEL_PROGRAM", program)
     return started, worker_ran
+
+
+@pytest.fixture
+def post_authorization_stall_sentinel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Path:
+    worker_started = tmp_path / "post-authorization-worker-started"
+    program = r"""
+import argparse
+import os
+import signal
+import struct
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--status-fd", type=int, required=True)
+parser.add_argument("--presence-fd", type=int, required=True)
+parser.add_argument("--authorization-fd", type=int, required=True)
+parser.add_argument("--startup-report-fd", type=int, required=True)
+parser.add_argument("command", nargs=argparse.REMAINDER)
+args = parser.parse_args()
+command = args.command[1:] if args.command and args.command[0] == "--" else args.command
+keeper_pid = os.fork()
+if keeper_pid == 0:
+    for descriptor in (args.status_fd, args.authorization_fd, args.startup_report_fd, 0, 1, 2):
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+    while True:
+        signal.pause()
+
+try:
+    view = memoryview(struct.pack("!i", keeper_pid))
+    while view:
+        written = os.write(args.startup_report_fd, view)
+        if written <= 0:
+            raise OSError()
+        view = view[written:]
+    authorized = os.read(args.authorization_fd, 1)
+    if authorized != b"A":
+        os.kill(keeper_pid, signal.SIGKILL)
+        os.waitpid(keeper_pid, 0)
+        raise SystemExit(3)
+    os.close(args.authorization_fd)
+    worker_pid = os.fork()
+    if worker_pid == 0:
+        os.close(args.status_fd)
+        os.close(args.startup_report_fd)
+        os.set_inheritable(args.presence_fd, True)
+        os.execvpe(command[0], command, os.environ.copy())
+    while True:
+        signal.pause()
+except BaseException:
+    os._exit(3)
+"""
+    monkeypatch.setattr(process_module, "SENTINEL_PROGRAM", program)
+    return worker_started
 
 
 async def _kill_leftover_group(pgid: int) -> None:
@@ -477,6 +536,67 @@ async def test_slow_start_sentinel_preserves_heartbeat_and_deadline(
     assert not worker_marker.exists()
     assert renderer._active_process is None
     assert renderer._consumer_task is None
+    assert _fd_count() == baseline_fds
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(os, "uname")
+    or os.uname().sysname != "Linux"
+    or github_actions_without_real_reaper(),
+    reason="authorization-after startup cleanup requires Linux pidfd and docker-init",
+)
+async def test_authorization_before_missing_worker_marker_is_bounded(
+    tmp_path: Path,
+    post_authorization_stall_sentinel: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del post_authorization_stall_sentinel
+    baseline_fds = _fd_count()
+    marker = tmp_path / "authorization-before-marker-worker-ran"
+    renderer = L1Renderer(
+        RendererLimits(wall_time_seconds=1.0),
+        _worker_command=(
+            sys.executable,
+            "-c",
+            "import time\nfrom pathlib import Path\n"
+            + f"Path({str(marker)!r}).write_text('ran')\n"
+            + "time.sleep(30)",
+        ),
+    )
+    sentinel_pids: list[int] = []
+    original_spawn = process_module.asyncio.create_subprocess_exec
+
+    async def recording_spawn(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        spawned = await original_spawn(*args, **kwargs)
+        sentinel_pids.append(spawned.pid)
+        return spawned
+
+    monkeypatch.setattr(process_module.asyncio, "create_subprocess_exec", recording_spawn)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(RendererError) as public_error:
+        await asyncio.wait_for(renderer.parse_yaml("value: after-auth\n"), timeout=2)
+    elapsed = loop.time() - started
+    for _ in range(100):
+        if marker.exists():
+            break
+        await asyncio.sleep(0.01)
+    close_started = loop.time()
+    await asyncio.wait_for(renderer.close(), timeout=1.5)
+    await asyncio.wait_for(renderer.close(), timeout=1.5)
+    close_seconds = loop.time() - close_started
+
+    assert public_error.value.code is ErrorCode.TIMEOUT
+    assert elapsed < _POST_AUTH_DEADLINE_SECONDS
+    assert close_seconds < 1
+    assert marker.is_file()
+    assert renderer._active_process is None
+    assert renderer._active_job is None
+    assert renderer._consumer_task is None
+    assert sentinel_pids
+    assert not _pid_exists(sentinel_pids[0])
+    assert not _group_exists(sentinel_pids[0])
     assert _fd_count() == baseline_fds
 
 
