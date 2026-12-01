@@ -336,6 +336,26 @@ def test_pidfd_liveness_and_presence_evidence(monkeypatch: pytest.MonkeyPatch) -
         process_module._presence_closed_now(-1)
 
 
+def test_non_linux_group_cleanup_uses_presence_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    owner = _owner(presence_fd=read_fd, pidfd=None)
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(process_module.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        process_module.os,
+        "killpg",
+        lambda pgid, signum: calls.append((pgid, signum)),
+    )
+    try:
+        kill_owned_process_group(owner)
+        assert calls == [(owner.sentinel_pid, signal.SIGKILL)]
+    finally:
+        owner.close()
+        os.close(write_fd)
+
+
 def test_sentinel_authorization_requires_one_byte(monkeypatch: pytest.MonkeyPatch) -> None:
     read_fd, write_fd = os.pipe()
     monkeypatch.setattr(process_module.os, "write", lambda fd, data: 0)
