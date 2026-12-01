@@ -311,7 +311,10 @@ async def test_rf10i_cancellation_during_verification_never_spawns(
         started.set()
         await release.wait()
 
+    spawn_calls: list[tuple[object, ...]] = []
+
     async def unexpected_spawn(*args: object, **kwargs: object) -> object:
+        spawn_calls.append(args)
         raise AssertionError(f"cancelled job must not spawn: {args} {kwargs}")
 
     monkeypatch.setattr(renderer, "_verify_available", slow_verification)
@@ -324,6 +327,7 @@ async def test_rf10i_cancellation_during_verification_never_spawns(
     release.set()
 
     await renderer.close()
+    assert spawn_calls == []
 
 
 @pytest.mark.asyncio

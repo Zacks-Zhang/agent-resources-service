@@ -285,7 +285,10 @@ async def test_inactive_queue_entry_releases_its_live_slot(disposition: str) -> 
         inactive.cancel()
         with pytest.raises(asyncio.CancelledError):
             await inactive
-        await asyncio.sleep(0.08)
+        await asyncio.sleep(0)
+
+    assert renderer._queue.qsize() == 0
+    assert await first == "ok"
 
     replacement_error: ErrorCode | None = None
     replacement_result: object = None
