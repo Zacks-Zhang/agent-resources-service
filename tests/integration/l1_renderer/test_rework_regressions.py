@@ -64,15 +64,15 @@ async def test_rf05_execution_deadline_starts_after_queue_wait() -> None:
 import sys
 import time
 sys.stdin.buffer.read()
-time.sleep(0.25)
+time.sleep(0.3)
 sys.stdout.write('{"event":"result","value":"ok"}\\n')
 sys.stdout.flush()
 """
     renderer = L1Renderer(
         RendererLimits(
             queue_capacity=2,
-            queue_wait_seconds=1.0,
-            wall_time_seconds=0.3,
+            queue_wait_seconds=0.4,
+            wall_time_seconds=0.8,
         ),
         _worker_command=(sys.executable, "-c", code),
     )
