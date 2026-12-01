@@ -13,6 +13,7 @@ from ars.plugin_runtime.l1.renderer import (
     L1Renderer,
     RendererError,
     RendererLimits,
+    availability,
     supervisor,
 )
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability
@@ -39,6 +40,27 @@ def _test_capability() -> Pid1ReaperCapability:
         30,
         40,
         readiness_nonce="0" * 32,
+    )
+
+
+@pytest.mark.asyncio
+async def test_rf10i_non_linux_skips_pid1_identity_revalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(availability.platform, "system", lambda: "Darwin")
+    capability = _test_capability()
+
+    def unexpected_call(*args: object) -> bool:
+        raise AssertionError(f"non-Linux verification must not run: {args}")
+
+    def unexpected_detector() -> Pid1ReaperCapability:
+        raise AssertionError("non-Linux detector must not run")
+
+    await availability.verify_renderer_available(
+        capability,
+        None,
+        detector=unexpected_detector,
+        verifier=unexpected_call,
     )
 
 
