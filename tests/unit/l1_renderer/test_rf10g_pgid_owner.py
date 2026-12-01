@@ -220,7 +220,10 @@ async def test_spawn_boundary_failure_closes_pipes_and_kills_sentinel(
     )
     baseline_fds = _fd_count()
     kill_calls: list[tuple[int, int]] = []
+    presence_fds: list[int] = []
+    close_calls: list[int] = []
     original_killpg = process_module.os.killpg
+    original_close = process_module.os.close
 
     def recording_killpg(pgid: int, signum: int) -> None:
         kill_calls.append((pgid, signum))
@@ -231,10 +234,17 @@ async def test_spawn_boundary_failure_closes_pipes_and_kills_sentinel(
         presence_fd: int,
         keeper_pid: int,
     ) -> ProcessGroupSentinel:
-        del process, presence_fd, keeper_pid
+        del process, keeper_pid
+        presence_fds.append(presence_fd)
+        process_module.os.close(presence_fd)
         raise RuntimeError("bind failed")
 
+    def recording_close(fd: int) -> None:
+        close_calls.append(fd)
+        original_close(fd)
+
     monkeypatch.setattr(process_module.os, "killpg", recording_killpg)
+    monkeypatch.setattr(process_module.os, "close", recording_close)
     monkeypatch.setattr(process_module, "bind_process_group", fail_bind)
     with pytest.raises(RuntimeError, match="bind failed"):
         await process_module.spawn_owned_worker(
@@ -250,6 +260,8 @@ async def test_spawn_boundary_failure_closes_pipes_and_kills_sentinel(
 
     assert kill_calls == []
     assert not marker.exists()
+    assert len(presence_fds) == 1
+    assert close_calls.count(presence_fds[0]) == 1
     assert _fd_count() == baseline_fds
 
 

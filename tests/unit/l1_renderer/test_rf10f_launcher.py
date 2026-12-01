@@ -110,6 +110,7 @@ def test_rf10f_install_identity_uses_sealed_inheritable_memfd(
         assert os.environ[reaper.PID1_IDENTITY_FD_ENV] == str(fd)
     finally:
         os.close(fd)
+        monkeypatch.delenv(reaper.PID1_IDENTITY_FD_ENV, raising=False)
 
 
 def test_rf10f_install_identity_rejects_platform_budget_and_short_write(

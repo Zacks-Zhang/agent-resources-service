@@ -145,8 +145,9 @@ async def spawn_owned_worker(
         os.close(startup_report_write)
         startup_report_write = None
         keeper_pid = _read_keeper_pid(startup_report_read)
-        owner = bind_process_group(process, presence_read, keeper_pid)
+        presence_owner = presence_read
         presence_read = None
+        owner = bind_process_group(process, presence_owner, keeper_pid)
         _authorize_sentinel(authorization_write)
         os.close(authorization_write)
         authorization_write = None

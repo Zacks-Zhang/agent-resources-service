@@ -719,12 +719,12 @@ def _queue_renderer() -> L1Renderer:
     worker = (
         sys.executable,
         "-c",
-        "import sys,time; sys.stdin.buffer.readline(); time.sleep(0.8); "
+        "import sys,time; sys.stdin.buffer.readline(); time.sleep(1.0); "
         'sys.stdout.write(\'{"event":"result","value":"ok"}\\n\'); '
         "sys.stdout.flush()",
     )
     return L1Renderer(
-        RendererLimits(queue_capacity=1, queue_wait_seconds=0.5, wall_time_seconds=1.5),
+        RendererLimits(queue_capacity=1, queue_wait_seconds=0.75, wall_time_seconds=1.5),
         _worker_command=worker,
     )
 
