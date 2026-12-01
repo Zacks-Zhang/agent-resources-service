@@ -203,6 +203,7 @@ def install_github_actions_pid1_adapter(
             return True
 
         monkeypatch.setattr(process_group, "_pidfd_is_live", synthetic_pidfd_is_live)
+        monkeypatch.setattr(process_module, "_pidfd_is_live", synthetic_pidfd_is_live)
         monkeypatch.setattr(
             process_group.os,
             "pidfd_send_signal",

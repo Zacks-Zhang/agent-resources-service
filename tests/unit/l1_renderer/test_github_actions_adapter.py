@@ -121,3 +121,19 @@ def test_ci_adapter_synthesizes_pidfd_only_when_hosted_linux_lacks_it(
     assert descriptor >= 0
     assert process_group._pidfd_is_live(descriptor)
     os.close(descriptor)
+
+
+@pytest.mark.asyncio
+async def test_synthetic_pidfd_adapter_runs_default_worker_through_startup_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(ci_adapter.sys, "platform", "linux")
+    monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(ci_adapter, "_pidfd_is_available", lambda: False)
+    monkeypatch.setattr(ci_adapter, "_execution_namespace_is_available", lambda: False)
+
+    assert install_github_actions_pid1_adapter(monkeypatch, actual_ready=False)
+    renderer = L1Renderer()
+    async with renderer:
+        assert await renderer.parse_yaml("value: synthetic-pidfd\n") == {"value": "synthetic-pidfd"}
