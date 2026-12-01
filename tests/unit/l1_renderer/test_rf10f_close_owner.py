@@ -15,6 +15,8 @@ from ars.plugin_runtime.l1.renderer.process_group import ProcessGroupCleanupErro
 from ars.plugin_runtime.l1.renderer.request import RendererRequest
 from ars.plugin_runtime.l1.renderer.supervisor import _Job
 
+_ANCHOR_SIGNAL_COUNT = 2
+
 
 @pytest.mark.asyncio
 async def test_rf10f_close_waits_for_consumer_without_touching_reused_pgid(
@@ -75,6 +77,7 @@ async def test_rf10f_active_close_has_one_kill_owner_and_no_internal_error(
 
     worker_pid = process.pid
     kill_calls: list[tuple[int, int]] = []
+    pidfd_calls: list[tuple[int, int]] = []
     original_killpg = group_module.os.killpg
 
     def recording_killpg(pgid: int, sig: int) -> None:
@@ -83,6 +86,17 @@ async def test_rf10f_active_close_has_one_kill_owner_and_no_internal_error(
         original_killpg(pgid, sig)
 
     monkeypatch.setattr(group_module.os, "killpg", recording_killpg)
+    original_pidfd_signal = group_module._send_pidfd_signal
+
+    def recording_pidfd_signal(pidfd: int) -> None:
+        pidfd_calls.append((pidfd, signal.SIGKILL))
+        original_pidfd_signal(pidfd)
+
+    monkeypatch.setattr(
+        group_module,
+        "_send_pidfd_signal",
+        recording_pidfd_signal,
+    )
     await renderer.close()
     with pytest.raises(RendererError) as rejected:
         await call
@@ -90,7 +104,13 @@ async def test_rf10f_active_close_has_one_kill_owner_and_no_internal_error(
 
     assert rejected.value.code is ErrorCode.UNAVAILABLE
     assert renderer._active_process is None
-    assert kill_calls == [(worker_pid, signal.SIGKILL)]
+    if sys.platform.startswith("linux"):
+        assert kill_calls == []
+        assert len(pidfd_calls) == _ANCHOR_SIGNAL_COUNT
+        assert all(signum == signal.SIGKILL for _, signum in pidfd_calls)
+    else:
+        assert kill_calls == [(worker_pid, signal.SIGKILL)]
+        assert pidfd_calls == []
     if not github_actions_without_real_reaper():
         with pytest.raises(ProcessLookupError):
             original_killpg(worker_pid, 0)

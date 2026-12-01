@@ -139,3 +139,8 @@ def test_active_close_reused_group_scenario() -> None:
 @scenario(FEATURE, "Active close has one consumer-owned reap")
 def test_active_close_single_owner_scenario() -> None:
     pass
+
+
+@scenario(FEATURE, "Slow capability detection cannot cross the renderer context entry deadline")
+def test_slow_context_entry_scenario() -> None:
+    pass

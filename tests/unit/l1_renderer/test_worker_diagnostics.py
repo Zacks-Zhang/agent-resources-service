@@ -73,7 +73,7 @@ def test_self_test_dispatch_reaches_external_probe(
     calls: list[str] = []
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: object(),
+        lambda limits, **kwargs: object(),
     )
     monkeypatch.setattr(
         f"ars.plugin_runtime.l1.renderer.worker.{helper}",
@@ -86,7 +86,7 @@ def test_self_test_dispatch_reaches_external_probe(
 def test_self_test_unknown_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: object(),
+        lambda limits, **kwargs: object(),
     )
     assert worker._self_test("unknown") == FAILURE_EXIT
 
@@ -96,7 +96,7 @@ def test_serve_once_general_os_error_is_sanitized(
 ) -> None:
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: _capabilities(),
+        lambda limits, **kwargs: _capabilities(),
     )
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker._handle",
@@ -143,7 +143,7 @@ def test_worker_module_entrypoint_runs_through_guarded_main(
     stream = _stream(RendererRequest("parse_yaml", source="ok: true\n"))
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.sandbox.initialize_worker_sandbox",
-        lambda limits: _capabilities(),
+        lambda limits, **kwargs: _capabilities(),
     )
     monkeypatch.setattr(worker.signal, "signal", lambda signum, handler: None)
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=stream), raising=False)

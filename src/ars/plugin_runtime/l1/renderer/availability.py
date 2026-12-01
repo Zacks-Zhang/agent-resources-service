@@ -12,14 +12,19 @@ async def _bounded_thread(
     operation: Callable[[], object],
     deadline: float | None,
 ) -> object:
+    loop = asyncio.get_running_loop()
+    if deadline is not None and loop.time() >= deadline:
+        raise RendererError(ErrorCode.TIMEOUT)
     task = asyncio.create_task(asyncio.to_thread(operation))
     if deadline is None:
         return await task
-    remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+    remaining = max(0.0, deadline - loop.time())
     done, _ = await asyncio.wait({task}, timeout=remaining)
     if task not in done:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        raise RendererError(ErrorCode.TIMEOUT)
+    if loop.time() >= deadline:
         raise RendererError(ErrorCode.TIMEOUT)
     return task.result()
 

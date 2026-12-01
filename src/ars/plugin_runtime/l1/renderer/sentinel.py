@@ -9,11 +9,20 @@ _STATUS_BYTES = 4
 
 SENTINEL_PROGRAM = r"""
 import argparse
+import ctypes
 import os
 import signal
 import struct
+import sys
 
 SENTINEL_EXEC_FAILED = -(2**31)
+CLONE_NEWNS = 0x00020000
+CLONE_NEWUSER = 0x10000000
+CLONE_NEWPID = 0x20000000
+MS_PRIVATE = 1 << 18
+MS_REC = 1 << 14
+EXECUTION_NAMESPACE_FD_ENV = "ARS_L1_RENDERER_EXECUTION_NAMESPACE_FD"
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--status-fd", type=int, required=True)
 parser.add_argument("--presence-fd", type=int, required=True)
@@ -24,22 +33,129 @@ args = parser.parse_args()
 command = args.command[1:] if args.command and args.command[0] == "--" else args.command
 if not command:
     raise SystemExit(2)
+
+
+def close_fd(descriptor):
+    try:
+        os.close(descriptor)
+    except OSError:
+        pass
+
+
+def write_all(descriptor, payload):
+    view = memoryview(payload)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError()
+        view = view[written:]
+
+
+def make_pipe():
+    try:
+        return os.pipe2(os.O_CLOEXEC)
+    except AttributeError:
+        return os.pipe()
+
+
+def unshare(flags):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(flags) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def write_map(path, value):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CLOEXEC)
+    try:
+        write_all(descriptor, value.encode("ascii"))
+    finally:
+        close_fd(descriptor)
+
+
+def enter_execution_namespaces():
+    if not sys.platform.startswith("linux"):
+        return
+    host_uid = os.geteuid()
+    host_gid = os.getegid()
+    unshare(CLONE_NEWUSER)
+    write_map("/proc/self/uid_map", f"0 {host_uid} 1\n")
+    write_map("/proc/self/setgroups", "deny")
+    write_map("/proc/self/gid_map", f"0 {host_gid} 1\n")
+    unshare(CLONE_NEWNS)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    unshare(CLONE_NEWPID)
+
+
+enter_execution_namespaces()
+control_read, control_write = make_pipe()
 keeper_pid = os.fork()
 if keeper_pid == 0:
-    for descriptor in (
-        args.status_fd,
-        args.authorization_fd,
-        args.startup_report_fd,
-        0,
-        1,
-        2,
-    ):
+    close_fd(control_write)
+    close_fd(args.authorization_fd)
+    try:
+        authorized = os.read(control_read, 1)
+    finally:
+        close_fd(control_read)
+    if authorized != b"A":
+        os._exit(3)
+    exec_read, exec_write = make_pipe()
+    namespace_fd = None
+    if sys.platform.startswith("linux"):
+        namespace_fd = os.open("/proc/self/ns/pid", os.O_RDONLY | os.O_CLOEXEC)
+        os.set_inheritable(namespace_fd, True)
+    worker_pid = os.fork()
+    if worker_pid == 0:
+        close_fd(exec_read)
+        close_fd(args.status_fd)
+        close_fd(args.startup_report_fd)
+        os.set_inheritable(args.presence_fd, True)
+        environment = os.environ.copy()
+        if namespace_fd is not None:
+            environment[EXECUTION_NAMESPACE_FD_ENV] = str(namespace_fd)
         try:
-            os.close(descriptor)
-        except OSError:
-            pass
+            os.execvpe(command[0], command, environment)
+        except BaseException:
+            write_all(exec_write, b"E")
+            os._exit(127)
+    close_fd(exec_write)
+    if namespace_fd is not None:
+        close_fd(namespace_fd)
+    try:
+        write_all(args.startup_report_fd, b"W")
+    except OSError:
+        os.kill(worker_pid, signal.SIGKILL)
+        os.waitpid(worker_pid, 0)
+        os._exit(3)
+    close_fd(args.startup_report_fd)
+    while True:
+        try:
+            _, raw_status = os.waitpid(worker_pid, 0)
+            break
+        except InterruptedError:
+            continue
+    for descriptor in (0, 1, 2):
+        close_fd(descriptor)
+    status = os.waitstatus_to_exitcode(raw_status)
+    try:
+        if os.read(exec_read, 2):
+            status = SENTINEL_EXEC_FAILED
+    except OSError:
+        pass
+    finally:
+        close_fd(exec_read)
+    try:
+        write_all(args.status_fd, struct.pack("!i", status))
+    except OSError:
+        pass
+    close_fd(args.status_fd)
     while True:
         signal.pause()
+
+close_fd(control_read)
 
 
 def stop_keeper():
@@ -54,100 +170,33 @@ def stop_keeper():
 
 
 try:
-    view = memoryview(struct.pack("!i", keeper_pid))
-    while view:
-        written = os.write(args.startup_report_fd, view)
-        if written <= 0:
-            raise OSError()
-        view = view[written:]
+    write_all(args.startup_report_fd, struct.pack("!i", keeper_pid))
+    close_fd(args.startup_report_fd)
 except OSError:
-    try:
-        os.close(args.startup_report_fd)
-    except OSError:
-        pass
+    close_fd(args.startup_report_fd)
     stop_keeper()
     raise SystemExit(3)
+close_fd(args.status_fd)
+close_fd(args.presence_fd)
+for descriptor in (0, 1, 2):
+    close_fd(descriptor)
 try:
     authorized = os.read(args.authorization_fd, 1)
 finally:
-    os.close(args.authorization_fd)
+    close_fd(args.authorization_fd)
 if authorized != b"A":
     stop_keeper()
     raise SystemExit(3)
 try:
-    exec_read, exec_write = os.pipe2(os.O_CLOEXEC)
-except AttributeError:
-    exec_read, exec_write = os.pipe()
-try:
-    pid = os.fork()
-except OSError:
-    try:
-        os.write(args.startup_report_fd, b"F")
-    except OSError:
-        pass
-    stop_keeper()
-    raise SystemExit(3)
-if pid == 0:
-    os.close(exec_read)
-    os.close(args.status_fd)
-    os.close(args.startup_report_fd)
-    os.set_inheritable(args.presence_fd, True)
-    try:
-        os.execvpe(command[0], command, os.environ.copy())
-    except BaseException:
-        os.write(exec_write, b"E")
-        os._exit(127)
-os.close(exec_write)
-try:
-    if os.write(args.startup_report_fd, b"W") != 1:
-        raise OSError()
-except OSError:
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
-    try:
-        os.waitpid(pid, 0)
-    except OSError:
-        pass
-    stop_keeper()
-    raise SystemExit(3)
-try:
-    os.close(args.startup_report_fd)
-except OSError:
-    pass
-for descriptor in (0, 1, 2):
-    try:
-        os.close(descriptor)
-    except OSError:
-        pass
+    write_all(control_write, b"A")
+finally:
+    close_fd(control_write)
 while True:
     try:
-        _, raw_status = os.waitpid(pid, 0)
+        os.waitpid(keeper_pid, 0)
         break
     except InterruptedError:
         continue
-status = os.waitstatus_to_exitcode(raw_status)
-try:
-    if os.read(exec_read, 2):
-        status = SENTINEL_EXEC_FAILED
-except OSError:
-    pass
-finally:
-    os.close(exec_read)
-try:
-    view = memoryview(struct.pack("!i", status))
-    while view:
-        written = os.write(args.status_fd, view)
-        if written <= 0:
-            break
-        view = view[written:]
-except OSError:
-    pass
-try:
-    os.close(args.status_fd)
-except OSError:
-    pass
 while True:
     signal.pause()
 """

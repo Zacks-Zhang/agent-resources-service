@@ -19,15 +19,15 @@ from ars.plugin_runtime.l1.renderer import process_group as group_module
 from ars.plugin_runtime.l1.renderer.execution import cleanup_execution
 from ars.plugin_runtime.l1.renderer.process_group import (
     ProcessGroupSentinel,
+    kill_owned_process_group,
     reap_process,
     wait_process_group_gone,
 )
 
-_DESCENDANT_COUNT = 3
 _MIN_HEARTBEATS = 3
 _POST_AUTH_DEADLINE_SECONDS = 1.5
 _PUBLIC_CLEANUP_SECONDS = 2
-_SENTINEL_CHILD_COUNT = 2
+_ANCHOR_SIGNAL_COUNT = 2
 _ZOMBIE_CHILD_COUNT = 32
 
 
@@ -44,13 +44,15 @@ def _children(pid: int) -> list[int]:
         return [int(value) for value in stream.read().split()]
 
 
-def _command_line(pid: int) -> str:
-    try:
-        return (
-            Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
-        )
-    except OSError:
-        return ""
+def _descendants(pid: int) -> list[int]:
+    found: list[int] = []
+    pending = [pid]
+    while pending:
+        current = pending.pop()
+        nested = _children(current)
+        found.extend(nested)
+        pending.extend(nested)
+    return found
 
 
 def _pid_exists(pid: int) -> bool:
@@ -135,23 +137,33 @@ time.sleep(30)
     return (sys.executable, "-c", code)
 
 
-async def _wait_recorded_pids(path: Path, expected: int) -> list[int]:
+async def _wait_marker(path: Path) -> None:
     for _ in range(200):
         if path.exists():
-            try:
-                values = [int(value) for value in path.read_text().split()]
-            except (OSError, ValueError):
-                pass
-            else:
-                if len(values) == expected and all(_pid_exists(pid) for pid in values):
-                    return values
+            return
         await asyncio.sleep(0.01)
-    raise AssertionError("descendant process tree did not start")
+    raise AssertionError("descendant process tree did not report readiness")
 
 
-async def _wait_descendant_tree(path: Path) -> tuple[int, int, int]:
-    values = await _wait_recorded_pids(path, _DESCENDANT_COUNT)
-    return cast(tuple[int, int, int], tuple(values))
+async def _wait_child(pid: int) -> int:
+    for _ in range(200):
+        values = _children(pid)
+        if values:
+            return values[0]
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"child of PID {pid} did not start")
+
+
+async def _wait_host_descendant_tree(
+    sentinel_pid: int,
+    marker: Path,
+) -> tuple[int, int, int]:
+    await _wait_marker(marker)
+    keeper_pid = await _wait_child(sentinel_pid)
+    worker_pid = await _wait_child(keeper_pid)
+    child_pid = await _wait_child(worker_pid)
+    grandchild_pid = await _wait_child(child_pid)
+    return worker_pid, child_pid, grandchild_pid
 
 
 async def _wait_active_pid(renderer: L1Renderer) -> int:
@@ -161,15 +173,6 @@ async def _wait_active_pid(renderer: L1Renderer) -> int:
             return process.pid
         await asyncio.sleep(0.01)
     raise AssertionError("worker did not start")
-
-
-async def _wait_sentinel_children(sentinel_pid: int) -> list[int]:
-    for _ in range(200):
-        values = _children(sentinel_pid)
-        if len(values) >= _SENTINEL_CHILD_COUNT:
-            return values
-        await asyncio.sleep(0.01)
-    raise AssertionError("sentinel keeper/worker children did not start")
 
 
 @pytest.fixture
@@ -204,54 +207,9 @@ def post_authorization_stall_sentinel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Path:
     worker_started = tmp_path / "post-authorization-worker-started"
-    program = r"""
-import argparse
-import os
-import signal
-import struct
-
-parser = argparse.ArgumentParser()
-parser.add_argument("--status-fd", type=int, required=True)
-parser.add_argument("--presence-fd", type=int, required=True)
-parser.add_argument("--authorization-fd", type=int, required=True)
-parser.add_argument("--startup-report-fd", type=int, required=True)
-parser.add_argument("command", nargs=argparse.REMAINDER)
-args = parser.parse_args()
-command = args.command[1:] if args.command and args.command[0] == "--" else args.command
-keeper_pid = os.fork()
-if keeper_pid == 0:
-    for descriptor in (args.status_fd, args.authorization_fd, args.startup_report_fd, 0, 1, 2):
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
-    while True:
-        signal.pause()
-
-try:
-    view = memoryview(struct.pack("!i", keeper_pid))
-    while view:
-        written = os.write(args.startup_report_fd, view)
-        if written <= 0:
-            raise OSError()
-        view = view[written:]
-    authorized = os.read(args.authorization_fd, 1)
-    if authorized != b"A":
-        os.kill(keeper_pid, signal.SIGKILL)
-        os.waitpid(keeper_pid, 0)
-        raise SystemExit(3)
-    os.close(args.authorization_fd)
-    worker_pid = os.fork()
-    if worker_pid == 0:
-        os.close(args.status_fd)
-        os.close(args.startup_report_fd)
-        os.set_inheritable(args.presence_fd, True)
-        os.execvpe(command[0], command, os.environ.copy())
-    while True:
-        signal.pause()
-except BaseException:
-    os._exit(3)
-"""
+    marker = 'write_all(args.startup_report_fd, b"W")'
+    program = process_module.SENTINEL_PROGRAM.replace(marker, "signal.pause()")
+    assert program != process_module.SENTINEL_PROGRAM
     monkeypatch.setattr(process_module, "SENTINEL_PROGRAM", program)
     return worker_started
 
@@ -428,19 +386,8 @@ async def test_keeper_death_with_live_sentinel_reaps_hanging_worker_bounded(
     )
     call = asyncio.create_task(renderer.parse_yaml("value: keeper-death\n"))
     sentinel_pid = await _wait_active_pid(renderer)
-    child_pids = await _wait_sentinel_children(sentinel_pid)
-    worker_pid = next(
-        (
-            pid
-            for pid in child_pids
-            if "keeper-death-worker-waiting" in _command_line(pid)
-            and "--startup-report-fd" not in _command_line(pid)
-        ),
-        0,
-    )
-    keeper_pid = next((pid for pid in child_pids if pid != worker_pid), 0)
-    assert worker_pid > 0
-    assert keeper_pid > 0
+    keeper_pid = await _wait_child(sentinel_pid)
+    worker_pid = await _wait_child(keeper_pid)
     for _ in range(200):
         if worker_waiting.exists():
             break
@@ -473,7 +420,7 @@ async def test_keeper_death_with_live_sentinel_reaps_hanging_worker_bounded(
             await asyncio.wait_for(renderer.close(), timeout=2)
         await _kill_leftover_group(sentinel_pid)
 
-    assert public_error.value.code is ErrorCode.TIMEOUT
+    assert public_error.value.code is ErrorCode.WORKER_CRASHED
     assert public_seconds < _PUBLIC_CLEANUP_SECONDS
     assert close_seconds < 1
     assert observed == {
@@ -492,9 +439,19 @@ async def test_keeper_death_with_live_sentinel_reaps_hanging_worker_bounded(
 )
 async def test_slow_start_sentinel_preserves_heartbeat_and_deadline(
     slow_start_sentinel: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sentinel_started, worker_marker = slow_start_sentinel
     baseline_fds = _fd_count()
+    sentinel_pids: list[int] = []
+    original_spawn = process_module.asyncio.create_subprocess_exec
+
+    async def recording_spawn(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        spawned = await original_spawn(*args, **kwargs)
+        sentinel_pids.append(spawned.pid)
+        return spawned
+
+    monkeypatch.setattr(process_module.asyncio, "create_subprocess_exec", recording_spawn)
     renderer = L1Renderer(
         RendererLimits(wall_time_seconds=0.2),
         _worker_command=(
@@ -527,6 +484,9 @@ async def test_slow_start_sentinel_preserves_heartbeat_and_deadline(
         await asyncio.gather(beat_task)
         with contextlib.suppress(Exception):
             await asyncio.wait_for(renderer.close(), timeout=1.5)
+        if sentinel_pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(sentinel_pids[0], signal.SIGKILL)
 
     assert public_error.value.code is ErrorCode.TIMEOUT
     assert elapsed < 1
@@ -536,6 +496,9 @@ async def test_slow_start_sentinel_preserves_heartbeat_and_deadline(
     assert not worker_marker.exists()
     assert renderer._active_process is None
     assert renderer._consumer_task is None
+    assert sentinel_pids
+    assert not _pid_exists(sentinel_pids[0])
+    assert not _group_exists(sentinel_pids[0])
     assert _fd_count() == baseline_fds
 
 
@@ -605,7 +568,9 @@ async def test_authorization_before_missing_worker_marker_is_bounded(
     not hasattr(os, "uname") or os.uname().sysname != "Linux",
     reason="real Linux process-group polling requires /proc and killpg",
 )
-async def test_linux_group_gone_does_not_trust_presence_eof() -> None:
+async def test_linux_group_gone_uses_pidfd_without_numeric_pgid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",
@@ -623,10 +588,16 @@ async def test_linux_group_gone_does_not_trust_presence_eof() -> None:
         keeper_pidfd=pidfd,
     )
     try:
-        assert not await wait_process_group_gone(owner, timeout_seconds=0.05)
+        pgid_calls: list[tuple[int, int]] = []
+        monkeypatch.setattr(
+            process_module.os,
+            "killpg",
+            lambda pgid, signum: pgid_calls.append((pgid, signum)),
+        )
+        kill_owned_process_group(owner)
+        assert await wait_process_group_gone(owner, timeout_seconds=1)
+        assert pgid_calls == []
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
         await process.wait()
         owner.close()
 
@@ -816,6 +787,7 @@ async def test_concurrent_and_repeated_close_observably_reap_once(
 
     sentinel_pid = process.pid
     kill_calls: list[tuple[int, int]] = []
+    pidfd_calls: list[tuple[int, int]] = []
     original_killpg = process_module.os.killpg
 
     def recording_killpg(pgid: int, signum: int) -> None:
@@ -823,6 +795,17 @@ async def test_concurrent_and_repeated_close_observably_reap_once(
         original_killpg(pgid, signum)
 
     monkeypatch.setattr(process_module.os, "killpg", recording_killpg)
+    original_pidfd_signal = group_module._send_pidfd_signal
+
+    def recording_pidfd_signal(pidfd: int) -> None:
+        pidfd_calls.append((pidfd, signal.SIGKILL))
+        original_pidfd_signal(pidfd)
+
+    monkeypatch.setattr(
+        group_module,
+        "_send_pidfd_signal",
+        recording_pidfd_signal,
+    )
     first = asyncio.create_task(renderer.close())
     second = asyncio.create_task(renderer.close())
     await asyncio.gather(first, second)
@@ -831,12 +814,14 @@ async def test_concurrent_and_repeated_close_observably_reap_once(
     await renderer.close()
 
     assert rejected.value.code is ErrorCode.UNAVAILABLE
-    assert kill_calls[0] == (sentinel_pid, signal.SIGKILL)
-    assert all(call == (sentinel_pid, 0) for call in kill_calls[1:])
-    if sys.platform.startswith("linux") and not github_actions_without_real_reaper():
-        assert any(signum == 0 for _, signum in kill_calls)
+    if sys.platform.startswith("linux"):
+        assert kill_calls == []
+        assert len(pidfd_calls) == _ANCHOR_SIGNAL_COUNT
+        assert all(signum == signal.SIGKILL for _, signum in pidfd_calls)
     else:
         assert len(kill_calls) == 1
+        assert kill_calls[0] == (sentinel_pid, signal.SIGKILL)
+        assert pidfd_calls == []
     assert renderer._active_process is None
     assert renderer._active_job is None
     assert renderer._consumer_task is None
@@ -860,7 +845,10 @@ async def test_direct_sentinel_death_still_kills_bound_group(
     )
     call = asyncio.create_task(renderer.parse_yaml("value: tree\n"))
     sentinel_pid = await _wait_active_pid(renderer)
-    worker_pid, child_pid, grandchild_pid = await _wait_descendant_tree(tmp_path / "tree")
+    worker_pid, child_pid, grandchild_pid = await _wait_host_descendant_tree(
+        sentinel_pid,
+        tmp_path / "tree",
+    )
 
     os.kill(sentinel_pid, signal.SIGKILL)
     try:
@@ -919,7 +907,9 @@ async def test_timeout_waits_for_multilevel_descendants_to_disappear(
     )
     call = asyncio.create_task(renderer.parse_yaml("value: tree\n"))
     sentinel_pid = await _wait_active_pid(renderer)
-    pids = await _wait_recorded_pids(tmp_path / "tree", _ZOMBIE_CHILD_COUNT + 3)
+    await _wait_marker(tmp_path / "tree")
+    pids = _descendants(sentinel_pid)
+    assert len(pids) >= _ZOMBIE_CHILD_COUNT + 4
 
     try:
         with pytest.raises(RendererError) as public_error:

@@ -137,3 +137,8 @@ Feature: Killable L1 YAML and Jinja rendering
     Given an active renderer whose consumer owns process cleanup
     When two close calls run concurrently
     Then close waits for the consumer without touching a reused PGID
+
+  Scenario: Slow capability detection cannot cross the renderer context entry deadline
+    Given Linux capability detection is slower than the renderer wall deadline
+    When entering the renderer async context
+    Then context entry times out responsively without spawning a worker

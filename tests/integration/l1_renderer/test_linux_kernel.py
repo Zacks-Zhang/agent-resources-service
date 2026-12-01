@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import unittest
 from pathlib import Path
 
@@ -14,6 +15,15 @@ from ars.plugin_runtime.l1.renderer.reaper import detect_pid1_reaper
 
 _NONROOT_ID = 1000
 _READINESS_NONCE_LENGTH = 32
+
+
+def _fd_count() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+def _children() -> list[int]:
+    path = f"/proc/{os.getpid()}/task/{os.getpid()}/children"
+    return sorted(int(value) for value in Path(path).read_text(encoding="ascii").split())
 
 
 @pytest.mark.skipif(os.uname().sysname != "Linux", reason="real Linux kernel check")
@@ -36,15 +46,51 @@ def test_linux_rlimits_and_seccomp_report_are_enforced() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.uname().sysname != "Linux", reason="Linux sandbox gate")
-async def test_linux_sandbox_installation_failure_is_fail_closed() -> None:
+async def test_linux_sandbox_installation_failure_is_fail_closed(tmp_path: Path) -> None:
     expect_failure = os.environ.get("ARS_EXPECT_SANDBOX_UNAVAILABLE") == "1"
-    async with L1Renderer() as renderer:
-        if expect_failure:
-            with pytest.raises(RendererError) as error:
+    marker = tmp_path / "no-init-worker-ran"
+    worker_command = (
+        sys.executable,
+        "-c",
+        "from pathlib import Path\n" + f"Path({str(marker)!r}).write_text('ran')",
+    )
+    renderer = L1Renderer(
+        _worker_command=worker_command if expect_failure else None,
+    )
+    baseline_children = _children()
+    baseline_fds = _fd_count()
+    if expect_failure:
+        with pytest.raises(RendererError) as error:
+            async with renderer:
                 await renderer.parse_yaml("value: must-not-run\n")
-            assert error.value.code is ErrorCode.UNAVAILABLE
-        else:
+        assert error.value.code is ErrorCode.UNAVAILABLE
+        assert not marker.exists()
+        assert _children() == baseline_children
+        assert _fd_count() == baseline_fds
+        await renderer.close()
+    else:
+        async with renderer:
             assert await renderer.parse_yaml("value: allowed\n") == {"value": "allowed"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.uname().sysname != "Linux", reason="Linux sandbox gate")
+async def test_linux_worker_sandbox_failure_is_fail_closed() -> None:
+    if os.environ.get("ARS_EXPECT_WORKER_SANDBOX_UNAVAILABLE") != "1":
+        raise unittest.SkipTest("requires a Linux profile that breaks worker sandbox setup")
+    baseline_children = _children()
+    baseline_fds = _fd_count()
+    renderer = L1Renderer()
+
+    with pytest.raises(RendererError) as error:
+        await renderer.parse_yaml("value: must-not-run\n")
+    await renderer.close()
+
+    assert error.value.code is ErrorCode.UNAVAILABLE
+    assert _children() == baseline_children
+    assert renderer._active_process is None
+    assert renderer._consumer_task is None
+    assert _fd_count() == baseline_fds
 
 
 @pytest.mark.asyncio

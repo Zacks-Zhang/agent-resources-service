@@ -166,7 +166,11 @@ def test_initializer_combines_real_control_results(
         file_open_after_init_blocked=False,
         pid1_reaper=True,
     )
-    monkeypatch.setattr(sandbox, "detect_sandbox_capabilities", lambda: base)
+    monkeypatch.setattr(
+        sandbox,
+        "detect_sandbox_capabilities",
+        lambda **kwargs: base,
+    )
     monkeypatch.setattr(sandbox, "apply_resource_limits", lambda limits: None)
     monkeypatch.setattr(sandbox, "apply_no_new_privs", lambda: True)
     monkeypatch.setattr(sandbox, "apply_seccomp_filter", lambda: True)
@@ -180,6 +184,23 @@ def test_initializer_combines_real_control_results(
     assert result.seccomp
     assert result.network_isolation
     assert result.pid1_reaper
+
+
+def test_worker_execution_namespace_cannot_be_replaced_by_host_pid1_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sandbox.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(sandbox, "execution_namespace_ready", lambda: False)
+    host_capability = sandbox.detect_pid1_reaper()
+    monkeypatch.setattr(sandbox, "detect_pid1_reaper", lambda: replace(host_capability, ready=True))
+
+    report_capability = sandbox.detect_sandbox_capabilities()
+    worker_capability = sandbox.detect_sandbox_capabilities(
+        require_execution_namespace=True,
+    )
+
+    assert report_capability.pid1_reaper
+    assert not worker_capability.pid1_reaper
 
 
 def test_production_ready_requires_every_linux_control() -> None:

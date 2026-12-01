@@ -9,6 +9,7 @@ import signal
 import struct
 import sys
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -210,55 +211,51 @@ def test_bind_and_kill_owned_group_fail_closed(monkeypatch: pytest.MonkeyPatch) 
     assert owner.keeper_pid == _KEEPER_PID
     assert owner.keeper_pidfd == _PIDFD
 
-    kill_calls: list[tuple[int, int]] = []
+    signal_calls: list[tuple[int, int]] = []
     monkeypatch.setattr(
         group_module.os,
-        "killpg",
-        lambda pgid, sig: kill_calls.append((pgid, sig)),
+        "pidfd_send_signal",
+        lambda pidfd, sig: signal_calls.append((pidfd, sig)),
+        raising=False,
     )
+    owner.keeper_pidfd = _PIDFD + 1
     kill_owned_process_group(owner)
     kill_owned_process_group(owner)
-    assert kill_calls == [(_SENTINEL_PID, signal.SIGKILL)]
+    assert signal_calls == [(_PIDFD + 1, signal.SIGKILL), (_PIDFD, signal.SIGKILL)]
     owner.close()
     owner.close()
     assert owner.closed
-
-    missing = _owner(pid=_KEEPER_PID, pidfd=_PIDFD)
-    monkeypatch.setattr(
-        group_module.os,
-        "killpg",
-        lambda pgid, sig: (_ for _ in ()).throw(ProcessLookupError()),
-    )
-    kill_owned_process_group(missing)
-    assert missing.signal_sent
 
     closed = _owner(pid=323, pidfd=_PIDFD)
     closed.closed = True
     with pytest.raises(ProcessGroupCleanupError):
         kill_owned_process_group(closed)
 
+    monkeypatch.setattr(group_module.os, "pidfd_send_signal", None, raising=False)
+    with pytest.raises(ProcessGroupCleanupError):
+        kill_owned_process_group(_owner(pidfd=_PIDFD))
     monkeypatch.setattr(
         group_module.os,
-        "killpg",
-        lambda pgid, sig: (_ for _ in ()).throw(PermissionError()),
+        "pidfd_send_signal",
+        lambda pidfd, sig: (_ for _ in ()).throw(PermissionError()),
+        raising=False,
     )
     with pytest.raises(ProcessGroupCleanupError):
         kill_owned_process_group(_owner(pidfd=_PIDFD))
     os.close(write_fd)
 
 
-def test_linux_group_wait_polls_until_process_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
-    outcomes: list[BaseException | None] = [None, ProcessLookupError()]
-
-    def inspect_group(pgid: int, sig: int) -> None:
-        assert (pgid, sig) == (_SENTINEL_PID, 0)
-        outcome = outcomes.pop(0)
-        if outcome is not None:
-            raise outcome
-
+def test_linux_group_wait_uses_presence_without_numeric_pgid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def run() -> None:
         monkeypatch.setattr(group_module.sys, "platform", "linux")
-        monkeypatch.setattr(group_module.os, "killpg", inspect_group)
+
+        def unexpected_probe(pgid: int, sig: int) -> None:
+            del pgid, sig
+            raise AssertionError("Linux cleanup must not inspect a numeric PGID")
+
+        monkeypatch.setattr(group_module.os, "killpg", unexpected_probe)
         read_fd, write_fd = os.pipe()
         os.close(write_fd)
         try:
@@ -267,26 +264,106 @@ def test_linux_group_wait_polls_until_process_lookup(monkeypatch: pytest.MonkeyP
         finally:
             os.close(read_fd)
 
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        owner = _owner(pid=_SENTINEL_PID, presence_fd=read_fd, pidfd=_PIDFD)
+        owner.execution_namespace_inode = 55
+
+        async def namespace_gone(inode: int, timeout_seconds: float) -> bool:
+            del inode, timeout_seconds
+            return True
+
+        monkeypatch.setattr(group_module, "_wait_execution_namespace_gone", namespace_gone)
+        try:
+            assert await wait_process_group_gone(owner, timeout_seconds=0.1)
+        finally:
+            os.close(read_fd)
+
+        read_fd, write_fd = os.pipe()
+        try:
+            owner = _owner(pid=_SENTINEL_PID, presence_fd=read_fd, pidfd=_PIDFD)
+            assert not await wait_process_group_gone(owner, timeout_seconds=0)
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
     asyncio.run(run())
 
 
-def test_linux_group_wait_times_out_and_rejects_inspection_errors(
+def test_execution_namespace_membership_wait_is_read_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def run() -> None:
-        monkeypatch.setattr(group_module.sys, "platform", "linux")
-        monkeypatch.setattr(group_module.os, "killpg", lambda pgid, sig: None)
-        assert not await wait_process_group_gone(_owner(pidfd=_PIDFD), timeout_seconds=0)
+    class Entry:
+        def __init__(self, name: str, path: str) -> None:
+            self.name = name
+            self.path = path
 
-        monkeypatch.setattr(
-            group_module.os,
-            "killpg",
-            lambda pgid, sig: (_ for _ in ()).throw(PermissionError()),
+    class Entries:
+        def __init__(self, values: list[Entry]) -> None:
+            self.values = values
+
+        def __enter__(self) -> list[Entry]:
+            return self.values
+
+        def __exit__(self, *args: object) -> None:
+            del args
+
+    entries = [
+        Entry("self", "/proc/self"),
+        Entry("9", "/proc/9"),
+        Entry("10", "/proc/10"),
+        Entry("11", "/proc/11"),
+    ]
+    scans = 0
+    original_stat = group_module.os.stat
+
+    def inspect(
+        path: str,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> object:
+        if path == "/proc/9/ns/pid":
+            return SimpleNamespace(st_ino=44)
+        if path == "/proc/10/ns/pid":
+            raise OSError(path)
+        if path == "/proc/11/ns/pid":
+            return SimpleNamespace(st_ino=55)
+        return original_stat(
+            path,
+            dir_fd=dir_fd,
+            follow_symlinks=follow_symlinks,
         )
-        with pytest.raises(ProcessGroupCleanupError, match="could not be inspected"):
-            await wait_process_group_gone(_owner(pidfd=_PIDFD), timeout_seconds=0)
 
-    asyncio.run(run())
+    def scan(path: str) -> Entries:
+        nonlocal scans
+        scans += 1
+        assert path == "/proc"
+        return Entries(entries if scans == 1 else entries[:1])
+
+    monkeypatch.setattr(group_module.os, "scandir", scan)
+    monkeypatch.setattr(group_module.os, "stat", inspect)
+    assert asyncio.run(group_module._wait_execution_namespace_gone(55, 0.1))
+
+    monkeypatch.setattr(
+        group_module.os,
+        "scandir",
+        lambda path: Entries(entries),
+    )
+    monkeypatch.setattr(
+        group_module.os,
+        "stat",
+        lambda path, *args, **kwargs: SimpleNamespace(st_ino=55),
+    )
+    assert not asyncio.run(group_module._wait_execution_namespace_gone(55, 0))
+
+    monkeypatch.setattr(
+        group_module.os,
+        "scandir",
+        lambda path: (_ for _ in ()).throw(OSError(path)),
+    )
+    with pytest.raises(ProcessGroupCleanupError, match="membership"):
+        asyncio.run(group_module._wait_execution_namespace_gone(55, 0))
 
 
 def test_linux_group_cleanup_requires_pidfd(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -374,6 +451,72 @@ def test_sentinel_authorization_requires_one_byte(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
+async def test_startup_deadline_and_linux_anchor_gate_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    with pytest.raises(TimeoutError, match="exceeded"):
+        process_module._require_startup_deadline(loop.time())
+
+    monkeypatch.setattr(process_module.sys, "platform", "linux")
+    with pytest.raises(OSError, match="anchors disappeared"):
+        process_module._require_startup_anchors(_owner(pidfd=None))
+    with pytest.raises(OSError, match="anchors disappeared"):
+        process_module._require_startup_anchors(_owner(pidfd=_PIDFD, keeper_pidfd=None))
+
+    liveness = iter((False, True, False))
+    monkeypatch.setattr(process_module, "_pidfd_is_live", lambda fd: next(liveness))
+    with pytest.raises(OSError, match="anchors disappeared"):
+        process_module._require_startup_anchors(_owner(pidfd=_PIDFD, keeper_pidfd=_PIDFD + 1))
+    with pytest.raises(OSError, match="anchors disappeared"):
+        process_module._require_startup_anchors(_owner(pidfd=_PIDFD, keeper_pidfd=_PIDFD + 1))
+    monkeypatch.setattr(process_module, "_pidfd_is_live", lambda fd: True)
+    process_module._require_startup_anchors(_owner(pidfd=_PIDFD, keeper_pidfd=_PIDFD + 1))
+
+
+def test_pidfd_signal_api_lookup_fallback_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(group_module.os, "pidfd_send_signal", None, raising=False)
+    monkeypatch.setattr(group_module.platform, "machine", lambda: "mips")
+    with pytest.raises(ProcessGroupCleanupError, match="pidfd_send_signal"):
+        group_module._send_pidfd_signal(_PIDFD)
+
+    class FakeLibc:
+        def __init__(self, result: int) -> None:
+            self.result = result
+
+        def syscall(self, *args: object) -> int:
+            del args
+            return self.result
+
+    monkeypatch.setattr(group_module.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(
+        group_module.ctypes,
+        "CDLL",
+        lambda *args, **kwargs: FakeLibc(0),
+    )
+    group_module._send_pidfd_signal(_PIDFD)
+
+    monkeypatch.setattr(
+        group_module.ctypes,
+        "CDLL",
+        lambda *args, **kwargs: FakeLibc(-1),
+    )
+    monkeypatch.setattr(group_module.ctypes, "get_errno", lambda: errno.EPERM)
+    with pytest.raises(ProcessGroupCleanupError, match="could not be killed"):
+        group_module._send_pidfd_signal(_PIDFD)
+
+    monkeypatch.setattr(
+        group_module.os,
+        "pidfd_send_signal",
+        lambda pidfd, signum: (_ for _ in ()).throw(ProcessLookupError()),
+        raising=False,
+    )
+    group_module._send_pidfd_signal(_PIDFD)
+
+
+@pytest.mark.asyncio
 async def test_startup_report_validates_keeper_pid_and_worker_marker() -> None:
     deadline = asyncio.get_running_loop().time() + 1
     read_fd, write_fd = os.pipe()
@@ -411,7 +554,56 @@ async def test_startup_report_validates_keeper_pid_and_worker_marker() -> None:
     os.close(read_fd)
 
 
-def test_keeper_loss_with_live_presence_fails_closed_without_group_probe(
+@pytest.mark.asyncio
+async def test_keeper_pidfd_binding_precedes_proc_identity_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    owner = _owner(pidfd=_PIDFD)
+    deadline = asyncio.get_running_loop().time() + 1
+
+    monkeypatch.setattr(process_module.sys, "platform", "linux")
+    monkeypatch.setattr(
+        process_module,
+        "bind_keeper_process_group",
+        lambda selected, pid: events.append(f"bind:{selected is owner}:{pid}"),
+    )
+    monkeypatch.setattr(
+        process_module,
+        "_require_startup_deadline",
+        lambda selected: events.append(f"deadline:{selected}"),
+    )
+    monkeypatch.setattr(
+        process_module,
+        "_require_startup_anchors",
+        lambda selected: events.append(f"anchors:{selected is owner}"),
+    )
+    monkeypatch.setattr(
+        process_module,
+        "verify_execution_namespace_init",
+        lambda pid: events.append(f"verify:{pid}"),
+    )
+    monkeypatch.setattr(
+        process_module,
+        "execution_namespace_inode",
+        lambda pid: events.append(f"inode:{pid}") or _PIDFD,
+    )
+
+    process_module._bind_and_verify_startup_anchors(owner, _KEEPER_PID, deadline)
+
+    assert events == [
+        f"bind:True:{_KEEPER_PID}",
+        f"deadline:{deadline}",
+        "anchors:True",
+        f"verify:{_KEEPER_PID}",
+        f"inode:{_KEEPER_PID}",
+        f"deadline:{deadline}",
+        "anchors:True",
+        f"deadline:{deadline}",
+    ]
+
+
+def test_keeper_loss_waits_for_namespace_descendants_without_group_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     read_fd, write_fd = os.pipe()
@@ -425,11 +617,9 @@ def test_keeper_loss_with_live_presence_fails_closed_without_group_probe(
         lambda pgid, signum: pgid_calls.append((pgid, signum)),
     )
     try:
-        with pytest.raises(ProcessGroupCleanupError, match="leader and keeper disappeared"):
-            kill_owned_process_group(owner)
-        assert owner.group_identity_unknown
-        with pytest.raises(ProcessGroupCleanupError, match="no longer trustworthy"):
-            asyncio.run(wait_process_group_gone(owner, timeout_seconds=0))
+        kill_owned_process_group(owner)
+        assert owner.namespace_owner_destroyed
+        assert not asyncio.run(wait_process_group_gone(owner, timeout_seconds=0))
         assert pgid_calls == []
     finally:
         os.close(read_fd)
@@ -452,14 +642,100 @@ def test_keeper_loss_with_presence_eof_marks_group_absent(
     monkeypatch.setattr(group_module.os, "killpg", unexpected_group_probe)
     try:
         kill_owned_process_group(owner)
-        assert owner.group_known_absent
+        assert owner.namespace_owner_destroyed
+        assert not owner.group_known_absent
         assert not owner.signal_sent
         assert asyncio.run(wait_process_group_gone(owner, timeout_seconds=0))
     finally:
         os.close(read_fd)
 
 
-def test_live_leader_allows_group_kill_after_keeper_loss(
+def test_wait_presence_rejects_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        read_fd, write_fd = os.pipe()
+        task = asyncio.create_task(group_module._wait_presence_closed(read_fd, 1))
+        await asyncio.sleep(0)
+        os.write(write_fd, b"x")
+        with pytest.raises(ProcessGroupCleanupError, match="carried data"):
+            await task
+        os.close(read_fd)
+        os.close(write_fd)
+
+    asyncio.run(run())
+
+
+def test_wait_presence_accepts_asynchronous_eof() -> None:
+    async def run() -> None:
+        read_fd, write_fd = os.pipe()
+        task = asyncio.create_task(group_module._wait_presence_closed(read_fd, 1))
+        await asyncio.sleep(0)
+        os.close(write_fd)
+        assert await task
+        os.close(read_fd)
+
+    asyncio.run(run())
+
+
+def test_wait_presence_maps_read_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        read_fd, write_fd = os.pipe()
+        task = asyncio.create_task(group_module._wait_presence_closed(read_fd, 1))
+        await asyncio.sleep(0)
+        monkeypatch.setattr(
+            group_module.os,
+            "read",
+            lambda fd, size: (_ for _ in ()).throw(OSError("read failed")),
+        )
+        os.write(write_fd, b"x")
+        with pytest.raises(ProcessGroupCleanupError, match="pipe failed"):
+            await task
+        os.close(read_fd)
+        os.close(write_fd)
+
+    asyncio.run(run())
+
+
+def test_wait_presence_ignores_duplicate_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        read_fd, write_fd = os.pipe()
+        callback: object = None
+        loop = asyncio.get_running_loop()
+
+        def capture_reader(fd: int, readable: object) -> None:
+            nonlocal callback
+            del fd
+            callback = readable
+
+        async def finish_then_repeat(
+            future: asyncio.Future[bool],
+            timeout: float,
+        ) -> bool:
+            del timeout
+            future.set_result(True)
+            assert callable(callback)
+            callback()
+            return True
+
+        monkeypatch.setattr(loop, "add_reader", capture_reader)
+        monkeypatch.setattr(loop, "remove_reader", lambda fd: None)
+        monkeypatch.setattr(group_module.asyncio, "wait_for", finish_then_repeat)
+        assert await group_module._wait_presence_closed(read_fd, 1)
+        os.close(read_fd)
+        os.close(write_fd)
+
+    asyncio.run(run())
+
+
+def test_group_known_absent_skips_presence_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _owner(presence_fd=-1, pidfd=None)
+    owner.group_known_absent = True
+    monkeypatch.setattr(group_module.sys, "platform", "linux")
+    assert asyncio.run(wait_process_group_gone(owner, timeout_seconds=0))
+
+
+def test_live_leader_uses_pidfd_kill_after_keeper_loss(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     read_fd, write_fd = os.pipe()
@@ -468,18 +744,64 @@ def test_live_leader_allows_group_kill_after_keeper_loss(
         pidfd=_PIDFD,
         keeper_pidfd=_PIDFD + 1,
     )
-    kill_calls: list[tuple[int, int]] = []
+    signal_calls: list[tuple[int, int]] = []
     monkeypatch.setattr(group_module.sys, "platform", "linux")
     monkeypatch.setattr(group_module, "_pidfd_is_live", lambda fd: fd == _PIDFD)
     monkeypatch.setattr(
         group_module.os,
+        "pidfd_send_signal",
+        lambda pidfd, signum: signal_calls.append((pidfd, signum)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        group_module.os,
         "killpg",
-        lambda pgid, signum: kill_calls.append((pgid, signum)),
+        lambda pgid, signum: (_ for _ in ()).throw(
+            AssertionError("Linux cleanup must not use numeric PGID")
+        ),
     )
     try:
         kill_owned_process_group(owner)
-        assert kill_calls == [(owner.sentinel_pid, signal.SIGKILL)]
+        assert signal_calls == [(_PIDFD, signal.SIGKILL)]
         assert owner.signal_sent
+    finally:
+        owner.close()
+        os.close(write_fd)
+
+
+def test_anchor_exit_race_never_falls_back_to_numeric_pgid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    owner = _owner(
+        presence_fd=read_fd,
+        pidfd=_PIDFD,
+        keeper_pidfd=_PIDFD + 1,
+    )
+    liveness = iter((True, True, False, False))
+    signal_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(group_module.sys, "platform", "linux")
+    monkeypatch.setattr(group_module, "_pidfd_is_live", lambda fd: next(liveness))
+    monkeypatch.setattr(
+        group_module.os,
+        "pidfd_send_signal",
+        lambda pidfd, signum: signal_calls.append((pidfd, signum)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        group_module.os,
+        "killpg",
+        lambda pgid, signum: (_ for _ in ()).throw(
+            AssertionError("anchor race must never touch a numeric PGID")
+        ),
+    )
+    try:
+        kill_owned_process_group(owner)
+        assert signal_calls == [
+            (_PIDFD + 1, signal.SIGKILL),
+            (_PIDFD, signal.SIGKILL),
+        ]
+        assert owner.namespace_owner_destroyed
     finally:
         owner.close()
         os.close(write_fd)

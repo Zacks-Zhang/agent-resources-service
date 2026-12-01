@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import errno
 import os
+import platform
 import select
 import signal
 import sys
@@ -12,6 +14,7 @@ from dataclasses import dataclass, field
 GROUP_WAIT_SECONDS = 1.0
 GROUP_POLL_SECONDS = 0.01
 PROCESS_WAIT_SECONDS = 1.0
+_PIDFD_SEND_SIGNAL_SYSCALL = 424
 
 
 class ProcessGroupCleanupError(RuntimeError):
@@ -25,9 +28,10 @@ class ProcessGroupSentinel:
     pidfd: int | None
     keeper_pid: int = -1
     keeper_pidfd: int | None = None
+    execution_namespace_inode: int | None = None
     signal_sent: bool = field(default=False, init=False)
     group_known_absent: bool = field(default=False, init=False)
-    group_identity_unknown: bool = field(default=False, init=False)
+    namespace_owner_destroyed: bool = field(default=False, init=False)
     closed: bool = field(default=False, init=False)
 
     def close(self) -> None:
@@ -104,17 +108,33 @@ def _presence_closed_now(fd: int) -> bool:
         raise ProcessGroupCleanupError("process-group presence pipe failed") from error
 
 
-def _owned_group_may_exist(owner: ProcessGroupSentinel) -> bool:
-    if not sys.platform.startswith("linux"):
-        return not _presence_closed_now(owner.presence_fd)
+def _linux_anchors_live(owner: ProcessGroupSentinel) -> tuple[bool, bool]:
     leader_live = owner.pidfd is not None and _pidfd_is_live(owner.pidfd)
     keeper_live = owner.keeper_pidfd is not None and _pidfd_is_live(owner.keeper_pidfd)
-    if leader_live or keeper_live:
-        return True
-    if _presence_closed_now(owner.presence_fd):
-        return False
-    owner.group_identity_unknown = True
-    raise ProcessGroupCleanupError("process-group leader and keeper disappeared")
+    return leader_live, keeper_live
+
+
+def _send_pidfd_signal(pidfd: int) -> None:
+    sender = getattr(os, "pidfd_send_signal", None)
+    if sender is None and platform.machine().lower() not in {
+        "aarch64",
+        "arm64",
+        "x86_64",
+        "amd64",
+    }:
+        raise ProcessGroupCleanupError("Linux renderer requires pidfd_send_signal support")
+    try:
+        if sender is not None:
+            sender(pidfd, signal.SIGKILL)
+        else:
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.syscall(_PIDFD_SEND_SIGNAL_SYSCALL, pidfd, signal.SIGKILL, None, 0) != 0:
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error))
+    except ProcessLookupError:
+        pass
+    except OSError as error:
+        raise ProcessGroupCleanupError("renderer process anchor could not be killed") from error
 
 
 def kill_owned_process_group(owner: ProcessGroupSentinel) -> None:
@@ -124,23 +144,34 @@ def kill_owned_process_group(owner: ProcessGroupSentinel) -> None:
         raise ProcessGroupCleanupError("process-group owner closed before cleanup")
     if sys.platform.startswith("linux") and owner.pidfd is None:
         raise ProcessGroupCleanupError("Linux process-group leader is not pidfd-bound")
-    if not _owned_group_may_exist(owner):
-        owner.group_known_absent = True
+    if not sys.platform.startswith("linux"):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(owner.sentinel_pid, signal.SIGKILL)
+        owner.signal_sent = True
         return
-    try:
-        os.killpg(owner.sentinel_pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except OSError as error:
-        raise ProcessGroupCleanupError("renderer process group could not be killed") from error
-    owner.signal_sent = True
+    leader_live, keeper_live = _linux_anchors_live(owner)
+    if keeper_live and owner.keeper_pidfd is not None:
+        _send_pidfd_signal(owner.keeper_pidfd)
+    if leader_live and owner.pidfd is not None:
+        _send_pidfd_signal(owner.pidfd)
+    if not leader_live and not keeper_live:
+        owner.namespace_owner_destroyed = True
+    else:
+        after_leader, after_keeper = _linux_anchors_live(owner)
+        if not after_leader and not after_keeper:
+            owner.namespace_owner_destroyed = True
+    owner.signal_sent = leader_live or keeper_live
 
 
 async def _wait_presence_closed(fd: int, timeout_seconds: float) -> bool:
+    if _presence_closed_now(fd):
+        return True
     loop = asyncio.get_running_loop()
     complete = loop.create_future()
 
     def readable() -> None:
+        if complete.done():
+            return
         try:
             chunk = os.read(fd, 1)
             if chunk == b"":
@@ -161,16 +192,29 @@ async def _wait_presence_closed(fd: int, timeout_seconds: float) -> bool:
         loop.remove_reader(fd)
 
 
-async def _wait_linux_process_group_gone(pgid: int, timeout_seconds: float) -> bool:
+async def _wait_execution_namespace_gone(
+    inode: int,
+    timeout_seconds: float,
+) -> bool:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.0, timeout_seconds)
     while True:
         try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return True
+            with os.scandir("/proc") as entries:
+                for entry in entries:
+                    if not entry.name.isdecimal():
+                        continue
+                    try:
+                        if os.stat(f"{entry.path}/ns/pid").st_ino == inode:
+                            break
+                    except OSError:
+                        continue
+                else:
+                    return True
         except OSError as error:
-            raise ProcessGroupCleanupError("process group could not be inspected") from error
+            raise ProcessGroupCleanupError(
+                "execution namespace membership could not be inspected"
+            ) from error
         remaining = deadline - loop.time()
         if remaining <= 0:
             return False
@@ -184,13 +228,20 @@ async def wait_process_group_gone(
 ) -> bool:
     if owner.group_known_absent:
         return True
-    if owner.group_identity_unknown:
-        raise ProcessGroupCleanupError("process-group identity is no longer trustworthy")
     if sys.platform.startswith("linux"):
         if owner.pidfd is None:
             raise ProcessGroupCleanupError("Linux process-group leader is not pidfd-bound")
-        if not await _wait_linux_process_group_gone(owner.sentinel_pid, timeout_seconds):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout_seconds)
+        if not await _wait_presence_closed(owner.presence_fd, timeout_seconds):
             return False
+        if owner.execution_namespace_inode is not None:
+            remaining = max(0.0, deadline - loop.time())
+            return await _wait_execution_namespace_gone(
+                owner.execution_namespace_inode,
+                remaining,
+            )
+        return True
     return await _wait_presence_closed(owner.presence_fd, timeout_seconds)
 
 

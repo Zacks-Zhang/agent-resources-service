@@ -72,7 +72,10 @@ class L1Renderer:
         )
 
     async def __aenter__(self) -> L1Renderer:
-        await self._verify_available()
+        deadline = asyncio.get_running_loop().time() + self.limits.wall_time_seconds
+        await self._verify_available(deadline)
+        if asyncio.get_running_loop().time() >= deadline:
+            raise RendererError(ErrorCode.TIMEOUT)
         return self
 
     async def __aexit__(self, exc_type: object, exc: object, traceback: object) -> None:

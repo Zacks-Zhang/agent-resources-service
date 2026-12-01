@@ -274,6 +274,57 @@ async def test_rf10i_verification_crossing_deadline_maps_to_timeout(
 
 
 @pytest.mark.asyncio
+async def test_rf10h_completed_detection_past_deadline_maps_to_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(availability.platform, "system", lambda: "Linux")
+
+    async def wait_after_completion(
+        tasks: set[asyncio.Task[object]],
+        timeout: float,
+    ) -> tuple[set[asyncio.Task[object]], set[asyncio.Task[object]]]:
+        del timeout
+        for task in tasks:
+            await task
+        return tasks, set()
+
+    monkeypatch.setattr(availability.asyncio, "wait", wait_after_completion)
+    loop = asyncio.get_running_loop()
+    with pytest.raises(RendererError) as error:
+        await availability.resolve_renderer_capability(
+            loop.time() + 0.001,
+            detector=lambda: time.sleep(0.002) or _test_capability(),
+        )
+    assert error.value.code is ErrorCode.TIMEOUT
+
+
+@pytest.mark.asyncio
+async def test_rf10h_completed_verification_past_deadline_maps_to_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(availability.platform, "system", lambda: "Linux")
+
+    async def cross_deadline(
+        operation: object,
+        deadline: float | None,
+    ) -> object:
+        del operation, deadline
+        await asyncio.sleep(0.002)
+        return True
+
+    monkeypatch.setattr(availability, "_bounded_thread", cross_deadline)
+    loop = asyncio.get_running_loop()
+    with pytest.raises(RendererError) as error:
+        await availability.verify_renderer_available(
+            _test_capability(),
+            loop.time() + 0.001,
+            detector=_test_capability,
+            verifier=lambda cached, detector: time.sleep(0.002) or True,
+        )
+    assert error.value.code is ErrorCode.TIMEOUT
+
+
+@pytest.mark.asyncio
 async def test_rf10i_execute_rechecks_deadline_after_async_verification(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

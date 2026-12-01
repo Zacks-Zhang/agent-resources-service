@@ -6,6 +6,7 @@ import platform
 import resource
 from dataclasses import asdict, dataclass
 
+from .execution_namespace import execution_namespace_ready
 from .limits import RendererLimits
 from .reaper import detect_pid1_reaper
 
@@ -74,9 +75,18 @@ def _supports_seccomp() -> bool:
     }
 
 
-def detect_sandbox_capabilities() -> SandboxCapabilities:
+def detect_sandbox_capabilities(
+    *,
+    require_execution_namespace: bool = False,
+) -> SandboxCapabilities:
     linux = platform.system() == "Linux"
-    pid1_reaper = detect_pid1_reaper()
+    execution_ready = execution_namespace_ready()
+    host_pid1_ready = detect_pid1_reaper().ready
+    pid1_ready = (
+        execution_ready
+        if require_execution_namespace and linux
+        else execution_ready or host_pid1_ready
+    )
     seccomp = _supports_seccomp() and hasattr(ctypes, "CDLL")
     return SandboxCapabilities(
         platform=platform.system(),
@@ -91,7 +101,7 @@ def detect_sandbox_capabilities() -> SandboxCapabilities:
         network_isolation=seccomp,
         process_isolation=seccomp,
         file_open_after_init_blocked=seccomp,
-        pid1_reaper=pid1_reaper.ready,
+        pid1_reaper=pid1_ready,
     )
 
 
@@ -213,8 +223,14 @@ def apply_seccomp_filter() -> bool:
     return libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, ctypes.byref(program), 0, 0) == 0
 
 
-def initialize_worker_sandbox(limits: RendererLimits) -> SandboxCapabilities:
-    capabilities = detect_sandbox_capabilities()
+def initialize_worker_sandbox(
+    limits: RendererLimits,
+    *,
+    require_execution_namespace: bool = False,
+) -> SandboxCapabilities:
+    capabilities = detect_sandbox_capabilities(
+        require_execution_namespace=require_execution_namespace,
+    )
     apply_resource_limits(limits)
     no_new_privs = apply_no_new_privs()
     seccomp = apply_seccomp_filter()

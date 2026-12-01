@@ -6,10 +6,12 @@ import os
 import struct
 import sys
 
+from .execution_namespace import execution_namespace_inode, verify_execution_namespace_init
 from .process_group import (
     PROCESS_WAIT_SECONDS,
     ProcessGroupCleanupError,
     ProcessGroupSentinel,
+    _pidfd_is_live,
     bind_keeper_process_group,
     bind_process_group,
     reap_process,
@@ -30,6 +32,39 @@ def _close_descriptors(*descriptors: int | None) -> None:
         if descriptor is not None:
             with contextlib.suppress(OSError):
                 os.close(descriptor)
+
+
+def _require_startup_deadline(deadline: float) -> None:
+    if asyncio.get_running_loop().time() >= deadline:
+        raise TimeoutError("renderer startup exceeded its deadline")
+
+
+def _require_startup_anchors(owner: ProcessGroupSentinel) -> None:
+    if not sys.platform.startswith("linux"):
+        return
+    if (
+        owner.pidfd is None
+        or owner.keeper_pidfd is None
+        or not _pidfd_is_live(owner.pidfd)
+        or not _pidfd_is_live(owner.keeper_pidfd)
+    ):
+        raise OSError("renderer startup process anchors disappeared")
+
+
+def _bind_and_verify_startup_anchors(
+    owner: ProcessGroupSentinel,
+    keeper_pid: int,
+    deadline: float,
+) -> None:
+    bind_keeper_process_group(owner, keeper_pid)
+    _require_startup_deadline(deadline)
+    _require_startup_anchors(owner)
+    verify_execution_namespace_init(keeper_pid)
+    if sys.platform.startswith("linux"):
+        owner.execution_namespace_inode = execution_namespace_inode(keeper_pid)
+    _require_startup_deadline(deadline)
+    _require_startup_anchors(owner)
+    _require_startup_deadline(deadline)
 
 
 async def spawn_owned_worker(
@@ -90,7 +125,8 @@ async def spawn_owned_worker(
         presence_read = None
         owner = bind_process_group(process, presence_owner)
         keeper_pid = await read_keeper_pid(startup_report_read, startup_deadline)
-        bind_keeper_process_group(owner, keeper_pid)
+        _require_startup_deadline(startup_deadline)
+        _bind_and_verify_startup_anchors(owner, keeper_pid, startup_deadline)
         _authorize_sentinel(authorization_write)
         os.close(authorization_write)
         authorization_write = None

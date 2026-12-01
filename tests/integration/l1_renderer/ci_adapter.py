@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import functools
 import os
+import subprocess
 import sys
 from typing import Any
 
 import pytest
 
 from ars.plugin_runtime.l1.renderer import L1Renderer, process_group, sandbox, supervisor
+from ars.plugin_runtime.l1.renderer import process as process_module
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability, detect_pid1_reaper
 
 _SYNTHETIC_PID1 = Pid1ReaperCapability(
@@ -47,7 +49,52 @@ capability = Pid1ReaperCapability(
     monitor_socket_name="ars-l1-pid1-monitor-" + "0" * 32,
 )
 sandbox.detect_pid1_reaper = lambda: capability
+sandbox.execution_namespace_ready = lambda: True
 raise SystemExit(worker.main())
+"""
+
+_NAMESPACE_PROBE = r"""
+import ctypes
+import os
+
+CLONE_NEWNS = 0x00020000
+CLONE_NEWUSER = 0x10000000
+CLONE_NEWPID = 0x20000000
+MS_PRIVATE = 1 << 18
+MS_REC = 1 << 14
+
+
+def unshare(flags):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(flags) != 0:
+        raise OSError(ctypes.get_errno(), "unshare failed")
+
+
+def write_map(path, value):
+    with open(path, "w", encoding="ascii") as stream:
+        stream.write(value)
+
+
+unshare(CLONE_NEWUSER)
+write_map("/proc/self/uid_map", f"0 {os.geteuid()} 1\n")
+write_map("/proc/self/setgroups", "deny")
+write_map("/proc/self/gid_map", f"0 {os.getegid()} 1\n")
+unshare(CLONE_NEWNS)
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None) != 0:
+    raise OSError(ctypes.get_errno(), "private mount failed")
+unshare(CLONE_NEWPID)
+read_fd, write_fd = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(read_fd)
+    os.write(write_fd, f"{os.getpid()}".encode("ascii"))
+    os.close(write_fd)
+    os._exit(0)
+os.close(write_fd)
+assert os.read(read_fd, 32) == b"1"
+os.close(read_fd)
+os.waitpid(pid, 0)
 """
 
 
@@ -65,6 +112,20 @@ def _pidfd_is_available() -> bool:
         return False
     os.close(descriptor)
     return True
+
+
+def _execution_namespace_is_available() -> bool:
+    if not sys.platform.startswith("linux"):
+        return True
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", _NAMESPACE_PROBE],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+        check=False,
+    )
+    return completed.returncode == 0
 
 
 def install_github_actions_pid1_adapter(
@@ -88,6 +149,17 @@ def install_github_actions_pid1_adapter(
 
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
     monkeypatch.setattr(sandbox, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
+    if not _execution_namespace_is_available():
+        monkeypatch.setattr(
+            process_module,
+            "SENTINEL_PROGRAM",
+            process_module.SENTINEL_PROGRAM.replace(
+                "\nenter_execution_namespaces()\n",
+                "\npass\n",
+                1,
+            ),
+        )
+        monkeypatch.setattr(process_module, "verify_execution_namespace_init", lambda pid: None)
 
     async def presence_only_group_gone(
         owner: process_group.ProcessGroupSentinel,
@@ -114,6 +186,12 @@ def install_github_actions_pid1_adapter(
             return True
 
         monkeypatch.setattr(process_group, "_pidfd_is_live", synthetic_pidfd_is_live)
+        monkeypatch.setattr(
+            process_group.os,
+            "pidfd_send_signal",
+            lambda fd, signum: None,
+            raising=False,
+        )
 
     original_init = L1Renderer.__init__
 

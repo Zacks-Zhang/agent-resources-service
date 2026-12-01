@@ -143,7 +143,7 @@ def test_valid_request_supports_all_worker_operations(
 ) -> None:
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: _capabilities(),
+        lambda limits, **kwargs: _capabilities(),
     )
     if operation == "render":
         source = "{{ value }}"
@@ -174,7 +174,7 @@ def test_serve_once_sanitizes_config_and_unexpected_failures(
 ) -> None:
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: _capabilities(),
+        lambda limits, **kwargs: _capabilities(),
     )
     assert _serve_once(io.BytesIO(b"not-json\n")) == FAILURE_EXIT
     invalid = _request_stream(RendererRequest("unknown", source="value"))
@@ -182,7 +182,7 @@ def test_serve_once_sanitizes_config_and_unexpected_failures(
 
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: (_ for _ in ()).throw(RuntimeError("secret stack")),
+        lambda limits, **kwargs: (_ for _ in ()).throw(RuntimeError("secret stack")),
     )
     valid = _request_stream(RendererRequest("parse_yaml", source="value: ok\n"))
     assert _serve_once(valid) == FAILURE_EXIT
@@ -204,7 +204,7 @@ def test_serve_once_maps_memory_failures_to_resource_exhausted(
 ) -> None:
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: _capabilities(),
+        lambda limits, **kwargs: _capabilities(),
     )
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker._handle",
@@ -228,7 +228,7 @@ def test_linux_worker_fails_closed_when_required_controls_are_missing(
     )
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: SandboxCapabilities(
+        lambda limits, **kwargs: SandboxCapabilities(
             platform="Linux",
             machine="aarch64",
             rlimits=True,
@@ -277,7 +277,7 @@ def test_sandbox_installation_exception_is_unavailable(
 ) -> None:
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: (_ for _ in ()).throw(installation_error),
+        lambda limits, **kwargs: (_ for _ in ()).throw(installation_error),
     )
     stream = _request_stream(RendererRequest("parse_yaml", source="value: no\n"))
     assert _serve_once(stream) == 0
@@ -289,7 +289,7 @@ def test_self_test_memory_error_emits_specific_cause(
 ) -> None:
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: _capabilities(),
+        lambda limits, **kwargs: _capabilities(),
     )
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker._consume_memory_until_limited",
@@ -341,7 +341,7 @@ def test_worker_main_dispatch(monkeypatch: pytest.MonkeyPatch, capsysbinary: Any
     stream = _request_stream(RendererRequest("parse_yaml", source="ok: true\n"))
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: _capabilities(),
+        lambda limits, **kwargs: _capabilities(),
     )
     monkeypatch.setattr("sys.stdin", SimpleNamespace(buffer=stream), raising=False)
     assert main([]) == 0
@@ -378,7 +378,7 @@ def test_worker_limit_and_block_helpers(monkeypatch: pytest.MonkeyPatch) -> None
 def test_sandbox_report_uses_runtime_results(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.worker.initialize_worker_sandbox",
-        lambda limits: _capabilities(),
+        lambda limits, **kwargs: _capabilities(),
     )
     results = iter([True, True, True])
     monkeypatch.setattr(

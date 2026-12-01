@@ -82,7 +82,10 @@ def _handle(
 
 def _initialize_sandbox_for_operation(limits: RendererLimits):
     try:
-        capabilities = initialize_worker_sandbox(limits)
+        capabilities = initialize_worker_sandbox(
+            limits,
+            require_execution_namespace=True,
+        )
     except (OSError, ValueError) as error:
         code = (
             ErrorCode.RESOURCE_EXHAUSTED

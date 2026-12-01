@@ -41,6 +41,7 @@ from ars.plugin_runtime.l1.renderer.supervisor import _Job
 
 _STRICT_NOFILE_SOFT = 8
 _NONROOT_ID = 1000
+_MIN_HEARTBEATS = 2
 
 
 @pytest.fixture
@@ -391,7 +392,7 @@ def sandbox_failure_given(l1_state: dict[str, Any]) -> None:
 import sys
 from ars.plugin_runtime.l1.renderer import sandbox, worker
 sandbox.platform.system = lambda: "Linux"
-worker.initialize_worker_sandbox = lambda limits: sandbox.SandboxCapabilities(
+worker.initialize_worker_sandbox = lambda limits, **kwargs: sandbox.SandboxCapabilities(
     platform="Linux",
     machine="aarch64",
     rlimits=False,
@@ -1208,3 +1209,88 @@ def close_owner_clean(l1_state: dict[str, Any]) -> None:
     assert l1_state["close_owner_error"] is ErrorCode.UNAVAILABLE
     assert l1_state["close_owner_active"] is False
     assert l1_state["close_owner_stale_calls"] == []
+
+
+@given("Linux capability detection is slower than the renderer wall deadline")
+def slow_context_detection(l1_state: dict[str, Any]) -> None:
+    l1_state["context_entry_probe"] = {
+        "detection_seconds": 0.08,
+        "wall_time_seconds": 0.01,
+    }
+
+
+@when("entering the renderer async context")
+def enter_renderer_context(
+    monkeypatch: pytest.MonkeyPatch,
+    l1_state: dict[str, Any],
+) -> None:
+    probe = l1_state["context_entry_probe"]
+    cached = reaper_module.Pid1ReaperCapability(
+        True,
+        True,
+        "test-init",
+        "test-init",
+        "/usr/bin/test-init",
+        10,
+        20,
+        0o100755,
+        0,
+        30,
+        40,
+        readiness_nonce="0" * 32,
+    )
+
+    def slow_detector() -> reaper_module.Pid1ReaperCapability:
+        time.sleep(probe["detection_seconds"])
+        return cached
+
+    spawn_calls = 0
+
+    async def unexpected_spawn(*args: object, **kwargs: object) -> object:
+        nonlocal spawn_calls
+        del args, kwargs
+        spawn_calls += 1
+        raise AssertionError("context entry timeout must precede worker spawn")
+
+    monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(supervisor, "detect_pid1_reaper", slow_detector)
+    monkeypatch.setattr(supervisor, "spawn_owned_worker", unexpected_spawn)
+
+    async def run() -> None:
+        renderer = L1Renderer(RendererLimits(wall_time_seconds=probe["wall_time_seconds"]))
+        baseline_fds = _fd_count()
+        heartbeat_ticks = 0
+        stop = asyncio.Event()
+
+        async def heartbeat() -> None:
+            nonlocal heartbeat_ticks
+            while not stop.is_set():
+                heartbeat_ticks += 1
+                await asyncio.sleep(0.002)
+
+        beat = asyncio.create_task(heartbeat())
+        try:
+            with pytest.raises(RendererError) as error:
+                await asyncio.wait_for(renderer.__aenter__(), timeout=0.5)
+            observed = {
+                "code": error.value.code,
+                "heartbeat_ticks": heartbeat_ticks,
+                "fd_delta": _fd_count() - baseline_fds,
+            }
+        finally:
+            stop.set()
+            await beat
+            await renderer.close()
+        l1_state["context_entry_observation"] = observed
+
+    asyncio.run(run())
+    l1_state["context_entry_spawn_calls"] = spawn_calls
+
+
+@then("context entry times out responsively without spawning a worker")
+def slow_context_detection_times_out(l1_state: dict[str, Any]) -> None:
+    observed = l1_state["context_entry_observation"]
+    assert observed["code"] is ErrorCode.TIMEOUT
+    assert observed["heartbeat_ticks"] >= _MIN_HEARTBEATS
+    assert observed["fd_delta"] == 0
+    assert l1_state["context_entry_spawn_calls"] == 0
