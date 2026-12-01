@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import platform
 import signal
 import sys
@@ -262,8 +261,7 @@ class L1Renderer:
         task = self._consumer_task
         if task is None:
             return
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(task, return_exceptions=True)
         self._consumer_task = None
         self._active_process = None
 
@@ -276,6 +274,8 @@ class L1Renderer:
         await self._verify_available(deadline)
         if asyncio.get_running_loop().time() >= deadline:
             raise RendererError(ErrorCode.TIMEOUT)
+        if job.abort.is_set() or job.future.done():
+            raise RendererError(ErrorCode.UNAVAILABLE)
         self._require_open()
         identity_fd = self._pid1_reaper.identity_fd if self._pid1_reaper is not None else None
         environment = {

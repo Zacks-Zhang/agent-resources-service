@@ -299,6 +299,34 @@ async def test_rf10i_execute_rechecks_deadline_after_async_verification(
 
 
 @pytest.mark.asyncio
+async def test_rf10i_cancellation_during_verification_never_spawns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    renderer = L1Renderer()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_verification(deadline: float | None = None) -> None:
+        del deadline
+        started.set()
+        await release.wait()
+
+    async def unexpected_spawn(*args: object, **kwargs: object) -> object:
+        raise AssertionError(f"cancelled job must not spawn: {args} {kwargs}")
+
+    monkeypatch.setattr(renderer, "_verify_available", slow_verification)
+    monkeypatch.setattr(supervisor.asyncio, "create_subprocess_exec", unexpected_spawn)
+    operation = asyncio.create_task(renderer.parse_yaml("value: cancelled\n"))
+    await started.wait()
+    operation.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await operation
+    release.set()
+
+    await renderer.close()
+
+
+@pytest.mark.asyncio
 async def test_rf10e_live_deadline_still_spawns_after_pid1_verification(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -164,3 +164,35 @@ async def test_rf10f_public_close_does_not_leak_consumer_cleanup_error() -> None
     assert rejected.value.code is ErrorCode.UNAVAILABLE
     assert renderer._active_process is None
     assert renderer._consumer_task is None
+
+
+@pytest.mark.asyncio
+async def test_rf10i_cancelled_close_is_propagated_and_remains_retryable() -> None:
+    renderer = L1Renderer()
+    loop = asyncio.get_running_loop()
+    job = _Job(
+        request=RendererRequest("parse_yaml", source="value: ok\n"),
+        future=loop.create_future(),
+        queue_deadline=loop.time() + 1,
+        execution_deadline=loop.time() + 1,
+    )
+    renderer._active_job = job
+    renderer._active_process = cast(Any, SimpleNamespace(pid=4242))
+    started = asyncio.Event()
+
+    async def consumer_waits_for_cleanup() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    renderer._consumer_task = asyncio.create_task(consumer_waits_for_cleanup())
+    first_close = asyncio.create_task(renderer.close())
+    await started.wait()
+    first_close.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first_close
+
+    assert renderer._consumer_task is not None
+    assert renderer._active_process is not None
+    await renderer.close()
+    assert renderer._consumer_task is None
+    assert renderer._active_process is None
