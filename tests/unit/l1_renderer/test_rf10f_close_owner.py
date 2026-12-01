@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+import asyncio
+import signal
+import sys
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+
+from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
+from ars.plugin_runtime.l1.renderer import process as process_module
+from ars.plugin_runtime.l1.renderer.request import RendererRequest
+from ars.plugin_runtime.l1.renderer.supervisor import _Job
+
+
+@pytest.mark.asyncio
+async def test_rf10f_close_waits_for_consumer_without_touching_reused_pgid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    renderer = L1Renderer()
+    loop = asyncio.get_running_loop()
+    job = _Job(
+        request=RendererRequest("parse_yaml", source="value: ok\n"),
+        future=loop.create_future(),
+        queue_deadline=loop.time() + 1,
+        execution_deadline=loop.time() + 1,
+    )
+    renderer._active_job = job
+    renderer._active_process = cast(Any, SimpleNamespace(pid=4242))
+    started = asyncio.Event()
+    release = asyncio.Event()
+    kill_calls: list[tuple[int, int]] = []
+
+    async def consumer_owns_cleanup() -> None:
+        started.set()
+        await release.wait()
+        renderer._active_process = None
+
+    def unexpected_stale_kill(pgid: int, sig: int) -> None:
+        kill_calls.append((pgid, sig))
+        raise AssertionError("close touched a PGID after consumer cleanup")
+
+    renderer._consumer_task = asyncio.create_task(consumer_owns_cleanup())
+    monkeypatch.setattr(process_module.os, "killpg", unexpected_stale_kill)
+    first_close = asyncio.create_task(renderer.close())
+    second_close = asyncio.create_task(renderer.close())
+    await started.wait()
+    release.set()
+    await asyncio.gather(first_close, second_close)
+
+    with pytest.raises(RendererError) as rejected:
+        await job.future
+    assert rejected.value.code is ErrorCode.UNAVAILABLE
+    assert renderer._active_process is None
+    assert kill_calls == []
+
+
+@pytest.mark.asyncio
+async def test_rf10f_active_close_has_one_kill_owner_and_no_internal_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = "import sys,time; sys.stdin.buffer.readline(); time.sleep(30)"
+    renderer = L1Renderer(_worker_command=(sys.executable, "-c", worker))
+    call = asyncio.create_task(renderer.parse_yaml("value: ok\n"))
+    for _ in range(200):
+        process = renderer._active_process
+        if process is not None:
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError("worker did not become active")
+
+    worker_pid = process.pid
+    kill_calls: list[tuple[int, int]] = []
+    original_killpg = process_module.os.killpg
+
+    def recording_killpg(pgid: int, sig: int) -> None:
+        if sig == signal.SIGKILL:
+            kill_calls.append((pgid, sig))
+        original_killpg(pgid, sig)
+
+    monkeypatch.setattr(process_module.os, "killpg", recording_killpg)
+    await renderer.close()
+    with pytest.raises(RendererError) as rejected:
+        await call
+    await renderer.close()
+
+    assert rejected.value.code is ErrorCode.UNAVAILABLE
+    assert renderer._active_process is None
+    assert kill_calls == [(worker_pid, signal.SIGKILL)]
+    with pytest.raises(ProcessLookupError):
+        original_killpg(worker_pid, 0)

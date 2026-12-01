@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import platform
 import stat
 from collections.abc import Callable
@@ -30,6 +31,8 @@ TRUSTED_PID1_DIRECTORIES = frozenset(
         "/command",
     }
 )
+PID1_IDENTITY_FD_ENV = "ARS_L1_RENDERER_PID1_IDENTITY_FD"
+_PID1_STARTTIME_FIELD_INDEX = 19
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,9 +46,13 @@ class Pid1ReaperCapability:
     inode: int | None = None
     mode: int | None = None
     uid: int | None = None
+    pid_namespace_inode: int | None = None
+    pid1_starttime: int | None = None
+    source: str | None = None
+    identity_fd: int | None = None
 
     @property
-    def identity(self) -> tuple[str, int, int, int, int] | None:
+    def identity(self) -> tuple[str, int, int, int, int, int, int] | None:
         if (
             not self.ready
             or self.executable_path is None
@@ -53,6 +60,8 @@ class Pid1ReaperCapability:
             or self.inode is None
             or self.mode is None
             or self.uid is None
+            or self.pid_namespace_inode is None
+            or self.pid1_starttime is None
         ):
             return None
         return (
@@ -61,6 +70,8 @@ class Pid1ReaperCapability:
             self.inode,
             self.mode,
             self.uid,
+            self.pid_namespace_inode,
+            self.pid1_starttime,
         )
 
     def as_dict(self) -> dict[str, object]:
@@ -74,6 +85,9 @@ class Pid1ReaperCapability:
             "inode": self.inode,
             "mode": self.mode,
             "uid": self.uid,
+            "pid_namespace_inode": self.pid_namespace_inode,
+            "pid1_starttime": self.pid1_starttime,
+            "source": self.source,
         }
 
 
@@ -92,6 +106,27 @@ class _ExecutableIdentity:
     inode: int
     mode: int
     uid: int
+
+
+def pid_namespace_inode() -> int | None:
+    try:
+        return Path("/proc/self/ns/pid").stat().st_ino
+    except OSError:
+        return None
+
+
+def pid1_starttime() -> int | None:
+    try:
+        value = Path("/proc/1/stat").read_text()
+    except OSError:
+        return None
+    fields = value.rsplit(")", 1)[-1].strip().split()
+    if len(fields) <= _PID1_STARTTIME_FIELD_INDEX:
+        return None
+    try:
+        return int(fields[_PID1_STARTTIME_FIELD_INDEX])
+    except ValueError:
+        return None
 
 
 def known_pid1_reaper(comm: str, argv0: str) -> str | None:
@@ -157,11 +192,18 @@ def detect_pid1_reaper() -> Pid1ReaperCapability:
             pid1_comm="",
             matched_reaper=None,
         )
+    if os.environ.get(PID1_IDENTITY_FD_ENV) is not None:
+        from .launcher import detect_launcher_identity  # noqa: PLC0415
+
+        return detect_launcher_identity()
     identity = _read_pid1_identity()
     executable = _executable_identity(identity.executable)
+    namespace_inode = pid_namespace_inode()
+    starttime = pid1_starttime()
+    ready = executable is not None and namespace_inode is not None and starttime is not None
     return Pid1ReaperCapability(
         required=True,
-        ready=executable is not None,
+        ready=ready,
         pid1_comm=identity.comm,
         matched_reaper=executable.name if executable is not None else None,
         executable_path=executable.path if executable is not None else None,
@@ -169,6 +211,9 @@ def detect_pid1_reaper() -> Pid1ReaperCapability:
         inode=executable.inode if executable is not None else None,
         mode=executable.mode if executable is not None else None,
         uid=executable.uid if executable is not None else None,
+        pid_namespace_inode=namespace_inode,
+        pid1_starttime=starttime,
+        source="proc" if ready else None,
     )
 
 

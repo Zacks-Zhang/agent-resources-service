@@ -119,3 +119,13 @@ def test_slow_revalidation_deadline_scenario() -> None:
 @scenario(FEATURE, "PID1 revalidation before the deadline still executes")
 def test_revalidation_before_deadline_scenario() -> None:
     pass
+
+
+@scenario(FEATURE, "Trusted launcher supplies root PID1 identity to a non-root service")
+def test_trusted_launcher_nonroot_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Active close has one consumer-owned reap")
+def test_active_close_single_owner_scenario() -> None:
+    pass

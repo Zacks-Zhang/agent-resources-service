@@ -16,6 +16,8 @@ from ars.plugin_runtime.l1.renderer.reaper import (
     known_pid1_reaper,
 )
 
+_PID1_STARTTIME = 12345
+
 
 def _raise_missing_exe(self: Path, *, strict: bool = False) -> Path:
     del self, strict
@@ -69,10 +71,12 @@ def test_linux_pid1_detection_uses_proc_identity(monkeypatch: pytest.MonkeyPatch
             "docker-init", str(path), 10, 20, 0o100755, 0
         ),
     )
+    monkeypatch.setattr(reaper_module, "pid_namespace_inode", lambda: 30)
+    monkeypatch.setattr(reaper_module, "pid1_starttime", lambda: 40)
     ready = detect_pid1_reaper()
     assert ready.required and ready.ready
     assert ready.matched_reaper == "docker-init"
-    assert ready.identity == ("/usr/sbin/docker-init", 10, 20, 0o100755, 0)
+    assert ready.identity == ("/usr/sbin/docker-init", 10, 20, 0o100755, 0, 30, 40)
 
     monkeypatch.setattr(
         "ars.plugin_runtime.l1.renderer.reaper._read_pid1_identity",
@@ -104,6 +108,20 @@ def test_pid1_comm_read_error_falls_back_to_empty_identity(
     assert capability.required
     assert not capability.ready
     assert capability.pid1_comm == ""
+
+
+def test_pid1_starttime_parse_accepts_numeric_and_rejects_malformed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def stat_line(value: str) -> str:
+        fields = ["S", *(["0"] * 18), value]
+        return f"1 (init) {' '.join(fields)}"
+
+    monkeypatch.setattr(Path, "read_text", lambda self: stat_line(str(_PID1_STARTTIME)))
+    assert reaper_module.pid1_starttime() == _PID1_STARTTIME
+
+    monkeypatch.setattr(Path, "read_text", lambda self: stat_line("not-an-int"))
+    assert reaper_module.pid1_starttime() is None
 
 
 def test_pid1_cmdline_read_error_preserves_comm(

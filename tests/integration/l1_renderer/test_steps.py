@@ -16,7 +16,7 @@ from typing import Any, cast
 
 import pytest
 from integration.l1_renderer.ci_adapter import github_actions_without_real_reaper
-from integration.l1_renderer.support import run_sandbox_probe
+from integration.l1_renderer.support import run_nonroot_launcher_probe, run_sandbox_probe
 from pytest_bdd import given, parsers, then, when
 
 from ars.plugin_runtime.l1.renderer import (
@@ -27,6 +27,7 @@ from ars.plugin_runtime.l1.renderer import (
     sandbox,
     supervisor,
 )
+from ars.plugin_runtime.l1.renderer import process as process_module
 from ars.plugin_runtime.l1.renderer import reaper as reaper_module
 from ars.plugin_runtime.l1.renderer.reaper import detect_pid1_reaper
 from ars.plugin_runtime.l1.renderer.request import (
@@ -47,6 +48,7 @@ _KNOWN_PID1_REAPERS = {
     "tini",
 }
 _STRICT_NOFILE_SOFT = 8
+_NONROOT_ID = 1000
 
 
 @pytest.fixture
@@ -716,18 +718,20 @@ def spoofed_pid1_given(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(reaper_module.platform, "system", lambda: "Linux")
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
     monkeypatch.setattr(reaper_module, "Path", _SpoofedPid1Path)
+    monkeypatch.setattr(reaper_module, "pid_namespace_inode", lambda: 30)
+    monkeypatch.setattr(reaper_module, "pid1_starttime", lambda: 40)
 
 
 def _queue_renderer() -> L1Renderer:
     worker = (
         sys.executable,
         "-c",
-        "import sys,time; sys.stdin.buffer.readline(); time.sleep(0.15); "
+        "import sys,time; sys.stdin.buffer.readline(); time.sleep(0.8); "
         'sys.stdout.write(\'{"event":"result","value":"ok"}\\n\'); '
         "sys.stdout.flush()",
     )
     return L1Renderer(
-        RendererLimits(queue_capacity=1, queue_wait_seconds=0.1, wall_time_seconds=1.0),
+        RendererLimits(queue_capacity=1, queue_wait_seconds=0.5, wall_time_seconds=1.5),
         _worker_command=worker,
     )
 
@@ -755,18 +759,18 @@ def release_inactive_queue_slot(
         await asyncio.sleep(0)
         if disposition == "expired":
             with pytest.raises(RendererError) as expired:
-                await asyncio.wait_for(inactive, timeout=0.5)
+                await asyncio.wait_for(inactive, timeout=1.0)
             assert expired.value.code is ErrorCode.UNAVAILABLE
         else:
             inactive.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await inactive
-            await asyncio.sleep(0.08)
+            await asyncio.sleep(0.45)
         replacement = asyncio.create_task(renderer.parse_yaml("value: replacement\n"))
         error: ErrorCode | None = None
         result: object = None
         try:
-            result = await asyncio.wait_for(replacement, timeout=1.0)
+            result = await asyncio.wait_for(replacement, timeout=2.0)
         except RendererError as caught:
             error = caught.code
         finally:
@@ -980,3 +984,93 @@ def revalidation_before_deadline_succeeds(l1_state: dict[str, Any]) -> None:
     assert observed["active_process"] is None
     assert observed["leaked_tasks"] == []
     assert observed["fd_delta"] == 0
+
+
+@given("root Linux PID1 and a launcher target UID 1000 GID 1000")
+def trusted_launcher_context(l1_state: dict[str, Any]) -> None:
+    l1_state["launcher_target"] = {"uid": 1000, "gid": 1000}
+
+
+@when("the trusted launcher starts a renderer service")
+def run_trusted_launcher(l1_state: dict[str, Any]) -> None:
+    if os.uname().sysname != "Linux" or os.geteuid() != 0:
+        raise unittest.SkipTest("root Linux PID1 and launcher capabilities are required")
+    target = l1_state["launcher_target"]
+    l1_state["launcher_report"] = run_nonroot_launcher_probe(
+        uid=target["uid"],
+        gid=target["gid"],
+    )
+
+
+@then("the non-root service parses YAML with a launcher-bound identity and no child remains")
+def trusted_launcher_succeeds(l1_state: dict[str, Any]) -> None:
+    report = l1_state["launcher_report"]
+    capability = report["capability"]
+    assert report["uid"] == _NONROOT_ID
+    assert report["gid"] == _NONROOT_ID
+    assert report["groups"] == []
+    assert report["result"] == {"value": "nonroot"}
+    assert report["error"] is None
+    assert report["children_before"] == []
+    assert report["children_after"] == []
+    assert capability["ready"] is True
+    assert capability["source"] == "trusted-launcher"
+
+
+@given("an active renderer whose consumer owns process cleanup")
+def active_renderer_consumer_owner(l1_state: dict[str, Any]) -> None:
+    l1_state["close_owner_probe"] = True
+
+
+@when("two close calls run concurrently")
+def concurrent_close_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    l1_state: dict[str, Any],
+) -> None:
+    assert l1_state["close_owner_probe"] is True
+    stale_calls: list[tuple[int, int]] = []
+
+    async def run() -> None:
+        renderer = L1Renderer()
+        loop = asyncio.get_running_loop()
+        job = _Job(
+            request=RendererRequest("parse_yaml", source="value: ok\n"),
+            future=loop.create_future(),
+            queue_deadline=loop.time() + 1,
+            execution_deadline=loop.time() + 1,
+        )
+        renderer._active_job = job
+        renderer._active_process = cast(Any, SimpleNamespace(pid=4242))
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def consumer_owns_cleanup() -> None:
+            started.set()
+            await release.wait()
+            renderer._active_process = None
+
+        def unexpected_stale_kill(pgid: int, sig: int) -> None:
+            stale_calls.append((pgid, sig))
+            raise AssertionError("close touched a reused PGID")
+
+        renderer._consumer_task = asyncio.create_task(consumer_owns_cleanup())
+        monkeypatch.setattr(process_module.os, "killpg", unexpected_stale_kill)
+        first = asyncio.create_task(renderer.close())
+        second = asyncio.create_task(renderer.close())
+        await started.wait()
+        release.set()
+        await asyncio.gather(first, second)
+        with pytest.raises(RendererError) as rejected:
+            await job.future
+        l1_state["close_owner_error"] = rejected.value.code
+        l1_state["close_owner_active"] = renderer._active_process is not None
+
+    asyncio.run(run())
+    l1_state["close_owner_stale_calls"] = stale_calls
+
+
+@then("close waits for the consumer without touching a reused PGID")
+def close_owner_clean(l1_state: dict[str, Any]) -> None:
+    assert l1_state["close_owner_error"] is ErrorCode.UNAVAILABLE
+    assert l1_state["close_owner_active"] is False
+    assert l1_state["close_owner_stale_calls"] == []

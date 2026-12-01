@@ -70,6 +70,8 @@ def test_spoofed_pid1_name_does_not_override_python_executable(
 ) -> None:
     monkeypatch.setattr(reaper_module.platform, "system", lambda: "Linux")
     monkeypatch.setattr(reaper_module, "Path", _FakePid1Path)
+    monkeypatch.setattr(reaper_module, "pid_namespace_inode", lambda: 30)
+    monkeypatch.setattr(reaper_module, "pid1_starttime", lambda: 40)
 
     capability = reaper_module.detect_pid1_reaper()
 
@@ -97,6 +99,9 @@ async def test_pid1_identity_cache_is_revalidated_before_spawn(
         20,
         0o100755,
         0,
+        30,
+        40,
+        "proc",
     )
     match changed_field:
         case "executable_path":
@@ -146,6 +151,9 @@ async def test_execute_revalidates_pid1_identity_at_the_spawn_boundary(
         20,
         0o100755,
         0,
+        30,
+        40,
+        "proc",
     )
     changed = replace(cached, inode=21)
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")

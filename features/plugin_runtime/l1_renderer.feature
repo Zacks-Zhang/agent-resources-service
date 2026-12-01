@@ -116,3 +116,13 @@ Feature: Killable L1 YAML and Jinja rendering
     Given PID1 identity revalidation finishes before the execution deadline
     When the admitted renderer job attempts execution
     Then the admitted renderer job returns its parse result
+
+  Scenario: Trusted launcher supplies root PID1 identity to a non-root service
+    Given root Linux PID1 and a launcher target UID 1000 GID 1000
+    When the trusted launcher starts a renderer service
+    Then the non-root service parses YAML with a launcher-bound identity and no child remains
+
+  Scenario: Active close has one consumer-owned reap
+    Given an active renderer whose consumer owns process cleanup
+    When two close calls run concurrently
+    Then close waits for the consumer without touching a reused PGID

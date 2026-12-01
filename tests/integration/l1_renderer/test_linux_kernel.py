@@ -5,11 +5,13 @@ import unittest
 
 import pytest
 from integration.l1_renderer.ci_adapter import github_actions_without_real_reaper
-from integration.l1_renderer.support import inspect_linux_sandbox
+from integration.l1_renderer.support import inspect_linux_sandbox, run_nonroot_launcher_probe
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
 from ars.plugin_runtime.l1.renderer.limits import MAX_OPEN_FILES
 from ars.plugin_runtime.l1.renderer.reaper import detect_pid1_reaper
+
+_NONROOT_ID = 1000
 
 
 @pytest.mark.skipif(os.uname().sysname != "Linux", reason="real Linux kernel check")
@@ -65,3 +67,23 @@ async def test_linux_pid1_reaper_gate() -> None:
             raise unittest.SkipTest("PID1 reaper missing without explicit negative expectation")
         async with L1Renderer() as renderer:
             assert await renderer.parse_yaml("value: allowed\n") == {"value": "allowed"}
+
+
+@pytest.mark.skipif(
+    os.uname().sysname != "Linux" or os.geteuid() != 0,
+    reason="root Linux PID1 with a non-root launcher probe is required",
+)
+def test_trusted_launcher_supports_root_pid1_with_nonroot_service() -> None:
+    report = run_nonroot_launcher_probe()
+
+    assert report["uid"] == _NONROOT_ID
+    assert report["gid"] == _NONROOT_ID
+    assert report["groups"] == []
+    assert report["result"] == {"value": "nonroot"}
+    assert report["error"] is None
+    assert report["children_before"] == []
+    assert report["children_after"] == []
+    capability = report["capability"]
+    assert isinstance(capability, dict)
+    assert capability["ready"] is True
+    assert capability["source"] == "trusted-launcher"

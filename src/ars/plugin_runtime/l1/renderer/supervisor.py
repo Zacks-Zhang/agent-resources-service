@@ -21,14 +21,13 @@ from .ipc import (
 from .json_stream import validate_json_bytes
 from .limits import RendererLimits
 from .models import CompiledTemplate, template_digest
-from .process import kill_process_group, reap_process
 from .queue_state import (
     abort_if_cancelled,
     discard_queued,
     fail_queued,
     purge_inactive_queued,
 )
-from .reaper import detect_pid1_reaper, verify_pid1_reaper_identity
+from .reaper import PID1_IDENTITY_FD_ENV, detect_pid1_reaper, verify_pid1_reaper_identity
 from .request import RendererRequest, measure_utf8_text, write_request
 
 
@@ -132,17 +131,12 @@ class L1Renderer:
             self._closed = True
             fail_queued(self._queue)
             active_job = self._active_job
-            process = self._active_process
             if active_job is not None:
                 active_job.abort.set()
                 self._reject(active_job, ErrorCode.UNAVAILABLE)
-            if process is not None:
-                kill_process_group(process)
             if self._consumer_task is not None and self._active_job is None:
                 self._consumer_task.cancel()
             await self._finish_consumer()
-            if process is not None:
-                await reap_process(process)
 
     def _yaml_source(self, source: str | bytes) -> str | bytes:
         if isinstance(source, bytes):
@@ -273,11 +267,15 @@ class L1Renderer:
         self._require_available()
         if asyncio.get_running_loop().time() >= deadline:
             raise RendererError(ErrorCode.TIMEOUT)
+        self._require_open()
+        identity_fd = self._pid1_reaper.identity_fd
         environment = {
             "PYTHONHASHSEED": "0",
             "PYTHONIOENCODING": "utf-8",
             "LANG": "C.UTF-8",
         }
+        if identity_fd is not None:
+            environment[PID1_IDENTITY_FD_ENV] = str(identity_fd)
         process: asyncio.subprocess.Process | None = None
         exchange: asyncio.Task[object] | None = None
         aborted: asyncio.Task[bool] | None = None
@@ -291,6 +289,7 @@ class L1Renderer:
                 close_fds=True,
                 cwd="/",
                 env=environment,
+                pass_fds=(identity_fd,) if identity_fd is not None else (),
             )
             self._active_process = process
             exchange = asyncio.create_task(self._exchange(process, job.request))
