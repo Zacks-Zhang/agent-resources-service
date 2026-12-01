@@ -95,7 +95,7 @@ Feature: Killable L1 YAML and Jinja rendering
   Scenario: Expired and cancelled queue entries release their live slots
     Given an L1 renderer with one active worker and a short queue deadline
     When a queued request expires or is cancelled before admission
-    Then another eligible request immediately uses the released queue slot
+    Then another eligible request uses the released queue capacity
 
   Scenario: Renderer limits preserve stricter inherited soft limits
     Given inherited soft limits are stricter than renderer caps

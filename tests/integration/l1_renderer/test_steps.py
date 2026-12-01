@@ -759,6 +759,8 @@ def release_inactive_queue_slot(
             with pytest.raises(asyncio.CancelledError):
                 await inactive
             await asyncio.sleep(0.45)
+        assert renderer._queue.qsize() == 0
+        assert await asyncio.wait_for(first, timeout=1.5) == "ok"
         replacement = asyncio.create_task(renderer.parse_yaml("value: replacement\n"))
         error: ErrorCode | None = None
         result: object = None
@@ -777,7 +779,7 @@ def release_inactive_queue_slot(
     l1_state["queue_results"] = asyncio.run(run())
 
 
-@then("another eligible request immediately uses the released queue slot")
+@then("another eligible request uses the released queue capacity")
 def inactive_queue_slot_reused(l1_state: dict[str, Any]) -> None:
     assert l1_state["queue_results"] == [
         {"error": None, "result": "ok", "queue_size": 0},
