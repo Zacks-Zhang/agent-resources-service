@@ -100,6 +100,7 @@ def test_rf10f_install_identity_uses_sealed_inheritable_memfd(
     monkeypatch.setattr(launcher.platform, "system", lambda: "Linux")
     monkeypatch.setattr(launcher.os, "memfd_create", create, raising=False)
     monkeypatch.setattr(launcher.fcntl, "fcntl", lambda fd, command, value=0: value)
+    monkeypatch.delenv(reaper.PID1_IDENTITY_FD_ENV, raising=False)
 
     fd = launcher.install_trusted_identity(_capability())
     try:
@@ -109,7 +110,6 @@ def test_rf10f_install_identity_uses_sealed_inheritable_memfd(
         assert os.environ[reaper.PID1_IDENTITY_FD_ENV] == str(fd)
     finally:
         os.close(fd)
-        monkeypatch.delenv(reaper.PID1_IDENTITY_FD_ENV, raising=False)
 
 
 def test_rf10f_install_identity_rejects_platform_budget_and_short_write(
