@@ -140,7 +140,6 @@ def _install_namespace_free_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
             1,
         ),
     )
-    monkeypatch.setattr(process_module, "verify_execution_namespace_init", lambda pid: None)
 
     def synthetic_group_kill(owner: process_group.ProcessGroupSentinel) -> None:
         if owner.signal_sent:
@@ -173,6 +172,8 @@ def install_github_actions_pid1_adapter(
 
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
     monkeypatch.setattr(sandbox, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
+    monkeypatch.setattr(process_module, "verify_execution_namespace_init", lambda pid: None)
+    monkeypatch.setattr(process_module, "execution_namespace_inode", lambda pid: -1)
     if not _execution_namespace_is_available():
         _install_namespace_free_adapter(monkeypatch)
 
