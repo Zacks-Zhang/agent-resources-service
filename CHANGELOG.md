@@ -13,7 +13,7 @@
 - Linux renderer 现在以 `/proc/1/exe` 的 path/device/inode/mode/uid 作为可信 PID 1 身份，每次 spawn 前重验缓存且 worker 在 handle 前 fresh detect；可变 comm/argv 不再授信，无 init、名称伪装或身份变化固定 unavailable。队列过期/取消项会从 live capacity 和 queue accounting 中原子释放，异常清理覆盖缺失 deadline 与 task 创建失败；继承的严格 soft RLIMIT 始终保持，runner 不会放宽父限制。协议要求 Docker 使用 `--init` 或 systemd/等价 reaper。
 - root PID1 与非 root renderer 服务现在通过 trusted launcher：root launcher 在降权前启动并完成 ready 自检的 root identity monitor，把 PID namespace、PID1 starttime、可执行文件 path/device/inode/mode/uid、readiness nonce 和 monitor socket 名称写入 root-owned fully sealed memfd；服务每次重验经 `SO_PEERCRED` 双向 UID 校验和 nonce 绑定连接 monitor，由 monitor fresh 读取 `/proc/1/exe`，因此 PID1 在 namespace/starttime 不变时 exec 也会 fail closed。服务退出关闭 lifetime pipe 后 monitor 退出；不再依赖非 root 服务读取 `/proc/1/exe`，也不回退到 comm/cmdline。
 - active close 改为 consumer/process cleanup 唯一 reap owner：close 只设置 closed/abort、拒绝队列并等待 consumer，不再在 consumer 完成后对旧 process PID/PGID 二次 SIGKILL、wait 或存在性探测；确定性复用、持续复用和并发/重复 close 均不会误杀无关进程组，public close 也不向调用者泄漏内部清理异常。
-- execution deadline 现在在同步 PID1 身份重验前后各校验一次；重验跨过 wall deadline 时在 process/task 创建前固定 timeout 且 zero-spawn，未过期的正常身份重验仍继续执行。
+- execution deadline 现在在 PID1 身份重验前后各校验一次；public 路径只做缓存 readiness 检查，trusted-launcher 的 fresh monitor 往返移到受剩余 deadline 约束的线程，且每个 admitted job 只在 spawn 边界执行一次。慢 monitor 不再阻塞 event loop，跨过 wall deadline 时在 process/task 创建前固定 timeout 且 zero-spawn，未过期的正常重验仍继续执行。
 - GitHub-hosted runner 的真实 PID 1 不属于生产 reaper 时，renderer 行为套件通过仅由 `GITHUB_ACTIONS=true` 启用的 pytest/worker 子进程测试适配继续验证 spawn/kill 与生命周期；适配只合成 capability 的读取来源，生产路径的缓存身份 verifier 保持执行，生产源码无 bypass。依赖真实 PID 1 的宿主断言显式跳过并由显式 Docker `--init`/no-init 证据覆盖。
 
 - 初始化 FastAPI 服务骨架，提供 `GET /health` 健康检查。

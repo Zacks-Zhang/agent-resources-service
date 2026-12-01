@@ -932,6 +932,24 @@ def run_admitted_job_after_revalidation(
         return True
 
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(
+        supervisor,
+        "detect_pid1_reaper",
+        lambda: reaper_module.Pid1ReaperCapability(
+            True,
+            True,
+            "test-init",
+            "test-init",
+            "/usr/bin/test-init",
+            10,
+            20,
+            0o100755,
+            0,
+            30,
+            40,
+            readiness_nonce="0" * 32,
+        ),
+    )
     monkeypatch.setattr(supervisor, "verify_pid1_reaper_identity", slow_identity_verification)
     monkeypatch.setattr(supervisor.asyncio, "create_subprocess_exec", recording_spawn)
 
@@ -949,6 +967,16 @@ def run_admitted_job_after_revalidation(
         baseline_tasks = set(asyncio.all_tasks())
         baseline_fds = _fd_count()
         observed: dict[str, object] = {}
+        heartbeat_ticks = 0
+        stop_heartbeat = asyncio.Event()
+
+        async def heartbeat() -> None:
+            nonlocal heartbeat_ticks
+            while not stop_heartbeat.is_set():
+                heartbeat_ticks += 1
+                await asyncio.sleep(0.002)
+
+        heartbeat_task = asyncio.create_task(heartbeat())
         try:
             await renderer._run_admitted_job(job)
             try:
@@ -957,10 +985,17 @@ def run_admitted_job_after_revalidation(
                 observed["code"] = error.code
             observed.update(
                 active_process=renderer._active_process,
-                leaked_tasks=[task for task in asyncio.all_tasks() if task not in baseline_tasks],
+                leaked_tasks=[
+                    task
+                    for task in asyncio.all_tasks()
+                    if task not in baseline_tasks and task is not heartbeat_task
+                ],
                 fd_delta=_fd_count() - baseline_fds,
+                heartbeat_ticks=heartbeat_ticks,
             )
         finally:
+            stop_heartbeat.set()
+            await heartbeat_task
             await renderer.close()
         l1_state["revalidation_observation"] = observed
 
@@ -968,10 +1003,20 @@ def run_admitted_job_after_revalidation(
     l1_state["revalidation_spawn_calls"] = spawn_calls
 
 
-@then("execution times out before spawning and leaves no process, task, pipe, or FD behind")
+@then("unrelated coroutines stay responsive while execution times out before spawning")
 def slow_revalidation_is_zero_spawn(l1_state: dict[str, Any]) -> None:
     observed = l1_state["revalidation_observation"]
     assert observed["code"] is ErrorCode.TIMEOUT
+    assert l1_state["revalidation_spawn_calls"] == 0
+    assert observed["active_process"] is None
+    assert observed["leaked_tasks"] == []
+    assert observed["fd_delta"] == 0
+    assert cast(int, observed["heartbeat_ticks"]) > 0
+
+
+@then("no process, task, pipe, or FD remains after the timeout")
+def slow_revalidation_left_no_resources(l1_state: dict[str, Any]) -> None:
+    observed = l1_state["revalidation_observation"]
     assert l1_state["revalidation_spawn_calls"] == 0
     assert observed["active_process"] is None
     assert observed["leaked_tasks"] == []

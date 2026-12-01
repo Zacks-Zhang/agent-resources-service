@@ -42,7 +42,7 @@ RendererLimits 是 frozen dataclass，只能从默认上限下调：
 
 | 字段 | 默认/最大 | 语义 |
 |---|---:|---|
-| wall_time_seconds | 2 s | job 从 dequeue 开始的独立 monotonic deadline；排队后的同步预检与 PID1 身份重验消耗同一预算 |
+| wall_time_seconds | 2 s | job 从 dequeue 开始的独立 monotonic deadline；PID1 monitor 往返与身份重验消耗同一预算 |
 | yaml_bytes | 256 KiB | YAML UTF-8 原始字节 |
 | yaml_depth | 32 | event 容器深度 |
 | yaml_nodes | 10000 | event 节点数 |
@@ -92,7 +92,7 @@ supervisor 使用一个有界 asyncio.Queue 和一个消费者。每个 job 有�
 
 父进程只调用 asyncio.create_subprocess_exec(..., start_new_session=True, close_fds=True)。worker 使用隔离 Python -I 启动，cwd 为 /，环境仅保留固定的 locale/hash 设置。
 
-`_execute` 在调用 create_subprocess_exec 前读取并验证 execution_deadline。直接执行缺失 deadline 固定返回 worker_crashed；初次检查已过期或在同步 PID1 身份重验返回后再次检查发现已过期，均固定返回 timeout。第二次检查位于身份重验之后、任何 process/task 创建之前，因此慢身份重验跨过 deadline 也保持 zero-spawn。spawn 成功后，process、exchange、abort waiter、stderr drain、pipe 与 active-process 状态都处于同一无条件 finally 范围；exchange 或 abort task 创建中途异常也会杀进程组、取消任务、关闭 pipe 并清空 active 状态。
+`_execute` 在调用 create_subprocess_exec 前读取并验证 execution_deadline。直接执行缺失 deadline 固定返回 worker_crashed；初次检查已过期或在 PID1 身份重验返回后再次检查发现已过期，均固定返回 timeout。public 请求先做不阻塞的缓存 readiness 检查；真正的 fresh monitor 重验只在 admitted execution 的 spawn 边界执行一次，并在线程中运行最多 1 s 的同步 Unix socket 查询，由同一 execution deadline 限定等待，因此慢或暂停 monitor 不会阻塞 asyncio event loop 上的无关协程，跨过 deadline 仍保持 zero-spawn。身份重验后的 deadline 检查位于任何 process/task 创建之前。spawn 成功后，process、exchange、abort waiter、stderr drain、pipe 与 active-process 状态都处于同一无条件 finally 范围；exchange 或 abort task 创建中途异常也会杀进程组、取消任务、关闭 pipe 并清空 active 状态。
 
 request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。header 最大 16 KiB；part 行格式为 S <bytes> 或 I <bytes>，后接恰好该长度的原始字节。S 可重复分块且允许合法空源 S 0，I 只允许 render 且不能为空，最终以 Z 结束。8 KiB 是编码完成后的最终 S/I payload bytes 上限，不含 part header；source 编码在 UTF-8 codepoint 边界切分，JSON string 按最坏 6 字节转义上界切片，因此非 ASCII source 或 C0 control escape 不会产生超长 part。父进程不创建完整 JSON/UTF-8 copy；render JSON 先做无物化严格预检，再由流式 encoder 重验。header/part 之外的累计 wire bytes 仍受 IPC 总预算约束。
 

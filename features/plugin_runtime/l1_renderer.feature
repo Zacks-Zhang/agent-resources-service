@@ -110,7 +110,8 @@ Feature: Killable L1 YAML and Jinja rendering
   Scenario: Slow PID1 revalidation cannot cross the execution deadline and spawn
     Given PID1 identity revalidation crosses a short execution deadline
     When the admitted renderer job attempts execution
-    Then execution times out before spawning and leaves no process, task, pipe, or FD behind
+    Then unrelated coroutines stay responsive while execution times out before spawning
+    And no process, task, pipe, or FD remains after the timeout
 
   Scenario: PID1 revalidation before the deadline still executes
     Given PID1 identity revalidation finishes before the execution deadline

@@ -8,6 +8,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any
 
+from .availability import verify_renderer_available
 from .errors import ErrorCode, RendererError
 from .execution import cleanup_execution
 from .ipc import (
@@ -67,7 +68,7 @@ class L1Renderer:
         )
 
     async def __aenter__(self) -> L1Renderer:
-        self._require_available()
+        await self._verify_available()
         return self
 
     async def __aexit__(self, exc_type: object, exc: object, traceback: object) -> None:
@@ -75,12 +76,12 @@ class L1Renderer:
         await self.close()
 
     async def parse_yaml(self, source: str | bytes) -> object:
-        self._require_available()
+        self._require_cached_available()
         value = self._yaml_source(source)
         return await self._submit(RendererRequest("parse_yaml", source=value))
 
     async def compile(self, template: str) -> CompiledTemplate:
-        self._require_available()
+        self._require_cached_available()
         self._validate_template_size(template)
         value = await self._submit(RendererRequest("compile", source=template))
         if (
@@ -99,7 +100,7 @@ class L1Renderer:
         )
 
     async def render(self, compiled: CompiledTemplate, input_value: object) -> str:
-        self._require_available()
+        self._require_cached_available()
         if not isinstance(compiled, CompiledTemplate):
             raise RendererError(ErrorCode.INVALID_CONFIG)
         source = compiled._source
@@ -153,13 +154,19 @@ class L1Renderer:
         if self._closed:
             raise RendererError(ErrorCode.UNAVAILABLE)
 
-    def _require_available(self) -> None:
+    def _require_cached_available(self) -> None:
         self._require_open()
-        if platform.system() == "Linux" and not verify_pid1_reaper_identity(
-            self._pid1_reaper,
-            detect_pid1_reaper,
-        ):
+        if platform.system() == "Linux" and not self._pid1_reaper.ready:
             raise RendererError(ErrorCode.UNAVAILABLE)
+
+    async def _verify_available(self, deadline: float | None = None) -> None:
+        self._require_cached_available()
+        await verify_renderer_available(
+            self._pid1_reaper,
+            deadline,
+            detector=detect_pid1_reaper,
+            verifier=verify_pid1_reaper_identity,
+        )
 
     def _validate_template_size(self, source: object) -> None:
         if not isinstance(source, str):
@@ -167,7 +174,7 @@ class L1Renderer:
         measure_utf8_text(source, limit=self.limits.template_bytes)
 
     async def _submit(self, request: RendererRequest) -> object:
-        self._require_available()
+        self._require_cached_available()
         purge_inactive_queued(self._queue)
         if self._queue.full():
             raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
@@ -264,7 +271,7 @@ class L1Renderer:
             raise RendererError(ErrorCode.WORKER_CRASHED)
         if asyncio.get_running_loop().time() >= deadline:
             raise RendererError(ErrorCode.TIMEOUT)
-        self._require_available()
+        await self._verify_available(deadline)
         if asyncio.get_running_loop().time() >= deadline:
             raise RendererError(ErrorCode.TIMEOUT)
         self._require_open()

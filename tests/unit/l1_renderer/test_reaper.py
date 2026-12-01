@@ -149,6 +149,18 @@ def test_pid_namespace_stat_failure_returns_none(monkeypatch: pytest.MonkeyPatch
     assert reaper_module.pid_namespace_inode() is None
 
 
+def test_identity_verifier_rejects_unready_cache_without_detector() -> None:
+    cached = Pid1ReaperCapability(True, False, "missing", None)
+
+    def unexpected_detector() -> Pid1ReaperCapability:
+        raise AssertionError("unready cache must not invoke the detector")
+
+    assert not reaper_module.verify_pid1_reaper_identity(
+        cached,
+        unexpected_detector,
+    )
+
+
 def test_invalid_utf8_comm_is_diagnostic_and_starttime_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
