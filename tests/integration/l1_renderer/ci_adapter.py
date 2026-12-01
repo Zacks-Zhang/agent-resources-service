@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
+import signal
 import subprocess
 import sys
 from typing import Any
@@ -128,6 +130,28 @@ def _execution_namespace_is_available() -> bool:
     return completed.returncode == 0
 
 
+def _install_namespace_free_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        process_module,
+        "SENTINEL_PROGRAM",
+        process_module.SENTINEL_PROGRAM.replace(
+            "\nenter_execution_namespaces()\n",
+            "\npass\n",
+            1,
+        ),
+    )
+    monkeypatch.setattr(process_module, "verify_execution_namespace_init", lambda pid: None)
+
+    def synthetic_group_kill(owner: process_group.ProcessGroupSentinel) -> None:
+        if owner.signal_sent:
+            return
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(owner.sentinel_pid, signal.SIGKILL)
+        owner.signal_sent = True
+
+    monkeypatch.setattr(process_group, "kill_owned_process_group", synthetic_group_kill)
+
+
 def install_github_actions_pid1_adapter(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -150,16 +174,7 @@ def install_github_actions_pid1_adapter(
     monkeypatch.setattr(supervisor, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
     monkeypatch.setattr(sandbox, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
     if not _execution_namespace_is_available():
-        monkeypatch.setattr(
-            process_module,
-            "SENTINEL_PROGRAM",
-            process_module.SENTINEL_PROGRAM.replace(
-                "\nenter_execution_namespaces()\n",
-                "\npass\n",
-                1,
-            ),
-        )
-        monkeypatch.setattr(process_module, "verify_execution_namespace_init", lambda pid: None)
+        _install_namespace_free_adapter(monkeypatch)
 
     async def presence_only_group_gone(
         owner: process_group.ProcessGroupSentinel,

@@ -104,7 +104,7 @@ async def test_rf10f_active_close_has_one_kill_owner_and_no_internal_error(
 
     assert rejected.value.code is ErrorCode.UNAVAILABLE
     assert renderer._active_process is None
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") and not github_actions_without_real_reaper():
         assert kill_calls == []
         assert len(pidfd_calls) == _ANCHOR_SIGNAL_COUNT
         assert all(signum == signal.SIGKILL for _, signum in pidfd_calls)

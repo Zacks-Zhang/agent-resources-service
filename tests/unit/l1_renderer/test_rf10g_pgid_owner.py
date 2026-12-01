@@ -814,7 +814,7 @@ async def test_concurrent_and_repeated_close_observably_reap_once(
     await renderer.close()
 
     assert rejected.value.code is ErrorCode.UNAVAILABLE
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") and not github_actions_without_real_reaper():
         assert kill_calls == []
         assert len(pidfd_calls) == _ANCHOR_SIGNAL_COUNT
         assert all(signum == signal.SIGKILL for _, signum in pidfd_calls)
