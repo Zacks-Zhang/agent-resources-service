@@ -15,14 +15,18 @@ from integration.l1_renderer.ci_adapter import github_actions_without_real_reape
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, RendererLimits
 from ars.plugin_runtime.l1.renderer import execution as execution_module
 from ars.plugin_runtime.l1.renderer import process as process_module
+from ars.plugin_runtime.l1.renderer import process_group as group_module
 from ars.plugin_runtime.l1.renderer.execution import cleanup_execution
-from ars.plugin_runtime.l1.renderer.process import (
+from ars.plugin_runtime.l1.renderer.process_group import (
     ProcessGroupSentinel,
     reap_process,
     wait_process_group_gone,
 )
 
 _DESCENDANT_COUNT = 3
+_MIN_HEARTBEATS = 3
+_PUBLIC_CLEANUP_SECONDS = 2
+_SENTINEL_CHILD_COUNT = 2
 _ZOMBIE_CHILD_COUNT = 32
 
 
@@ -37,6 +41,15 @@ def _children(pid: int) -> list[int]:
         return []
     with open(path, encoding="ascii") as stream:
         return [int(value) for value in stream.read().split()]
+
+
+def _command_line(pid: int) -> str:
+    try:
+        return (
+            Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        )
+    except OSError:
+        return ""
 
 
 def _pid_exists(pid: int) -> bool:
@@ -149,6 +162,41 @@ async def _wait_active_pid(renderer: L1Renderer) -> int:
     raise AssertionError("worker did not start")
 
 
+async def _wait_sentinel_children(sentinel_pid: int) -> list[int]:
+    for _ in range(200):
+        values = _children(sentinel_pid)
+        if len(values) >= _SENTINEL_CHILD_COUNT:
+            return values
+        await asyncio.sleep(0.01)
+    raise AssertionError("sentinel keeper/worker children did not start")
+
+
+@pytest.fixture
+def slow_start_sentinel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path]:
+    started = tmp_path / "sentinel-started"
+    worker_ran = tmp_path / "slow-start-worker-ran"
+    program = f"""
+import argparse
+import time
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--status-fd", type=int, required=True)
+parser.add_argument("--presence-fd", type=int, required=True)
+parser.add_argument("--authorization-fd", type=int, required=True)
+parser.add_argument("--startup-report-fd", type=int, required=True)
+parser.add_argument("command", nargs=argparse.REMAINDER)
+parser.parse_args()
+Path({str(started)!r}).write_text("started")
+time.sleep(30)
+"""
+    monkeypatch.setattr(process_module, "SENTINEL_PROGRAM", program)
+    return started, worker_ran
+
+
 async def _kill_leftover_group(pgid: int) -> None:
     with contextlib.suppress(ProcessLookupError):
         os.killpg(pgid, signal.SIGKILL)
@@ -232,7 +280,7 @@ async def test_spawn_boundary_failure_closes_pipes_and_kills_sentinel(
     def fail_bind(
         process: object,
         presence_fd: int,
-        keeper_pid: int,
+        keeper_pid: int | None = None,
     ) -> ProcessGroupSentinel:
         del process, keeper_pid
         presence_fds.append(presence_fd)
@@ -299,6 +347,141 @@ async def test_authorization_failure_after_bind_reaps_waiting_sentinel(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(
+    not hasattr(os, "uname")
+    or os.uname().sysname != "Linux"
+    or github_actions_without_real_reaper(),
+    reason="real keeper death cleanup requires Linux pidfd and docker-init",
+)
+async def test_keeper_death_with_live_sentinel_reaps_hanging_worker_bounded(
+    tmp_path: Path,
+) -> None:
+    baseline_fds = _fd_count()
+    worker_waiting = tmp_path / "keeper-death-worker-waiting"
+    worker_code = (
+        "import sys,time\nfrom pathlib import Path\n"
+        "sys.stdin.buffer.readline()\n"
+        f"Path({str(worker_waiting)!r}).write_text('waiting')\n"
+        "time.sleep(30)"
+    )
+    renderer = L1Renderer(
+        RendererLimits(wall_time_seconds=0.4),
+        _worker_command=(sys.executable, "-c", worker_code),
+    )
+    call = asyncio.create_task(renderer.parse_yaml("value: keeper-death\n"))
+    sentinel_pid = await _wait_active_pid(renderer)
+    child_pids = await _wait_sentinel_children(sentinel_pid)
+    worker_pid = next(
+        (
+            pid
+            for pid in child_pids
+            if "keeper-death-worker-waiting" in _command_line(pid)
+            and "--startup-report-fd" not in _command_line(pid)
+        ),
+        0,
+    )
+    keeper_pid = next((pid for pid in child_pids if pid != worker_pid), 0)
+    assert worker_pid > 0
+    assert keeper_pid > 0
+    for _ in range(200):
+        if worker_waiting.exists():
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError("worker did not start waiting on renderer IPC")
+    os.kill(keeper_pid, signal.SIGKILL)
+    loop = asyncio.get_running_loop()
+    public_started = loop.time()
+    observed: dict[str, object] = {}
+    try:
+        with pytest.raises(RendererError) as public_error:
+            await asyncio.wait_for(call, timeout=3)
+        public_seconds = loop.time() - public_started
+        close_started = loop.time()
+        await asyncio.wait_for(renderer.close(), timeout=2)
+        close_seconds = loop.time() - close_started
+        observed = {
+            "fds": _fd_count(),
+            "sentinel": _pid_exists(sentinel_pid),
+            "keeper": _pid_exists(keeper_pid),
+            "worker": _pid_exists(worker_pid),
+            "group": _group_exists(sentinel_pid),
+        }
+    finally:
+        if not call.done():
+            call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(renderer.close(), timeout=2)
+        await _kill_leftover_group(sentinel_pid)
+
+    assert public_error.value.code is ErrorCode.TIMEOUT
+    assert public_seconds < _PUBLIC_CLEANUP_SECONDS
+    assert close_seconds < 1
+    assert observed == {
+        "fds": baseline_fds,
+        "sentinel": False,
+        "keeper": False,
+        "worker": False,
+        "group": False,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(os, "uname") or os.uname().sysname != "Linux",
+    reason="real slow-start sentinel cleanup requires Linux pidfd",
+)
+async def test_slow_start_sentinel_preserves_heartbeat_and_deadline(
+    slow_start_sentinel: tuple[Path, Path],
+) -> None:
+    sentinel_started, worker_marker = slow_start_sentinel
+    baseline_fds = _fd_count()
+    renderer = L1Renderer(
+        RendererLimits(wall_time_seconds=0.2),
+        _worker_command=(
+            sys.executable,
+            "-c",
+            "from pathlib import Path\n" + f"Path({str(worker_marker)!r}).write_text('ran')",
+        ),
+    )
+    heartbeat = 0
+    stop = asyncio.Event()
+
+    async def beat() -> None:
+        nonlocal heartbeat
+        while not stop.is_set():
+            heartbeat += 1
+            await asyncio.sleep(0.02)
+
+    beat_task = asyncio.create_task(beat())
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        with pytest.raises(RendererError) as public_error:
+            await asyncio.wait_for(renderer.parse_yaml("value: slow\n"), timeout=1.5)
+        elapsed = loop.time() - started
+        close_started = loop.time()
+        await asyncio.wait_for(renderer.close(), timeout=1.5)
+        close_seconds = loop.time() - close_started
+    finally:
+        stop.set()
+        await asyncio.gather(beat_task)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(renderer.close(), timeout=1.5)
+
+    assert public_error.value.code is ErrorCode.TIMEOUT
+    assert elapsed < 1
+    assert close_seconds < 1
+    assert heartbeat >= _MIN_HEARTBEATS
+    assert sentinel_started.exists()
+    assert not worker_marker.exists()
+    assert renderer._active_process is None
+    assert renderer._consumer_task is None
+    assert _fd_count() == baseline_fds
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
     not hasattr(os, "uname") or os.uname().sysname != "Linux",
     reason="real Linux process-group polling requires /proc and killpg",
 )
@@ -311,7 +494,7 @@ async def test_linux_group_gone_does_not_trust_presence_eof() -> None:
     )
     presence_read, presence_write = os.pipe()
     os.close(presence_write)
-    pidfd = process_module._open_pidfd(process.pid)
+    pidfd = group_module._open_pidfd(process.pid)
     owner = ProcessGroupSentinel(
         process.pid,
         presence_read,
@@ -338,9 +521,9 @@ async def test_linux_missing_pidfd_fails_request_and_reaps_sentinel(
 ) -> None:
     baseline_fds = _fd_count()
     monkeypatch.setattr(
-        process_module,
+        group_module,
         "_open_pidfd",
-        lambda pid: (_ for _ in ()).throw(OSError(process_module.errno.ENOTSUP)),
+        lambda pid: (_ for _ in ()).throw(OSError(group_module.errno.ENOTSUP)),
     )
     renderer = L1Renderer(_worker_command=(sys.executable, "-c", "import time; time.sleep(30)"))
 
@@ -362,7 +545,7 @@ async def test_linux_missing_pidfd_fails_request_and_reaps_sentinel(
 )
 @pytest.mark.parametrize(
     "error",
-    [OSError(process_module.errno.ENOTSUP), PermissionError()],
+    [OSError(group_module.errno.ENOTSUP), PermissionError()],
 )
 async def test_pidfd_failure_precedes_worker_execution(
     tmp_path: Path,
@@ -381,7 +564,7 @@ async def test_pidfd_failure_precedes_worker_execution(
         time.sleep(0.2)
         raise error
 
-    monkeypatch.setattr(process_module, "_open_pidfd", delayed_pidfd_failure)
+    monkeypatch.setattr(group_module, "_open_pidfd", delayed_pidfd_failure)
     with pytest.raises(RendererError) as public_error:
         await renderer.parse_yaml("value: must-not-run\n")
     await renderer.close()
@@ -410,7 +593,7 @@ async def test_dead_sentinel_and_presence_eof_never_touch_numeric_pgid(
         "import time; time.sleep(30)",
         start_new_session=True,
     )
-    pidfd = process_module._open_pidfd(process.pid)
+    pidfd = group_module._open_pidfd(process.pid)
     presence_read, presence_write = os.pipe()
     os.close(presence_write)
     owner = ProcessGroupSentinel(

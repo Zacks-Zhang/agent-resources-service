@@ -8,7 +8,13 @@ import pytest
 from integration.l1_renderer import ci_adapter
 from integration.l1_renderer.ci_adapter import _SYNTHETIC_PID1, install_github_actions_pid1_adapter
 
-from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, process, supervisor
+from ars.plugin_runtime.l1.renderer import (
+    ErrorCode,
+    L1Renderer,
+    RendererError,
+    process_group,
+    supervisor,
+)
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability
 
 
@@ -95,7 +101,7 @@ def test_ci_adapter_synthesizes_pidfd_only_when_hosted_linux_lacks_it(
     monkeypatch.delattr(os, "pidfd_open", raising=False)
 
     assert install_github_actions_pid1_adapter(monkeypatch, actual_ready=False)
-    descriptor = process._open_pidfd(123)
+    descriptor = process_group._open_pidfd(123)
     assert descriptor >= 0
-    assert process._pidfd_is_live(descriptor)
+    assert process_group._pidfd_is_live(descriptor)
     os.close(descriptor)

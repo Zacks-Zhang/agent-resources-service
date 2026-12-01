@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import struct
 
@@ -164,20 +165,48 @@ def _close_on_exec_pipe() -> tuple[int, int]:
     return pipe2(os.O_CLOEXEC)
 
 
-def _read_keeper_pid(fd: int) -> int:
+async def _read_startup_bytes(fd: int, size: int, deadline: float) -> bytes:
+    loop = asyncio.get_running_loop()
+    complete = loop.create_future()
     payload = bytearray()
-    while len(payload) < _STATUS_BYTES:
-        chunk = os.read(fd, _STATUS_BYTES - len(payload))
+    os.set_blocking(fd, False)
+
+    def readable() -> None:
+        if complete.done():
+            return
+        try:
+            chunk = os.read(fd, size - len(payload))
+        except BlockingIOError:
+            return
+        except OSError as error:
+            complete.set_exception(error)
+            return
         if not chunk:
-            raise OSError("renderer sentinel closed before reporting its keeper")
+            complete.set_exception(OSError("renderer sentinel closed its startup report"))
+            return
         payload.extend(chunk)
+        if len(payload) == size:
+            complete.set_result(bytes(payload))
+
+    loop.add_reader(fd, readable)
+    try:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise TimeoutError("renderer startup exceeded its deadline")
+        return await asyncio.wait_for(complete, remaining)
+    finally:
+        loop.remove_reader(fd)
+
+
+async def read_keeper_pid(fd: int, deadline: float) -> int:
+    payload = await _read_startup_bytes(fd, _STATUS_BYTES, deadline)
     keeper_pid = struct.unpack("!i", payload)[0]
     if keeper_pid <= 1:
         raise OSError("renderer sentinel reported an invalid keeper")
     return keeper_pid
 
 
-def _read_worker_started(fd: int) -> None:
-    marker = os.read(fd, 1)
+async def read_worker_started(fd: int, deadline: float) -> None:
+    marker = await _read_startup_bytes(fd, 1, deadline)
     if marker != b"W":
         raise OSError("renderer sentinel did not start its worker")

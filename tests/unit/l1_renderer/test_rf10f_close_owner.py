@@ -10,8 +10,8 @@ import pytest
 from integration.l1_renderer.ci_adapter import github_actions_without_real_reaper
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
-from ars.plugin_runtime.l1.renderer import process as process_module
-from ars.plugin_runtime.l1.renderer.process import ProcessGroupCleanupError
+from ars.plugin_runtime.l1.renderer import process_group as group_module
+from ars.plugin_runtime.l1.renderer.process_group import ProcessGroupCleanupError
 from ars.plugin_runtime.l1.renderer.request import RendererRequest
 from ars.plugin_runtime.l1.renderer.supervisor import _Job
 
@@ -44,7 +44,7 @@ async def test_rf10f_close_waits_for_consumer_without_touching_reused_pgid(
         raise AssertionError("close touched a PGID after consumer cleanup")
 
     renderer._consumer_task = asyncio.create_task(consumer_owns_cleanup())
-    monkeypatch.setattr(process_module.os, "killpg", unexpected_stale_kill)
+    monkeypatch.setattr(group_module.os, "killpg", unexpected_stale_kill)
     first_close = asyncio.create_task(renderer.close())
     second_close = asyncio.create_task(renderer.close())
     await started.wait()
@@ -75,14 +75,14 @@ async def test_rf10f_active_close_has_one_kill_owner_and_no_internal_error(
 
     worker_pid = process.pid
     kill_calls: list[tuple[int, int]] = []
-    original_killpg = process_module.os.killpg
+    original_killpg = group_module.os.killpg
 
     def recording_killpg(pgid: int, sig: int) -> None:
         if sig == signal.SIGKILL:
             kill_calls.append((pgid, sig))
         original_killpg(pgid, sig)
 
-    monkeypatch.setattr(process_module.os, "killpg", recording_killpg)
+    monkeypatch.setattr(group_module.os, "killpg", recording_killpg)
     await renderer.close()
     with pytest.raises(RendererError) as rejected:
         await call
@@ -123,7 +123,7 @@ async def test_rf10f_continuously_reused_group_is_never_touched_by_close(
         stale_calls.append((pgid, sig))
 
     renderer._consumer_task = asyncio.create_task(consumer_owns_cleanup())
-    monkeypatch.setattr(process_module.os, "killpg", stale_kill)
+    monkeypatch.setattr(group_module.os, "killpg", stale_kill)
     first_close = asyncio.create_task(renderer.close())
     second_close = asyncio.create_task(renderer.close())
     await started.wait()

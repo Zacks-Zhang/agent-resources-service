@@ -29,7 +29,7 @@ from ars.plugin_runtime.l1.renderer import (
     sandbox,
     supervisor,
 )
-from ars.plugin_runtime.l1.renderer import process as process_module
+from ars.plugin_runtime.l1.renderer import process_group as group_module
 from ars.plugin_runtime.l1.renderer import reaper as reaper_module
 from ars.plugin_runtime.l1.renderer.reaper import detect_pid1_reaper
 from ars.plugin_runtime.l1.renderer.request import (
@@ -1120,13 +1120,13 @@ def concurrent_reused_group_close(
         async def consumer_owns_cleanup() -> None:
             await asyncio.sleep(0)
             renderer._active_process = None
-            raise process_module.ProcessGroupCleanupError("internal cleanup detail")
+            raise group_module.ProcessGroupCleanupError("internal cleanup detail")
 
         def stale_kill(pgid: int, sig: int) -> None:
             stale_calls.append((pgid, sig))
 
         renderer._consumer_task = asyncio.create_task(consumer_owns_cleanup())
-        monkeypatch.setattr(process_module.os, "killpg", stale_kill)
+        monkeypatch.setattr(group_module.os, "killpg", stale_kill)
         first = asyncio.create_task(renderer.close())
         second = asyncio.create_task(renderer.close())
         await asyncio.gather(first, second)
@@ -1186,7 +1186,7 @@ def concurrent_close_owner(
             raise AssertionError("close touched a reused PGID")
 
         renderer._consumer_task = asyncio.create_task(consumer_owns_cleanup())
-        monkeypatch.setattr(process_module.os, "killpg", unexpected_stale_kill)
+        monkeypatch.setattr(group_module.os, "killpg", unexpected_stale_kill)
         first = asyncio.create_task(renderer.close())
         second = asyncio.create_task(renderer.close())
         await started.wait()

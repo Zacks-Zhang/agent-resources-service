@@ -437,6 +437,35 @@ async def test_execute_rejects_missing_execution_deadline() -> None:
 
 
 @pytest.mark.asyncio
+async def test_execute_maps_startup_timeout_to_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    renderer = L1Renderer()
+    loop = asyncio.get_running_loop()
+    job = _Job(
+        request=RendererRequest("parse_yaml", source="value: ok\n"),
+        future=loop.create_future(),
+        queue_deadline=loop.time() + 1,
+        execution_deadline=loop.time() + 1,
+    )
+
+    async def verified(deadline: float | None = None) -> None:
+        del deadline
+
+    async def slow_start(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise TimeoutError("startup report timeout")
+
+    monkeypatch.setattr(renderer, "_verify_available", verified)
+    monkeypatch.setattr(supervisor_module, "spawn_owned_worker", slow_start)
+    with pytest.raises(RendererError) as error:
+        await renderer._execute(job)
+    await renderer.close()
+
+    assert error.value.code is ErrorCode.TIMEOUT
+
+
+@pytest.mark.asyncio
 async def test_exchange_propagates_writer_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -17,12 +17,10 @@ from .json_stream import validate_json_bytes
 from .limits import RendererLimits
 from .models import CompiledTemplate, template_digest
 from .process import (
-    ProcessGroupSentinel,
-    spawn_owned_worker,
-)
-from .process import (
     read_worker_exit as process_read_worker_exit,
 )
+from .process import spawn_owned_worker
+from .process_group import ProcessGroupSentinel
 from .queue_state import (
     abort_if_cancelled,
     discard_queued,
@@ -296,6 +294,7 @@ class L1Renderer:
                 self._worker_command,
                 environment,
                 identity_fd,
+                deadline=deadline,
             )
             self._active_process = process
             exchange = asyncio.create_task(self._exchange(process, job.request, status_read))
@@ -307,6 +306,8 @@ class L1Renderer:
                 deadline,
                 self._is_closed,
             )
+        except TimeoutError as error:
+            raise RendererError(ErrorCode.TIMEOUT) from error
         except (OSError, ValueError) as error:
             raise RendererError(ErrorCode.UNAVAILABLE) from error
         finally:

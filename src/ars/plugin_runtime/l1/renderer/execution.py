@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 
-from .process import ProcessGroupSentinel, reap_process, settle_exchange
+from .process_group import ProcessGroupSentinel, reap_process, settle_exchange
 
 CLEANUP_SECONDS = 1.0
 

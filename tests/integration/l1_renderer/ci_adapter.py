@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from ars.plugin_runtime.l1.renderer import L1Renderer, process, sandbox, supervisor
+from ars.plugin_runtime.l1.renderer import L1Renderer, process_group, sandbox, supervisor
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability, detect_pid1_reaper
 
 _SYNTHETIC_PID1 = Pid1ReaperCapability(
@@ -90,30 +90,30 @@ def install_github_actions_pid1_adapter(
     monkeypatch.setattr(sandbox, "detect_pid1_reaper", lambda: _SYNTHETIC_PID1)
 
     async def presence_only_group_gone(
-        owner: process.ProcessGroupSentinel,
+        owner: process_group.ProcessGroupSentinel,
         *,
-        timeout_seconds: float = process.GROUP_WAIT_SECONDS,
+        timeout_seconds: float = process_group.GROUP_WAIT_SECONDS,
     ) -> bool:
-        return await process._wait_presence_closed(owner.presence_fd, timeout_seconds)
+        return await process_group._wait_presence_closed(owner.presence_fd, timeout_seconds)
 
-    monkeypatch.setattr(process, "wait_process_group_gone", presence_only_group_gone)
+    monkeypatch.setattr(process_group, "wait_process_group_gone", presence_only_group_gone)
     if sys.platform.startswith("linux") and not _pidfd_is_available():
-        original_pidfd_open = process._open_pidfd
+        original_pidfd_open = process_group._open_pidfd
 
         @functools.wraps(original_pidfd_open)
         def synthetic_pidfd_open(pid: int, flags: int = 0) -> int:
             del pid, flags
             return os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
 
-        monkeypatch.setattr(process, "_open_pidfd", synthetic_pidfd_open)
-        original_pidfd_is_live = process._pidfd_is_live
+        monkeypatch.setattr(process_group, "_open_pidfd", synthetic_pidfd_open)
+        original_pidfd_is_live = process_group._pidfd_is_live
 
         @functools.wraps(original_pidfd_is_live)
         def synthetic_pidfd_is_live(fd: int) -> bool:
             del fd
             return True
 
-        monkeypatch.setattr(process, "_pidfd_is_live", synthetic_pidfd_is_live)
+        monkeypatch.setattr(process_group, "_pidfd_is_live", synthetic_pidfd_is_live)
 
     original_init = L1Renderer.__init__
 
