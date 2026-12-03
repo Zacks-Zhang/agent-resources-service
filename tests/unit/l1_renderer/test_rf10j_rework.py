@@ -24,6 +24,8 @@ from ars.plugin_runtime.l1.renderer.process_group import ProcessGroupCleanupErro
 from ars.plugin_runtime.l1.renderer.request import RendererRequest
 from ars.plugin_runtime.l1.renderer.supervisor import _Job
 
+_REAL_WAIT_PROCESS_GROUP_GONE = group_module.wait_process_group_gone
+
 _MIN_SCAN_HEARTBEATS = 20
 _SCANNER_CLOSE_CALLS = 2
 _MAX_SCAN_GAP_SECONDS = 0.05
@@ -474,7 +476,7 @@ async def test_wait_process_group_delegates_namespace_membership_to_persistent_s
     )
     monkeypatch.setattr(group_module.sys, "platform", "linux")
     monkeypatch.setattr(group_module, "_wait_presence_closed", presence_closed)
-    assert await group_module.wait_process_group_gone(
+    assert await _REAL_WAIT_PROCESS_GROUP_GONE(
         owner,
         timeout_seconds=1,
         namespace_scanner=cast(NamespaceScanner, Scanner()),

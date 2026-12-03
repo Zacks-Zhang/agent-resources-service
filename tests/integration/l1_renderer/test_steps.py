@@ -57,8 +57,11 @@ def _is_renderer_worker_spawn(
     args: tuple[object, ...],
     worker_command: tuple[str, ...] | None,
 ) -> bool:
+    is_namespace_scan = args[: len(group_module.NAMESPACE_SCAN_COMMAND)] == (
+        group_module.NAMESPACE_SCAN_COMMAND
+    )
     if worker_command is None:
-        return "ars.plugin_runtime.l1.renderer.worker" in args
+        return not is_namespace_scan
     return args[: len(worker_command)] == worker_command
 
 

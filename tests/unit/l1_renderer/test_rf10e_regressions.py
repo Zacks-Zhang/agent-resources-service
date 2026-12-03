@@ -14,6 +14,7 @@ from ars.plugin_runtime.l1.renderer import (
     RendererError,
     RendererLimits,
     availability,
+    process_group,
     supervisor,
 )
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability
@@ -139,8 +140,11 @@ async def _run_revalidation_probe(
     async def recording_spawn(*args: object, **kwargs: object) -> object:
         nonlocal spawn_calls
         command = tuple(args)
+        is_namespace_scan = command[: len(process_group.NAMESPACE_SCAN_COMMAND)] == (
+            process_group.NAMESPACE_SCAN_COMMAND
+        )
         if worker_command is None:
-            is_worker = "ars.plugin_runtime.l1.renderer.worker" in command
+            is_worker = not is_namespace_scan
         else:
             is_worker = command[: len(worker_command)] == worker_command
         if is_worker:
