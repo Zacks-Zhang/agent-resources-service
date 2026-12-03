@@ -389,7 +389,8 @@ def test_real_linux_scm_rights_transfers_the_live_keeper_pidfd() -> None:
                 writer.close()
                 while True:
                     signal.pause()
-            pidfd_open = getattr(os, "pidfd_open")
+            pidfd_open_name = "pidfd_open"
+            pidfd_open = getattr(os, pidfd_open_name)
             keeper_pidfd = int(pidfd_open(keeper_pid))
             try:
                 writer.sendmsg(
