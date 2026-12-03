@@ -53,20 +53,13 @@ class ProcessGroupSentinel:
 def bind_process_group(
     process: asyncio.subprocess.Process,
     presence_fd: int,
-    keeper_pid: int | None = None,
 ) -> ProcessGroupSentinel:
     try:
         os.set_blocking(presence_fd, False)
         if sys.platform.startswith("linux"):
             pidfd = _open_pidfd(process.pid)
-            try:
-                keeper_pidfd = None if keeper_pid is None else _open_pidfd(keeper_pid)
-            except BaseException:
-                os.close(pidfd)
-                raise
         else:
             pidfd = None
-            keeper_pidfd = None
     except BaseException:
         with contextlib.suppress(OSError):
             os.close(presence_fd)
@@ -75,17 +68,40 @@ def bind_process_group(
         process.pid,
         presence_fd,
         pidfd,
-        keeper_pid=-1 if keeper_pid is None else keeper_pid,
-        keeper_pidfd=keeper_pidfd,
     )
 
 
-def bind_keeper_process_group(owner: ProcessGroupSentinel, keeper_pid: int) -> None:
+def bind_keeper_process_group(
+    owner: ProcessGroupSentinel,
+    keeper_pid: int,
+    keeper_pidfd: int | None,
+) -> None:
     if sys.platform.startswith("linux"):
-        if owner.pidfd is None:
-            raise ProcessGroupCleanupError("Linux process-group leader is not pidfd-bound")
-        owner.keeper_pidfd = _open_pidfd(keeper_pid)
+        try:
+            if owner.pidfd is None:
+                raise ProcessGroupCleanupError("Linux process-group leader is not pidfd-bound")
+            if keeper_pidfd is None:
+                raise ProcessGroupCleanupError("Linux keeper pidfd was not transferred")
+            os.fstat(keeper_pidfd)
+            if not _pidfd_is_live(owner.pidfd):
+                raise OSError(
+                    "renderer outer process-group anchor disappeared before keeper binding"
+                )
+        except BaseException:
+            if keeper_pidfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(keeper_pidfd)
+            raise
+    owner.keeper_pidfd = keeper_pidfd
     owner.keeper_pid = keeper_pid
+
+
+def revoke_keeper_process_group(owner: ProcessGroupSentinel) -> None:
+    descriptor = owner.keeper_pidfd
+    owner.keeper_pidfd = None
+    if descriptor is not None:
+        with contextlib.suppress(OSError):
+            os.close(descriptor)
 
 
 def _open_pidfd(pid: int) -> int:

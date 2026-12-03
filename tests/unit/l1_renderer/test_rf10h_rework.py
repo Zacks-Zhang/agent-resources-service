@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -32,6 +33,7 @@ from ars.plugin_runtime.l1.renderer.process_group import (
     ProcessGroupSentinel,
 )
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability
+from ars.plugin_runtime.l1.renderer.sentinel import KeeperStartupReport
 
 _ENTRY_BOUND_SECONDS = 0.2
 _MIN_HEARTBEATS = 2
@@ -767,10 +769,13 @@ async def test_spawn_cleanup_failure_preserves_owner_for_retry_close(
 
 
 _ARGS = """
+import array
 import argparse
 import os
 import signal
+import socket
 import struct
+import sys
 parser = argparse.ArgumentParser()
 parser.add_argument("--status-fd", type=int, required=True)
 parser.add_argument("--presence-fd", type=int, required=True)
@@ -778,6 +783,23 @@ parser.add_argument("--authorization-fd", type=int, required=True)
 parser.add_argument("--startup-report-fd", type=int, required=True)
 parser.add_argument("command", nargs=argparse.REMAINDER)
 args = parser.parse_args()
+
+
+def send_keeper_report(keeper_pid, report_target_pid=None):
+    pidfd = None
+    try:
+        ancillary = []
+        if sys.platform.startswith('linux'):
+            pidfd = os.pidfd_open(keeper_pid if report_target_pid is None else report_target_pid)
+            ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [pidfd]))]
+        report_socket = socket.socket(fileno=args.startup_report_fd)
+        try:
+            report_socket.sendmsg([struct.pack('!i', keeper_pid)], ancillary)
+        finally:
+            report_socket.detach()
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
 """
 
 
@@ -794,20 +816,23 @@ keeper_pid = os.fork()
 if keeper_pid == 0:
     while True:
         signal.pause()
-os.write(args.startup_report_fd, struct.pack('!i', keeper_pid))
+send_keeper_report(keeper_pid)
 os.read(args.authorization_fd, 1)
 """
     )
-    original_read = process_module.read_keeper_pid
+    original_read = process_module.read_keeper_report
     authorization_calls: list[int] = []
 
-    async def delayed_read(fd: int, deadline: float) -> int:
-        keeper_pid = await original_read(fd, deadline)
+    async def delayed_read(
+        reader: socket.socket,
+        deadline: float,
+    ) -> KeeperStartupReport:
+        report = await original_read(reader, deadline)
         await asyncio.sleep(0.02)
-        return keeper_pid
+        return report
 
     monkeypatch.setattr(process_module, "SENTINEL_PROGRAM", program)
-    monkeypatch.setattr(process_module, "read_keeper_pid", delayed_read)
+    monkeypatch.setattr(process_module, "read_keeper_report", delayed_read)
     monkeypatch.setattr(process_module, "verify_execution_namespace_init", lambda pid: None)
     monkeypatch.setattr(
         process_module,
@@ -849,7 +874,16 @@ async def test_malformed_keeper_pid_maps_to_unavailable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    program = _ARGS + "os.write(args.startup_report_fd, struct.pack('!i', 1))\n"
+    program = (
+        _ARGS
+        + """
+keeper_pid = os.fork()
+if keeper_pid == 0:
+    while True:
+        signal.pause()
+send_keeper_report(1, keeper_pid)
+"""
+    )
     await _run_failed_startup(tmp_path, monkeypatch, program)
 
 
@@ -865,7 +899,7 @@ keeper_pid = os.fork()
 if keeper_pid == 0:
     while True:
         signal.pause()
-os.write(args.startup_report_fd, struct.pack('!i', keeper_pid))
+send_keeper_report(keeper_pid)
 if os.read(args.authorization_fd, 1) != b'A':
     os.kill(keeper_pid, signal.SIGKILL)
     raise SystemExit(3)

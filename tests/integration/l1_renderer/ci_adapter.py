@@ -12,6 +12,7 @@ import pytest
 
 from ars.plugin_runtime.l1.renderer import L1Renderer, process_group, sandbox, supervisor
 from ars.plugin_runtime.l1.renderer import process as process_module
+from ars.plugin_runtime.l1.renderer import sentinel as sentinel_module
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability, detect_pid1_reaper
 
 _SYNTHETIC_PID1 = Pid1ReaperCapability(
@@ -190,6 +191,17 @@ def install_github_actions_pid1_adapter(
     monkeypatch.setattr(process_group, "wait_process_group_gone", presence_only_group_gone)
     if sys.platform.startswith("linux") and not _pidfd_is_available():
         original_pidfd_open = process_group._open_pidfd
+        synthetic_program = process_module.SENTINEL_PROGRAM.replace(
+            "pidfd_open = getattr(os, 'pidfd_open', None)",
+            "pidfd_open = lambda pid: os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)",
+        )
+        synthetic_program = synthetic_program.replace(
+            "if sys.platform.startswith('linux'):\n            pidfd_open",
+            "if True:\n            pidfd_open",
+            1,
+        )
+        assert synthetic_program != process_module.SENTINEL_PROGRAM
+        monkeypatch.setattr(process_module, "SENTINEL_PROGRAM", synthetic_program)
 
         @functools.wraps(original_pidfd_open)
         def synthetic_pidfd_open(pid: int, flags: int = 0) -> int:
@@ -206,6 +218,11 @@ def install_github_actions_pid1_adapter(
 
         monkeypatch.setattr(process_group, "_pidfd_is_live", synthetic_pidfd_is_live)
         monkeypatch.setattr(process_module, "_pidfd_is_live", synthetic_pidfd_is_live)
+        monkeypatch.setattr(
+            sentinel_module,
+            "_validate_received_pidfd",
+            lambda descriptor, expected_pid: synthetic_pidfd_is_live(descriptor),
+        )
         monkeypatch.setattr(
             process_group.os,
             "pidfd_send_signal",

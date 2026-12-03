@@ -1,17 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
+import socket
 import struct
+import sys
+from array import array
+from dataclasses import dataclass
+
+from .process_group import _send_pidfd_signal
 
 SENTINEL_EXEC_FAILED = -(2**31)
 _STATUS_BYTES = 4
+_STARTUP_ANCILLARY_BYTES = socket.CMSG_SPACE(4 * array("i").itemsize)
+_STARTUP_RECV_FLAGS = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
 
 SENTINEL_PROGRAM = r"""
+import array
 import argparse
 import ctypes
 import os
 import signal
+import socket
 import struct
 import sys
 
@@ -49,6 +60,28 @@ def write_all(descriptor, payload):
         if written <= 0:
             raise OSError()
         view = view[written:]
+
+
+def send_keeper_report(descriptor, keeper_pid):
+    keeper_pidfd = None
+    report_socket = None
+    try:
+        ancillary = []
+        if sys.platform.startswith('linux'):
+            pidfd_open = getattr(os, 'pidfd_open', None)
+            if pidfd_open is None:
+                raise OSError('Linux renderer requires pidfd support')
+            keeper_pidfd = pidfd_open(keeper_pid)
+            ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [keeper_pidfd]))]
+        report_socket = socket.socket(fileno=descriptor)
+        sent = report_socket.sendmsg([struct.pack('!i', keeper_pid)], ancillary)
+        if sent != 4:
+            raise OSError('renderer sentinel startup report was incomplete')
+    finally:
+        if report_socket is not None:
+            report_socket.detach()
+        if keeper_pidfd is not None:
+            close_fd(keeper_pidfd)
 
 
 def make_pipe():
@@ -170,7 +203,7 @@ def stop_keeper():
 
 
 try:
-    write_all(args.startup_report_fd, struct.pack("!i", keeper_pid))
+    send_keeper_report(args.startup_report_fd, keeper_pid)
     close_fd(args.startup_report_fd)
 except OSError:
     close_fd(args.startup_report_fd)
@@ -214,48 +247,144 @@ def _close_on_exec_pipe() -> tuple[int, int]:
     return pipe2(os.O_CLOEXEC)
 
 
-async def _read_startup_bytes(fd: int, size: int, deadline: float) -> bytes:
+def _close_pidfds(descriptors: list[int]) -> None:
+    for descriptor in descriptors:
+        with contextlib.suppress(OSError):
+            os.close(descriptor)
+
+
+def _terminate_invalid_pidfd(descriptors: list[int]) -> None:
+    if len(descriptors) != 1:
+        return
+    with contextlib.suppress(Exception):
+        _send_pidfd_signal(descriptors[0])
+
+
+def _ancillary_pidfds(ancillary: list[tuple[int, int, bytes]]) -> list[int]:
+    item_size = array("i").itemsize
+    descriptors: list[int] = []
+    try:
+        for level, kind, payload in ancillary:
+            if level != socket.SOL_SOCKET or kind != socket.SCM_RIGHTS:
+                raise OSError("renderer startup report carried an unexpected control message")
+            if not payload or len(payload) % item_size:
+                raise OSError("renderer startup report carried malformed pidfd data")
+            values = array("i")
+            values.frombytes(payload)
+            new_descriptors = [int(value) for value in values]
+            for descriptor in new_descriptors:
+                with contextlib.suppress(OSError):
+                    os.set_inheritable(descriptor, False)
+            descriptors.extend(new_descriptors)
+        return descriptors
+    except BaseException:
+        _close_pidfds(descriptors)
+        raise
+
+
+async def _read_startup_frame(
+    reader: socket.socket,
+    size: int,
+    deadline: float,
+) -> tuple[bytes, list[tuple[int, int, bytes]]]:
     loop = asyncio.get_running_loop()
     complete = loop.create_future()
     payload = bytearray()
-    os.set_blocking(fd, False)
+    ancillary: list[tuple[int, int, bytes]] = []
+    descriptor = reader.fileno()
+    reader.setblocking(False)
 
     def readable() -> None:
         if complete.done():
             return
         try:
-            chunk = os.read(fd, size - len(payload))
+            chunk, received, flags, _ = reader.recvmsg(
+                size - len(payload),
+                _STARTUP_ANCILLARY_BYTES,
+                _STARTUP_RECV_FLAGS,
+            )
         except BlockingIOError:
             return
         except OSError as error:
             complete.set_exception(error)
+            return
+        ancillary.extend(received)
+        if flags & getattr(socket, "MSG_CTRUNC", 0):
+            complete.set_exception(OSError("renderer startup report control data was truncated"))
             return
         if not chunk:
             complete.set_exception(OSError("renderer sentinel closed its startup report"))
             return
         payload.extend(chunk)
         if len(payload) == size:
-            complete.set_result(bytes(payload))
+            complete.set_result((bytes(payload), ancillary.copy()))
 
-    loop.add_reader(fd, readable)
+    loop.add_reader(descriptor, readable)
     try:
         remaining = deadline - loop.time()
         if remaining <= 0:
             raise TimeoutError("renderer startup exceeded its deadline")
         return await asyncio.wait_for(complete, remaining)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            _close_pidfds(_ancillary_pidfds(ancillary))
+        raise
     finally:
-        loop.remove_reader(fd)
+        loop.remove_reader(descriptor)
 
 
-async def read_keeper_pid(fd: int, deadline: float) -> int:
-    payload = await _read_startup_bytes(fd, _STATUS_BYTES, deadline)
-    keeper_pid = struct.unpack("!i", payload)[0]
-    if keeper_pid <= 1:
-        raise OSError("renderer sentinel reported an invalid keeper")
-    return keeper_pid
+def _pidfd_target_pid(descriptor: int) -> int:
+    with open(f"/proc/self/fdinfo/{descriptor}", encoding="ascii") as stream:
+        for line in stream:
+            key, separator, value = line.partition(":")
+            if separator and key == "Pid":
+                return int(value.strip())
+    raise OSError("pidfd fdinfo did not report a target PID")
 
 
-async def read_worker_started(fd: int, deadline: float) -> None:
-    marker = await _read_startup_bytes(fd, 1, deadline)
+def _validate_received_pidfd(descriptor: int, expected_pid: int) -> None:
+    try:
+        os.fstat(descriptor)
+        if _pidfd_target_pid(descriptor) != expected_pid:
+            raise OSError("pidfd target did not match the startup report")
+    except BaseException as error:
+        raise OSError("renderer startup report carried an invalid keeper pidfd") from error
+
+
+@dataclass(frozen=True, slots=True)
+class KeeperStartupReport:
+    pid: int
+    pidfd: int | None
+
+
+async def read_keeper_report(reader: socket.socket, deadline: float) -> KeeperStartupReport:
+    payload, ancillary = await _read_startup_frame(reader, _STATUS_BYTES, deadline)
+    descriptors = _ancillary_pidfds(ancillary)
+    try:
+        keeper_pid = struct.unpack("!i", payload)[0]
+        if keeper_pid <= 1:
+            raise OSError("renderer sentinel reported an invalid keeper")
+        if sys.platform.startswith("linux"):
+            if len(descriptors) != 1:
+                raise OSError("renderer sentinel did not transfer exactly one keeper pidfd")
+            _validate_received_pidfd(descriptors[0], keeper_pid)
+            keeper_pidfd = descriptors[0]
+        else:
+            if descriptors:
+                raise OSError("renderer startup report transferred an unexpected pidfd")
+            keeper_pidfd = None
+        return KeeperStartupReport(keeper_pid, keeper_pidfd)
+    except BaseException:
+        _terminate_invalid_pidfd(descriptors)
+        _close_pidfds(descriptors)
+        raise
+
+
+async def read_worker_started(reader: socket.socket, deadline: float) -> None:
+    marker, ancillary = await _read_startup_frame(reader, 1, deadline)
+    descriptors = _ancillary_pidfds(ancillary)
+    if descriptors:
+        _close_pidfds(descriptors)
+        raise OSError("renderer worker report transferred an unexpected control descriptor")
     if marker != b"W":
         raise OSError("renderer sentinel did not start its worker")

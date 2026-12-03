@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import socket
 import struct
 import sys
 
@@ -16,14 +17,16 @@ from .process_group import (
     bind_keeper_process_group,
     bind_process_group,
     reap_process,
+    revoke_keeper_process_group,
     wait_process_reaped,
 )
 from .sentinel import (
     _STATUS_BYTES,
     SENTINEL_PROGRAM,
+    KeeperStartupReport,
     _authorize_sentinel,
     _close_on_exec_pipe,
-    read_keeper_pid,
+    read_keeper_report,
     read_worker_started,
 )
 
@@ -69,18 +72,22 @@ def _require_startup_anchors(owner: ProcessGroupSentinel) -> None:
 
 def _bind_and_verify_startup_anchors(
     owner: ProcessGroupSentinel,
-    keeper_pid: int,
+    report: KeeperStartupReport,
     deadline: float,
 ) -> None:
-    bind_keeper_process_group(owner, keeper_pid)
-    _require_startup_deadline(deadline)
-    _require_startup_anchors(owner)
-    verify_execution_namespace_init(keeper_pid)
-    if sys.platform.startswith("linux"):
-        owner.execution_namespace_inode = execution_namespace_inode(keeper_pid)
-    _require_startup_deadline(deadline)
-    _require_startup_anchors(owner)
-    _require_startup_deadline(deadline)
+    bind_keeper_process_group(owner, report.pid, report.pidfd)
+    try:
+        _require_startup_deadline(deadline)
+        _require_startup_anchors(owner)
+        verify_execution_namespace_init(report.pid)
+        if sys.platform.startswith("linux"):
+            owner.execution_namespace_inode = execution_namespace_inode(report.pid)
+        _require_startup_deadline(deadline)
+        _require_startup_anchors(owner)
+        _require_startup_deadline(deadline)
+    except BaseException:
+        revoke_keeper_process_group(owner)
+        raise
 
 
 async def _cleanup_spawn_failure(
@@ -121,7 +128,9 @@ async def spawn_owned_worker(
 ) -> tuple[asyncio.subprocess.Process, ProcessGroupSentinel, int]:
     status_read = status_write = presence_read = presence_write = None
     authorization_read = authorization_write = None
-    startup_report_read = startup_report_write = None
+    startup_report_write = None
+    startup_reader: socket.socket | None = None
+    startup_writer: socket.socket | None = None
     process: asyncio.subprocess.Process | None = None
     owner: ProcessGroupSentinel | None = None
     startup_deadline = deadline
@@ -131,7 +140,8 @@ async def spawn_owned_worker(
         status_read, status_write = _close_on_exec_pipe()
         presence_read, presence_write = _close_on_exec_pipe()
         authorization_read, authorization_write = _close_on_exec_pipe()
-        startup_report_read, startup_report_write = _close_on_exec_pipe()
+        startup_reader, startup_writer = socket.socketpair()
+        startup_report_write = startup_writer.fileno()
         inherited = [status_write, presence_write, authorization_read, startup_report_write]
         if identity_fd is not None:
             inherited.append(identity_fd)
@@ -163,21 +173,21 @@ async def spawn_owned_worker(
             status_write,
             presence_write,
             authorization_read,
-            startup_report_write,
         )
         status_write = presence_write = authorization_read = startup_report_write = None
+        startup_writer.close()
+        startup_writer = None
         presence_owner = presence_read
         presence_read = None
         owner = bind_process_group(process, presence_owner)
-        keeper_pid = await read_keeper_pid(startup_report_read, startup_deadline)
-        _require_startup_deadline(startup_deadline)
-        _bind_and_verify_startup_anchors(owner, keeper_pid, startup_deadline)
+        report = await read_keeper_report(startup_reader, startup_deadline)
+        _bind_and_verify_startup_anchors(owner, report, startup_deadline)
         _authorize_sentinel(authorization_write)
         os.close(authorization_write)
         authorization_write = None
-        await read_worker_started(startup_report_read, startup_deadline)
-        os.close(startup_report_read)
-        startup_report_read = None
+        await read_worker_started(startup_reader, startup_deadline)
+        startup_reader.close()
+        startup_reader = None
         return process, owner, status_read
     except BaseException as primary_error:
         _close_descriptors(
@@ -187,9 +197,14 @@ async def spawn_owned_worker(
             presence_write,
             authorization_read,
             authorization_write,
-            startup_report_read,
-            startup_report_write,
         )
+        if startup_writer is not None:
+            startup_writer.close()
+            startup_writer = None
+        if startup_reader is not None:
+            startup_reader.close()
+            startup_reader = None
+        startup_report_write = None
         cleanup_error = await _cleanup_spawn_failure(
             process,
             owner,
