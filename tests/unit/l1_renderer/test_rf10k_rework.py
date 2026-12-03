@@ -296,6 +296,31 @@ async def test_worker_exit_after_stdout_still_preserves_nonzero_status() -> None
 
 
 @pytest.mark.asyncio
+async def test_resource_error_frame_precedes_simultaneous_worker_exit() -> None:
+    async def writer() -> None:
+        return None
+
+    async def stdout() -> object:
+        raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
+
+    async def worker_exit() -> int:
+        return 124
+
+    async def stderr() -> None:
+        return None
+
+    with pytest.raises(RendererError) as error:
+        await _await_exchange(
+            asyncio.create_task(writer()),
+            asyncio.create_task(stdout()),
+            asyncio.create_task(worker_exit()),
+            asyncio.create_task(stderr()),
+        )
+
+    assert error.value.code is ErrorCode.RESOURCE_EXHAUSTED
+
+
+@pytest.mark.asyncio
 async def test_protocol_failure_with_nonzero_exit_is_worker_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

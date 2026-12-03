@@ -93,6 +93,14 @@ def test_stream_encoder_rejects_cycle_depth_size_and_surrogate() -> None:
         assert error.value.code is code
 
 
+def test_stream_encoder_never_emits_empty_chunks_for_large_integer() -> None:
+    value = 10**4_000
+    encoded_chunks = list(iter_json_bytes(value, limit=10_000, depth=32))
+    assert encoded_chunks
+    assert all(encoded_chunks)
+    assert int(b"".join(encoded_chunks)) == value
+
+
 def test_stream_encoder_rejects_unbounded_integer_conversion() -> None:
     with pytest.raises(RendererError) as error:
         list(iter_json_bytes(10**5_000, limit=100, depth=32))

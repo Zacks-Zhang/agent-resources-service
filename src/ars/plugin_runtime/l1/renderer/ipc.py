@@ -153,20 +153,19 @@ async def _await_exchange(
     while True:
         done = await _wait_for_first_completion(*pending)
         pending.difference_update(done)
-        if worker_exit in done:
-            returncode = await worker_exit
-            if returncode != 0:
-                raise WorkerExit(returncode)
         if writer in done:
             await writer
         if stdout in done:
             result = await stdout
-            break
-    returncode = await worker_exit
-    if returncode != 0:
-        raise WorkerExit(returncode)
-    await stderr
-    return result
+            returncode = await worker_exit
+            if returncode != 0:
+                raise WorkerExit(returncode)
+            await stderr
+            return result
+        if worker_exit in done:
+            returncode = await worker_exit
+            if returncode != 0:
+                raise WorkerExit(returncode)
 
 
 async def exchange_worker(

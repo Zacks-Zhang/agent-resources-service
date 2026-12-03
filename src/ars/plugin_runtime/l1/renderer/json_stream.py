@@ -109,7 +109,7 @@ def iter_json_bytes(value: object, *, limit: int, depth: int) -> Generator[bytes
     encoder = _BoundedJsonEncoder(limit, depth)
     buffer = bytearray()
     for chunk in encoder.encode(value):
-        if len(buffer) + len(chunk) > JSON_CHUNK_BYTES:
+        if buffer and len(buffer) + len(chunk) > JSON_CHUNK_BYTES:
             yield bytes(buffer)
             buffer.clear()
         buffer.extend(chunk)
