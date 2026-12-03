@@ -116,6 +116,60 @@ def iter_json_bytes(value: object, *, limit: int, depth: int) -> Generator[bytes
     yield bytes(buffer)
 
 
+class _JsonShapeValidator:
+    def __init__(self, depth: int) -> None:
+        self.depth = depth
+        self.active: set[int] = set()
+
+    def validate(self, value: object) -> None:
+        self._visit(value, 1)
+
+    def _visit(self, current: object, current_depth: int) -> None:
+        if current_depth > self.depth:
+            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
+        if self._scalar(current):
+            return
+        if type(current) not in {list, dict}:
+            raise RendererError(ErrorCode.INVALID_CONFIG)
+        identity = id(current)
+        if identity in self.active:
+            raise RendererError(ErrorCode.INVALID_CONFIG)
+        self.active.add(identity)
+        try:
+            if type(current) is list:
+                for item in cast(list[object], current):
+                    self._visit(item, current_depth + 1)
+            else:
+                for key, item in cast(dict[object, object], current).items():
+                    if type(key) is not str:
+                        raise RendererError(ErrorCode.INVALID_CONFIG)
+                    self._visit(key, current_depth + 1)
+                    self._visit(item, current_depth + 1)
+        finally:
+            self.active.remove(identity)
+
+    @staticmethod
+    def _scalar(current: object) -> bool:
+        current_type = type(current)
+        if current is None or current_type is bool or current_type is int:
+            return True
+        if current_type is float:
+            if not math.isfinite(cast(float, current)):
+                raise RendererError(ErrorCode.INVALID_CONFIG)
+            return True
+        if current_type is str:
+            try:
+                cast(str, current).encode("utf-8")
+            except UnicodeError as error:
+                raise RendererError(ErrorCode.INVALID_CONFIG) from error
+            return True
+        return False
+
+
+def validate_json_shape(value: object, *, depth: int) -> None:
+    _JsonShapeValidator(depth).validate(value)
+
+
 def validate_json_bytes(value: object, *, limit: int, depth: int) -> int:
     encoder = _BoundedJsonEncoder(limit, depth)
     for _ in encoder.encode(value):

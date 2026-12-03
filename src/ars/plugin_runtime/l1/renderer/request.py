@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import BinaryIO, Protocol
 
 from .errors import ErrorCode, RendererError
-from .json_stream import iter_json_bytes, validate_json_bytes
+from .json_stream import iter_json_bytes, validate_json_shape
 from .limits import RendererLimits
 
 REQUEST_VERSION = 2
@@ -311,11 +311,7 @@ def _decode_input(input_data: bytearray, limits: RendererLimits) -> object:
         OverflowError,
     ) as error:
         raise RendererError(ErrorCode.INVALID_CONFIG) from error
-    validate_json_bytes(
-        input_value,
-        limit=limits.input_bytes,
-        depth=limits.input_depth,
-    )
+    validate_json_shape(input_value, depth=limits.input_depth)
     return input_value
 
 

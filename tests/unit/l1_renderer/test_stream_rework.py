@@ -8,7 +8,11 @@ from typing import Any, cast
 import pytest
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, RendererError, RendererLimits
-from ars.plugin_runtime.l1.renderer.json_stream import iter_json_bytes, validate_json_bytes
+from ars.plugin_runtime.l1.renderer.json_stream import (
+    iter_json_bytes,
+    validate_json_bytes,
+    validate_json_shape,
+)
 from ars.plugin_runtime.l1.renderer.request import (
     MAX_HEADER_BYTES,
     RendererRequest,
@@ -93,6 +97,25 @@ def test_stream_encoder_rejects_unbounded_integer_conversion() -> None:
     with pytest.raises(RendererError) as error:
         list(iter_json_bytes(10**5_000, limit=100, depth=32))
     assert error.value.code is ErrorCode.INVALID_CONFIG
+
+
+def test_worker_json_shape_validation_covers_success_and_failure_codes() -> None:
+    validate_json_shape({"value": [None, True, 1, 1.5, "ok"]}, depth=32)
+
+    cyclic: list[object] = []
+    cyclic.append(cyclic)
+    cases = [
+        (cyclic, ErrorCode.INVALID_CONFIG, 32),
+        ({1: "key"}, ErrorCode.INVALID_CONFIG, 32),
+        ("\ud800", ErrorCode.INVALID_CONFIG, 32),
+        (float("nan"), ErrorCode.INVALID_CONFIG, 32),
+        (object(), ErrorCode.INVALID_CONFIG, 32),
+        ([[1]], ErrorCode.RESOURCE_EXHAUSTED, 1),
+    ]
+    for value, code, depth in cases:
+        with pytest.raises(RendererError) as error:
+            validate_json_shape(value, depth=depth)
+        assert error.value.code is code
 
 
 def test_request_writer_and_reader_round_trip_all_operations() -> None:

@@ -49,6 +49,23 @@ _WORKER_CRASH_CLASSIFICATION_LIMIT_SECONDS = 0.8
 _WORKER_EXEC_FAILURE_EXIT = 127
 
 
+class _CountingWriter:
+    def __init__(self) -> None:
+        self.bytes = 0
+        self.writes = 0
+        self.drains = 0
+
+    def write(self, data: bytes, /) -> None:
+        self.bytes += len(data)
+        self.writes += 1
+
+    async def drain(self) -> None:
+        self.drains += 1
+
+    def close(self) -> None:
+        pass
+
+
 class _RecordingWriter:
     def __init__(self) -> None:
         self.writes: list[bytes] = []
@@ -152,7 +169,7 @@ async def test_one_mib_dense_json_renders_without_resource_exhaustion() -> None:
 
 @pytest.mark.asyncio
 async def test_concurrent_dense_json_writers_keep_heartbeat_responsive() -> None:
-    writers = [_RecordingWriter() for _ in range(8)]
+    writers = [_CountingWriter() for _ in range(8)]
     requests = [
         RendererRequest("render", source="{{ input }}", input_value=_ONE_MIB_INTEGER_ARRAY)
         for _ in writers
