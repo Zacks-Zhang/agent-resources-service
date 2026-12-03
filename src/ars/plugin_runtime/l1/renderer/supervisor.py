@@ -7,14 +7,14 @@ import sys
 from . import request as renderer_request
 from .availability import resolve_renderer_capability, verify_renderer_available
 from .errors import ErrorCode, RendererError
-from .exchange_outcome import await_exchange_outcome, exchange_result
-from .execution import ExecutionCleanup
+from .exchange_outcome import await_exchange_outcome
+from .execution import ExecutionCleanup, public_error_code
 from .ipc import exchange_worker
 from .json_stream import validate_json_bytes
 from .limits import RendererLimits
 from .models import CompiledTemplate, template_digest
 from .namespace_scan import NamespaceScanner
-from .process import spawn_owned_worker
+from .process import SpawnCleanupError, spawn_owned_worker
 from .queue_state import Job as _Job
 from .queue_state import (
     abort_if_cancelled,
@@ -233,14 +233,7 @@ class L1Renderer:
         try:
             result = await self._execute(job)
         except Exception as error:
-            code = (
-                error.code
-                if isinstance(error, RendererError)
-                else ErrorCode.UNAVAILABLE
-                if self._closed
-                else ErrorCode.WORKER_CRASHED
-            )
-            self._reject(job, code)
+            self._reject(job, public_error_code(error, self._cleanup_state, self._closed))
             self._fail_closed_on_cleanup_error(error)
         else:
             if not job.future.done():
@@ -375,6 +368,12 @@ class L1Renderer:
                 deadline,
                 lambda: self._closed,
             )
+        except SpawnCleanupError as error:
+            cleanup_state.process = error.process
+            cleanup_state.owner = error.owner
+            cleanup_state.public_error_code = ErrorCode.UNAVAILABLE
+            self._active_process = error.process
+            raise RendererError(ErrorCode.UNAVAILABLE) from error
         except TimeoutError as error:
             raise RendererError(ErrorCode.TIMEOUT) from error
         except (OSError, ValueError) as error:
@@ -394,6 +393,3 @@ class L1Renderer:
             self._active_process = None
         if self._cleanup_state is cleanup_state:
             self._cleanup_state = None
-
-    async def _exchange_result(self, exchange: asyncio.Task[object]) -> object:
-        return await exchange_result(exchange)

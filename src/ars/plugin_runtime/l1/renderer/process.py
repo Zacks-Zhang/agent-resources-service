@@ -28,6 +28,21 @@ from .sentinel import (
 )
 
 
+class SpawnCleanupError(RuntimeError):
+    def __init__(
+        self,
+        primary_error: BaseException,
+        process: asyncio.subprocess.Process,
+        owner: ProcessGroupSentinel | None,
+        cleanup_error: Exception,
+    ) -> None:
+        super().__init__("renderer spawn cleanup failed")
+        self.primary_error = primary_error
+        self.process = process
+        self.owner = owner
+        self.cleanup_error = cleanup_error
+
+
 def _close_descriptors(*descriptors: int | None) -> None:
     for descriptor in descriptors:
         if descriptor is not None:
@@ -181,7 +196,13 @@ async def spawn_owned_worker(
             namespace_scanner,
         )
         if cleanup_error is not None:
-            primary_error.add_note(f"renderer spawn cleanup also failed: {cleanup_error}")
+            assert process is not None
+            raise SpawnCleanupError(
+                primary_error,
+                process,
+                owner,
+                cleanup_error,
+            ) from primary_error
         raise
 
 

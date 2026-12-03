@@ -11,6 +11,7 @@ import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from integration.l1_renderer.ci_adapter import github_actions_without_real_reaper
@@ -23,12 +24,19 @@ from ars.plugin_runtime.l1.renderer import (
     execution_namespace,
     supervisor,
 )
+from ars.plugin_runtime.l1.renderer import execution as execution_module
 from ars.plugin_runtime.l1.renderer import process as process_module
+from ars.plugin_runtime.l1.renderer.namespace_scan import NamespaceScanner
+from ars.plugin_runtime.l1.renderer.process_group import (
+    ProcessGroupCleanupError,
+    ProcessGroupSentinel,
+)
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability
 
 _ENTRY_BOUND_SECONDS = 0.2
 _MIN_HEARTBEATS = 2
 _NAMESPACE_INODE = 42
+_RETRY_CALL_COUNT = 2
 _TREE_PROCESS_COUNT = 4
 
 
@@ -172,12 +180,67 @@ async def _wait_tree(outer_pid: int, marker: Path) -> list[int]:
     raise AssertionError("execution descendant tree did not start")
 
 
-async def _wait_marker(path: Path) -> None:
+async def _wait_json_report(path: Path) -> dict[str, Any]:
+    last_error: Exception | None = None
     for _ in range(300):
-        if path.exists():
-            return
+        try:
+            report = json.loads(path.read_text(encoding="ascii"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            last_error = error
+        else:
+            if isinstance(report, dict):
+                return report
+            last_error = ValueError("JSON report must be an object")
         await asyncio.sleep(0.01)
-    raise AssertionError(f"worker marker was not written: {path.name}")
+    detail = f"{type(last_error).__name__}: {last_error}" if last_error is not None else "no read"
+    raise AssertionError(f"worker JSON report was not complete: {path.name}: {detail}")
+
+
+@pytest.mark.asyncio
+async def test_wait_json_report_retries_a_partial_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "partial-report.json"
+    payloads = iter(("", '{"value":', '{"value": 7}'))
+    original_read_text = Path.read_text
+
+    def staged_read_text(
+        selected: Path,
+        encoding: str | None = None,
+        errors: str | None = None,
+    ) -> str:
+        if selected == path:
+            return next(payloads)
+        return original_read_text(selected, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", staged_read_text)
+    assert await _wait_json_report(path) == {"value": 7}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "error_name"),
+    [
+        ("", "JSONDecodeError"),
+        ("[]", "ValueError"),
+    ],
+)
+async def test_wait_json_report_preserves_the_last_validation_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: str,
+    error_name: str,
+) -> None:
+    path = tmp_path / "invalid-report.json"
+    path.write_text(payload, encoding="ascii")
+
+    async def immediate_sleep(seconds: float) -> None:
+        del seconds
+
+    monkeypatch.setattr(asyncio, "sleep", immediate_sleep)
+    with pytest.raises(AssertionError, match=error_name):
+        await _wait_json_report(path)
 
 
 async def _wait_outer_pid(renderer: L1Renderer) -> int:
@@ -375,10 +438,9 @@ time.sleep(30)
             await asyncio.sleep(0.01)
         else:
             raise AssertionError("outer sentinel did not start")
-        await _wait_marker(report_path)
+        report = await _wait_json_report(report_path)
         keeper_pid = _children(outer_pid)[0]
         worker_pid = _children(keeper_pid)[0]
-        report = json.loads(report_path.read_text(encoding="ascii"))
         keeper_comm = Path(f"/proc/{keeper_pid}/comm").read_text().strip()
         assert worker_pid > 0
         with pytest.raises(RendererError) as error:
@@ -602,6 +664,12 @@ async def _run_failed_startup(
             lambda pid: None,
             raising=False,
         )
+        monkeypatch.setattr(
+            process_module,
+            "execution_namespace_inode",
+            lambda pid: _NAMESPACE_INODE,
+            raising=False,
+        )
     renderer = L1Renderer(
         _worker_command=(
             sys.executable,
@@ -619,6 +687,83 @@ async def _run_failed_startup(
     assert renderer._active_process is None
     assert renderer._consumer_task is None
     assert _fd_count() == baseline_fds
+
+
+@pytest.mark.asyncio
+async def test_spawn_cleanup_failure_preserves_owner_for_retry_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    baseline_fds = _fd_count()
+    baseline_tasks = set(asyncio.all_tasks())
+
+    async def missing_worker_marker(fd: int, deadline: float) -> None:
+        del fd, deadline
+        raise OSError("worker marker missing")
+
+    async def fail_spawn_reap(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise ProcessGroupCleanupError("spawn reap pending")
+
+    real_execution_reap = execution_module.reap_process
+    supervisor_reap_calls = 0
+
+    async def fail_first_supervisor_reap(
+        process: asyncio.subprocess.Process,
+        owner: ProcessGroupSentinel,
+        timeout_seconds: float = 1.0,
+        *,
+        namespace_scanner: NamespaceScanner | None = None,
+    ) -> None:
+        nonlocal supervisor_reap_calls
+        supervisor_reap_calls += 1
+        if supervisor_reap_calls == 1:
+            raise ProcessGroupCleanupError("supervisor reap pending")
+        await real_execution_reap(
+            process,
+            owner,
+            timeout_seconds,
+            namespace_scanner=namespace_scanner,
+        )
+
+    monkeypatch.setattr(process_module, "read_worker_started", missing_worker_marker)
+    monkeypatch.setattr(process_module, "reap_process", fail_spawn_reap)
+    monkeypatch.setattr(execution_module, "reap_process", fail_first_supervisor_reap)
+    renderer = L1Renderer()
+
+    with pytest.raises(RendererError) as error:
+        await renderer.parse_yaml("value: spawn-cleanup\n")
+    for _ in range(100):
+        consumer = renderer._consumer_task
+        if consumer is not None and consumer.done():
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError("consumer did not stop after cleanup failure")
+    with pytest.raises(ProcessGroupCleanupError, match="supervisor reap pending"):
+        await consumer
+
+    cleanup_state = renderer._cleanup_state
+    assert error.value.code is ErrorCode.UNAVAILABLE
+    assert renderer._closed
+    assert cleanup_state is not None
+    assert cleanup_state.process is not None
+    assert cleanup_state.owner is not None
+    assert not cleanup_state.owner.closed
+    assert renderer._consumer_task is consumer
+    assert renderer._active_job is not None
+    assert renderer._active_process is cleanup_state.process
+
+    await asyncio.wait_for(renderer.close(), timeout=2)
+
+    assert supervisor_reap_calls == _RETRY_CALL_COUNT
+    assert cleanup_state.owner.closed
+    assert cleanup_state.process.returncode is not None
+    assert renderer._active_job is None
+    assert renderer._active_process is None
+    assert renderer._consumer_task is None
+    assert renderer._shutdown_task is None
+    assert _fd_count() == baseline_fds
+    assert asyncio.all_tasks() == baseline_tasks
 
 
 _ARGS = """

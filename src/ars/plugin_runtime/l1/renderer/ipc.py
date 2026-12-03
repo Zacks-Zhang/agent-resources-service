@@ -162,7 +162,7 @@ async def exchange_worker(
             else:
                 await writer
                 result = await stdout
-        except (ProtocolFailure, BrokenPipeError):
+        except (ProtocolFailure, OSError):
             returncode = await worker_exit
             if returncode != 0:
                 raise WorkerExit(returncode) from None

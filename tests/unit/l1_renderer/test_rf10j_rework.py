@@ -13,6 +13,7 @@ from integration.l1_renderer.ci_adapter import github_actions_without_real_reape
 
 from ars.api.health import health
 from ars.plugin_runtime.l1.renderer import L1Renderer, RendererError, namespace_scan
+from ars.plugin_runtime.l1.renderer import execution as execution_module
 from ars.plugin_runtime.l1.renderer import process_group as group_module
 from ars.plugin_runtime.l1.renderer import supervisor as supervisor_module
 from ars.plugin_runtime.l1.renderer.errors import ErrorCode
@@ -34,6 +35,7 @@ from ars.plugin_runtime.l1.renderer.request import RendererRequest
 _REAL_WAIT_PROCESS_GROUP_GONE = group_module.wait_process_group_gone
 
 _MIN_SCAN_HEARTBEATS = 20
+_RETRY_CALL_COUNT = 2
 _SCANNER_CLOSE_CALLS = 2
 _MAX_SCAN_GAP_SECONDS = 0.05
 _SCAN_TIMEOUT_SECONDS = 0.3
@@ -636,6 +638,48 @@ class _IdleScanner:
 
     async def close(self) -> None:
         self.close_calls += 1
+
+
+@pytest.mark.asyncio
+async def test_cleanup_without_owner_reaps_direct_process_and_can_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = _CleanupProcess()
+    scanner = _IdleScanner()
+    status_read, status_write = os.pipe()
+    cleanup_state = ExecutionCleanup(
+        process=cast(asyncio.subprocess.Process, process),
+        status_read=status_read,
+    )
+    real_wait_reaped = execution_module.wait_process_reaped
+    calls = 0
+
+    async def fail_once(
+        selected: asyncio.subprocess.Process,
+        timeout_seconds: float = 1.0,
+    ) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ProcessGroupCleanupError("direct child reap pending")
+        await real_wait_reaped(selected, timeout_seconds)
+
+    monkeypatch.setattr(execution_module, "wait_process_reaped", fail_once)
+
+    with pytest.raises(ProcessGroupCleanupError, match="direct child"):
+        await cleanup_state.run(cast(NamespaceScanner, scanner), close_scanner=False)
+    assert not cleanup_state.resources_cleaned
+    os.fstat(status_read)
+
+    await cleanup_state.run(cast(NamespaceScanner, scanner), close_scanner=True)
+
+    assert calls == _RETRY_CALL_COUNT
+    assert cleanup_state.resources_cleaned
+    assert process.returncode is not None
+    assert scanner.close_calls == 1
+    with pytest.raises(OSError):
+        os.fstat(status_read)
+    os.close(status_write)
 
 
 class _CleanupFailureHarness:

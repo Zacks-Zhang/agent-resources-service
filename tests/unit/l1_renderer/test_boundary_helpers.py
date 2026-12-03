@@ -9,7 +9,8 @@ import signal
 import struct
 import sys
 from collections.abc import Callable
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -19,11 +20,14 @@ from ars.plugin_runtime.l1.renderer import process_group as group_module
 from ars.plugin_runtime.l1.renderer import sandbox
 from ars.plugin_runtime.l1.renderer import sentinel as sentinel_module
 from ars.plugin_runtime.l1.renderer.errors import ErrorCode, RendererError
+from ars.plugin_runtime.l1.renderer.execution import public_error_code
 from ars.plugin_runtime.l1.renderer.ipc import (
     IpcOverrun,
     OutputOverrun,
     ProtocolFailure,
+    WorkerExit,
     drain_stderr,
+    exchange_worker,
     read_response,
 )
 from ars.plugin_runtime.l1.renderer.limits import RendererLimits
@@ -41,6 +45,7 @@ from ars.plugin_runtime.l1.renderer.process_group import (
     wait_process_reaped,
 )
 from ars.plugin_runtime.l1.renderer.protocol import MAX_REQUEST_BYTES, encode_request, json_bytes
+from ars.plugin_runtime.l1.renderer.request import RendererRequest
 from ars.plugin_runtime.l1.renderer.sentinel import read_keeper_pid, read_worker_started
 
 EXPECTED_AST_NODES = 3
@@ -172,6 +177,103 @@ async def test_stderr_is_drained() -> None:
     reader.feed_data(b"x" * 20_000)
     reader.feed_eof()
     assert await drain_stderr(reader) is None
+
+
+async def _exchange_with_connection_reset(
+    monkeypatch: pytest.MonkeyPatch,
+    status_reader: Callable[[int], Any],
+    *,
+    failure_phase: str = "write",
+) -> None:
+    release = asyncio.Event()
+
+    async def reset_write(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        if failure_phase == "write":
+            raise ConnectionResetError("worker input pipe reset")
+
+    async def pending_read(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        if failure_phase == "read":
+            raise ConnectionResetError("worker output pipe reset")
+        await release.wait()
+        return None
+
+    async def drained(stream: object) -> None:
+        del stream
+
+    monkeypatch.setattr(ipc_module, "write_request", reset_write)
+    monkeypatch.setattr(ipc_module, "read_response", pending_read)
+    monkeypatch.setattr(ipc_module, "drain_stderr", drained)
+    monkeypatch.setattr(ipc_module, "read_worker_exit", status_reader)
+    process = SimpleNamespace(stdin=object(), stdout=object(), stderr=object())
+    try:
+        await exchange_worker(
+            cast(Any, process),
+            RendererRequest("parse_yaml", source="value: ok\n"),
+            RendererLimits(),
+            status_fd=1,
+        )
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_exchange_maps_connection_reset_to_nonzero_worker_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def nonzero_status(fd: int) -> int:
+        del fd
+        return _WORKER_EXIT_STATUS
+
+    with pytest.raises(WorkerExit) as error:
+        await _exchange_with_connection_reset(monkeypatch, nonzero_status)
+
+    assert error.value.returncode == _WORKER_EXIT_STATUS
+
+
+@pytest.mark.asyncio
+async def test_exchange_maps_read_connection_reset_to_nonzero_worker_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def nonzero_status(fd: int) -> int:
+        del fd
+        return _WORKER_EXIT_STATUS
+
+    with pytest.raises(WorkerExit) as error:
+        await _exchange_with_connection_reset(
+            monkeypatch,
+            nonzero_status,
+            failure_phase="read",
+        )
+
+    assert error.value.returncode == _WORKER_EXIT_STATUS
+
+
+@pytest.mark.asyncio
+async def test_exchange_preserves_connection_reset_for_zero_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def clean_status(fd: int) -> int:
+        del fd
+        return 0
+
+    with pytest.raises(ConnectionResetError, match="worker input pipe reset"):
+        await _exchange_with_connection_reset(monkeypatch, clean_status)
+
+
+@pytest.mark.asyncio
+async def test_exchange_missing_worker_status_remains_a_cleanup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def missing_status(fd: int) -> int:
+        del fd
+        raise ProcessGroupCleanupError("worker status pipe closed without a status")
+
+    with pytest.raises(ProcessGroupCleanupError, match="without a status") as error:
+        await _exchange_with_connection_reset(monkeypatch, missing_status)
+
+    assert public_error_code(error.value, None, False) is ErrorCode.WORKER_CRASHED
 
 
 class _FakeProcess:
@@ -974,7 +1076,7 @@ async def test_spawn_timeout_after_missing_keeper_kills_and_reaps_sentinel(
 
 
 @pytest.mark.asyncio
-async def test_spawn_cleanup_failure_is_attached_without_replacing_primary(
+async def test_spawn_cleanup_failure_carries_pending_process_and_owner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class WaitingProcess:
@@ -1000,25 +1102,29 @@ async def test_spawn_cleanup_failure_is_attached_without_replacing_primary(
         owner: ProcessGroupSentinel,
         **kwargs: object,
     ) -> None:
-        del process, kwargs
-        owner.close()
+        del process, owner, kwargs
         raise ProcessGroupCleanupError("cleanup failed")
 
     monkeypatch.setattr(process_module.asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(group_module, "_open_pidfd", lambda pid: _PIDFD)
     monkeypatch.setattr(process_module, "read_keeper_pid", missing_keeper)
     monkeypatch.setattr(process_module, "reap_process", cleanup_failure)
-    with pytest.raises(OSError, match="keeper report missing") as error:
+    with pytest.raises(process_module.SpawnCleanupError) as error:
         await process_module.spawn_owned_worker(
             (sys.executable, "-c", "pass"),
             {},
             None,
         )
-    assert error.value.__notes__ == ["renderer spawn cleanup also failed: cleanup failed"]
+    assert str(error.value.primary_error) == "keeper report missing"
+    assert str(error.value.cleanup_error) == "cleanup failed"
+    assert error.value.process is waiting
+    assert error.value.owner is not None
+    assert not error.value.owner.closed
+    error.value.owner.close()
 
 
 @pytest.mark.asyncio
-async def test_spawn_cleanup_without_group_attaches_bounded_wait_failure(
+async def test_spawn_cleanup_without_group_carries_process_for_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class WaitingProcess:
@@ -1045,13 +1151,16 @@ async def test_spawn_cleanup_without_group_attaches_bounded_wait_failure(
     monkeypatch.setattr(process_module.asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(process_module, "bind_process_group", fail_bind)
     monkeypatch.setattr(process_module, "wait_process_reaped", cleanup_failure)
-    with pytest.raises(OSError, match="bind failed") as error:
+    with pytest.raises(process_module.SpawnCleanupError) as error:
         await process_module.spawn_owned_worker(
             (sys.executable, "-c", "pass"),
             {},
             None,
         )
-    assert error.value.__notes__ == ["renderer spawn cleanup also failed: wait failed"]
+    assert str(error.value.primary_error) == "bind failed"
+    assert str(error.value.cleanup_error) == "wait failed"
+    assert error.value.process is not None
+    assert error.value.owner is None
 
 
 def test_presence_wait_observes_eof_timeout_and_errors(

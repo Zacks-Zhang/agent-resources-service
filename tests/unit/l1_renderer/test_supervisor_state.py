@@ -17,6 +17,7 @@ from ars.plugin_runtime.l1.renderer import (
 )
 from ars.plugin_runtime.l1.renderer import ipc as ipc_module
 from ars.plugin_runtime.l1.renderer import supervisor as supervisor_module
+from ars.plugin_runtime.l1.renderer.exchange_outcome import exchange_result
 from ars.plugin_runtime.l1.renderer.ipc import WorkerExit, exchange_worker
 from ars.plugin_runtime.l1.renderer.models import template_digest
 from ars.plugin_runtime.l1.renderer.queue_state import fail_queued, purge_inactive_queued
@@ -294,7 +295,7 @@ async def test_spawn_value_error_and_exchange_result_signal(
     cpu_exit = asyncio.create_task(raise_cpu_exit())
     await asyncio.sleep(0)
     with pytest.raises(RendererError) as cpu:
-        await renderer._exchange_result(cpu_exit)
+        await exchange_result(cpu_exit)
     assert cpu.value.code is ErrorCode.RESOURCE_EXHAUSTED
 
     async def raise_exec_failed() -> object:
@@ -303,7 +304,7 @@ async def test_spawn_value_error_and_exchange_result_signal(
     exec_failed = asyncio.create_task(raise_exec_failed())
     await asyncio.sleep(0)
     with pytest.raises(RendererError) as unavailable:
-        await renderer._exchange_result(exec_failed)
+        await exchange_result(exec_failed)
     assert unavailable.value.code is ErrorCode.UNAVAILABLE
 
 

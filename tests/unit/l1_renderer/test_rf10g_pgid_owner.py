@@ -291,10 +291,16 @@ async def test_cleanup_requires_the_owned_group_and_closes_empty_cases(
     await cleanup_execution(None, owner, None, None)
     assert closed == [1]
 
-    with pytest.raises(RuntimeError, match="missing its group sentinel"):
-        await cleanup_execution(cast(asyncio.subprocess.Process, object()), None, None, None)
-
     process = cast(asyncio.subprocess.Process, object())
+    direct_reaped: list[asyncio.subprocess.Process] = []
+
+    async def record_direct_reap(selected_process: asyncio.subprocess.Process) -> None:
+        direct_reaped.append(selected_process)
+
+    monkeypatch.setattr(execution_module, "wait_process_reaped", record_direct_reap)
+    await cleanup_execution(process, None, None, None)
+    assert direct_reaped == [process]
+
     owned = ProcessGroupSentinel(-1, -1, None)
     reaped: list[tuple[object, ProcessGroupSentinel]] = []
 
