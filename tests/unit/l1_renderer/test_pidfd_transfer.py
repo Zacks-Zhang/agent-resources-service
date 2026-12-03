@@ -389,7 +389,8 @@ def test_real_linux_scm_rights_transfers_the_live_keeper_pidfd() -> None:
                 writer.close()
                 while True:
                     signal.pause()
-            keeper_pidfd = int(os.pidfd_open(keeper_pid))  # ty: ignore[missing-attribute]
+            pidfd_open = getattr(os, "pidfd_open")
+            keeper_pidfd = int(pidfd_open(keeper_pid))
             try:
                 writer.sendmsg(
                     [struct.pack("!i", keeper_pid)],
