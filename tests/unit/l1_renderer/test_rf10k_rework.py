@@ -442,6 +442,7 @@ def test_repository_pins_the_fixed_python_distribution_path() -> None:
     nightly = (root / ".github/workflows/quality-nightly.yml").read_text()
 
     assert 'python-preference = "system"' in pyproject
+    assert "runs-on: ubuntu-24.04" in workflow
     assert "actions/setup-python@v5" in workflow
     setup_python = workflow.index("actions/setup-python@v5")
     setup_uv = workflow.index("astral-sh/setup-uv@v5")

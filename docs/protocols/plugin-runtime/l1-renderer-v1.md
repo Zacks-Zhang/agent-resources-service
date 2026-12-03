@@ -146,7 +146,7 @@ Jinja 3.1 不保证引擎内部绝对流式；本协议通过禁止已知 captur
 
 ## Linux 资源保护
 
-生产目标为 Linux。部署必须使用实际提供 `os.pidfd_open` 与 `os.memfd_create` 的 Python 3.12.12 发行物。仓库设置 `python-preference = "system"`，CI 先用 `actions/setup-python` 安装固定 Python，再安装 uv；官方 `python:3.12.12-slim` 容器是等价 Linux 验证基线。uv 的 python-build-standalone aarch64 artifact `cpython-3.12.12-linux-aarch64-gnu` 实测缺少两项 API，不得作为 Linux renderer 运行物；Linux capability 测试在启动 worker 前拒绝该回退，不存在应用内 shim 或静默降级。
+生产目标为 Linux。部署必须使用实际提供 `os.pidfd_open` 与 `os.memfd_create` 的 Python 3.12.12 发行物。仓库设置 `python-preference = "system"`，CI 固定在 `ubuntu-24.04`，先用 `actions/setup-python` 安装固定 Python，再安装 uv；官方 `python:3.12.12-slim` 容器是等价 Linux 验证基线。uv 的 python-build-standalone aarch64 artifact `cpython-3.12.12-linux-aarch64-gnu` 实测缺少两项 API，不得作为 Linux renderer 运行物；Linux capability 测试在启动 worker 前拒绝该回退，不存在应用内 shim 或静默降级。
 
 部署必须使本服务位于可信的 PID 1 reaper 下。systemd 正常作为 PID 1 的发行版满足要求；Docker CLI 必须使用 `docker run --init` 启动，使容器的 PID 1 是 docker-init/tini（当前实测 `/usr/sbin/docker-init`）。Kubernetes 或其他运行器必须明确验证其 PID 1 是下文认可的 init/reaper。
 
