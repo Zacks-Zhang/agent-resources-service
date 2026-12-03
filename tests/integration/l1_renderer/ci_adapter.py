@@ -182,7 +182,9 @@ def install_github_actions_pid1_adapter(
         owner: process_group.ProcessGroupSentinel,
         *,
         timeout_seconds: float = process_group.GROUP_WAIT_SECONDS,
+        namespace_scanner: object | None = None,
     ) -> bool:
+        del namespace_scanner
         return await process_group._wait_presence_closed(owner.presence_fd, timeout_seconds)
 
     monkeypatch.setattr(process_group, "wait_process_group_gone", presence_only_group_gone)

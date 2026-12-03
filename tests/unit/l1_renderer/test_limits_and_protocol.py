@@ -175,3 +175,21 @@ def test_response_decoder_and_number_validation() -> None:
     assert not finite_number(float("nan"))
     assert not finite_number("1")
     assert json.loads(encode_frame({"event": "start"})) == {"event": "start"}
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        b'{"event":"result","value":"\\ud800"}',
+        b'{"event":"result","value":["\\udc00"]}',
+        b'{"event":"result","value":{"\\ud800":"value"}}',
+        b'{"event":"result","value":{"nested":{"\\udc00":"value"}}}',
+    ],
+)
+def test_response_decoder_rejects_unencodable_surrogates(frame: bytes) -> None:
+    with pytest.raises(ValueError, match="malformed worker frame"):
+        decode_frame(frame)
+
+
+def test_response_decoder_accepts_a_valid_surrogate_pair() -> None:
+    assert decode_frame(b'{"event":"result","value":"\\ud83d\\ude00"}')["value"] == "😀"

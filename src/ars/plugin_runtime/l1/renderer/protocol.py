@@ -84,6 +84,19 @@ def _reject_constant(value: str) -> None:
     raise ValueError(f"invalid worker frame constant: {value}")
 
 
+def _validate_utf8_strings(value: object) -> None:
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            item.encode("utf-8")
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+
+
 def decode_frame(line: bytes) -> dict[str, Any]:
     try:
         value = json.loads(
@@ -91,6 +104,7 @@ def decode_frame(line: bytes) -> dict[str, Any]:
             parse_float=_finite_float,
             parse_constant=_reject_constant,
         )
+        _validate_utf8_strings(value)
     except (UnicodeError, json.JSONDecodeError, ValueError) as error:
         raise ValueError("malformed worker frame") from error
     if not isinstance(value, dict):

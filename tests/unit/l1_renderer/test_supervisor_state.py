@@ -15,8 +15,9 @@ from ars.plugin_runtime.l1.renderer import (
     RendererError,
     RendererLimits,
 )
+from ars.plugin_runtime.l1.renderer import ipc as ipc_module
 from ars.plugin_runtime.l1.renderer import supervisor as supervisor_module
-from ars.plugin_runtime.l1.renderer.ipc import WorkerExit
+from ars.plugin_runtime.l1.renderer.ipc import WorkerExit, exchange_worker
 from ars.plugin_runtime.l1.renderer.models import template_digest
 from ars.plugin_runtime.l1.renderer.queue_state import fail_queued, purge_inactive_queued
 from ars.plugin_runtime.l1.renderer.request import RendererRequest
@@ -65,6 +66,32 @@ async def test_public_operations_reject_wrong_worker_results() -> None:
         with pytest.raises(RendererError) as render_error:
             await renderer.render(compiled, {"value": "x"})
     assert render_error.value.code is ErrorCode.WORKER_CRASHED
+
+
+@pytest.mark.asyncio
+async def test_corrupt_worker_surrogates_map_to_worker_crashed() -> None:
+    result_payload = b'{"event":"result","value":"\\ud800"}\n'
+    result_worker = (
+        "import sys; sys.stdin.buffer.readline(); "
+        f"sys.stdout.buffer.write({result_payload!r}); sys.stdout.buffer.flush()"
+    )
+    async with L1Renderer(_worker_command=_command(result_worker)) as renderer:
+        with pytest.raises(RendererError) as result_error:
+            await renderer.parse_yaml("value: corrupt\n")
+
+    chunk_payload = b'{"event":"start"}\n{"event":"chunk","data":"\\ud800"}\n{"event":"end"}\n'
+    chunk_worker = (
+        "import sys; sys.stdin.buffer.readline(); "
+        f"sys.stdout.buffer.write({chunk_payload!r}); sys.stdout.buffer.flush()"
+    )
+    source = "{{ value }}"
+    compiled = CompiledTemplate(source=source, digest=template_digest(source), ast_nodes=2)
+    async with L1Renderer(_worker_command=_command(chunk_worker)) as renderer:
+        with pytest.raises(RendererError) as chunk_error:
+            await renderer.render(compiled, {"value": "x"})
+
+    assert result_error.value.code is ErrorCode.WORKER_CRASHED
+    assert chunk_error.value.code is ErrorCode.WORKER_CRASHED
 
 
 @pytest.mark.asyncio
@@ -303,16 +330,17 @@ async def test_exchange_preserves_nonzero_exit_when_write_breaks(
         del fd
         return _NONZERO_WORKER_EXIT
 
-    monkeypatch.setattr(supervisor_module, "write_request", broken_write)
-    monkeypatch.setattr(supervisor_module, "read_response", pending_read)
-    monkeypatch.setattr(supervisor_module, "drain_stderr", drained)
-    monkeypatch.setattr(supervisor_module, "process_read_worker_exit", nonzero_status)
+    monkeypatch.setattr(ipc_module, "write_request", broken_write)
+    monkeypatch.setattr(ipc_module, "read_response", pending_read)
+    monkeypatch.setattr(ipc_module, "drain_stderr", drained)
+    monkeypatch.setattr(ipc_module, "read_worker_exit", nonzero_status)
     process = SimpleNamespace(stdin=object(), stdout=object(), stderr=object())
     try:
         with pytest.raises(WorkerExit) as error:
-            await renderer._exchange(
+            await exchange_worker(
                 cast(Any, process),
                 RendererRequest("parse_yaml", source="value: ok\n"),
+                renderer.limits,
                 status_fd=1,
             )
         assert error.value.returncode == _NONZERO_WORKER_EXIT
@@ -326,9 +354,10 @@ async def test_exchange_requires_pipes() -> None:
     renderer = L1Renderer()
     fake = SimpleNamespace(stdin=None, stdout=None, stderr=None)
     with pytest.raises(RendererError) as error:
-        await renderer._exchange(
+        await exchange_worker(
             cast(Any, fake),
             RendererRequest("parse_yaml", source="value: ok\n"),
+            renderer.limits,
         )
     await renderer.close()
     assert error.value.code is ErrorCode.WORKER_CRASHED
@@ -411,11 +440,12 @@ async def test_exchange_waits_for_process_before_reading_completed_output(
     async def drained(stream: object) -> None:
         del stream
 
-    monkeypatch.setattr(supervisor_module, "read_response", delayed_response)
-    monkeypatch.setattr(supervisor_module, "drain_stderr", drained)
-    result = await L1Renderer()._exchange(
+    monkeypatch.setattr(ipc_module, "read_response", delayed_response)
+    monkeypatch.setattr(ipc_module, "drain_stderr", drained)
+    result = await exchange_worker(
         cast(Any, Process()),
         RendererRequest("parse_yaml", source="value: ok\n"),
+        RendererLimits(),
     )
     assert result == {"done": True}
 
@@ -497,12 +527,13 @@ async def test_exchange_propagates_writer_failure(
     async def drained(stream: object) -> None:
         del stream
 
-    monkeypatch.setattr(supervisor_module, "read_response", never)
-    monkeypatch.setattr(supervisor_module, "drain_stderr", drained)
+    monkeypatch.setattr(ipc_module, "read_response", never)
+    monkeypatch.setattr(ipc_module, "drain_stderr", drained)
     with pytest.raises(BrokenPipeError):
-        await L1Renderer()._exchange(
+        await exchange_worker(
             cast(Any, Process()),
             RendererRequest("parse_yaml", source="value: ok\n"),
+            RendererLimits(),
         )
 
 
@@ -541,11 +572,12 @@ async def test_exchange_accepts_stdout_completion_before_writer(
     async def drained(stream: object) -> None:
         del stream
 
-    monkeypatch.setattr(supervisor_module, "write_request", slow_writer)
-    monkeypatch.setattr(supervisor_module, "read_response", response)
-    monkeypatch.setattr(supervisor_module, "drain_stderr", drained)
-    result = await L1Renderer()._exchange(
+    monkeypatch.setattr(ipc_module, "write_request", slow_writer)
+    monkeypatch.setattr(ipc_module, "read_response", response)
+    monkeypatch.setattr(ipc_module, "drain_stderr", drained)
+    result = await exchange_worker(
         cast(Any, Process()),
         RendererRequest("parse_yaml", source="value: ok\n"),
+        RendererLimits(),
     )
     assert result == "done"

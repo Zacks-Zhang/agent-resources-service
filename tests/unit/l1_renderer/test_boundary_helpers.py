@@ -9,7 +9,6 @@ import signal
 import struct
 import sys
 from collections.abc import Callable
-from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -70,6 +69,31 @@ async def test_ipc_accepts_result_and_chunked_render_frames() -> None:
         b'{"event":"end"}\n'
     )
     assert rendered == "onetwo"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'{"event":"result","value":"\\ud800"}\n',
+        b'{"event":"result","value":["\\udc00"]}\n',
+        b'{"event":"start"}\n{"event":"chunk","data":"\\ud800"}\n',
+    ],
+)
+async def test_ipc_rejects_unencodable_surrogates_at_the_frame_boundary(data: bytes) -> None:
+    with pytest.raises(ProtocolFailure):
+        await _response(data)
+
+
+@pytest.mark.asyncio
+async def test_ipc_accepts_valid_unicode_in_result_and_chunk_frames() -> None:
+    assert await _response(b'{"event":"result","value":"\\ud83d\\ude00"}\n') == "😀"
+    assert (
+        await _response(
+            b'{"event":"start"}\n{"event":"chunk","data":"\\ud83d\\ude00"}\n{"event":"end"}\n'
+        )
+        == "😀"
+    )
 
 
 @pytest.mark.asyncio
@@ -290,80 +314,24 @@ def test_linux_group_wait_uses_presence_without_numeric_pgid(
     asyncio.run(run())
 
 
-def test_execution_namespace_membership_wait_is_read_only(
+def test_execution_namespace_membership_wait_uses_isolated_scanner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class Entry:
-        def __init__(self, name: str, path: str) -> None:
-            self.name = name
-            self.path = path
-
-    class Entries:
-        def __init__(self, values: list[Entry]) -> None:
-            self.values = values
-
-        def __enter__(self) -> list[Entry]:
-            return self.values
-
-        def __exit__(self, *args: object) -> None:
-            del args
-
-    entries = [
-        Entry("self", "/proc/self"),
-        Entry("9", "/proc/9"),
-        Entry("10", "/proc/10"),
-        Entry("11", "/proc/11"),
-    ]
-    scans = 0
-    original_stat = group_module.os.stat
-
-    def inspect(
-        path: str,
-        *,
-        dir_fd: int | None = None,
-        follow_symlinks: bool = True,
-    ) -> object:
-        if path == "/proc/9/ns/pid":
-            return SimpleNamespace(st_ino=44)
-        if path == "/proc/10/ns/pid":
-            raise OSError(path)
-        if path == "/proc/11/ns/pid":
-            return SimpleNamespace(st_ino=55)
-        return original_stat(
-            path,
-            dir_fd=dir_fd,
-            follow_symlinks=follow_symlinks,
-        )
-
-    def scan(path: str) -> Entries:
-        nonlocal scans
-        scans += 1
-        assert path == "/proc"
-        return Entries(entries if scans == 1 else entries[:1])
-
-    monkeypatch.setattr(group_module.os, "scandir", scan)
-    monkeypatch.setattr(group_module.os, "stat", inspect)
+    monkeypatch.setattr(
+        group_module,
+        "NAMESPACE_SCAN_COMMAND",
+        (sys.executable, "-I", "-c", "raise SystemExit(0)"),
+    )
     assert asyncio.run(group_module._wait_execution_namespace_gone(55, 0.1))
-
-    monkeypatch.setattr(
-        group_module.os,
-        "scandir",
-        lambda path: Entries(entries),
-    )
-    monkeypatch.setattr(
-        group_module.os,
-        "stat",
-        lambda path, *args, **kwargs: SimpleNamespace(st_ino=55),
-    )
     assert not asyncio.run(group_module._wait_execution_namespace_gone(55, 0))
 
     monkeypatch.setattr(
-        group_module.os,
-        "scandir",
-        lambda path: (_ for _ in ()).throw(OSError(path)),
+        group_module,
+        "NAMESPACE_SCAN_COMMAND",
+        (sys.executable, "-I", "-c", "raise SystemExit(11)"),
     )
     with pytest.raises(ProcessGroupCleanupError, match="membership"):
-        asyncio.run(group_module._wait_execution_namespace_gone(55, 0))
+        asyncio.run(group_module._wait_execution_namespace_gone(55, 0.1))
 
 
 def test_linux_group_cleanup_requires_pidfd(monkeypatch: pytest.MonkeyPatch) -> None:

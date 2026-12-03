@@ -142,3 +142,19 @@ Feature: Killable L1 YAML and Jinja rendering
     Given Linux capability detection is slower than the renderer wall deadline
     When entering the renderer async context
     Then context entry times out responsively without spawning a worker
+
+  Scenario: Slow namespace ownership scans cannot block the event loop
+    Given a deliberately slow execution namespace scanner
+    When cleanup waits for execution namespace membership
+    Then heartbeat timers and concurrent cleanup remain responsive
+    And the scanner is deadline bounded and reaped
+
+  Scenario: Cancelling close does not cancel its shutdown owner
+    Given renderer cleanup paused before kill
+    When the first close is cancelled and a second close retries
+    Then the same shutdown owner completes kill and reap before references clear
+
+  Scenario: Corrupt worker Unicode is rejected at the IPC boundary
+    Given corrupt workers emit unpaired surrogate result and chunk frames
+    When public parse and render operations decode those frames
+    Then both operations fail as worker crashed and valid Unicode remains accepted

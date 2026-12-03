@@ -138,7 +138,13 @@ async def _run_revalidation_probe(
 
     async def recording_spawn(*args: object, **kwargs: object) -> object:
         nonlocal spawn_calls
-        spawn_calls += 1
+        command = tuple(args)
+        if worker_command is None:
+            is_worker = "ars.plugin_runtime.l1.renderer.worker" in command
+        else:
+            is_worker = command[: len(worker_command)] == worker_command
+        if is_worker:
+            spawn_calls += 1
         return await cast(Any, original_spawn)(*args, **kwargs)
 
     def slow_identity_verification(

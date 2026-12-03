@@ -40,6 +40,7 @@ async def test_rf10f_close_waits_for_consumer_without_touching_reused_pgid(
         started.set()
         await release.wait()
         renderer._active_process = None
+        renderer._active_job = None
 
     def unexpected_stale_kill(pgid: int, sig: int) -> None:
         kill_calls.append((pgid, sig))
@@ -138,6 +139,7 @@ async def test_rf10f_continuously_reused_group_is_never_touched_by_close(
         started.set()
         await release.wait()
         renderer._active_process = None
+        renderer._active_job = None
 
     def stale_kill(pgid: int, sig: int) -> None:
         stale_calls.append((pgid, sig))
@@ -159,7 +161,7 @@ async def test_rf10f_continuously_reused_group_is_never_touched_by_close(
 
 
 @pytest.mark.asyncio
-async def test_rf10f_public_close_does_not_leak_consumer_cleanup_error() -> None:
+async def test_rf10f_public_close_does_not_leak_cleanup_error_and_preserves_owner() -> None:
     renderer = L1Renderer()
     loop = asyncio.get_running_loop()
     job = _Job(
@@ -183,8 +185,10 @@ async def test_rf10f_public_close_does_not_leak_consumer_cleanup_error() -> None
     with pytest.raises(RendererError) as rejected:
         await job.future
     assert rejected.value.code is ErrorCode.UNAVAILABLE
-    assert renderer._active_process is None
-    assert renderer._consumer_task is None
+    assert renderer._active_process is not None
+    assert renderer._consumer_task is not None
+    assert renderer._shutdown_task is not None
+    assert renderer._shutdown_task.done()
 
 
 @pytest.mark.asyncio
@@ -200,10 +204,13 @@ async def test_rf10i_cancelled_close_is_propagated_and_remains_retryable() -> No
     renderer._active_job = job
     renderer._active_process = cast(Any, SimpleNamespace(pid=4242))
     started = asyncio.Event()
+    release = asyncio.Event()
 
     async def consumer_waits_for_cleanup() -> None:
         started.set()
-        await asyncio.Event().wait()
+        await release.wait()
+        renderer._active_process = None
+        renderer._active_job = None
 
     renderer._consumer_task = asyncio.create_task(consumer_waits_for_cleanup())
     first_close = asyncio.create_task(renderer.close())
@@ -212,8 +219,20 @@ async def test_rf10i_cancelled_close_is_propagated_and_remains_retryable() -> No
     with pytest.raises(asyncio.CancelledError):
         await first_close
 
-    assert renderer._consumer_task is not None
+    consumer = renderer._consumer_task
+    shutdown = renderer._shutdown_task
+    assert consumer is not None
+    assert shutdown is not None
+    assert not consumer.cancelled()
+    assert not shutdown.done()
     assert renderer._active_process is not None
-    await renderer.close()
+    retry = asyncio.create_task(renderer.close())
+    await asyncio.sleep(0)
+    assert renderer._shutdown_task is shutdown
+    assert not retry.done()
+    release.set()
+    await asyncio.wait_for(retry, timeout=1)
     assert renderer._consumer_task is None
     assert renderer._active_process is None
+    assert renderer._active_job is None
+    assert renderer._shutdown_task is None

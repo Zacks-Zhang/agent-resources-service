@@ -17,6 +17,7 @@ from ars.plugin_runtime.l1.renderer import execution as execution_module
 from ars.plugin_runtime.l1.renderer import process as process_module
 from ars.plugin_runtime.l1.renderer import process_group as group_module
 from ars.plugin_runtime.l1.renderer.execution import cleanup_execution
+from ars.plugin_runtime.l1.renderer.namespace_scan import NamespaceScanner
 from ars.plugin_runtime.l1.renderer.process_group import (
     ProcessGroupSentinel,
     kill_owned_process_group,
@@ -175,6 +176,41 @@ async def _wait_active_pid(renderer: L1Renderer) -> int:
     raise AssertionError("worker did not start")
 
 
+def _namespace_members(inode: int) -> list[int]:
+    members: list[int] = []
+    with os.scandir("/proc") as entries:
+        for entry in entries:
+            if not entry.name.isdecimal():
+                continue
+            try:
+                if os.stat(f"{entry.path}/ns/pid").st_ino == inode:
+                    members.append(int(entry.name))
+            except OSError:
+                continue
+    return members
+
+
+def _assert_cancelled_close_clean(
+    renderer: L1Renderer,
+    identities: tuple[int, int, int, int],
+    namespace_inode: int,
+    baseline_fds: int,
+    baseline_tasks: set[asyncio.Task[object]],
+) -> None:
+    sentinel_pid, worker_pid, child_pid, grandchild_pid = identities
+    assert not _pid_exists(worker_pid)
+    assert not _pid_exists(child_pid)
+    assert not _pid_exists(grandchild_pid)
+    assert not _group_exists(sentinel_pid)
+    assert _namespace_members(namespace_inode) == []
+    assert renderer._active_process is None
+    assert renderer._active_job is None
+    assert renderer._consumer_task is None
+    assert renderer._shutdown_task is None
+    assert _fd_count() == baseline_fds
+    assert asyncio.all_tasks() == baseline_tasks
+
+
 @pytest.fixture
 def slow_start_sentinel(
     tmp_path: Path,
@@ -271,6 +307,21 @@ async def test_cleanup_requires_the_owned_group_and_closes_empty_cases(
     monkeypatch.setattr(execution_module, "reap_process", record_reap)
     await cleanup_execution(process, owned, None, None)
     assert reaped == [(process, owned)]
+
+    exchange = asyncio.create_task(asyncio.sleep(0))
+    settled: list[tuple[object, object, object, float]] = []
+
+    async def record_settle(
+        selected_process: asyncio.subprocess.Process,
+        selected_owner: ProcessGroupSentinel,
+        selected_exchange: asyncio.Task[object],
+        timeout_seconds: float,
+    ) -> None:
+        settled.append((selected_process, selected_owner, selected_exchange, timeout_seconds))
+
+    monkeypatch.setattr(execution_module, "settle_exchange", record_settle)
+    await cleanup_execution(process, owned, exchange, None)
+    assert settled == [(process, owned, exchange, execution_module.CLEANUP_SECONDS)]
 
 
 @pytest.mark.asyncio
@@ -826,6 +877,102 @@ async def test_concurrent_and_repeated_close_observably_reap_once(
     assert renderer._active_job is None
     assert renderer._consumer_task is None
     assert _fd_count() == baseline_fds
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause_stage", ["before_kill", "after_kill"])
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or github_actions_without_real_reaper(),
+    reason="real cancelled-close cleanup requires Linux with a verified reaper",
+)
+async def test_cancelled_close_retries_real_cleanup_at_each_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pause_stage: str,
+) -> None:
+    baseline_fds = _fd_count()
+    baseline_tasks = set(asyncio.all_tasks())
+    marker = tmp_path / "tree"
+    renderer = L1Renderer(_worker_command=_descendant_tree_command(marker))
+    call = asyncio.create_task(renderer.parse_yaml("value: tree\n"))
+    sentinel_pid = await _wait_active_pid(renderer)
+    worker_pid, child_pid, grandchild_pid = await _wait_host_descendant_tree(
+        sentinel_pid,
+        marker,
+    )
+    namespace_inode = os.stat(f"/proc/{worker_pid}/ns/pid").st_ino
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    original_settle = execution_module.settle_exchange
+    original_group_wait = group_module.wait_process_group_gone
+
+    async def paused_settle(
+        process: asyncio.subprocess.Process,
+        owner: ProcessGroupSentinel,
+        exchange: asyncio.Task[object],
+        timeout_seconds: float,
+        *,
+        namespace_scanner: NamespaceScanner | None = None,
+    ) -> None:
+        cleanup_started.set()
+        await release_cleanup.wait()
+        await original_settle(
+            process,
+            owner,
+            exchange,
+            timeout_seconds,
+            namespace_scanner=namespace_scanner,
+        )
+
+    async def paused_group_wait(
+        owner: ProcessGroupSentinel,
+        *,
+        timeout_seconds: float = group_module.GROUP_WAIT_SECONDS,
+        namespace_scanner: NamespaceScanner | None = None,
+    ) -> bool:
+        cleanup_started.set()
+        await release_cleanup.wait()
+        return await original_group_wait(
+            owner,
+            timeout_seconds=timeout_seconds,
+            namespace_scanner=namespace_scanner,
+        )
+
+    if pause_stage == "before_kill":
+        monkeypatch.setattr(execution_module, "settle_exchange", paused_settle)
+    else:
+        monkeypatch.setattr(group_module, "wait_process_group_gone", paused_group_wait)
+
+    first_close = asyncio.create_task(renderer.close())
+    await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+    consumer = renderer._consumer_task
+    shutdown = renderer._shutdown_task
+    assert consumer is not None and shutdown is not None
+    first_close.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first_close
+    assert not consumer.cancelled()
+    assert not shutdown.done()
+    assert renderer._consumer_task is consumer
+    assert renderer._shutdown_task is shutdown
+    assert renderer._active_process is not None
+
+    second_close = asyncio.create_task(renderer.close())
+    release_cleanup.set()
+    await asyncio.wait_for(second_close, timeout=4)
+    with pytest.raises(RendererError) as rejected:
+        await call
+    await renderer.close()
+    await asyncio.sleep(0)
+
+    assert rejected.value.code is ErrorCode.UNAVAILABLE
+    _assert_cancelled_close_clean(
+        renderer,
+        (sentinel_pid, worker_pid, child_pid, grandchild_pid),
+        namespace_inode,
+        baseline_fds,
+        baseline_tasks,
+    )
 
 
 @pytest.mark.asyncio

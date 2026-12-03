@@ -31,6 +31,7 @@ from ars.plugin_runtime.l1.renderer import (
 )
 from ars.plugin_runtime.l1.renderer import process_group as group_module
 from ars.plugin_runtime.l1.renderer import reaper as reaper_module
+from ars.plugin_runtime.l1.renderer.models import CompiledTemplate, template_digest
 from ars.plugin_runtime.l1.renderer.reaper import detect_pid1_reaper
 from ars.plugin_runtime.l1.renderer.request import (
     MAX_CHUNK_BYTES,
@@ -42,11 +43,23 @@ from ars.plugin_runtime.l1.renderer.supervisor import _Job
 _STRICT_NOFILE_SOFT = 8
 _NONROOT_ID = 1000
 _MIN_HEARTBEATS = 2
+_MIN_SCAN_HEARTBEATS = 20
+_MAX_SCAN_GAP_SECONDS = 0.05
+_MAX_SCAN_WAIT_SECONDS = 0.8
 
 
 @pytest.fixture
 def l1_state() -> dict[str, Any]:
     return {}
+
+
+def _is_renderer_worker_spawn(
+    args: tuple[object, ...],
+    worker_command: tuple[str, ...] | None,
+) -> bool:
+    if worker_command is None:
+        return "ars.plugin_runtime.l1.renderer.worker" in args
+    return args[: len(worker_command)] == worker_command
 
 
 @given("an L1 renderer with default limits", target_fixture="l1_renderer")
@@ -914,7 +927,8 @@ def run_admitted_job_after_revalidation(
 
     async def recording_spawn(*args: object, **kwargs: object) -> object:
         nonlocal spawn_calls
-        spawn_calls += 1
+        if _is_renderer_worker_spawn(tuple(args), worker_command):
+            spawn_calls += 1
         return await cast(Any, original_spawn)(*args, **kwargs)
 
     def slow_identity_verification(
@@ -1123,7 +1137,7 @@ def concurrent_reused_group_close(
         async def consumer_owns_cleanup() -> None:
             await asyncio.sleep(0)
             renderer._active_process = None
-            raise group_module.ProcessGroupCleanupError("internal cleanup detail")
+            renderer._active_job = None
 
         def stale_kill(pgid: int, sig: int) -> None:
             stale_calls.append((pgid, sig))
@@ -1183,6 +1197,7 @@ def concurrent_close_owner(
             started.set()
             await release.wait()
             renderer._active_process = None
+            renderer._active_job = None
 
         def unexpected_stale_kill(pgid: int, sig: int) -> None:
             stale_calls.append((pgid, sig))
@@ -1294,3 +1309,213 @@ def slow_context_detection_times_out(l1_state: dict[str, Any]) -> None:
     assert observed["heartbeat_ticks"] >= _MIN_HEARTBEATS
     assert observed["fd_delta"] == 0
     assert l1_state["context_entry_spawn_calls"] == 0
+
+
+@given("a deliberately slow execution namespace scanner")
+def slow_namespace_scanner_context(l1_state: dict[str, Any]) -> None:
+    l1_state["slow_namespace_scanner"] = True
+
+
+@when("cleanup waits for execution namespace membership")
+def wait_for_slow_namespace_scan(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    l1_state: dict[str, Any],
+) -> None:
+    assert l1_state["slow_namespace_scanner"] is True
+    marker = tmp_path / "scanner.pid"
+    script = (
+        "import os,time; from pathlib import Path; "
+        f"Path({str(marker)!r}).write_text(str(os.getpid())); time.sleep(30)"
+    )
+    monkeypatch.setattr(
+        group_module,
+        "NAMESPACE_SCAN_COMMAND",
+        (sys.executable, "-I", "-c", script),
+    )
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        ticks: list[float] = []
+        stop = asyncio.Event()
+
+        async def heartbeat() -> None:
+            while not stop.is_set():
+                ticks.append(loop.time())
+                await asyncio.sleep(0.001)
+
+        beat = asyncio.create_task(heartbeat())
+        try:
+            started = loop.time()
+            result = await group_module._wait_execution_namespace_gone(123, 0.4)
+            elapsed = loop.time() - started
+        finally:
+            stop.set()
+            await beat
+        gaps = [right - left for left, right in zip(ticks, ticks[1:], strict=False)]
+        l1_state["namespace_scan_observation"] = {
+            "result": result,
+            "elapsed": elapsed,
+            "ticks": len(ticks),
+            "max_gap": max(gaps),
+            "pid": int(marker.read_text()),
+        }
+
+    asyncio.run(run())
+    l1_state["namespace_scan_pid_exists"] = _pid_exists(
+        l1_state["namespace_scan_observation"]["pid"]
+    )
+
+
+@then("heartbeat timers and concurrent cleanup remain responsive")
+def slow_namespace_scan_is_responsive(l1_state: dict[str, Any]) -> None:
+    observation = l1_state["namespace_scan_observation"]
+    assert observation["result"] is False
+    assert observation["elapsed"] < _MAX_SCAN_WAIT_SECONDS
+    assert observation["ticks"] >= _MIN_SCAN_HEARTBEATS
+    assert observation["max_gap"] < _MAX_SCAN_GAP_SECONDS
+
+
+@then("the scanner is deadline bounded and reaped")
+def slow_namespace_scanner_is_reaped(l1_state: dict[str, Any]) -> None:
+    assert l1_state["namespace_scan_pid_exists"] is False
+
+
+@given("renderer cleanup paused before kill")
+def paused_renderer_cleanup(l1_state: dict[str, Any]) -> None:
+    l1_state["paused_cleanup"] = True
+
+
+@when("the first close is cancelled and a second close retries")
+def cancelled_close_retries_same_shutdown(l1_state: dict[str, Any]) -> None:
+    assert l1_state["paused_cleanup"] is True
+
+    async def run() -> None:
+        renderer = L1Renderer()
+        loop = asyncio.get_running_loop()
+        job = _Job(
+            request=RendererRequest("parse_yaml", source="value: ok\n"),
+            future=loop.create_future(),
+            queue_deadline=loop.time() + 1,
+            execution_deadline=loop.time() + 1,
+        )
+        renderer._active_job = job
+        renderer._active_process = cast(Any, object())
+        started = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def cleanup() -> None:
+            started.set()
+            await release.wait()
+            renderer._active_process = None
+            renderer._active_job = None
+            finished.set()
+
+        renderer._consumer_task = asyncio.create_task(cleanup())
+        first = asyncio.create_task(renderer.close())
+        await started.wait()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        consumer = renderer._consumer_task
+        assert consumer is not None and not consumer.cancelled()
+        shutdown = renderer._shutdown_task
+        assert shutdown is not None and not shutdown.done()
+
+        second = asyncio.create_task(renderer.close())
+        assert renderer._shutdown_task is shutdown
+        release.set()
+        await asyncio.wait_for(second, timeout=1)
+        await renderer.close()
+        l1_state["shutdown_observation"] = {
+            "finished": finished.is_set(),
+            "consumer_cancelled": consumer.cancelled(),
+            "active_job": renderer._active_job,
+            "active_process": renderer._active_process,
+            "consumer": renderer._consumer_task,
+            "shutdown": renderer._shutdown_task,
+        }
+        with pytest.raises(RendererError) as rejected:
+            await job.future
+        l1_state["shutdown_error"] = rejected.value.code
+
+    asyncio.run(run())
+
+
+@then("the same shutdown owner completes kill and reap before references clear")
+def cancelled_close_reuses_owner(l1_state: dict[str, Any]) -> None:
+    assert l1_state["shutdown_error"] is ErrorCode.UNAVAILABLE
+    assert l1_state["shutdown_observation"] == {
+        "finished": True,
+        "consumer_cancelled": False,
+        "active_job": None,
+        "active_process": None,
+        "consumer": None,
+        "shutdown": None,
+    }
+
+
+@given("corrupt workers emit unpaired surrogate result and chunk frames")
+def corrupt_worker_surrogate_context(l1_state: dict[str, Any]) -> None:
+    l1_state["corrupt_result"] = b'{"event":"result","value":"\\ud800"}\n'
+    l1_state["corrupt_chunk"] = (
+        b'{"event":"start"}\n{"event":"chunk","data":"\\ud800"}\n{"event":"end"}\n'
+    )
+    l1_state["valid_result"] = b'{"event":"result","value":"\\ud83d\\ude00"}\n'
+    l1_state["valid_chunk"] = (
+        b'{"event":"start"}\n{"event":"chunk","data":"\\ud83d\\ude00"}\n{"event":"end"}\n'
+    )
+
+
+def _worker_for_payload(payload: bytes) -> tuple[str, ...]:
+    return (
+        sys.executable,
+        "-c",
+        "import sys; sys.stdin.buffer.readline(); "
+        f"sys.stdout.buffer.write({payload!r}); sys.stdout.buffer.flush()",
+    )
+
+
+@when("public parse and render operations decode those frames")
+def decode_corrupt_worker_surrogates(l1_state: dict[str, Any]) -> None:
+    source = "{{ value }}"
+    compiled = CompiledTemplate(source=source, digest=template_digest(source), ast_nodes=2)
+
+    async def run() -> None:
+        async with L1Renderer(
+            _worker_command=_worker_for_payload(l1_state["corrupt_result"])
+        ) as renderer:
+            with pytest.raises(RendererError) as result_error:
+                await renderer.parse_yaml("value: corrupt\n")
+        async with L1Renderer(
+            _worker_command=_worker_for_payload(l1_state["corrupt_chunk"])
+        ) as renderer:
+            with pytest.raises(RendererError) as chunk_error:
+                await renderer.render(compiled, {"value": "x"})
+        async with L1Renderer(
+            _worker_command=_worker_for_payload(l1_state["valid_result"])
+        ) as renderer:
+            valid_result = await renderer.parse_yaml("value: valid\n")
+        async with L1Renderer(
+            _worker_command=_worker_for_payload(l1_state["valid_chunk"])
+        ) as renderer:
+            valid_chunk = await renderer.render(compiled, {"value": "x"})
+        l1_state["surrogate_observation"] = {
+            "result_code": result_error.value.code,
+            "chunk_code": chunk_error.value.code,
+            "valid_result": valid_result,
+            "valid_chunk": valid_chunk,
+        }
+
+    asyncio.run(run())
+
+
+@then("both operations fail as worker crashed and valid Unicode remains accepted")
+def corrupt_worker_surrogate_is_worker_crashed(l1_state: dict[str, Any]) -> None:
+    assert l1_state["surrogate_observation"] == {
+        "result_code": ErrorCode.WORKER_CRASHED,
+        "chunk_code": ErrorCode.WORKER_CRASHED,
+        "valid_result": "😀",
+        "valid_chunk": "😀",
+    }

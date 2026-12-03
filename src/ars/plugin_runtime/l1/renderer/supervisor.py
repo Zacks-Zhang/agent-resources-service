@@ -12,13 +12,11 @@ from .availability import resolve_renderer_capability, verify_renderer_available
 from .errors import ErrorCode, RendererError
 from .exchange_outcome import await_exchange_outcome, exchange_result
 from .execution import cleanup_execution
-from .ipc import ProtocolFailure, WorkerExit, drain_stderr, read_response
+from .ipc import exchange_worker
 from .json_stream import validate_json_bytes
 from .limits import RendererLimits
 from .models import CompiledTemplate, template_digest
-from .process import (
-    read_worker_exit as process_read_worker_exit,
-)
+from .namespace_scan import NamespaceScanner
 from .process import spawn_owned_worker
 from .process_group import ProcessGroupSentinel
 from .queue_state import (
@@ -33,7 +31,6 @@ from .reaper import (
     detect_pid1_reaper,
     verify_pid1_reaper_identity,
 )
-from .request import write_request
 
 
 @dataclass(slots=True)
@@ -63,6 +60,8 @@ class L1Renderer:
         self._active_process: asyncio.subprocess.Process | None = None
         self._closed = False
         self._close_lock = asyncio.Lock()
+        self._shutdown_task: asyncio.Task[None] | None = None
+        self._namespace_scanner = NamespaceScanner()
         self._pid1_reaper: Pid1ReaperCapability | None = None
         self._worker_command = _worker_command or (
             sys.executable,
@@ -133,18 +132,17 @@ class L1Renderer:
 
     async def close(self) -> None:
         async with self._close_lock:
-            if self._closed:
-                await self._finish_consumer()
-                return
-            self._closed = True
-            fail_queued(self._queue)
-            active_job = self._active_job
-            if active_job is not None:
-                active_job.abort.set()
-                self._reject(active_job, ErrorCode.UNAVAILABLE)
-            if self._consumer_task is not None and self._active_job is None:
-                self._consumer_task.cancel()
-            await self._finish_consumer()
+            if not self._closed:
+                self._closed = True
+                fail_queued(self._queue)
+                active_job = self._active_job
+                if active_job is not None:
+                    active_job.abort.set()
+                    self._reject(active_job, ErrorCode.UNAVAILABLE)
+                if self._consumer_task is not None and self._active_job is None:
+                    self._consumer_task.cancel()
+            shutdown = self._ensure_shutdown_task()
+        await self._wait_for_shutdown(shutdown)
 
     def _require_open(self) -> None:
         if self._closed:
@@ -259,13 +257,49 @@ class L1Renderer:
         if not job.future.done():
             job.future.set_exception(RendererError(code))
 
-    async def _finish_consumer(self) -> None:
-        task = self._consumer_task
-        if task is None:
+    def _ensure_shutdown_task(self) -> asyncio.Task[None] | None:
+        consumer = self._consumer_task
+        if consumer is None:
+            return None
+        shutdown = self._shutdown_task
+        replace = shutdown is None or shutdown.cancelled()
+        if not replace and shutdown is not None and shutdown.done():
+            replace = shutdown.exception() is not None
+        if replace:
+            shutdown = asyncio.create_task(self._join_consumer(consumer))
+            self._shutdown_task = shutdown
+        return shutdown
+
+    async def _join_consumer(self, consumer: asyncio.Task[None]) -> None:
+        try:
+            await asyncio.shield(consumer)
+        except asyncio.CancelledError:
+            if not consumer.cancelled():
+                raise
+        except Exception:
+            if self._active_job is not None or self._active_process is not None:
+                raise
+        await self._namespace_scanner.close()
+        if self._active_job is not None or self._active_process is not None:
+            raise RuntimeError("renderer shutdown finished with active execution state")
+        if self._consumer_task is consumer:
+            self._consumer_task = None
+            self._active_process = None
+            self._active_job = None
+            self._shutdown_task = None
+
+    async def _wait_for_shutdown(self, shutdown: asyncio.Task[None] | None) -> None:
+        if shutdown is None:
             return
-        await asyncio.gather(task, return_exceptions=True)
-        self._consumer_task = None
-        self._active_process = None
+        try:
+            await asyncio.shield(shutdown)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+
+    async def _finish_consumer(self) -> None:
+        await self._wait_for_shutdown(self._ensure_shutdown_task())
 
     async def _execute(self, job: _Job) -> object:
         deadline = job.execution_deadline
@@ -298,9 +332,12 @@ class L1Renderer:
                 environment,
                 identity_fd,
                 deadline=deadline,
+                namespace_scanner=self._namespace_scanner,
             )
             self._active_process = process
-            exchange = asyncio.create_task(self._exchange(process, job.request, status_read))
+            exchange = asyncio.create_task(
+                exchange_worker(process, job.request, self.limits, status_read)
+            )
             aborted = asyncio.create_task(job.abort.wait())
             return await await_exchange_outcome(
                 exchange,
@@ -314,76 +351,41 @@ class L1Renderer:
         except (OSError, ValueError) as error:
             raise RendererError(ErrorCode.UNAVAILABLE) from error
         finally:
-            try:
-                await cleanup_execution(process, owner, exchange, aborted)
-            finally:
-                if status_read is not None:
-                    with contextlib.suppress(OSError):
-                        os.close(status_read)
-                if process is not None:
-                    self._active_process = None
+            await self._cleanup_execution(
+                process,
+                owner,
+                exchange,
+                aborted,
+                status_read,
+            )
+
+    async def _cleanup_execution(
+        self,
+        process: asyncio.subprocess.Process | None,
+        owner: ProcessGroupSentinel | None,
+        exchange: asyncio.Task[object] | None,
+        aborted: asyncio.Task[bool] | None,
+        status_read: int | None,
+    ) -> None:
+        try:
+            await cleanup_execution(
+                process,
+                owner,
+                exchange,
+                aborted,
+                namespace_scanner=self._namespace_scanner,
+            )
+        finally:
+            if status_read is not None:
+                with contextlib.suppress(OSError):
+                    os.close(status_read)
+            if process is not None:
+                self._active_process = None
+            if self._queue.empty():
+                await self._namespace_scanner.close()
 
     async def _exchange_result(self, exchange: asyncio.Task[object]) -> object:
         return await exchange_result(exchange)
 
     def _is_closed(self) -> bool:
         return self._closed
-
-    async def _exchange(
-        self,
-        process: asyncio.subprocess.Process,
-        request: renderer_request.RendererRequest,
-        status_fd: int | None = None,
-    ) -> object:
-        tasks: list[asyncio.Task[object]] = []
-        try:
-            if process.stdin is None or process.stdout is None or process.stderr is None:
-                raise RendererError(ErrorCode.WORKER_CRASHED)
-            writer = asyncio.create_task(write_request(process.stdin, request, self.limits))
-            tasks.append(writer)
-            stdout = asyncio.create_task(
-                read_response(
-                    process.stdout,
-                    ipc_limit=self.limits.ipc_bytes,
-                    output_limit=self.limits.output_bytes,
-                )
-            )
-            tasks.append(stdout)
-            stderr = asyncio.create_task(drain_stderr(process.stderr))
-            tasks.append(stderr)
-            if status_fd is None:
-                worker_exit = asyncio.create_task(self._wait_process_status(process))
-            else:
-                worker_exit = asyncio.create_task(process_read_worker_exit(status_fd))
-            tasks.append(worker_exit)
-            try:
-                done, _ = await asyncio.wait(
-                    {writer, stdout},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if writer in done and writer.exception() is not None:
-                    await writer
-                if stdout in done:
-                    result = await stdout
-                else:
-                    await writer
-                    result = await stdout
-            except (ProtocolFailure, BrokenPipeError):
-                returncode = await worker_exit
-                if returncode != 0:
-                    raise WorkerExit(returncode) from None
-                raise
-            returncode = await worker_exit
-            if returncode != 0:
-                raise WorkerExit(returncode)
-            await stderr
-            return result
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-    @staticmethod
-    async def _wait_process_status(process: asyncio.subprocess.Process) -> int:
-        await process.wait()
-        return 0 if process.returncode is None else process.returncode

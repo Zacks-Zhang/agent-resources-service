@@ -20,7 +20,9 @@ from ars.plugin_runtime.l1.renderer import (
     sandbox,
     supervisor,
 )
+from ars.plugin_runtime.l1.renderer import ipc as ipc_module
 from ars.plugin_runtime.l1.renderer import reaper as reaper_module
+from ars.plugin_runtime.l1.renderer.ipc import exchange_worker
 from ars.plugin_runtime.l1.renderer.request import RendererRequest
 from ars.plugin_runtime.l1.renderer.supervisor import _Job
 
@@ -557,9 +559,9 @@ async def test_exchange_cleans_tasks_when_an_internal_task_creation_fails(
         del args, kwargs
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(supervisor, "write_request", never)
-    monkeypatch.setattr(supervisor, "read_response", never)
-    monkeypatch.setattr(supervisor, "drain_stderr", never)
+    monkeypatch.setattr(ipc_module, "write_request", never)
+    monkeypatch.setattr(ipc_module, "read_response", never)
+    monkeypatch.setattr(ipc_module, "drain_stderr", never)
     original_create_task = asyncio.create_task
     calls = 0
     baseline = set(asyncio.all_tasks())
@@ -574,9 +576,10 @@ async def test_exchange_cleans_tasks_when_an_internal_task_creation_fails(
 
     monkeypatch.setattr(supervisor.asyncio, "create_task", failing_create_task)
     with pytest.raises(RuntimeError, match="internal task creation failed"):
-        await L1Renderer()._exchange(
+        await exchange_worker(
             cast(Any, Process()),
             RendererRequest("parse_yaml", source="value: ok\n"),
+            RendererLimits(),
         )
     await asyncio.sleep(0)
 

@@ -4,7 +4,10 @@ import asyncio
 from dataclasses import dataclass, field
 
 from .errors import ErrorCode, RendererError
+from .limits import RendererLimits
+from .process import read_worker_exit
 from .protocol import decode_frame
+from .request import RendererRequest, write_request
 
 READ_SIZE = 8192
 
@@ -118,3 +121,63 @@ async def read_response(
 async def drain_stderr(stream: asyncio.StreamReader) -> None:
     while await stream.read(READ_SIZE):
         pass
+
+
+async def exchange_worker(
+    process: asyncio.subprocess.Process,
+    request: RendererRequest,
+    limits: RendererLimits,
+    status_fd: int | None = None,
+) -> object:
+    tasks: list[asyncio.Task[object]] = []
+    try:
+        if process.stdin is None or process.stdout is None or process.stderr is None:
+            raise RendererError(ErrorCode.WORKER_CRASHED)
+        writer = asyncio.create_task(write_request(process.stdin, request, limits))
+        tasks.append(writer)
+        stdout = asyncio.create_task(
+            read_response(
+                process.stdout,
+                ipc_limit=limits.ipc_bytes,
+                output_limit=limits.output_bytes,
+            )
+        )
+        tasks.append(stdout)
+        stderr = asyncio.create_task(drain_stderr(process.stderr))
+        tasks.append(stderr)
+        if status_fd is None:
+            worker_exit = asyncio.create_task(wait_process_status(process))
+        else:
+            worker_exit = asyncio.create_task(read_worker_exit(status_fd))
+        tasks.append(worker_exit)
+        try:
+            done, _ = await asyncio.wait(
+                {writer, stdout},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if writer in done and writer.exception() is not None:
+                await writer
+            if stdout in done:
+                result = await stdout
+            else:
+                await writer
+                result = await stdout
+        except (ProtocolFailure, BrokenPipeError):
+            returncode = await worker_exit
+            if returncode != 0:
+                raise WorkerExit(returncode) from None
+            raise
+        returncode = await worker_exit
+        if returncode != 0:
+            raise WorkerExit(returncode)
+        await stderr
+        return result
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def wait_process_status(process: asyncio.subprocess.Process) -> int:
+    await process.wait()
+    return 0 if process.returncode is None else process.returncode

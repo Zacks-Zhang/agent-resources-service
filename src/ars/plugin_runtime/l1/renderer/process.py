@@ -7,6 +7,7 @@ import struct
 import sys
 
 from .execution_namespace import execution_namespace_inode, verify_execution_namespace_init
+from .namespace_scan import NamespaceScanner
 from .process_group import (
     PROCESS_WAIT_SECONDS,
     ProcessGroupCleanupError,
@@ -67,12 +68,41 @@ def _bind_and_verify_startup_anchors(
     _require_startup_deadline(deadline)
 
 
+async def _cleanup_spawn_failure(
+    process: asyncio.subprocess.Process | None,
+    owner: ProcessGroupSentinel | None,
+    namespace_scanner: NamespaceScanner | None,
+) -> Exception | None:
+    if process is None:
+        return None
+    try:
+        if owner is None:
+            await wait_process_reaped(process, PROCESS_WAIT_SECONDS)
+        elif namespace_scanner is None:
+            await reap_process(
+                process,
+                owner,
+                timeout_seconds=PROCESS_WAIT_SECONDS,
+            )
+        else:
+            await reap_process(
+                process,
+                owner,
+                timeout_seconds=PROCESS_WAIT_SECONDS,
+                namespace_scanner=namespace_scanner,
+            )
+    except Exception as error:
+        return error
+    return None
+
+
 async def spawn_owned_worker(
     command: tuple[str, ...],
     environment: dict[str, str],
     identity_fd: int | None,
     *,
     deadline: float | None = None,
+    namespace_scanner: NamespaceScanner | None = None,
 ) -> tuple[asyncio.subprocess.Process, ProcessGroupSentinel, int]:
     status_read = status_write = presence_read = presence_write = None
     authorization_read = authorization_write = None
@@ -145,22 +175,11 @@ async def spawn_owned_worker(
             startup_report_read,
             startup_report_write,
         )
-        cleanup_error: Exception | None = None
-        if process is not None:
-            if owner is not None:
-                try:
-                    await reap_process(
-                        process,
-                        owner,
-                        timeout_seconds=PROCESS_WAIT_SECONDS,
-                    )
-                except Exception as error:
-                    cleanup_error = error
-            else:
-                try:
-                    await wait_process_reaped(process, PROCESS_WAIT_SECONDS)
-                except Exception as error:
-                    cleanup_error = error
+        cleanup_error = await _cleanup_spawn_failure(
+            process,
+            owner,
+            namespace_scanner,
+        )
         if cleanup_error is not None:
             primary_error.add_note(f"renderer spawn cleanup also failed: {cleanup_error}")
         raise

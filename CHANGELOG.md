@@ -21,6 +21,7 @@
 - execution deadline 现在在 PID1 身份重验前后各校验一次；首次 async context entry 也用该实例 wall time 建立 deadline，慢 detector 不再让 lifecycle entry 无界等待。public 路径只做缓存 readiness 检查，trusted-launcher 的 fresh monitor 往返移到受剩余 deadline 约束的线程，且每个 admitted job 只在 spawn 边界执行一次。keeper report 读取、pidfd binding、NSpid 验证与不可逆 authorization 前都会再次检查 deadline；过期时固定 timeout 且绝不授权 worker。
 - GitHub-hosted runner 的真实 PID 1 不属于生产 reaper 或 kernel 缺少 unprivileged user/mount/PID namespace 时，renderer 行为套件通过仅由 GITHUB_ACTIONS=true 启用的 pytest/worker 子进程测试适配继续验证 spawn/kill 与生命周期；适配仅在真实 capability 不可用时合成 PID1、pidfd 或 namespace-free sentinel。生产 namespace、pidfd、缓存身份 verifier 与源码 fail-closed 路径保持执行；真实回收与多级后代语义只由显式 Linux 证据验收。
 - R-F10H 返工补 slow context entry、namespace 建立失败、worker namespace FD、双 anchor SIGKILL、startup EOF/畸形输入和 no-init context-entry 正式回归。协议与 CHANGELOG 删除 identity-unknown/无条件 kill 旧真值，明确宿主 /proc 视图与 inner namespace FD 身份，区分 premature EOF/畸形输入的 unavailable 与 deadline 的 timeout；launcher 被明确为 root 运维入口并需要 CAP_SETUID/CAP_SETGID，不是公开产品 CLI。
+- R-F10J 返工把 execution namespace membership 检查移入 supervisor 生命周期所有、可杀死、可回收、自带 deadline 的专用 scanner child；连续队列 job 复用 idle helper，队列排空或 close 时终止并 reap，timeout/cancel 后不留下后台扫描。取消公共 close 只取消等待者；所有 close 复用同一 shield-protected shutdown task，底层 kill/reap/namespace 验证仍由唯一 consumer 完成。响应 decoder 递归拒绝不可 UTF-8 编码的孤立 surrogate，使损坏 worker 的 result/chunk 稳定返回 worker_crashed，并补齐慢扫描 heartbeat、真实多级后代取消/重复 close、FD/task 回收与 Gherkin 回归。
 
 - 初始化 FastAPI 服务骨架，提供 `GET /health` 健康检查。
 - 添加 MIT 许可证。

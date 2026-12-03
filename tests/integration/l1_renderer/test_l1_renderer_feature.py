@@ -144,3 +144,18 @@ def test_active_close_single_owner_scenario() -> None:
 @scenario(FEATURE, "Slow capability detection cannot cross the renderer context entry deadline")
 def test_slow_context_entry_scenario() -> None:
     pass
+
+
+@scenario(FEATURE, "Slow namespace ownership scans cannot block the event loop")
+def test_slow_namespace_scan_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Cancelling close does not cancel its shutdown owner")
+def test_cancelled_close_retry_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Corrupt worker Unicode is rejected at the IPC boundary")
+def test_corrupt_worker_unicode_scenario() -> None:
+    pass

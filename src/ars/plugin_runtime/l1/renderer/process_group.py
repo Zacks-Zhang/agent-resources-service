@@ -11,14 +11,20 @@ import signal
 import sys
 from dataclasses import dataclass, field
 
+from .namespace_scan import (
+    NAMESPACE_SCAN_COMMAND,
+    SCAN_ERROR,
+    SCAN_GONE,
+    SCAN_STILL_PRESENT,
+    NamespaceScanner,
+    ProcessGroupCleanupError,
+)
+
 GROUP_WAIT_SECONDS = 1.0
 GROUP_POLL_SECONDS = 0.01
 PROCESS_WAIT_SECONDS = 1.0
+NAMESPACE_SCAN_STOP_SECONDS = 0.2
 _PIDFD_SEND_SIGNAL_SYSCALL = 424
-
-
-class ProcessGroupCleanupError(RuntimeError):
-    pass
 
 
 @dataclass(slots=True)
@@ -196,35 +202,56 @@ async def _wait_execution_namespace_gone(
     inode: int,
     timeout_seconds: float,
 ) -> bool:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(0.0, timeout_seconds)
-    while True:
+    if timeout_seconds <= 0:
+        return False
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *NAMESPACE_SCAN_COMMAND,
+            str(inode),
+            str(timeout_seconds),
+            str(GROUP_POLL_SECONDS),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except (OSError, ValueError) as error:
+        raise ProcessGroupCleanupError(
+            "execution namespace scanner could not be started"
+        ) from error
+    try:
         try:
-            with os.scandir("/proc") as entries:
-                for entry in entries:
-                    if not entry.name.isdecimal():
-                        continue
-                    try:
-                        if os.stat(f"{entry.path}/ns/pid").st_ino == inode:
-                            break
-                    except OSError:
-                        continue
-                else:
-                    return True
-        except OSError as error:
-            raise ProcessGroupCleanupError(
-                "execution namespace membership could not be inspected"
-            ) from error
-        remaining = deadline - loop.time()
-        if remaining <= 0:
+            returncode = await asyncio.wait_for(process.wait(), timeout_seconds)
+        except TimeoutError:
             return False
-        await asyncio.sleep(min(GROUP_POLL_SECONDS, remaining))
+    finally:
+        if process.returncode is None:
+            await _stop_namespace_scanner(process)
+    if returncode == SCAN_GONE:
+        return True
+    if returncode == SCAN_STILL_PRESENT:
+        return False
+    if returncode == SCAN_ERROR:
+        raise ProcessGroupCleanupError("execution namespace membership could not be inspected")
+    raise ProcessGroupCleanupError("execution namespace scanner failed")
+
+
+async def _stop_namespace_scanner(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+    try:
+        await asyncio.wait_for(process.wait(), NAMESPACE_SCAN_STOP_SECONDS)
+    except TimeoutError as error:
+        raise ProcessGroupCleanupError("execution namespace scanner could not be reaped") from error
 
 
 async def wait_process_group_gone(
     owner: ProcessGroupSentinel,
     *,
     timeout_seconds: float = GROUP_WAIT_SECONDS,
+    namespace_scanner: NamespaceScanner | None = None,
 ) -> bool:
     if owner.group_known_absent:
         return True
@@ -237,6 +264,11 @@ async def wait_process_group_gone(
             return False
         if owner.execution_namespace_inode is not None:
             remaining = max(0.0, deadline - loop.time())
+            if namespace_scanner is not None:
+                return await namespace_scanner.wait_gone(
+                    owner.execution_namespace_inode,
+                    remaining,
+                )
             return await _wait_execution_namespace_gone(
                 owner.execution_namespace_inode,
                 remaining,
@@ -277,6 +309,8 @@ async def settle_exchange(
     owner: ProcessGroupSentinel,
     exchange: asyncio.Task[object],
     timeout_seconds: float,
+    *,
+    namespace_scanner: NamespaceScanner | None = None,
 ) -> None:
     try:
         kill_error: Exception | None = None
@@ -294,10 +328,17 @@ async def settle_exchange(
                 timeout_seconds,
             )
         await wait_process_reaped(process, timeout_seconds)
-        group_gone = await wait_process_group_gone(
-            owner,
-            timeout_seconds=timeout_seconds,
-        )
+        if namespace_scanner is None:
+            group_gone = await wait_process_group_gone(
+                owner,
+                timeout_seconds=timeout_seconds,
+            )
+        else:
+            group_gone = await wait_process_group_gone(
+                owner,
+                timeout_seconds=timeout_seconds,
+                namespace_scanner=namespace_scanner,
+            )
         if kill_error is not None:
             if not group_gone:
                 raise ProcessGroupCleanupError(
@@ -314,6 +355,8 @@ async def reap_process(
     process: asyncio.subprocess.Process,
     owner: ProcessGroupSentinel,
     timeout_seconds: float = PROCESS_WAIT_SECONDS,
+    *,
+    namespace_scanner: NamespaceScanner | None = None,
 ) -> None:
     try:
         kill_error: Exception | None = None
@@ -325,10 +368,17 @@ async def reap_process(
                 process.kill()
         _close_process_transport(process)
         await wait_process_reaped(process, timeout_seconds)
-        group_gone = await wait_process_group_gone(
-            owner,
-            timeout_seconds=timeout_seconds,
-        )
+        if namespace_scanner is None:
+            group_gone = await wait_process_group_gone(
+                owner,
+                timeout_seconds=timeout_seconds,
+            )
+        else:
+            group_gone = await wait_process_group_gone(
+                owner,
+                timeout_seconds=timeout_seconds,
+                namespace_scanner=namespace_scanner,
+            )
         if kill_error is not None:
             if not group_gone:
                 raise ProcessGroupCleanupError(
