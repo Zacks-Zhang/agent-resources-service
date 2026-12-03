@@ -354,7 +354,7 @@ async def test_namespace_scanner_cancel_reaps_and_restarts(tmp_path: Path) -> No
     for _ in range(200):
         process = scanner._process
         if process is not None:
-            with contextlib.suppress(FileNotFoundError, ValueError):
+            with contextlib.suppress(FileNotFoundError, IndexError, ValueError):
                 marker_pid = int(marker.read_text().split()[1])
             if marker_pid == process.pid:
                 break
