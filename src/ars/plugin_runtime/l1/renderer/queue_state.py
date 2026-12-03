@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from typing import Protocol
 
+from . import request as renderer_request
 from .errors import ErrorCode, RendererError
 
 
@@ -12,6 +14,17 @@ class QueueJob(Protocol):
     abort: asyncio.Event
     queued: bool
     queue_timer: asyncio.TimerHandle | None
+
+
+@dataclass(slots=True)
+class Job:
+    request: renderer_request.RendererRequest
+    future: asyncio.Future[object]
+    queue_deadline: float
+    execution_deadline: float | None = None
+    abort: asyncio.Event = field(default_factory=asyncio.Event)
+    queued: bool = True
+    queue_timer: asyncio.TimerHandle | None = None
 
 
 def _reject(job: QueueJob, code: ErrorCode) -> None:

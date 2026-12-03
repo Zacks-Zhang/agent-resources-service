@@ -257,7 +257,7 @@ async def test_fail_queued_without_timer_and_finish_without_consumer() -> None:
     fail_queued(renderer._queue)
     with pytest.raises(RendererError):
         await job.future
-    await renderer._finish_consumer()
+    await renderer._wait_for_shutdown(renderer._ensure_shutdown_task())
     await renderer.close()
 
 

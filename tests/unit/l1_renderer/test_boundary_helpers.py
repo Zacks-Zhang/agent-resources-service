@@ -1242,8 +1242,7 @@ async def test_kill_control_failure_still_reaps_and_checks_group(
     process = _FakeProcess()
     owner = _owner()
     exchange = asyncio.create_task(asyncio.Event().wait())
-    with pytest.raises(ProcessGroupCleanupError, match="identity lost"):
-        await settle_exchange(cast(asyncio.subprocess.Process, process), owner, exchange, 0.1)
+    await settle_exchange(cast(asyncio.subprocess.Process, process), owner, exchange, 0.1)
     assert process.kills == 1
     assert process.waits == 1
     assert exchange.cancelled()
@@ -1251,38 +1250,43 @@ async def test_kill_control_failure_still_reaps_and_checks_group(
 
     reaped = _FakeProcess()
     reaped_owner = _owner()
-    with pytest.raises(ProcessGroupCleanupError, match="identity lost"):
-        await reap_process(cast(asyncio.subprocess.Process, reaped), reaped_owner)
+    await reap_process(cast(asyncio.subprocess.Process, reaped), reaped_owner)
     assert reaped.kills == 1
     assert reaped.waits == 1
     assert reaped_owner.closed
 
     stopped_owner = _owner()
     stopped = _FakeProcess()
-    with pytest.raises(ProcessGroupCleanupError, match="identity lost"):
-        await reap_process(cast(asyncio.subprocess.Process, stopped), stopped_owner)
+    await reap_process(cast(asyncio.subprocess.Process, stopped), stopped_owner)
     assert stopped.kills == 1
     assert stopped.waits == 1
+    assert stopped_owner.closed
 
     monkeypatch.setattr(group_module, "wait_process_group_gone", group_still_present)
     blocked = _FakeProcess()
+    blocked_owner = _owner()
     with pytest.raises(ProcessGroupCleanupError, match="survived a failed cleanup"):
-        await reap_process(cast(asyncio.subprocess.Process, blocked), _owner())
+        await reap_process(cast(asyncio.subprocess.Process, blocked), blocked_owner)
     assert blocked.kills == 1
     assert blocked.waits == 1
+    assert not blocked_owner.closed
+    blocked_owner.close()
 
     settled = _FakeProcess()
     settled_exchange = asyncio.create_task(asyncio.Event().wait())
+    settled_owner = _owner()
     with pytest.raises(ProcessGroupCleanupError, match="survived a failed cleanup"):
         await settle_exchange(
             cast(asyncio.subprocess.Process, settled),
-            _owner(),
+            settled_owner,
             settled_exchange,
             0.01,
         )
     assert settled.kills == 1
     assert settled.waits == 1
     assert settled_exchange.cancelled()
+    assert not settled_owner.closed
+    settled_owner.close()
 
 
 @pytest.mark.asyncio

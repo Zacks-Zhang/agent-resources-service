@@ -114,35 +114,42 @@ class NamespaceScanner:
     async def wait_gone(self, inode: int, timeout_seconds: float) -> bool:
         if timeout_seconds <= 0:
             return False
-        async with self._lock:
-            process = await self._ensure_process()
-            assert process.stdin is not None
-            assert process.stdout is not None
-            scan_timeout = max(0.0, timeout_seconds - SCAN_RESPONSE_RESERVE_SECONDS)
-            try:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        lock_acquired = False
+        process: asyncio.subprocess.Process | None = None
+        try:
+            async with asyncio.timeout_at(deadline):
+                await self._lock.acquire()
+                lock_acquired = True
+                process = await self._ensure_process()
+                assert process.stdin is not None
+                assert process.stdout is not None
+                scan_timeout = max(
+                    0.0,
+                    deadline - loop.time() - SCAN_RESPONSE_RESERVE_SECONDS,
+                )
                 process.stdin.write(f"{inode} {scan_timeout} {0.01:.6f}\n".encode("ascii"))
                 await process.stdin.drain()
-                response = await asyncio.wait_for(
-                    process.stdout.readline(),
-                    timeout_seconds,
-                )
-            except TimeoutError:
-                await self._terminate_locked()
-                return False
-            except asyncio.CancelledError:
-                await self._terminate_locked()
-                raise
-            except (BrokenPipeError, OSError) as error:
-                await self._terminate_locked()
-                raise ProcessGroupCleanupError(
-                    "execution namespace scanner protocol failed"
-                ) from error
+                response = await process.stdout.readline()
             if response == b"gone\n":
                 return True
             if response == b"present\n":
                 return False
-            await self._terminate_locked()
+            await self._cleanup_interrupted(lock_acquired, process)
             raise ProcessGroupCleanupError("execution namespace scanner returned an invalid result")
+        except TimeoutError:
+            await self._cleanup_interrupted(lock_acquired, process)
+            return False
+        except asyncio.CancelledError:
+            await self._cleanup_interrupted(lock_acquired, process)
+            raise
+        except (BrokenPipeError, OSError) as error:
+            await self._cleanup_interrupted(lock_acquired, process)
+            raise ProcessGroupCleanupError("execution namespace scanner protocol failed") from error
+        finally:
+            if lock_acquired:
+                self._lock.release()
 
     async def close(self) -> None:
         async with self._lock:
@@ -161,6 +168,14 @@ class NamespaceScanner:
             cwd="/",
         )
         return self._process
+
+    async def _cleanup_interrupted(
+        self,
+        lock_acquired: bool,
+        process: asyncio.subprocess.Process | None,
+    ) -> None:
+        if lock_acquired and process is not None:
+            await self._terminate_locked()
 
     async def _terminate_locked(self) -> None:
         process = self._process

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import os
 import runpy
@@ -13,6 +14,9 @@ from typing import cast
 import pytest
 
 from ars.plugin_runtime.l1.renderer import namespace_scan
+
+_TIMEOUT_UPPER_BOUND_SECONDS = 0.08
+_EXPECTED_RESTART_ATTEMPT = 2
 
 
 class _Entries:
@@ -172,10 +176,18 @@ def _process_exists(pid: int) -> bool:
     return True
 
 
+def _open_fd_count() -> int:
+    for path in ("/proc/self/fd", "/dev/fd"):
+        if os.path.isdir(path):
+            return len(os.listdir(path))
+    raise AssertionError("platform exposes neither /proc/self/fd nor /dev/fd")
+
+
 @pytest.mark.asyncio
 async def test_namespace_scanner_reuses_one_process_and_reaps_it_on_close(
     tmp_path: Path,
 ) -> None:
+    initial_fds = _open_fd_count()
     marker = tmp_path / "scanner.pid"
     command = (
         sys.executable,
@@ -190,17 +202,26 @@ async def test_namespace_scanner_reuses_one_process_and_reaps_it_on_close(
     )
     scanner = namespace_scan.NamespaceScanner(command)
     assert await scanner.wait_gone(1, 1)
-    first_pid = int(marker.read_text())
+    first_process = scanner._process
+    assert first_process is not None
+    first_pid = first_process.pid
+    assert first_pid == int(marker.read_text())
     assert await scanner.wait_gone(2, 1) is False
+    assert scanner._process is first_process
     assert int(marker.read_text()) == first_pid
     await scanner.close()
+    assert first_process.returncode is not None
+    assert first_process.stdin is not None
+    assert first_process.stdin.is_closing()
     assert not _process_exists(first_pid)
+    assert _open_fd_count() == initial_fds
 
 
 @pytest.mark.asyncio
 async def test_namespace_scanner_timeout_and_cancel_reap_the_process(
     tmp_path: Path,
 ) -> None:
+    initial_fds = _open_fd_count()
     marker = tmp_path / "slow-scanner.pid"
     command = (
         sys.executable,
@@ -211,9 +232,26 @@ async def test_namespace_scanner_timeout_and_cancel_reap_the_process(
         "for _ in sys.stdin.buffer: time.sleep(30)\n",
     )
     scanner = namespace_scan.NamespaceScanner(command)
-    assert await scanner.wait_gone(1, 0.05) is False
-    first_pid = int(marker.read_text())
+    pending_timeout = asyncio.create_task(scanner.wait_gone(1, 0.05))
+    first_process: asyncio.subprocess.Process | None = None
+    for _ in range(100):
+        first_process = scanner._process
+        if (
+            first_process is not None
+            and marker.exists()
+            and marker.read_text() == str(first_process.pid)
+        ):
+            break
+        await asyncio.sleep(0.001)
+    assert first_process is not None
+    first_pid = first_process.pid
+    assert marker.read_text() == str(first_pid)
+    assert await pending_timeout is False
+    assert first_process.returncode is not None
+    assert first_process.stdin is not None
+    assert first_process.stdin.is_closing()
     assert not _process_exists(first_pid)
+    assert _open_fd_count() == initial_fds
 
     pending = asyncio.create_task(scanner.wait_gone(2, 5))
     for _ in range(100):
@@ -225,6 +263,126 @@ async def test_namespace_scanner_timeout_and_cancel_reap_the_process(
         await pending
     second_pid = int(marker.read_text())
     assert not _process_exists(second_pid)
+
+
+@pytest.mark.asyncio
+async def test_namespace_scanner_timeout_covers_lock_wait(tmp_path: Path) -> None:
+    initial_fds = _open_fd_count()
+    marker = tmp_path / "lock-scanner.pid"
+    command = (
+        sys.executable,
+        "-I",
+        "-c",
+        "import os,sys\nfrom pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text(str(os.getpid()))\n"
+        "for line in sys.stdin.buffer:\n"
+        " sys.stdout.buffer.write(b'present\\n')\n"
+        " sys.stdout.buffer.flush()\n",
+    )
+    scanner = namespace_scan.NamespaceScanner(command)
+    await scanner._lock.acquire()
+
+    async def release_lock() -> None:
+        await asyncio.sleep(0.12)
+        if scanner._lock.locked():
+            scanner._lock.release()
+
+    released = asyncio.create_task(release_lock())
+    started = asyncio.get_running_loop().time()
+    assert await scanner.wait_gone(1, 0.01) is False
+    elapsed = asyncio.get_running_loop().time() - started
+    await released
+    if scanner._lock.locked():
+        scanner._lock.release()
+
+    assert elapsed < _TIMEOUT_UPPER_BOUND_SECONDS
+    assert scanner._process is None
+    assert not marker.exists()
+    assert _open_fd_count() == initial_fds
+
+
+@pytest.mark.asyncio
+async def test_namespace_scanner_timeout_covers_slow_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scanner = namespace_scan.NamespaceScanner()
+    initial_fds = _open_fd_count()
+    ensure_cancelled = False
+
+    async def slow_ensure() -> asyncio.subprocess.Process:
+        nonlocal ensure_cancelled
+        try:
+            await asyncio.sleep(0.2)
+        except asyncio.CancelledError:
+            ensure_cancelled = True
+            raise
+        raise AssertionError("slow startup should have been cancelled")
+
+    monkeypatch.setattr(scanner, "_ensure_process", slow_ensure)
+    started = asyncio.get_running_loop().time()
+    assert await scanner.wait_gone(1, 0.01) is False
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert elapsed < _TIMEOUT_UPPER_BOUND_SECONDS
+    assert ensure_cancelled
+    assert scanner._process is None
+    assert not any("slow_ensure" in repr(task.get_coro()) for task in asyncio.all_tasks())
+    assert not any("ensure_process" in repr(task.get_coro()) for task in asyncio.all_tasks())
+    assert _open_fd_count() == initial_fds
+
+
+@pytest.mark.asyncio
+async def test_namespace_scanner_cancel_reaps_and_restarts(tmp_path: Path) -> None:
+    initial_fds = _open_fd_count()
+    marker = tmp_path / "restart-scanner.txt"
+    command = (
+        sys.executable,
+        "-I",
+        "-c",
+        "import os,sys,time\nfrom pathlib import Path\n"
+        f"p=Path({str(marker)!r})\n"
+        "attempt=int(p.read_text().split()[0]) + 1 if p.exists() else 1\n"
+        "p.write_text(f'{attempt} {os.getpid()}')\n"
+        "while line := sys.stdin.buffer.readline():\n"
+        " if attempt == 1: time.sleep(30)\n"
+        " sys.stdout.buffer.write(b'gone\\n')\n"
+        " sys.stdout.buffer.flush()\n",
+    )
+    scanner = namespace_scan.NamespaceScanner(command)
+    pending = asyncio.create_task(scanner.wait_gone(1, 30))
+    marker_pid: int | None = None
+    for _ in range(200):
+        process = scanner._process
+        if process is not None:
+            with contextlib.suppress(FileNotFoundError, ValueError):
+                marker_pid = int(marker.read_text().split()[1])
+            if marker_pid == process.pid:
+                break
+        await asyncio.sleep(0.001)
+    first_process = scanner._process
+    assert first_process is not None
+    first_pid = first_process.pid
+    assert marker_pid == first_pid
+    assert first_process.stdin is not None
+
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert first_process.returncode is not None
+    assert first_process.stdin.is_closing()
+    assert not _process_exists(first_pid)
+    assert scanner._process is None
+    assert _open_fd_count() == initial_fds
+
+    assert await scanner.wait_gone(2, 1)
+    second_process = scanner._process
+    assert second_process is not None
+    second_pid = second_process.pid
+    assert second_pid != first_pid
+    assert int(marker.read_text().split()[0]) == _EXPECTED_RESTART_ATTEMPT
+    await scanner.close()
+    assert not _process_exists(second_pid)
+    assert _open_fd_count() == initial_fds
 
 
 @pytest.mark.asyncio
@@ -296,6 +454,8 @@ async def test_namespace_scanner_terminate_covers_missing_stdin_and_stuck_reap(
             return 0
 
     scanner = namespace_scan.NamespaceScanner()
+    await scanner._terminate_locked()
+    assert scanner._process is None
     scanner._process = cast(asyncio.subprocess.Process, NoStdinProcess())
     await scanner._terminate_locked()
     assert scanner._process is None

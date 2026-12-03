@@ -312,43 +312,39 @@ async def settle_exchange(
     *,
     namespace_scanner: NamespaceScanner | None = None,
 ) -> None:
+    kill_error: Exception | None = None
     try:
-        kill_error: Exception | None = None
-        try:
-            kill_owned_process_group(owner)
-        except Exception as error:
-            kill_error = error
-            with contextlib.suppress(ProcessLookupError):
-                process.kill()
-        _close_process_transport(process)
-        exchange.cancel()
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(
-                asyncio.gather(exchange, return_exceptions=True),
-                timeout_seconds,
-            )
-        await wait_process_reaped(process, timeout_seconds)
-        if namespace_scanner is None:
-            group_gone = await wait_process_group_gone(
-                owner,
-                timeout_seconds=timeout_seconds,
-            )
-        else:
-            group_gone = await wait_process_group_gone(
-                owner,
-                timeout_seconds=timeout_seconds,
-                namespace_scanner=namespace_scanner,
-            )
+        kill_owned_process_group(owner)
+    except Exception as error:
+        kill_error = error
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+    _close_process_transport(process)
+    exchange.cancel()
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(
+            asyncio.gather(exchange, return_exceptions=True),
+            timeout_seconds,
+        )
+    await wait_process_reaped(process, timeout_seconds)
+    if namespace_scanner is None:
+        group_gone = await wait_process_group_gone(
+            owner,
+            timeout_seconds=timeout_seconds,
+        )
+    else:
+        group_gone = await wait_process_group_gone(
+            owner,
+            timeout_seconds=timeout_seconds,
+            namespace_scanner=namespace_scanner,
+        )
+    if not group_gone:
         if kill_error is not None:
-            if not group_gone:
-                raise ProcessGroupCleanupError(
-                    "process group survived a failed cleanup attempt"
-                ) from kill_error
-            raise kill_error
-        if not group_gone:
-            raise ProcessGroupCleanupError("process group did not terminate")
-    finally:
-        owner.close()
+            raise ProcessGroupCleanupError(
+                "process group survived a failed cleanup attempt"
+            ) from kill_error
+        raise ProcessGroupCleanupError("process group did not terminate")
+    owner.close()
 
 
 async def reap_process(
@@ -358,34 +354,30 @@ async def reap_process(
     *,
     namespace_scanner: NamespaceScanner | None = None,
 ) -> None:
+    kill_error: Exception | None = None
     try:
-        kill_error: Exception | None = None
-        try:
-            kill_owned_process_group(owner)
-        except Exception as error:
-            kill_error = error
-            with contextlib.suppress(ProcessLookupError):
-                process.kill()
-        _close_process_transport(process)
-        await wait_process_reaped(process, timeout_seconds)
-        if namespace_scanner is None:
-            group_gone = await wait_process_group_gone(
-                owner,
-                timeout_seconds=timeout_seconds,
-            )
-        else:
-            group_gone = await wait_process_group_gone(
-                owner,
-                timeout_seconds=timeout_seconds,
-                namespace_scanner=namespace_scanner,
-            )
+        kill_owned_process_group(owner)
+    except Exception as error:
+        kill_error = error
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+    _close_process_transport(process)
+    await wait_process_reaped(process, timeout_seconds)
+    if namespace_scanner is None:
+        group_gone = await wait_process_group_gone(
+            owner,
+            timeout_seconds=timeout_seconds,
+        )
+    else:
+        group_gone = await wait_process_group_gone(
+            owner,
+            timeout_seconds=timeout_seconds,
+            namespace_scanner=namespace_scanner,
+        )
+    if not group_gone:
         if kill_error is not None:
-            if not group_gone:
-                raise ProcessGroupCleanupError(
-                    "process group survived a failed cleanup attempt"
-                ) from kill_error
-            raise kill_error
-        if not group_gone:
-            raise ProcessGroupCleanupError("process group did not terminate")
-    finally:
-        owner.close()
+            raise ProcessGroupCleanupError(
+                "process group survived a failed cleanup attempt"
+            ) from kill_error
+        raise ProcessGroupCleanupError("process group did not terminate")
+    owner.close()
