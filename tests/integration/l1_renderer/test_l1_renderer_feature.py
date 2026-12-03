@@ -26,6 +26,11 @@ def test_yaml_depth_scenario() -> None:
     pass
 
 
+@scenario(FEATURE, "Alias-expanded YAML traversal is a resource limit")
+def test_yaml_expanded_alias_recursion_scenario() -> None:
+    pass
+
+
 @scenario(FEATURE, "Quoted merge marker is legal JSON-compatible YAML")
 def test_quoted_merge_scenario() -> None:
     pass

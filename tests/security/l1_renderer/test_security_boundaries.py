@@ -1,8 +1,22 @@
 from __future__ import annotations
 
+import asyncio
+import os
+
 import pytest
 
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, RendererLimits
+
+
+def _expanded_alias_source() -> str:
+    return "".join(
+        f"l{layer}: &l{layer} " + "[" * 31 + (f"*l{layer - 1}" if layer else "0") + "]" * 31 + "\n"
+        for layer in range(127)
+    )
+
+
+def _fd_count() -> int:
+    return len(os.listdir("/dev/fd"))
 
 
 @pytest.mark.asyncio
@@ -31,3 +45,27 @@ async def test_render_output_budget_terminates_worker() -> None:
         assert renderer._active_process is None
 
     assert error.value.code is ErrorCode.RESOURCE_EXHAUSTED
+
+
+@pytest.mark.asyncio
+async def test_expanded_alias_recursion_is_bounded_and_isolated() -> None:
+    task_baseline = asyncio.all_tasks()
+    fd_baseline = _fd_count()
+    renderer = L1Renderer()
+
+    async with renderer:
+        with pytest.raises(RendererError) as error:
+            await renderer.parse_yaml(_expanded_alias_source())
+
+        assert error.value.code is ErrorCode.RESOURCE_EXHAUSTED
+        assert renderer._active_job is None
+        assert renderer._active_process is None
+        assert renderer._cleanup_state is None
+        assert await renderer.parse_yaml("value: ok\n") == {"value": "ok"}
+
+    assert renderer._consumer_task is None
+    assert renderer._shutdown_task is None
+    assert renderer._active_process is None
+    assert renderer._cleanup_state is None
+    assert asyncio.all_tasks() == task_baseline
+    assert _fd_count() == fd_baseline

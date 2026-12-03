@@ -54,7 +54,7 @@ RendererLimits 是 frozen dataclass，只能从默认上限下调：
 | yaml_depth | 32 | event 容器深度 |
 | yaml_nodes | 10000 | event 节点数 |
 | yaml_aliases | 128 | alias event 数 |
-| yaml_expanded_nodes | 50000 | 每次 alias 解引用都重复计入的后代访问数 |
+| yaml_expanded_nodes | 50000 | 每次 alias 解引用都重复计入的后代访问数；有限展开图在达到该计数前深于 Python 解释器栈时同样按资源耗尽失败 |
 | template_bytes | 64 KiB | Jinja 源 UTF-8 字节 |
 | ast_nodes | 2000 | Jinja AST 节点 |
 | input_bytes | 1 MiB | 严格 JSON 输入 |
@@ -77,12 +77,12 @@ RendererError.code 只取以下稳定值，str(error) 也只返回常量说明�
 | code | 条件 |
 |---|---|
 | invalid_config | 非文本/surrogate、YAML 类型或语法不允许、merge key、递归 alias、模板语法/AST 禁止项、StrictUndefined、digest 不符 |
-| resource_exhausted | 任一输入、YAML、AST、输出或 IPC 预算用尽，CPU/内存/文件/FD 限制触发，队列满 |
+| resource_exhausted | 任一输入、YAML、AST、输出或 IPC 预算用尽，CPU/内存/文件/FD/解释器递归栈限制触发，队列满；原始 event 深度合法但 alias 展开图遍历、SafeLoader 构造或 JSON 投影触及解释器调用栈时固定归此类，不得报 success 或 worker_crashed |
 | timeout | context entry 或 job 的 monotonic deadline 到期，包括 spawn 前身份重验期间到期 |
 | worker_crashed | worker 或 inner namespace init 非预期退出、非零退出、外部 SIGKILL、缺失/畸形/多帧 IPC 或不符合响应状态机 |
 | unavailable | close 后新调用、排队 timer 到期、startup premature EOF、keeper PID/worker marker 畸形、user/mount/PID namespace 无法建立、spawn 失败、supervisor draining、PID1/launcher 身份缺失、失效或不可信 |
 
-错误绝不包含原始 YAML、模板、输入、输出、宿主路径、环境变量、stderr 或 Python traceback。close 后所有新 public 调用先检查关闭状态，因此无论输入大小或类型都固定返回 unavailable。
+错误绝不包含原始 YAML、模板、输入、输出、宿主路径、环境变量、stderr 或 Python traceback。原始 event 预算内的 alias 展开仍可能产生深于解释器栈的有限对象图；节点检查使用显式栈，SafeLoader 构造或 JSON 投影的阶段性 `RecursionError` 只映射为 resource_exhausted。语法错误、merge key、递归 alias 与非有限数在任何展开资源分类前仍按 invalid_config 处理，`RecursionError` 不会被静默忽略或改写为成功。close 后所有新 public 调用先检查关闭状态，因此无论输入大小或类型都固定返回 unavailable。
 
 ## 队列与并发
 

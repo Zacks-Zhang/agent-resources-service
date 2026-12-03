@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any
 
 import yaml
 from yaml.nodes import MappingNode
@@ -56,32 +56,32 @@ def _charge_events(source: str, limits: RendererLimits) -> None:
 def _inspect_node(node: yaml.Node, limits: RendererLimits) -> None:
     expanded = 0
     active: set[int] = set()
-
-    def visit(current: yaml.Node) -> None:
-        nonlocal expanded
+    stack: list[tuple[bool, yaml.Node]] = [(False, node)]
+    while stack:
+        exiting, current = stack.pop()
+        identity = id(current)
+        if exiting:
+            active.remove(identity)
+            continue
         expanded += 1
         if expanded > limits.yaml_expanded_nodes:
             raise RendererError(ErrorCode.RESOURCE_EXHAUSTED)
-        identity = id(current)
         if identity in active:
             raise RendererError(ErrorCode.INVALID_CONFIG)
         active.add(identity)
-        try:
-            if isinstance(current, MappingNode):
-                _inspect_mapping(current, visit)
-            elif isinstance(current, yaml.SequenceNode):
-                for child in current.value:
-                    visit(child)
-        finally:
-            active.remove(identity)
-
-    visit(node)
+        stack.append((True, current))
+        if isinstance(current, MappingNode):
+            children = tuple(reversed(tuple(_mapping_children(current))))
+        elif isinstance(current, yaml.SequenceNode):
+            children = tuple(reversed(current.value))
+        else:
+            continue
+        stack.extend((False, child) for child in children)
 
 
-def _inspect_mapping(
+def _mapping_children(
     node: MappingNode,
-    visit: Any,
-) -> None:
+) -> Iterator[yaml.Node]:
     scalar_keys: set[tuple[str, str]] = set()
     for key, value in node.value:
         if isinstance(key, yaml.ScalarNode):
@@ -91,8 +91,8 @@ def _inspect_mapping(
             if token in scalar_keys:
                 raise RendererError(ErrorCode.INVALID_CONFIG)
             scalar_keys.add(token)
-        visit(key)
-        visit(value)
+        yield key
+        yield value
 
 
 def _to_json_value(value: object) -> object:
@@ -124,9 +124,13 @@ def parse_yaml_document(source: str, limits: RendererLimits) -> object:
         loader.check_node()
         if node is None:
             return None
-        _inspect_node(node, limits)
-        value = loader.construct_document(node)
-        return _to_json_value(value)
+        try:
+            _inspect_node(node, limits)
+            value = loader.construct_document(node)
+            return _to_json_value(value)
+        except RecursionError as error:
+            # A valid event tree can expand through aliases beyond Python's call stack.
+            raise RendererError(ErrorCode.RESOURCE_EXHAUSTED) from error
     except (yaml.YAMLError, ValueError, OverflowError) as error:
         raise RendererError(ErrorCode.INVALID_CONFIG) from error
     finally:

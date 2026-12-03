@@ -6,6 +6,13 @@ from ars.plugin_runtime.l1.renderer import ErrorCode, RendererError, RendererLim
 from ars.plugin_runtime.l1.renderer.yaml_codec import parse_yaml_document
 
 
+def _expanded_alias_source() -> str:
+    return "".join(
+        f"l{layer}: &l{layer} " + "[" * 31 + (f"*l{layer - 1}" if layer else "0") + "]" * 31 + "\n"
+        for layer in range(127)
+    )
+
+
 def test_yaml_safe_json_subset_and_aliases() -> None:
     source = """
 defaults: &defaults
@@ -69,4 +76,32 @@ reused: [*base, *base, *base, *base]
 """
     with pytest.raises(RendererError) as error:
         parse_yaml_document(source, RendererLimits(yaml_expanded_nodes=20))
+    assert error.value.code is ErrorCode.RESOURCE_EXHAUSTED
+
+
+def test_expanded_alias_recursion_is_resource_exhausted() -> None:
+    source = _expanded_alias_source()
+    assert 9 * 1024 < len(source.encode()) < 10 * 1024
+
+    with pytest.raises(RendererError) as error:
+        parse_yaml_document(source, RendererLimits())
+
+    assert error.value.code is ErrorCode.RESOURCE_EXHAUSTED
+
+
+def test_projection_recursion_is_resource_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def recursive_projection(value: object) -> object:
+        del value
+        raise RecursionError("projection depth exceeded")
+
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.yaml_codec._to_json_value",
+        recursive_projection,
+    )
+
+    with pytest.raises(RendererError) as error:
+        parse_yaml_document("value: ok\n", RendererLimits())
+
     assert error.value.code is ErrorCode.RESOURCE_EXHAUSTED

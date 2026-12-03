@@ -109,6 +109,39 @@ def parsing_budget(l1_state: dict[str, Any]) -> None:
     assert l1_state["error"].code is ErrorCode.RESOURCE_EXHAUSTED
 
 
+@when("YAML expands aliases beyond the Python recursion depth")
+def parse_expanded_alias_recursion(l1_renderer: L1Renderer, l1_state: dict[str, Any]) -> None:
+    source = "".join(
+        f"l{layer}: &l{layer} " + "[" * 31 + (f"*l{layer - 1}" if layer else "0") + "]" * 31 + "\n"
+        for layer in range(127)
+    )
+    l1_state["fd_baseline"] = _fd_count()
+
+    async def run() -> None:
+        async with l1_renderer:
+            with pytest.raises(RendererError) as error:
+                await l1_renderer.parse_yaml(source)
+            l1_state["error"] = error.value
+            l1_state["active_process"] = l1_renderer._active_process
+            l1_state["active_job"] = l1_renderer._active_job
+            l1_state["cleanup_state"] = l1_renderer._cleanup_state
+        l1_state["consumer_task"] = l1_renderer._consumer_task
+        l1_state["shutdown_task"] = l1_renderer._shutdown_task
+
+    asyncio.run(run())
+
+
+@then("parsing fails as resource exhausted and renderer resources are clean")
+def expanded_alias_budget(l1_state: dict[str, Any]) -> None:
+    assert l1_state["error"].code is ErrorCode.RESOURCE_EXHAUSTED
+    assert l1_state["active_process"] is None
+    assert l1_state["active_job"] is None
+    assert l1_state["cleanup_state"] is None
+    assert l1_state["consumer_task"] is None
+    assert l1_state["shutdown_task"] is None
+    assert _fd_count() == l1_state["fd_baseline"]
+
+
 @when("YAML exceeds the container depth budget")
 def parse_depth_adversarial(l1_state: dict[str, Any]) -> None:
     async def run() -> None:

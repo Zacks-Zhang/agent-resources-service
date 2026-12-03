@@ -17,6 +17,11 @@ Feature: Killable L1 YAML and Jinja rendering
     When YAML exceeds the container depth budget
     Then parsing fails as resource exhausted
 
+  Scenario: Alias-expanded YAML traversal is a resource limit
+    Given an L1 renderer with default limits
+    When YAML expands aliases beyond the Python recursion depth
+    Then parsing fails as resource exhausted and renderer resources are clean
+
   Scenario: Quoted merge marker is legal JSON-compatible YAML
     Given an L1 renderer with default limits
     When YAML uses a quoted merge marker as a value and key
