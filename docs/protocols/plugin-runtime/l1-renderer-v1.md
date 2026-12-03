@@ -13,7 +13,7 @@
 
 公开模块导出 CompiledTemplate、ErrorCode、L1Renderer、RendererError、RendererLimits、SandboxCapabilities 和 detect_sandbox_capabilities。
 
-detect_sandbox_capabilities(require_execution_namespace: bool = False) 是诊断 API。默认仅用于 standalone capability report，可报告宿主 PID1 readiness；renderer worker 固定传 true，此时 pid1_reaper 字段只由 inherited execution namespace FD 的正向验证决定，宿主 PID1 ready 不能替代它。
+detect_sandbox_capabilities(*, require_execution_namespace: bool = False) 是诊断 API。默认仅用于 standalone capability report，可报告宿主 PID1 readiness；renderer worker 固定传 true，此时 pid1_reaper 字段只由 inherited execution namespace FD 的正向验证决定，宿主 PID1 ready 不能替代它。
 
 L1Renderer 的 contract：
 
@@ -101,9 +101,9 @@ admission deadline 与 execution deadline 分别是 queue_wait_seconds 和 wall_
 
 startup report 读取使用 event-loop socket reader，不在 event loop 线程调用阻塞读取。keeper host PID 与 worker-started 标记都以同一 execution deadline 为界；readable callback 完成一次后忽略重复回调，避免关闭后的重复事件触发 InvalidStateError。Linux 的首个报告必须恰好携带一个 `SCM_RIGHTS` keeper pidfd；缺 fd、多个 fd、错误 cmsg、截断 cmsg、已关闭/无效 fd、非法 keeper PID、非法 marker、namespace init 验证失败或 authorization/binding 失败均固定映射 unavailable，非法接收 fd 会被关闭。达到 deadline 固定映射 public timeout；在完整 keeper PID 或 worker-started 标记前遇到 EOF 或短帧固定映射 unavailable。只有 outer/keeper pidfd binding 失败，或 authorization 尚未发出时失败，才承诺 zero-worker-exec。authorization 发出后、worker-started 返回前失败时，keeper 可能已经 fork/exec worker；此时仍承诺有界 cleanup 和 execution namespace membership、outer process 与 FD 回收，但允许 worker marker 已存在。生产 Linux 必须成功建立 user/mount/PID namespace 并由 outer 转移 keeper pidfd；缺失、失败或无效时均 fail closed，且没有生产 force-degrade 开关。非 Linux 开发环境不创建这些 namespace 或 pidfd，startup report 继续只传数字 keeper PID 并使用 presence FD，作为明确标注的开发降级。
 
-首次 async context entry 先检查缓存的 host PID1 readiness，再以该实例 wall_time_seconds 建立 startup deadline；慢 detector 不阻塞 event loop，detector 自身失败固定 unavailable，跨过 deadline 固定 timeout，均 zero-spawn。admitted execution 在调用 create_subprocess_exec 前读取并验证 execution_deadline。直接执行缺失 deadline 固定返回 worker_crashed；初次检查已过期或在 PID1 身份重验返回后再次检查发现已过期，均固定返回 timeout。public 请求先做不阻塞的缓存 readiness 检查；fresh monitor 重验只在 admitted execution 的 spawn 边界执行一次，在线程中运行并由同一 execution deadline 限定。身份重验返回后、任何 process/task 创建前还会检查 job abort 与 future completion，调用方在重验窗口内取消的 job 固定 zero-spawn。spawn 成功后，process、exchange、abort waiter、stderr drain、pipe、namespace owner 与 active-process 状态都处于同一无条件 finally 范围。
+首次 async context entry 先检查缓存的 host PID1 readiness，再以该实例 wall_time_seconds 建立 startup deadline；慢 detector 不阻塞 event loop，detector 自身失败固定 unavailable，跨过 deadline 固定 timeout，均 zero-spawn。admitted execution 在调用 create_subprocess_exec 前读取并验证 execution_deadline。直接执行缺失 deadline 固定返回 worker_crashed；初次检查已过期或在 PID1 身份重验返回后再次检查发现已过期，均固定返回 timeout。public 请求先做不阻塞的缓存 readiness 检查；fresh monitor 重验只在 admitted execution 的 spawn 边界执行一次，在线程中运行并由同一 execution deadline 限定。身份重验返回后、任何 process/task 创建前还会检查 job abort 与 future completion，调用方在重验窗口内取消的 job 固定 zero-spawn。spawn 成功后，process、exchange、abort waiter、stderr drain、pipe、namespace owner 与 active-process 状态都处于同一无条件 finally 范围。worker exit/status 与 stdout、writer 共同参与 first-completion 竞争：inner worker 已被 SIGKILL、但后代仍持有 stdout 时，exchange 立即按非零 worker status 分类 worker_crashed，不等待 stdout EOF 或 execution timeout；后续 consumer-owned cleanup 再销毁 namespace owner 并回收后代。
 
-request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。header 最大 16 KiB；part 行格式为 S <bytes> 或 I <bytes>，后接恰好该长度的原始字节。S 可重复分块且允许合法空源 S 0，I 只允许 render 且不能为空，最终以 Z 结束。8 KiB 是编码完成后的最终 S/I payload bytes 上限，不含 part header；source 编码在 UTF-8 codepoint 边界切分，JSON string 按最坏 6 字节转义上界切片，因此非 ASCII source 或 C0 control escape 不会产生超长 part。父进程不创建完整 JSON/UTF-8 copy；render JSON 先做无物化严格预检，再由流式 encoder 重验。header/part 之外的累计 wire bytes 仍受 IPC 总预算约束。
+request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。header 最大 16 KiB；part 行格式为 S <bytes> 或 I <bytes>，后接恰好该长度的原始字节。S 可重复分块且允许合法空源 S 0，I 只允许 render 且不能为空，最终以 Z 结束。8 KiB 是编码完成后的最终 S/I payload bytes 上限，不含 part header；source 编码在 UTF-8 codepoint 边界切分，JSON encoder 在严格预算内累计并最多每 8 KiB 产生一个 part，一次 write 同时提交 part header 与 payload，再执行该 part 的一次有界 drain。密集标量 JSON 不得逐 token 生成 part 或逐 token drain；合法的 1 MiB `[0, 0, ...]` 输入必须在线性编码、约 128 个 part 内完成，而不是膨胀为约 5 MiB wire 或百万次 drain。worker 在独立进程内重新解码并验证完整预算。header/part 之外的累计 wire bytes 仍受 IPC 总预算约束。
 
 响应是以换行分隔的 JSON frame：
 
@@ -111,7 +111,7 @@ request 由小型 JSON header 和原始二进制 length-prefixed parts 组成。
 - {"event":"start"}、零到多个 {"event":"chunk","data":"..."}、{"event":"end"}：render 状态机。
 - {"event":"error","code":"..."}：稳定错误终帧；内部可选 cause 只允许 cpu 或 memory_exhausted。
 
-响应 decoder 对 worker 输出执行与非有限 JSON 预检相同的数值约束，拒绝 `NaN`、`Infinity` 和溢出为无穷的指数数字；同时递归检查 frame 中全部 string key/value 可编码为 UTF-8，拒绝孤立 UTF-16 surrogate。损坏或自定义 worker 的 result 与 chunk 路径都抛 ProtocolFailure，并稳定映射 `worker_crashed`，不能泄漏 UnicodeEncodeError 或误映射 `unavailable`。正常请求/network input 仍由严格 JSON 预检在到达 worker 前拒绝同类值。
+响应 decoder 对 worker 输出执行与非有限 JSON 预检相同的数值约束，拒绝 `NaN`、`Infinity` 和溢出为无穷的指数数字；同时递归检查 frame 中全部 string key/value 可编码为 UTF-8，拒绝孤立 UTF-16 surrogate。损坏或自定义 worker 的 result 与 chunk 路径都抛 ProtocolFailure，并稳定映射 `worker_crashed`，不能泄漏 UnicodeEncodeError 或误映射 `unavailable`。正常请求/network input 由 request writer 在严格流式预算编码中拒绝同类值；writer 失败时不会发送 END 标记，worker 不执行 operation。
 
 supervisor 流式读取 stdout，累计 wire bytes 超过 ipc_bytes、render 累计输出超过 output_bytes、出现错误事件、额外帧、无终帧或畸形 JSON 时立即停止读取并进入下面的 consumer-owned cleanup。响应缓冲使用 bytearray 并从上一次已扫描位置继续查找换行，单个最大帧的累积、查找和切分保持线性，不在每个 8 KiB read 后复制并重扫全部前缀。stderr 同时并发 drain，但只丢弃，不进入异常或日志。worker 端也独立累计 render 输出，避免只依赖父进程事后检查。
 
@@ -146,11 +146,13 @@ Jinja 3.1 不保证引擎内部绝对流式；本协议通过禁止已知 captur
 
 ## Linux 资源保护
 
-生产目标为 Linux。部署必须使本服务位于可信的 PID 1 reaper 下。systemd 正常作为 PID 1 的发行版满足要求；Docker CLI 必须使用 `docker run --init` 启动，使容器的 PID 1 是 docker-init/tini（当前实测 `/usr/sbin/docker-init`）。Kubernetes 或其他运行器必须明确验证其 PID 1 是下文认可的 init/reaper。
+生产目标为 Linux。部署必须使用实际提供 `os.pidfd_open` 与 `os.memfd_create` 的 Python 3.12.12 发行物。仓库设置 `python-preference = "system"`，CI 先用 `actions/setup-python` 安装固定 Python，再安装 uv；官方 `python:3.12.12-slim` 容器是等价 Linux 验证基线。uv 的 python-build-standalone aarch64 artifact `cpython-3.12.12-linux-aarch64-gnu` 实测缺少两项 API，不得作为 Linux renderer 运行物；Linux capability 测试在启动 worker 前拒绝该回退，不存在应用内 shim 或静默降级。
+
+部署必须使本服务位于可信的 PID 1 reaper 下。systemd 正常作为 PID 1 的发行版满足要求；Docker CLI 必须使用 `docker run --init` 启动，使容器的 PID 1 是 docker-init/tini（当前实测 `/usr/sbin/docker-init`）。Kubernetes 或其他运行器必须明确验证其 PID 1 是下文认可的 init/reaper。
 
 PID1 为 root、服务为非 root 时，部署必须先用 trusted launcher 启动服务。该入口是内部 root 运维命令，不是公开产品 CLI；最小命令形态为 `python -m ars.plugin_runtime.l1.renderer.launcher --uid <uid> --gid <gid> -- <service-command>`；launcher 必须以 root 启动，在 root PID1 下读取身份、启动并等待 root identity monitor ready，再丢弃 supplementary groups、切换 gid/uid、启用 no_new_privs 并 exec 服务。已经以非 root 运行的 launcher 会明确启动失败，避免产生 owner 非 root、monitor peer 非 root 的不可用身份。该场景要求 launcher 阶段具备执行其目标降权所需的 CAP_SETGID/CAP_SETUID，但不要求服务具备读取 `/proc/1/exe` 或 `CAP_SYS_PTRACE` 的权限；renderer 本身不需要这些 launcher capability。sealed identity FD 必须继续传给 renderer worker，任何缺失、截断、未封存、owner 非 root、monitor 不可达或 namespace/starttime/当前 executable 不匹配的传递身份都 fail closed。
 
-认可的可执行文件 basename 为 systemd、init、docker-init、tini、dumb-init、catatonit、s6-svscan、runit、runsvdir。其 `exe` 解析后的真实父目录必须精确属于 `/bin`、`/sbin`、`/usr/bin`、`/usr/sbin`、`/usr/lib/systemd`、`/dev` 或 `/command`。可执行文件必须是 root 所有的普通文件，不能带 `(deleted)`，且 mode 的 group/world write 位必须为零。python、sh、名称伪装或不可信目录中的同名程序都不会被视为 reaper，也没有 force-degrade 环境开关。直接读取路径在构造时缓存 path/device/inode/mode/uid、PID namespace inode 和 PID1 starttime，并在每次 spawn 前重新读取当前 `/proc/1/exe` 后比较完整身份；trusted-launcher 路径把静态缓存作为 monitor 签发基线，每次重验由 root monitor fresh 读取当前 executable 后比较，因此 PID 1 exec、namespace 变化、starttime 变化或文件身份变化后均返回 unavailable。
+认可的可执行文件 basename 为 systemd、init、docker-init、tini、dumb-init、catatonit、s6-svscan、runit、runsvdir。其 `exe` 解析后的真实父目录必须精确属于 `/bin`、`/sbin`、`/usr/bin`、`/usr/sbin`、`/usr/lib/systemd`、`/dev` 或 `/command`。可执行文件必须是 root 所有的普通文件，不能带 `(deleted)`，且 mode 的 group/world write 位必须为零。python、sh、名称伪装或不可信目录中的同名程序都不会被视为 reaper，也没有 force-degrade 环境开关。直接读取路径在构造时缓存 path/device/inode/mode/uid、PID namespace inode 和 PID1 starttime，并在每次 spawn 前重新读取当前 `/proc/1/exe` 后比较完整身份；trusted-launcher 路径把静态缓存作为 monitor 签发基线，每次重验由 root monitor fresh 读取当前 executable 后比较，因此 PID 1 exec、namespace 变化、starttime 变化或文件身份变化后均返回 unavailable。PID1 starttime 的合法整数形式包含 `0`；launcher 对 starttime、namespace inode、nonce、monitor socket 与 executable identity 仍逐项全量比较。
 
 worker 在读取并解码 request、完成 Jinja 相关模块预热后应用：
 
@@ -175,7 +177,7 @@ detect_sandbox_capabilities() 与 --sandbox-report 报告 execution namespace/PI
 
 Linux worker 自身强制 production fail-closed：宿主 PID1 reaper、execution namespace FD、rlimit、address space、CPU、no_new_privs、seccomp 任一缺失即返回 unavailable，且不执行 operation。非 Linux 可明确以开发降级运行，不暴露生产 force-degrade 开关。真实 arm64 Docker 条件 seccomp 拒绝 PR_GET_NO_NEW_PRIVS 的负向测试验证该门禁。部署门禁也必须拒绝未知 PID 1；应用层遗漏 --init 时失败为 unavailable，而不是静默遗留 PGID。
 
-GitHub-hosted runner 的 PID 1 不属于本协议认可的生产 reaper，且 hosted kernel 可能不提供 unprivileged user/mount/PID namespace 或 pidfd_open，因此不能据此证明生产 ready。测试适配仅在 GITHUB_ACTIONS=true 且真实 capability 不可用时启用：合成 PID1/pidfd，并在 unshare 探测实际失败时给默认 sentinel 使用仅测试的 namespace-free 行为程序。适配不读取 ARS_* 生产绕过变量且不存在于 src/**；真实 namespace、pidfd、kill 与回收语义只由显式 Linux 证据验收。
+GitHub-hosted runner 的 PID 1 不属于本协议认可的生产 reaper，且 hosted kernel 可能不提供 unprivileged user/mount/PID namespace，因此不能据此证明生产 ready。测试适配仅在 GITHUB_ACTIONS=true 且真实 capability 不可用时启用：可替代 PID1 readiness，并在 unshare 探测实际失败时给默认 sentinel 使用仅测试的 namespace-free 行为程序。适配保留真实 `os.pidfd_open`；缺少 pidfd 时固定失败，绝不合成 descriptor。适配不读取 ARS_* 生产绕过变量且不存在于 src/**；真实 namespace、pidfd、kill 与回收语义只由显式 Linux 证据验收。
 
 ## 依赖
 

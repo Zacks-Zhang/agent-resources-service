@@ -344,6 +344,8 @@ def _pidfd_target_pid(descriptor: int) -> int:
 
 def _validate_received_pidfd(descriptor: int, expected_pid: int) -> None:
     try:
+        if descriptor < 0:
+            raise OSError("pidfd descriptor is negative")
         os.fstat(descriptor)
         if _pidfd_target_pid(descriptor) != expected_pid:
             raise OSError("pidfd target did not match the startup report")

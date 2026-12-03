@@ -11,7 +11,7 @@ import sys
 import time
 import unittest
 from dataclasses import replace
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -26,6 +26,8 @@ from ars.plugin_runtime.l1.renderer import (
     RendererError,
     RendererLimits,
     identity_monitor,
+    ipc,
+    launcher,
     sandbox,
     supervisor,
 )
@@ -36,6 +38,7 @@ from ars.plugin_runtime.l1.renderer.reaper import detect_pid1_reaper
 from ars.plugin_runtime.l1.renderer.request import (
     MAX_CHUNK_BYTES,
     RendererRequest,
+    read_request,
     write_request,
 )
 from ars.plugin_runtime.l1.renderer.supervisor import _Job
@@ -46,6 +49,8 @@ _MIN_HEARTBEATS = 2
 _MIN_SCAN_HEARTBEATS = 20
 _MAX_SCAN_GAP_SECONDS = 0.05
 _MAX_SCAN_WAIT_SECONDS = 0.8
+_MAX_DENSE_JSON_PARTS = 130
+_DENSE_JSON_INTEGERS = 524_287
 
 
 @pytest.fixture
@@ -1555,3 +1560,157 @@ def corrupt_worker_surrogate_is_worker_crashed(l1_state: dict[str, Any]) -> None
         "valid_result": "😀",
         "valid_chunk": "😀",
     }
+
+
+class _Rf10kWriter:
+    def __init__(self) -> None:
+        self.writes: list[bytes] = []
+        self.drains = 0
+
+    def write(self, data: bytes, /) -> None:
+        self.writes.append(data)
+
+    async def drain(self) -> None:
+        self.drains += 1
+
+    def close(self) -> None:
+        pass
+
+
+@given("the repository requires a fixed system-preferred Python distribution")
+def fixed_python_distribution_context(l1_state: dict[str, Any]) -> None:
+    root = Path(__file__).resolve().parents[3]
+    pyproject = (root / "pyproject.toml").read_text()
+    workflow = (root / ".github/workflows/ci.yml").read_text()
+    assert 'python-preference = "system"' in pyproject
+    assert workflow.index("actions/setup-python@v5") < workflow.index("astral-sh/setup-uv@v5")
+    l1_state["rf10k_writer"] = _Rf10kWriter()
+
+
+@when("a legal dense JSON input near one mebibyte is serialized")
+def serialize_dense_json(l1_state: dict[str, Any]) -> None:
+    input_value = [0] * _DENSE_JSON_INTEGERS
+    request = RendererRequest(
+        "render",
+        source="{{ input }}",
+        input_value=input_value,
+    )
+    asyncio.run(write_request(l1_state["rf10k_writer"], request, RendererLimits()))
+    l1_state["rf10k_decoded"] = io.BytesIO(b"".join(l1_state["rf10k_writer"].writes))
+
+
+@then("Linux exposes the real pidfd and memfd APIs with bounded parts and drains")
+def fixed_python_and_parts_are_bounded(l1_state: dict[str, Any]) -> None:
+    writer = cast(_Rf10kWriter, l1_state["rf10k_writer"])
+    headers = [item.split(b"\n", 1)[0] for item in writer.writes if item[:2] in {b"S ", b"I "}]
+    sizes = [int(line.split(b" ", 1)[1]) for line in headers]
+    request, limits = read_request(cast(io.BytesIO, l1_state["rf10k_decoded"]))
+
+    if sys.platform.startswith("linux"):
+        assert callable(getattr(os, "pidfd_open", None))
+        assert callable(getattr(os, "memfd_create", None))
+    assert len(headers) <= _MAX_DENSE_JSON_PARTS
+    assert writer.drains <= _MAX_DENSE_JSON_PARTS
+    assert max(sizes) <= MAX_CHUNK_BYTES
+    assert request.input_value == [0] * _DENSE_JSON_INTEGERS
+    assert limits == RendererLimits()
+
+
+@given("a killed worker whose descendant keeps stdout open")
+def killed_worker_with_stdout_descendant(monkeypatch: pytest.MonkeyPatch) -> None:
+    release = asyncio.Event()
+
+    async def completed_writer(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+
+    async def blocked_stdout(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        await release.wait()
+        return None
+
+    async def ignored(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+
+    async def killed_worker(*args: object, **kwargs: object) -> int:
+        del args, kwargs
+        return -signal.SIGKILL
+
+    monkeypatch.setattr(ipc, "write_request", completed_writer)
+    monkeypatch.setattr(ipc, "read_response", blocked_stdout)
+    monkeypatch.setattr(ipc, "drain_stderr", ignored)
+    monkeypatch.setattr(ipc, "read_worker_exit", killed_worker)
+
+
+@when("renderer IPC waits for a first completion")
+def renderer_ipc_waits_for_first_completion(l1_state: dict[str, Any]) -> None:
+    process = cast(Any, SimpleNamespace(stdin=object(), stdout=object(), stderr=object()))
+
+    async def run() -> None:
+        with pytest.raises(ipc.WorkerExit) as error:
+            await asyncio.wait_for(
+                ipc.exchange_worker(
+                    process,
+                    RendererRequest("parse_yaml", source="value: ok\n"),
+                    RendererLimits(),
+                    status_fd=9,
+                ),
+                timeout=0.2,
+            )
+        l1_state["rf10k_worker_returncode"] = error.value.returncode
+
+    asyncio.run(run())
+
+
+@then("the exchange reports worker exit without waiting for stdout EOF")
+def exchange_reports_worker_exit(l1_state: dict[str, Any]) -> None:
+    assert l1_state["rf10k_worker_returncode"] == -signal.SIGKILL
+
+
+@given("a trusted launcher identity for systemd PID1 starttime zero")
+def trusted_launcher_starttime_zero(
+    monkeypatch: pytest.MonkeyPatch,
+    l1_state: dict[str, Any],
+) -> None:
+    nonce = "b" * 32
+    executable = SimpleNamespace(
+        name="systemd",
+        path="/usr/lib/systemd/systemd",
+        device=10,
+        inode=20,
+        mode=0o100755,
+        uid=0,
+    )
+    l1_state["rf10k_launcher_payload"] = {
+        "schema_version": 1,
+        "ready": True,
+        "pid1_comm": "systemd",
+        "executable_path": executable.path,
+        "device": executable.device,
+        "inode": executable.inode,
+        "mode": executable.mode,
+        "uid": executable.uid,
+        "pid_namespace_inode": 30,
+        "pid1_starttime": 0,
+        "readiness_nonce": nonce,
+        "monitor_socket_name": identity_monitor.socket_name(nonce),
+    }
+    monkeypatch.setattr(launcher, "_executable_identity", lambda path: executable)
+    monkeypatch.setattr(launcher, "pid_namespace_inode", lambda: 30)
+    monkeypatch.setattr(launcher, "pid1_starttime", lambda: 0)
+
+
+@when("the launcher reconstructs the cached capability")
+def launcher_reconstructs_capability(l1_state: dict[str, Any]) -> None:
+    l1_state["rf10k_launcher_capability"] = launcher._launcher_capability(
+        l1_state["rf10k_launcher_payload"],
+        9,
+    )
+
+
+@then("the full executable identity remains ready")
+def launcher_pid1_zero_is_ready(l1_state: dict[str, Any]) -> None:
+    capability = l1_state["rf10k_launcher_capability"]
+    assert capability is not None
+    assert capability.ready
+    assert capability.pid1_starttime == 0
+    assert capability.identity is not None

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import BinaryIO, Protocol
@@ -133,12 +134,33 @@ async def _write_parts(
     part: bytes,
     chunks,
 ) -> None:
-    for chunk in chunks:
-        if len(chunk) > MAX_CHUNK_BYTES or (not chunk and part != b"S"):
+    pending = bytearray()
+    wrote_part = False
+
+    async def flush() -> None:
+        nonlocal wrote_part
+        if len(pending) > MAX_CHUNK_BYTES or (not pending and part != b"S"):
             raise RendererError(ErrorCode.INVALID_CONFIG)
-        stream.write(part + b" " + str(len(chunk)).encode() + b"\n")
-        stream.write(chunk)
+        stream.write(part + b" " + str(len(pending)).encode() + b"\n" + pending)
+        wrote_part = True
+        pending.clear()
         await stream.drain()
+        await asyncio.sleep(0)
+
+    for chunk in chunks:
+        if len(chunk) > MAX_CHUNK_BYTES:
+            raise RendererError(ErrorCode.INVALID_CONFIG)
+        if not chunk:
+            if part != b"S" or pending:
+                raise RendererError(ErrorCode.INVALID_CONFIG)
+            await flush()
+            continue
+        if len(pending) + len(chunk) > MAX_CHUNK_BYTES:
+            await flush()
+        pending.extend(chunk)
+        await asyncio.sleep(0)
+    if pending or not wrote_part:
+        await flush()
 
 
 async def write_request(

@@ -140,6 +140,10 @@ def _positive_plain_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _nonnegative_plain_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def _launcher_capability(payload: dict[str, Any], fd: int) -> Pid1ReaperCapability | None:
     nonce = payload["readiness_nonce"]
     monitor_name = payload["monitor_socket_name"]
@@ -153,14 +157,10 @@ def _launcher_capability(payload: dict[str, Any], fd: int) -> Pid1ReaperCapabili
         or any(character not in "0123456789abcdef" for character in nonce)
         or monitor_name != identity_monitor.socket_name(nonce)
     )
-    integer_keys = (
-        "device",
-        "inode",
-        "mode",
-        "pid_namespace_inode",
-        "pid1_starttime",
-    )
+    integer_keys = ("inode", "mode", "pid_namespace_inode")
     integers_valid = all(_positive_plain_int(payload[key]) for key in integer_keys)
+    device_valid = _nonnegative_plain_int(payload["device"])
+    starttime_valid = _nonnegative_plain_int(payload["pid1_starttime"])
     uid = payload["uid"]
     uid_valid = isinstance(uid, int) and not isinstance(uid, bool) and uid >= 0
     path = payload["executable_path"]
@@ -186,6 +186,8 @@ def _launcher_capability(payload: dict[str, Any], fd: int) -> Pid1ReaperCapabili
     if not (
         not header_invalid
         and integers_valid
+        and device_valid
+        and starttime_valid
         and uid_valid
         and current_namespace_valid
         and current_starttime_valid

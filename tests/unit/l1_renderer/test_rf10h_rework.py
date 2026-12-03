@@ -771,6 +771,7 @@ async def test_spawn_cleanup_failure_preserves_owner_for_retry_close(
 _ARGS = """
 import array
 import argparse
+import ctypes
 import os
 import signal
 import socket
@@ -800,6 +801,14 @@ def send_keeper_report(keeper_pid, report_target_pid=None):
     finally:
         if pidfd is not None:
             os.close(pidfd)
+
+
+def arm_keeper_death_signal():
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), 'PR_SET_PDEATHSIG failed')
+    if os.getppid() == 1:
+        raise SystemExit(1)
 """
 
 
@@ -814,6 +823,7 @@ async def test_deadline_expired_after_keeper_report_blocks_authorization(
         + """
 keeper_pid = os.fork()
 if keeper_pid == 0:
+    arm_keeper_death_signal()
     while True:
         signal.pause()
 send_keeper_report(keeper_pid)
@@ -879,6 +889,7 @@ async def test_malformed_keeper_pid_maps_to_unavailable(
         + """
 keeper_pid = os.fork()
 if keeper_pid == 0:
+    arm_keeper_death_signal()
     while True:
         signal.pause()
 send_keeper_report(1, keeper_pid)
@@ -897,6 +908,7 @@ async def test_malformed_worker_marker_maps_to_unavailable(
         + """
 keeper_pid = os.fork()
 if keeper_pid == 0:
+    arm_keeper_death_signal()
     while True:
         signal.pause()
 send_keeper_report(keeper_pid)

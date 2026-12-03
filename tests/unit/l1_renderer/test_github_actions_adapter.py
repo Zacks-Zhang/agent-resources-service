@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import replace
 from typing import Any
 
@@ -109,7 +110,7 @@ async def test_ci_adapter_runs_when_hosted_pid1_ready_but_namespace_is_not(
         }
 
 
-def test_ci_adapter_synthesizes_pidfd_only_when_hosted_linux_lacks_it(
+def test_ci_adapter_never_synthesizes_missing_pidfd(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
@@ -117,20 +118,21 @@ def test_ci_adapter_synthesizes_pidfd_only_when_hosted_linux_lacks_it(
     monkeypatch.delattr(os, "pidfd_open", raising=False)
 
     assert install_github_actions_pid1_adapter(monkeypatch, actual_ready=False)
-    descriptor = process_group._open_pidfd(123)
-    assert descriptor >= 0
-    assert process_group._pidfd_is_live(descriptor)
-    os.close(descriptor)
+    with pytest.raises(OSError, match="requires pidfd support"):
+        process_group._open_pidfd(123)
 
 
 @pytest.mark.asyncio
-async def test_synthetic_pidfd_adapter_runs_default_worker_through_startup_gate(
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or not hasattr(os, "pidfd_open"),
+    reason="fixed Linux Python pidfd is required",
+)
+async def test_ci_adapter_runs_default_worker_with_real_pidfd(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setattr(ci_adapter.sys, "platform", "linux")
     monkeypatch.setattr(supervisor.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(ci_adapter, "_pidfd_is_available", lambda: False)
     monkeypatch.setattr(ci_adapter, "_execution_namespace_is_available", lambda: False)
 
     assert install_github_actions_pid1_adapter(monkeypatch, actual_ready=False)

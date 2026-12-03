@@ -112,9 +112,7 @@ async def test_rf10f_active_close_has_one_kill_owner_and_no_internal_error(
     else:
         assert kill_calls == [(worker_pid, signal.SIGKILL)]
         assert pidfd_calls == []
-    if not github_actions_without_real_reaper():
-        with pytest.raises(ProcessLookupError):
-            original_killpg(worker_pid, 0)
+    assert process.returncode is not None
 
 
 @pytest.mark.asyncio

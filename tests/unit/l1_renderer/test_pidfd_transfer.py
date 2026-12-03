@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import ctypes
 import io
 import os
 import signal
 import socket
 import struct
 import sys
+import time
 from array import array
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -25,6 +32,19 @@ from ars.plugin_runtime.l1.renderer.sentinel import (
 )
 
 _KEEPER_PID = 432
+_INT32_BYTES = struct.calcsize("!i")
+_PROBE_TIMEOUT_SECONDS = 1.0
+_PROBE_POLL_SECONDS = 0.005
+
+
+@dataclass(slots=True)
+class _PidfdTransferProbe:
+    reader: socket.socket
+    keeper_pid_read: int
+    outer_pid: int
+    keeper_pid: int
+    report: KeeperStartupReport | None = None
+    outer_reaped: bool = False
 
 
 def _send_report(
@@ -379,53 +399,163 @@ async def test_socketpair_failure_closes_all_unbound_pipes(
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux pidfd")
 def test_real_linux_scm_rights_transfers_the_live_keeper_pidfd() -> None:
+    report = _run_pidfd_transfer_probe()
+    assert report.pidfd is not None
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux pidfd")
+def test_pidfd_transfer_failure_reaps_outer_and_keeper_children() -> None:
+    baseline_children = _children()
+    baseline_fds = _fd_count()
+
+    def fail_before_report(reader: socket.socket) -> KeeperStartupReport:
+        del reader
+        raise OSError("injected transfer failure")
+
+    with pytest.raises(OSError, match="injected transfer failure"):
+        _run_pidfd_transfer_probe(fail_before_report)
+
+    assert _children() == baseline_children
+    assert _fd_count() == baseline_fds
+
+
+def _run_pidfd_transfer_probe(
+    receiver: Callable[[socket.socket], KeeperStartupReport] | None = None,
+) -> KeeperStartupReport:
     reader, writer = socket.socketpair()
+    keeper_pid_read, keeper_pid_write = os.pipe()
     outer_pid = os.fork()
     if outer_pid == 0:
-        reader.close()
-        try:
-            keeper_pid = os.fork()
-            if keeper_pid == 0:
-                writer.close()
-                while True:
-                    signal.pause()
-            pidfd_open_name = "pidfd_open"
-            pidfd_open = getattr(os, pidfd_open_name)
-            keeper_pidfd = int(pidfd_open(keeper_pid))
-            try:
-                writer.sendmsg(
-                    [struct.pack("!i", keeper_pid)],
-                    [
-                        (
-                            socket.SOL_SOCKET,
-                            socket.SCM_RIGHTS,
-                            array("i", [keeper_pidfd]),
-                        )
-                    ],
-                )
-            finally:
-                os.close(keeper_pidfd)
-                writer.close()
-            os.waitpid(keeper_pid, 0)
-            os._exit(0)
-        except BaseException:
-            os._exit(1)
+        _run_pidfd_transfer_child(reader, keeper_pid_read, writer, keeper_pid_write)
 
     writer.close()
-    report: KeeperStartupReport | None = None
+    os.close(keeper_pid_write)
+    keeper_pid = _read_keeper_pid(keeper_pid_read)
+    probe = _PidfdTransferProbe(reader, keeper_pid_read, outer_pid, keeper_pid)
     try:
-
-        async def receive_report() -> KeeperStartupReport:
-            deadline = asyncio.get_running_loop().time() + 1
-            return await read_keeper_report(reader, deadline)
-
-        report = asyncio.run(receive_report())
-        assert report.pidfd is not None
-        group_module._send_pidfd_signal(report.pidfd)
-        _, status = os.waitpid(outer_pid, 0)
+        probe.report = _receive_pidfd_report(reader) if receiver is None else receiver(reader)
+        assert probe.report.pidfd is not None
+        group_module._send_pidfd_signal(probe.report.pidfd)
+        _, status = _wait_child_reaped(outer_pid)
+        probe.outer_reaped = True
         assert os.waitstatus_to_exitcode(status) == 0
-        assert not os.path.exists(f"/proc/{report.pid}")
+        _wait_pid_gone(probe.report.pid)
+        assert probe.report.pid == keeper_pid
+        return probe.report
     finally:
-        if report is not None and report.pidfd is not None:
-            os.close(report.pidfd)
-        reader.close()
+        _cleanup_pidfd_transfer_probe(probe)
+
+
+def _run_pidfd_transfer_child(
+    reader: socket.socket,
+    keeper_pid_read: int,
+    writer: socket.socket,
+    keeper_pid_write: int,
+) -> NoReturn:
+    reader.close()
+    os.close(keeper_pid_read)
+    keeper_pid = -1
+    try:
+        keeper_pid = _fork_pidfd_keeper(writer, keeper_pid_write)
+        os.write(keeper_pid_write, struct.pack("!i", keeper_pid))
+        os.close(keeper_pid_write)
+        _send_live_keeper_report(writer, keeper_pid)
+        os.waitpid(keeper_pid, 0)
+        os._exit(0)
+    except BaseException:
+        _kill_and_reap_direct_child(keeper_pid)
+        os._exit(1)
+
+
+def _fork_pidfd_keeper(writer: socket.socket, keeper_pid_write: int) -> int:
+    keeper_pid = os.fork()
+    if keeper_pid != 0:
+        return keeper_pid
+    writer.close()
+    os.close(keeper_pid_write)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() == 1:
+        os._exit(1)
+    while True:
+        signal.pause()
+
+
+def _send_live_keeper_report(writer: socket.socket, keeper_pid: int) -> None:
+    pidfd_open = getattr(os, "pidfd_open")  # noqa: B009 - fixed Linux API gate owns absence
+    keeper_pidfd = int(pidfd_open(keeper_pid))
+    try:
+        writer.sendmsg(
+            [struct.pack("!i", keeper_pid)],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [keeper_pidfd]))],
+        )
+    finally:
+        os.close(keeper_pidfd)
+        writer.close()
+
+
+def _read_keeper_pid(keeper_pid_read: int) -> int:
+    raw = os.read(keeper_pid_read, _INT32_BYTES)
+    return struct.unpack("!i", raw)[0] if len(raw) == _INT32_BYTES else -1
+
+
+def _cleanup_pidfd_transfer_probe(probe: _PidfdTransferProbe) -> None:
+    if probe.report is not None and probe.report.pidfd is not None:
+        os.close(probe.report.pidfd)
+    probe.reader.close()
+    os.close(probe.keeper_pid_read)
+    if not probe.outer_reaped:
+        _kill_if_alive(probe.keeper_pid)
+        _kill_if_alive(probe.outer_pid)
+        with contextlib.suppress(ChildProcessError):
+            _wait_child_reaped(probe.outer_pid)
+    if probe.keeper_pid > 1:
+        with contextlib.suppress(AssertionError):
+            _wait_pid_gone(probe.keeper_pid)
+
+
+def _kill_if_alive(pid: int) -> None:
+    if pid > 1:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def _kill_and_reap_direct_child(pid: int) -> None:
+    _kill_if_alive(pid)
+    if pid > 1:
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, 0)
+
+
+def _receive_pidfd_report(reader: socket.socket) -> KeeperStartupReport:
+    async def receive_report() -> KeeperStartupReport:
+        deadline = asyncio.get_running_loop().time() + 1
+        return await read_keeper_report(reader, deadline)
+
+    return asyncio.run(receive_report())
+
+
+def _wait_child_reaped(
+    pid: int,
+    timeout: float = _PROBE_TIMEOUT_SECONDS,
+) -> tuple[int, int]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        reaped, status = os.waitpid(pid, os.WNOHANG)
+        if reaped == pid:
+            return reaped, status
+        time.sleep(_PROBE_POLL_SECONDS)
+    raise AssertionError(f"child PID {pid} was not reaped")
+
+
+def _wait_pid_gone(pid: int, timeout: float = _PROBE_TIMEOUT_SECONDS) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not os.path.exists(f"/proc/{pid}"):
+            return
+        time.sleep(_PROBE_POLL_SECONDS)
+    raise AssertionError(f"PID {pid} still exists")
+
+
+def _children() -> list[int]:
+    path = f"/proc/{os.getpid()}/task/{os.getpid()}/children"
+    return sorted(int(value) for value in Path(path).read_text(encoding="ascii").split())

@@ -8,7 +8,8 @@ from typing import cast
 from .errors import ErrorCode, RendererError
 
 # JSON worst case is six wire bytes per input character (\u0000 .. \u001f).
-_STRING_CHUNK_CHARS = 8192 // 6
+_STRING_CHUNK_CHARS = 1024 // 6
+JSON_CHUNK_BYTES = 1024
 
 
 class _BoundedJsonEncoder:
@@ -105,7 +106,14 @@ class _BoundedJsonEncoder:
 
 
 def iter_json_bytes(value: object, *, limit: int, depth: int) -> Generator[bytes]:
-    yield from _BoundedJsonEncoder(limit, depth).encode(value)
+    encoder = _BoundedJsonEncoder(limit, depth)
+    buffer = bytearray()
+    for chunk in encoder.encode(value):
+        if len(buffer) + len(chunk) > JSON_CHUNK_BYTES:
+            yield bytes(buffer)
+            buffer.clear()
+        buffer.extend(chunk)
+    yield bytes(buffer)
 
 
 def validate_json_bytes(value: object, *, limit: int, depth: int) -> int:

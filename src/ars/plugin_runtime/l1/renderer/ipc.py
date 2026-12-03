@@ -10,6 +10,7 @@ from .protocol import decode_frame
 from .request import RendererRequest, write_request
 
 READ_SIZE = 8192
+_Completion = asyncio.Future[object] | asyncio.Task[int]
 
 
 class IpcOverrun(Exception):
@@ -123,6 +124,51 @@ async def drain_stderr(stream: asyncio.StreamReader) -> None:
         pass
 
 
+async def _wait_for_first_completion(
+    *tasks: _Completion,
+) -> set[_Completion]:
+    complete = asyncio.Event()
+
+    def notify(_: _Completion) -> None:
+        complete.set()
+
+    for task in tasks:
+        task.add_done_callback(notify)
+    try:
+        await complete.wait()
+        return {task for task in tasks if task.done()}
+    finally:
+        for task in tasks:
+            task.remove_done_callback(notify)
+
+
+async def _await_exchange(
+    writer: asyncio.Task[object],
+    stdout: asyncio.Task[object],
+    worker_exit: asyncio.Task[int],
+    stderr: asyncio.Task[object],
+) -> object:
+    pending: set[_Completion] = {writer, stdout, worker_exit}
+    result: object = None
+    while True:
+        done = await _wait_for_first_completion(*pending)
+        pending.difference_update(done)
+        if worker_exit in done:
+            returncode = await worker_exit
+            if returncode != 0:
+                raise WorkerExit(returncode)
+        if writer in done:
+            await writer
+        if stdout in done:
+            result = await stdout
+            break
+    returncode = await worker_exit
+    if returncode != 0:
+        raise WorkerExit(returncode)
+    await stderr
+    return result
+
+
 async def exchange_worker(
     process: asyncio.subprocess.Process,
     request: RendererRequest,
@@ -151,27 +197,12 @@ async def exchange_worker(
             worker_exit = asyncio.create_task(read_worker_exit(status_fd))
         tasks.append(worker_exit)
         try:
-            done, _ = await asyncio.wait(
-                {writer, stdout},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if writer in done and writer.exception() is not None:
-                await writer
-            if stdout in done:
-                result = await stdout
-            else:
-                await writer
-                result = await stdout
+            return await _await_exchange(writer, stdout, worker_exit, stderr)
         except (ProtocolFailure, OSError):
             returncode = await worker_exit
             if returncode != 0:
                 raise WorkerExit(returncode) from None
             raise
-        returncode = await worker_exit
-        if returncode != 0:
-            raise WorkerExit(returncode)
-        await stderr
-        return result
     finally:
         for task in tasks:
             task.cancel()

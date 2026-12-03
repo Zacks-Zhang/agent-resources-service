@@ -10,7 +10,6 @@ from .errors import ErrorCode, RendererError
 from .exchange_outcome import await_exchange_outcome
 from .execution import ExecutionCleanup, public_error_code
 from .ipc import exchange_worker
-from .json_stream import validate_json_bytes
 from .limits import RendererLimits
 from .models import CompiledTemplate, template_digest
 from .namespace_scan import NamespaceScanner
@@ -98,11 +97,6 @@ class L1Renderer:
             raise RendererError(ErrorCode.INVALID_CONFIG)
         source = compiled._source
         renderer_request.validate_template_source(source, self.limits)
-        validate_json_bytes(
-            input_value,
-            limit=self.limits.input_bytes,
-            depth=self.limits.input_depth,
-        )
         if template_digest(source) != compiled.digest:
             raise RendererError(ErrorCode.INVALID_CONFIG)
         value = await self._submit(

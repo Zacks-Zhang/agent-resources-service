@@ -12,7 +12,6 @@ import pytest
 
 from ars.plugin_runtime.l1.renderer import L1Renderer, process_group, sandbox, supervisor
 from ars.plugin_runtime.l1.renderer import process as process_module
-from ars.plugin_runtime.l1.renderer import sentinel as sentinel_module
 from ars.plugin_runtime.l1.renderer.reaper import Pid1ReaperCapability, detect_pid1_reaper
 
 _SYNTHETIC_PID1 = Pid1ReaperCapability(
@@ -105,18 +104,6 @@ def github_actions_without_real_reaper() -> bool:
     return os.environ.get("GITHUB_ACTIONS") == "true" and not detect_pid1_reaper().ready
 
 
-def _pidfd_is_available() -> bool:
-    pidfd_open = getattr(os, "pidfd_open", None)
-    if pidfd_open is None:
-        return False
-    try:
-        descriptor = int(pidfd_open(os.getpid()))
-    except OSError:
-        return False
-    os.close(descriptor)
-    return True
-
-
 def _execution_namespace_is_available() -> bool:
     if not sys.platform.startswith("linux"):
         return True
@@ -159,11 +146,11 @@ def install_github_actions_pid1_adapter(
 ) -> bool:
     """Install CI-host-only PID1 and pidfd seams for behavior tests.
 
-    GitHub-hosted runners do not provide a production reaper or a usable
-    pidfd API. These adapters are deliberately absent from production code and
-    are gated only by the CI platform's GITHUB_ACTIONS marker plus an actually
-    unusable PID1. A synthetic GROUP descriptor is sufficient only for hosted
-    behavior tests; production Linux continues to require a real pidfd.
+    GitHub-hosted runners do not provide a production PID1 reaper or the
+    privileged namespace operations used by production. The fixed CI Python
+    distribution still provides real pidfd APIs, so this adapter only substitutes
+    PID1 readiness and namespace availability. Missing pidfd support is never
+    synthesized or silently downgraded.
     """
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return False
@@ -189,47 +176,6 @@ def install_github_actions_pid1_adapter(
         return await process_group._wait_presence_closed(owner.presence_fd, timeout_seconds)
 
     monkeypatch.setattr(process_group, "wait_process_group_gone", presence_only_group_gone)
-    if sys.platform.startswith("linux") and not _pidfd_is_available():
-        original_pidfd_open = process_group._open_pidfd
-        synthetic_program = process_module.SENTINEL_PROGRAM.replace(
-            "pidfd_open = getattr(os, 'pidfd_open', None)",
-            "pidfd_open = lambda pid: os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)",
-        )
-        synthetic_program = synthetic_program.replace(
-            "if sys.platform.startswith('linux'):\n            pidfd_open",
-            "if True:\n            pidfd_open",
-            1,
-        )
-        assert synthetic_program != process_module.SENTINEL_PROGRAM
-        monkeypatch.setattr(process_module, "SENTINEL_PROGRAM", synthetic_program)
-
-        @functools.wraps(original_pidfd_open)
-        def synthetic_pidfd_open(pid: int, flags: int = 0) -> int:
-            del pid, flags
-            return os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
-
-        monkeypatch.setattr(process_group, "_open_pidfd", synthetic_pidfd_open)
-        original_pidfd_is_live = process_group._pidfd_is_live
-
-        @functools.wraps(original_pidfd_is_live)
-        def synthetic_pidfd_is_live(fd: int) -> bool:
-            del fd
-            return True
-
-        monkeypatch.setattr(process_group, "_pidfd_is_live", synthetic_pidfd_is_live)
-        monkeypatch.setattr(process_module, "_pidfd_is_live", synthetic_pidfd_is_live)
-        monkeypatch.setattr(
-            sentinel_module,
-            "_validate_received_pidfd",
-            lambda descriptor, expected_pid: synthetic_pidfd_is_live(descriptor),
-        )
-        monkeypatch.setattr(
-            process_group.os,
-            "pidfd_send_signal",
-            lambda fd, signum: None,
-            raising=False,
-        )
-
     original_init = L1Renderer.__init__
 
     @functools.wraps(original_init)

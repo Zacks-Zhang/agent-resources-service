@@ -163,3 +163,18 @@ Feature: Killable L1 YAML and Jinja rendering
     Given corrupt workers emit unpaired surrogate result and chunk frames
     When public parse and render operations decode those frames
     Then both operations fail as worker crashed and valid Unicode remains accepted
+
+  Scenario: Fixed Python and dense JSON keep renderer setup bounded
+    Given the repository requires a fixed system-preferred Python distribution
+    When a legal dense JSON input near one mebibyte is serialized
+    Then Linux exposes the real pidfd and memfd APIs with bounded parts and drains
+
+  Scenario: Worker exit wins while a descendant keeps stdout open
+    Given a killed worker whose descendant keeps stdout open
+    When renderer IPC waits for a first completion
+    Then the exchange reports worker exit without waiting for stdout EOF
+
+  Scenario: Trusted launcher accepts PID1 starttime zero
+    Given a trusted launcher identity for systemd PID1 starttime zero
+    When the launcher reconstructs the cached capability
+    Then the full executable identity remains ready

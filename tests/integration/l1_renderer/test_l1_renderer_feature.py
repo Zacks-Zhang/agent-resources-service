@@ -164,3 +164,18 @@ def test_cancelled_close_retry_scenario() -> None:
 @scenario(FEATURE, "Corrupt worker Unicode is rejected at the IPC boundary")
 def test_corrupt_worker_unicode_scenario() -> None:
     pass
+
+
+@scenario(FEATURE, "Fixed Python and dense JSON keep renderer setup bounded")
+def test_fixed_python_and_dense_json_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Worker exit wins while a descendant keeps stdout open")
+def test_worker_exit_with_descendant_stdout_scenario() -> None:
+    pass
+
+
+@scenario(FEATURE, "Trusted launcher accepts PID1 starttime zero")
+def test_launcher_pid1_starttime_zero_scenario() -> None:
+    pass
