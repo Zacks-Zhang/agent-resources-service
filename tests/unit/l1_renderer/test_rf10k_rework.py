@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import json
 import os
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import time
 from array import array
@@ -47,23 +49,6 @@ _MIN_HEARTBEAT_TICKS = 4
 _MAX_EXPECTED_PARTS = 130
 _WORKER_CRASH_CLASSIFICATION_LIMIT_SECONDS = 0.8
 _WORKER_EXEC_FAILURE_EXIT = 127
-
-
-class _CountingWriter:
-    def __init__(self) -> None:
-        self.bytes = 0
-        self.writes = 0
-        self.drains = 0
-
-    def write(self, data: bytes, /) -> None:
-        self.bytes += len(data)
-        self.writes += 1
-
-    async def drain(self) -> None:
-        self.drains += 1
-
-    def close(self) -> None:
-        pass
 
 
 class _RecordingWriter:
@@ -159,46 +144,28 @@ async def test_one_mib_dense_json_uses_bounded_parts_and_drains() -> None:
     assert limits == RendererLimits()
 
 
-@pytest.mark.asyncio
-async def test_one_mib_dense_json_renders_without_resource_exhaustion() -> None:
-    renderer = L1Renderer()
-    async with renderer:
-        compiled = await renderer.compile("{{ input | length }}")
-        assert await renderer.render(compiled, _ONE_MIB_INTEGER_ARRAY) == "524287"
+def test_subprocess_dense_json_keeps_event_loop_and_render_bounded() -> None:
+    root = Path(__file__).parents[3]
+    probe = root / "tests/integration/l1_renderer/rf10k_limits_probe.py"
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = os.pathsep.join((str(root / "src"), str(root / "tests")))
 
-
-@pytest.mark.asyncio
-async def test_concurrent_dense_json_writers_keep_heartbeat_responsive() -> None:
-    writers = [_CountingWriter() for _ in range(8)]
-    requests = [
-        RendererRequest("render", source="{{ input }}", input_value=_ONE_MIB_INTEGER_ARRAY)
-        for _ in writers
-    ]
-    loop = asyncio.get_running_loop()
-    ticks: list[float] = []
-    stop = asyncio.Event()
-
-    async def heartbeat() -> None:
-        while not stop.is_set():
-            ticks.append(loop.time())
-            await asyncio.sleep(0.001)
-
-    beat = asyncio.create_task(heartbeat())
-    await asyncio.gather(
-        *(
-            write_request(writer, request, RendererLimits())
-            for writer, request in zip(writers, requests, strict=True)
-        )
+    completed = subprocess.run(
+        (sys.executable, str(probe)),
+        cwd=root,
+        env=environment,
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
     )
-    stop.set()
-    await beat
 
-    assert all(writer.drains <= _MAX_EXPECTED_PARTS for writer in writers)
-    assert len(ticks) >= _MIN_HEARTBEAT_TICKS
-    assert (
-        max(right - left for left, right in zip(ticks, ticks[1:], strict=False))
-        < _EVENT_LOOP_GAP_LIMIT_SECONDS
-    )
+    assert completed.returncode == 0, completed.stderr
+    measured = json.loads(completed.stdout)
+    assert measured["result"] == "524287"
+    assert measured["max_heartbeat_gap_ms"] < _EVENT_LOOP_GAP_LIMIT_SECONDS * 1000
+    assert max(measured["parts_per_writer"]) <= _MAX_EXPECTED_PARTS
+    assert measured["max_payload_bytes"] <= MAX_CHUNK_BYTES
 
 
 @pytest.mark.asyncio
