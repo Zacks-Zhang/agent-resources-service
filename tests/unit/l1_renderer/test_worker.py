@@ -372,6 +372,37 @@ def test_worker_limit_and_block_helpers(monkeypatch: pytest.MonkeyPatch) -> None
     )
     assert not _blocked(lambda: 123)
     assert waited == [(123, 0)]
+    assert not _blocked(lambda: -1)
+    assert not _blocked(lambda: None)
+
+
+def test_sandbox_probe_child_exits_without_falling_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ChildExit(BaseException):
+        def __init__(self, status: int) -> None:
+            self.status = status
+
+    def exit_child(status: int) -> None:
+        raise ChildExit(status)
+
+    waited: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.worker.os._exit",
+        exit_child,
+    )
+    monkeypatch.setattr(
+        "ars.plugin_runtime.l1.renderer.worker.os.waitpid",
+        lambda pid, options: waited.append((pid, options)) or (pid, 0),
+    )
+
+    with pytest.raises(ChildExit) as child_exit:
+        _blocked(lambda: 0)
+    assert child_exit.value.status == 0
+    assert waited == []
+
+    assert not _blocked(lambda: 123)
+    assert waited == [(123, 0)]
     assert not _blocked(lambda: None)
 
 
@@ -389,7 +420,9 @@ def test_sandbox_report_uses_runtime_results(monkeypatch: pytest.MonkeyPatch, ca
         lambda kind: {resource.RLIMIT_CPU: 1, resource.RLIMIT_NOFILE: 16}.get(kind, 128),
     )
     assert _sandbox_report() == 0
-    report = json.loads(capsys.readouterr().out)
+    output = capsys.readouterr().out
+    assert len(output.splitlines()) == 1
+    report = json.loads(output)
     assert report["network_blocked"]
     assert report["subprocess_blocked"]
     assert report["file_open_blocked"]

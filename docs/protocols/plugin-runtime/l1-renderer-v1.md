@@ -164,6 +164,8 @@ worker sandbox 初始化对 execution namespace 只验证一次：inner keeper �
 
 detect_sandbox_capabilities() 与 --sandbox-report 报告 execution namespace/PID1、rlimit、no_new_privs、seccomp 和文件/网络/进程隔离。真实 Linux 证据覆盖 UID 1000 下 NEWUSER→uid/gid map→NEWNS private root→NEWPID、outer/keeper/worker 身份、双 anchor SIGKILL 后内核回收整棵 namespace、worker 的 namespace FD inode、/proc/self NSpid 与父 mount /proc 视图、no-init、伪 PID1、双锚故障、keeper 单杀、authorization 前后慢启动、多级后代、并发/重复 close 与 FD/PGID 回收。
 
+`--sandbox-report` 的 fork 探针以返回值区分父子路径：子进程得到 0 后静默 `_exit(0)`，不执行报告序列化；父进程得到正 PID 后等待该子进程，随后只输出一份 JSON 报告。worker exit-status readable callback 在 future 已完成或取消后忽略迟到事件，因此 close/cleanup 取消 reader 不会产生 `InvalidStateError`，后续独立 reader 仍可正常完成。
+
 以下控制当前没有实现，不得报告 PASS：
 
 - network namespace、只读根、私有 tmp、bubblewrap：UNCOVERED；per-execution user/mount/PID namespace 已由真实 Linux 回归覆盖

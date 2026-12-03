@@ -1260,6 +1260,58 @@ async def test_worker_exit_pipe_validation(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.asyncio
+async def test_worker_exit_reader_ignores_callback_after_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    retry_read, retry_write = os.pipe()
+    real_loop = asyncio.get_running_loop()
+    registered = asyncio.Event()
+    registered_readers: dict[int, Callable[[], None]] = {}
+    first_callback: list[Callable[[], None]] = []
+
+    class ReaderLoop:
+        def create_future(self) -> asyncio.Future[int]:
+            return real_loop.create_future()
+
+        def add_reader(self, descriptor: int, callback: Callable[[], None]) -> None:
+            if not first_callback:
+                first_callback.append(callback)
+                registered.set()
+                return
+            registered_readers[descriptor] = callback
+            real_loop.add_reader(descriptor, callback)
+
+        def remove_reader(self, descriptor: int) -> bool:
+            if descriptor in registered_readers:
+                registered_readers.pop(descriptor)
+                return real_loop.remove_reader(descriptor)
+            return True
+
+    monkeypatch.setattr(
+        process_module.asyncio,
+        "get_running_loop",
+        ReaderLoop,
+    )
+    try:
+        pending = real_loop.create_task(read_worker_exit(read_fd))
+        await registered.wait()
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+        first_callback[0]()
+
+        os.write(retry_write, struct.pack("!i", _WORKER_EXIT_STATUS))
+        assert await read_worker_exit(retry_read) == _WORKER_EXIT_STATUS
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+        os.close(retry_read)
+        os.close(retry_write)
+
+
+@pytest.mark.asyncio
 async def test_process_settlement_and_reaping_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

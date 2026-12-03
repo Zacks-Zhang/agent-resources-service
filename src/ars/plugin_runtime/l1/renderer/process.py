@@ -213,6 +213,8 @@ async def read_worker_exit(status_fd: int) -> int:
     os.set_blocking(status_fd, False)
 
     def readable() -> None:
+        if complete.done():
+            return
         try:
             chunk = os.read(status_fd, _STATUS_BYTES + 1 - len(payload))
         except OSError:

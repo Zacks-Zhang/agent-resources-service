@@ -142,8 +142,11 @@ def _blocked(call: Any) -> bool:
         result = call()
     except OSError as error:
         return error.errno in {1, 13}
-    if isinstance(result, int) and result > 0:
-        os.waitpid(result, 0)
+    if type(result) is int:
+        if result == 0:
+            os._exit(0)
+        if result > 0:
+            os.waitpid(result, 0)
     return False
 
 
