@@ -171,6 +171,8 @@ class IsolatedHttpPool:
             if state is None:
                 return
             state.closing = True
+            if state.active_leases == 0:
+                state.drain.set()
         await state.drain.wait()
         async with self._lock:
             self._states.pop(key, None)

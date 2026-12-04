@@ -60,6 +60,8 @@ def test_egress_model_validation_and_secret_redaction() -> None:
     with pytest.raises(ValueError):
         PoolLimits(acquire_timeout_seconds=-1)
     with pytest.raises(ValueError):
+        PoolLimits(acquire_timeout_seconds=0)
+    with pytest.raises(ValueError):
         SecretMaterial("")
     secret = SecretMaterial("value")
     assert secret.revealed == "value"

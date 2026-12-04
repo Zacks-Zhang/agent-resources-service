@@ -212,5 +212,6 @@ async def test_literal_ipv6_is_pinned_with_bracketed_host_header() -> None:
         )
     )
     target = await subject.validate(HttpMethod.GET, "https://[2606:4700:4700::1111]/v1")
+    assert subject.build_url("v6", "/v1", ()) == "https://[2606:4700:4700::1111]/v1"
     assert target.connect_url == "https://[2606:4700:4700::1111]/v1"
     assert target.host_header == "[2606:4700:4700::1111]"

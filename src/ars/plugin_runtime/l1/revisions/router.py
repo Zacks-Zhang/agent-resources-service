@@ -61,6 +61,10 @@ class RevisionLease[PayloadT]:
         if head is None or head.revision_id != self.revision_id:
             raise RevisionUnavailable("not_current")
 
+    async def ensure_usable(self) -> None:
+        if self._released or self._record.revoked:
+            raise RevisionUnavailable("revoked")
+
     async def revocation_wait(self) -> None:
         await self._record.revocation_event.wait()
 

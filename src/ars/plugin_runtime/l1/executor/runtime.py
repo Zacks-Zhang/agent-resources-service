@@ -218,7 +218,7 @@ class L1Executor:
             context=context,
         )
         try:
-            await lease.ensure_current()
+            await lease.ensure_usable()
         except Exception:
             raise ExecutorError(ExecutorErrorCode.REVOKED) from None
 
@@ -252,7 +252,7 @@ class L1Executor:
         except EgressError as error:
             raise support.error_from_egress(error) from None
         except TimeoutError:
-            raise ExecutorError(ExecutorErrorCode.UNAVAILABLE) from None
+            raise ExecutorError(ExecutorErrorCode.TIMEOUT) from None
         initial = support.HopState(rendered, target, True, 0)
         try:
             while True:

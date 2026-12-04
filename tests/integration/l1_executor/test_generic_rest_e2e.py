@@ -32,6 +32,7 @@ from ars.plugin_runtime.l1.executor import (
     ToolInvocationContext,
 )
 from ars.plugin_runtime.l1.executor import runtime as executor_runtime
+from ars.plugin_runtime.l1.executor import support as executor_support
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
 from ars.plugin_runtime.l1.revisions import (
     HeadDescriptor,
@@ -583,9 +584,9 @@ async def test_pool_deadline_and_capacity_failures_audit_as_failed_not_unknown()
                     input_value={"user_id": "u-1", "include": "profile"},
                     context=near_deadline,
                 )
-            assert deadline_error.value.code is ExecutorErrorCode.UNAVAILABLE
+            assert deadline_error.value.code is ExecutorErrorCode.TIMEOUT
             assert audit.events[-1].outcome == "failed"
-            assert audit.events[-1].error_code is ExecutorErrorCode.UNAVAILABLE
+            assert audit.events[-1].error_code is ExecutorErrorCode.TIMEOUT
         finally:
             for lease in held:
                 await lease.release()
@@ -757,6 +758,36 @@ async def test_rendered_target_deadline_transport_and_redirect_policy_fail_close
                 context=context(),
             )
         assert redirect_policy.value.code is ExecutorErrorCode.POLICY_DENIED
+
+
+@pytest.mark.asyncio
+async def test_pool_wait_uses_the_total_deadline(monkeypatch) -> None:
+    async with harness(lambda request: httpx.Response(200)) as (executor, _, _, _):
+        target = await executor.egress.policy.validate(
+            HttpMethod.GET,
+            "https://api.example.test/v1/users/u-1",
+        )
+        rendered = executor_support.RenderedRequest(HttpMethod.GET, target.requested_url, (), None)
+
+        async def prepared(**kwargs):
+            del kwargs
+            deadline = asyncio.get_running_loop().time() + 0.02
+            return rendered, target, {}, deadline
+
+        async def blocked_acquire(key):
+            del key
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(executor_runtime.support, "prepare_request", prepared)
+        monkeypatch.setattr(executor.egress.pool, "acquire", blocked_acquire)
+        with pytest.raises(ExecutorError) as timed_out:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+    assert timed_out.value.code is ExecutorErrorCode.TIMEOUT
 
 
 @pytest.mark.asyncio
@@ -1028,3 +1059,51 @@ async def test_revocation_before_transport_entry_is_not_outcome_unknown(monkeypa
     assert revoked.value.code is ExecutorErrorCode.REVOKED
     assert not revoked.value.outcome_unknown
     assert audit.events[-1].outcome == "failed"
+
+
+@pytest.mark.asyncio
+async def test_inflight_lease_continues_after_superseding_publish() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    async with harness(handler) as (executor, trust, router, _):
+        built = await RevisionBuilder(renderer=executor.renderer).build(PLUGIN.read_text())
+        validated = RevisionValidator().validate(built=built, policy=executor.egress.policy)
+        now = datetime.now(UTC)
+        second = RevisionEnvelope(
+            revision_id=2,
+            artifact_digest=validated.artifact_digest,
+            payload=validated.payload,
+            trust=TrustEvidence(
+                TrustDecision.trusted(("anchor",)),
+                10,
+                now,
+                now + timedelta(minutes=1),
+            ),
+        )
+        publisher = RevisionPublisher(
+            registry=router.registry,
+            router=router,
+            trust_gateway=trust,
+        )
+
+        async def publish_second() -> None:
+            result = await publisher.publish(
+                plugin_id="generic-rest-tool",
+                tenant_id="tenant",
+                caller_id="caller",
+                envelope=second,
+                expected_head=1,
+            )
+            assert result.published
+
+        trust.on_check = publish_second
+        trust.on_check_after = 3
+        result = await executor.invoke(
+            plugin_id="generic-rest-tool",
+            operation_id="get_user",
+            input_value={"user_id": "u-1", "include": "profile"},
+            context=context(),
+        )
+    assert result.structured_content == {"id": "u-1", "name": "Ada"}

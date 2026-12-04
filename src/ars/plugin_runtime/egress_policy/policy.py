@@ -17,6 +17,11 @@ _ASCII_CONTROL_LIMIT = 32
 _IPV6_VERSION = 6
 
 
+def _authority(host: str, port: int, default_port: int) -> str:
+    host_text = f"[{host}]" if ":" in host else host
+    return host_text if port == default_port else f"{host_text}:{port}"
+
+
 class Resolver(Protocol):
     async def resolve(self, host: str, port: int) -> Sequence[str]: ...
 
@@ -132,8 +137,7 @@ class EgressPolicy:
         self.endpoint(name)
         scheme, host, port, _ = self._canonical[name]
         default_port = 443 if scheme == "https" else 80
-        port_text = "" if port == default_port else f":{port}"
-        return f"{scheme}://{host}{port_text}"
+        return f"{scheme}://{_authority(host, port, default_port)}"
 
     def build_url(self, endpoint_name: str, path: str, query: Sequence[tuple[str, str]]) -> str:
         self.endpoint(endpoint_name)
@@ -146,15 +150,16 @@ class EgressPolicy:
             raise EgressError(EgressErrorCode.INVALID_TARGET)
         full_path = (base_path.rstrip("/") + path) or "/"
         default_port = 443 if scheme == "https" else 80
-        port_text = "" if port == default_port else f":{port}"
-        return urlunsplit((scheme, f"{host}{port_text}", full_path, urlencode(query), ""))
+        return urlunsplit(
+            (scheme, _authority(host, port, default_port), full_path, urlencode(query), "")
+        )
 
     def _allowed(self, method: HttpMethod, origin: str, path: str) -> None:
         for name, endpoint in self._endpoints.items():
             scheme, host, port, base_path = self._canonical[name]
             default_port = 443 if scheme == "https" else 80
-            port_text = "" if port == default_port else f":{port}"
-            if origin != f"{scheme}://{host}{port_text}" or method not in endpoint.methods:
+            endpoint_origin = f"{scheme}://{_authority(host, port, default_port)}"
+            if origin != endpoint_origin or method not in endpoint.methods:
                 continue
             if path == base_path or path.startswith(base_path.rstrip("/") + "/"):
                 return
@@ -163,8 +168,7 @@ class EgressPolicy:
     async def validate(self, method: HttpMethod, url: str) -> PinnedTarget:
         scheme, host, port, path, query = _parse_target(url)
         default_port = 443 if scheme == "https" else 80
-        port_text = "" if port == default_port else f":{port}"
-        origin = f"{scheme}://{host}{port_text}"
+        origin = f"{scheme}://{_authority(host, port, default_port)}"
         self._allowed(method, origin, path)
         try:
             literal = _parse_address(host)

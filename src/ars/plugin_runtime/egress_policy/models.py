@@ -144,8 +144,10 @@ class PoolLimits:
                 or not isinstance(value, (int, float))
                 or not math.isfinite(value)
                 or value < 0
+                or name == "acquire_timeout_seconds"
+                and value == 0
             ):
-                raise ValueError(f"{name} must be finite and non-negative")
+                raise ValueError(f"{name} must be finite and positive where required")
 
 
 @dataclass(frozen=True, slots=True)

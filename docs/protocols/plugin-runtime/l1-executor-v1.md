@@ -73,6 +73,8 @@ F11 自带 `InMemoryAtomicHeadRegistry` 作为 contract 与双 runtime 测试适
 
 每个调用只持有一个 revision lease。release 使用引用计数；旧 revision 只有在 lease 归零、`drain(timeout)` 完成或显式对账后才移出本地保留表。drain 超时返回 `OUTCOME_UNKNOWN` 和剩余 lease 数，不宣称上游工作已停止。撤销会取消仍处于宿主 HTTP 阶段的任务；可能已发出的副作用请求标记 outcome unknown，不盲目重发。
 
+正常 publish 使 desired head 单调前进时，已签发的旧 lease 保持 pinned 并可完成或进入 `draining`；只有显式 `revoke`/`revoke_revision` 才取消在途调用。新调用只接受当前本地 head。
+
 `revoke_revision(plugin_id, revision_id)` 可隔离已加载的旧 revision；`revoke(plugin_id)` 是当前 head 的便捷入口。两者只关闭该 artifact revision，不切换或重放到其他 revision。
 
 `revoke(plugin_id)` 在同一本地锁内取得当前 head、确认 record 并设置 revoked/revocation event；并发的 desired-head 激活只能在该撤销完成后取得锁，不会出现“报告撤销成功但新本地 head 继续服务”。
@@ -112,6 +114,8 @@ response mapping 使用 JSON Pointer 子集。仅命名字段离开宿主；缺�
 ## Endpoint 与 SSRF
 
 宿主用 `EndpointDefinition(name, base_url, methods)` 建立 allowlist。YAML 只引用 endpoint name，不能声明 origin、完整 URL 或额外 method。请求必须同时匹配 origin、base path 和 method。
+
+endpoint 可直接使用 IPv6 literal；Host、SNI、origin、redirect 与 build URL 始终保留 RFC 3986 方括号 authority，不允许把 IPv6 错解析成 host/port。
 
 每次 URL 校验执行以下步骤：
 
@@ -190,6 +194,8 @@ HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可
 ## 连接池
 
 `IsolatedHttpPool` 的 key 至少包含 `(domain, provider, caller)`。每个 key 独立 client、semaphore、keepalive、fault cooldown 和 drain event；一个 key 的连接耗尽或故障不占满其他 key。每池有 `max_partitions`、`max_connections`、`max_keepalive_connections`、`acquire_timeout_seconds` 与 `fault_cooldown_seconds`，超限不无限排队。只有 transport 已开始后的 timeout/transport failure 会触发 partition fault cooldown；输入导致的 request 超限、header/body 校验失败和发送前 deadline 失败不污染连接池。
+
+`acquire_timeout_seconds` 必须严格大于 0；partition capacity 的等待超限返回 `unavailable`。若 executor 的总 deadline 先到，则返回 `timeout`。连接池关闭对 active lease 归零的 partition 立即 set drain，不把“从未成功签发 lease”的故障状态变成无界关闭等待。
 
 `PoolStats` 暴露 in-flight、waiters、faulted；`ExecutorAuditEvent` 是稳定 audit port，只含 request/plugin/operation/revision/trust revision、outcome、redirect count、status 和 error code。audit sink 异常不改变主结果。
 

@@ -298,6 +298,7 @@ async def test_router_can_serve_stable_revision_after_stored_evidence_expires() 
     await router.install_verified("plugin", stale_envelope)
     lease = await router.acquire("plugin")
     assert lease.payload == "stable"
+    await lease.ensure_current()
     await lease.release()
 
 

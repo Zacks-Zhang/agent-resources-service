@@ -95,6 +95,18 @@ async def test_close_waits_for_active_lease_and_unknown_key_is_noop() -> None:
 
 
 @pytest.mark.asyncio
+async def test_close_does_not_hang_for_state_without_active_lease() -> None:
+    created: list[httpx.AsyncClient] = []
+    subject = IsolatedHttpPool(client_factory=factory(created))
+    key = PoolKey("mcp", "provider", "caller")
+    subject._state(key)
+
+    await asyncio.wait_for(subject.close_pool(key), 0.1)
+    assert key not in subject._states
+    assert created[0].is_closed
+
+
+@pytest.mark.asyncio
 async def test_cancelled_waiter_releases_capacity_counter() -> None:
     created: list[httpx.AsyncClient] = []
     subject = IsolatedHttpPool(
