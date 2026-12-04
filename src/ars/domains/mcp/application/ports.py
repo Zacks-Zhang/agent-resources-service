@@ -66,12 +66,17 @@ ControlFactsFactory = Callable[[int], Awaitable[Mapping[str, MappingControlFacts
 """在 head 行锁内按 snapshot revision 读取最新控制事实。"""
 
 
+CandidateValidator = Callable[[SnapshotCandidate], Awaitable[None]]
+"""在 head 行锁内验签、重算 digest 并确认签名 key 仍为 ACTIVE。"""
+
+
 @dataclass(frozen=True, slots=True)
 class SnapshotPublication:
     candidate: SnapshotCandidate
     expected: ExpectedBase
     actor: str
     facts_factory: ControlFactsFactory
+    candidate_validator: CandidateValidator
 
 
 @dataclass(frozen=True, slots=True)

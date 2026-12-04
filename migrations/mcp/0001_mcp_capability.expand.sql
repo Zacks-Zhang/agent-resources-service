@@ -96,7 +96,7 @@ CREATE TABLE mcp.mapping_migrations (
     from_mapping_id uuid NOT NULL,
     to_mapping_id uuid NOT NULL,
     reason text COLLATE "C" NOT NULL CHECK (reason <> ''),
-    approval_evidence text COLLATE "C" NOT NULL CHECK (approval_evidence <> ''),
+    approval_evidence text COLLATE "C",
     effective_snapshot_revision bigint NOT NULL CHECK (effective_snapshot_revision >= 1),
     created_at timestamptz NOT NULL,
     PRIMARY KEY (
@@ -273,6 +273,29 @@ CREATE TABLE mcp.refresh_tasks (
     PRIMARY KEY (tenant_id, caller_id, workspace_id, task_id)
 );
 
+-- Snapshot/head publication outbox. Columns and continuity follow
+-- kernel.events domain_events semantics; aggregate_seq is continuous per
+-- (domain, tenant, caller, workspace) and the row is written in the same
+-- transaction as the head CAS.
+CREATE TABLE mcp.capability_view_events (
+    domain text COLLATE "C" NOT NULL CHECK (domain = 'mcp'),
+    tenant_id text COLLATE "C" NOT NULL CHECK (tenant_id <> ''),
+    caller_id text COLLATE "C" NOT NULL CHECK (caller_id <> ''),
+    aggregate_id text COLLATE "C" NOT NULL CHECK (aggregate_id <> ''),
+    aggregate_seq bigint NOT NULL CHECK (aggregate_seq >= 1),
+    event_id text COLLATE "C" NOT NULL CHECK (event_id <> ''),
+    event_type text COLLATE "C" NOT NULL CHECK (event_type <> ''),
+    occurred_at timestamptz NOT NULL,
+    schema_version text COLLATE "C" NOT NULL,
+    trace_id text COLLATE "C" NOT NULL CHECK (trace_id ~ '^[0-9a-f]{32}$'),
+    payload_json jsonb NOT NULL CHECK (jsonb_typeof(payload_json) = 'object'),
+    payload_hash text COLLATE "C" NOT NULL CHECK (mcp.is_digest(payload_hash)),
+    published_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (domain, tenant_id, caller_id, aggregate_id, aggregate_seq),
+    CONSTRAINT capability_view_event_id_unique UNIQUE (tenant_id, caller_id, event_id)
+);
+
 CREATE TABLE mcp.refresh_requests (
     tenant_id text COLLATE "C" NOT NULL CHECK (tenant_id <> ''),
     caller_id text COLLATE "C" NOT NULL CHECK (caller_id <> ''),
@@ -311,6 +334,8 @@ ALTER TABLE mcp.refresh_tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp.refresh_tasks FORCE ROW LEVEL SECURITY;
 ALTER TABLE mcp.refresh_requests ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp.refresh_requests FORCE ROW LEVEL SECURITY;
+ALTER TABLE mcp.capability_view_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mcp.capability_view_events FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY caller_scope ON mcp.capability_snapshots USING (
     mcp.caller_scope_matches(tenant_id, caller_id)
@@ -363,6 +388,11 @@ CREATE POLICY caller_scope ON mcp.refresh_tasks USING (
     mcp.caller_scope_matches(tenant_id, caller_id)
 );
 CREATE POLICY caller_scope ON mcp.refresh_requests USING (
+    mcp.caller_scope_matches(tenant_id, caller_id)
+) WITH CHECK (
+    mcp.caller_scope_matches(tenant_id, caller_id)
+);
+CREATE POLICY caller_scope ON mcp.capability_view_events USING (
     mcp.caller_scope_matches(tenant_id, caller_id)
 ) WITH CHECK (
     mcp.caller_scope_matches(tenant_id, caller_id)

@@ -33,7 +33,7 @@ from ars.domains.mcp.domain.identity import (
     snapshot_digest,
     source_set_digest,
 )
-from ars.domains.mcp.domain.keys import SigningKey, can_sign
+from ars.domains.mcp.domain.keys import KeyState, SigningKey, can_sign
 from ars.domains.mcp.domain.ports import Clock, SnapshotSigner
 from ars.domains.mcp.domain.signing import envelope_payload
 
@@ -76,7 +76,7 @@ class CandidateRequest:
     bindings: Sequence[SourceBinding]
     discovered: Sequence[DiscoveredCapability]
     config: ViewConfig
-    migration_approval_evidence: str
+    migration_approval_evidence: str | None
     previous: StoredSnapshot | None
 
 
@@ -86,6 +86,49 @@ class SnapshotCandidateBuilder:
     def __init__(self, *, signing: SigningContext, aliases: AliasPolicy) -> None:
         self._signing = signing
         self._aliases = aliases
+
+    async def validate_candidate(self, candidate: SnapshotCandidate) -> None:
+        """发布事务在 head 锁内调用：重算 digest、确认 key 仍 ACTIVE 并验签。"""
+
+        key = await self._signing.keys.current_key(candidate.signing_key_id)
+        if (
+            key is None
+            or key.state is not KeyState.ACTIVE
+            or key.key_revision != candidate.signing_key_revision
+        ):
+            raise SigningKeyUnusable("signing key is no longer ACTIVE for this candidate")
+        recomputed_snapshot = snapshot_digest(
+            workspace_id=candidate.workspace_id,
+            schema_version=candidate.schema_version,
+            mappings=candidate.mappings,
+        )
+        recomputed_alias = alias_map_digest(
+            workspace_id=candidate.workspace_id, entries=candidate.alias_entries
+        )
+        if (
+            candidate.snapshot_digest != recomputed_snapshot
+            or candidate.alias_map_digest != recomputed_alias
+        ):
+            raise CandidateInvalid("candidate digests do not match its rows")
+        snapshot = CapabilitySnapshot(
+            workspace_id=candidate.workspace_id,
+            snapshot_revision=1,
+            schema_version=candidate.schema_version,
+            snapshot_digest=recomputed_snapshot,
+            alias_map_digest=recomputed_alias,
+            source_set_digest=candidate.source_set_digest,
+            signing_key_id=candidate.signing_key_id,
+            signing_key_revision=candidate.signing_key_revision,
+            view_signature=candidate.view_signature,
+            created_at=candidate.created_at,
+            mappings=candidate.mappings,
+        )
+        self._signing.signer.verify(
+            candidate.view_signature,
+            snapshot=snapshot,
+            key=key,
+            now=self._signing.clock.now(),
+        )
 
     async def build(self, request: CandidateRequest) -> SnapshotCandidate:
         now = self._signing.clock.now()
@@ -201,38 +244,34 @@ class SnapshotCandidateBuilder:
         previous = request.previous
         if previous is None:
             return ()
-        previous_by_key = {
-            (item.binding_id, item.capability_kind, item.public_name): item
-            for item in previous.mappings
-        }
-        previous_by_binding: dict[tuple[str, CapabilityKind], list[CapabilityMapping]] = {}
-        for item in previous.mappings:
-            previous_by_binding.setdefault((item.binding_id, item.capability_kind), []).append(item)
+        new_ids = {item.mapping_id for item in mappings}
+        old_ids = {item.mapping_id for item in previous.mappings}
+        removed = [item for item in previous.mappings if item.mapping_id not in new_ids]
+        added = [item for item in mappings if item.mapping_id not in old_ids]
         migrations = []
-        used_from: set[UUID] = set()
-        for mapping in mappings:
-            old = previous_by_key.get(
-                (mapping.binding_id, mapping.capability_kind, mapping.public_name)
+        used_new: set[UUID] = set()
+        for old in removed:
+            candidates = [
+                item
+                for item in added
+                if item.binding_id == old.binding_id
+                and item.capability_kind == old.capability_kind
+                and item.mapping_id not in used_new
+            ]
+            if not candidates:
+                continue
+            same_alias = [item for item in candidates if item.public_name == old.public_name]
+            chosen = same_alias[0] if same_alias else candidates[0]
+            used_new.add(chosen.mapping_id)
+            migrations.append(
+                MappingMigration(
+                    from_mapping_id=old.mapping_id,
+                    to_mapping_id=chosen.mapping_id,
+                    reason="upstream_locator_changed",
+                    approval_evidence=request.migration_approval_evidence,
+                    effective_snapshot_revision=next_revision,
+                )
             )
-            if old is None:
-                candidates = previous_by_binding.get(
-                    (mapping.binding_id, mapping.capability_kind), []
-                )
-                if len(candidates) == 1:
-                    old = candidates[0]
-            if old is not None and old.mapping_id != mapping.mapping_id:
-                if old.mapping_id in used_from:
-                    continue
-                used_from.add(old.mapping_id)
-                migrations.append(
-                    MappingMigration(
-                        from_mapping_id=old.mapping_id,
-                        to_mapping_id=mapping.mapping_id,
-                        reason="upstream_locator_changed",
-                        approval_evidence=request.migration_approval_evidence,
-                        effective_snapshot_revision=next_revision,
-                    )
-                )
         return tuple(migrations)
 
     async def _active_key(self) -> SigningKey:

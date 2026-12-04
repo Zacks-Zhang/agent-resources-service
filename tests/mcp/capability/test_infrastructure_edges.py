@@ -12,6 +12,7 @@ import pytest
 from mcp.capability.capability_support import NOW, make_key
 from mcp.capability.infrastructure_support import (
     SCOPE,
+    accept_candidate,
     bindings,
     candidate,
     facts_factory,
@@ -33,11 +34,13 @@ from ars.domains.mcp.domain.errors import (
     KeyEventGap,
     SigningKeyTransitionInvalid,
 )
+from ars.domains.mcp.domain.head import ViewHead
 from ars.domains.mcp.domain.keys import KeyEvent, KeyState
 from ars.domains.mcp.domain.overlay import (
     RouteAvailabilityEntry,
     RouteAvailabilityOverlay,
 )
+from ars.domains.mcp.domain.overlay_builder import overlay_digest
 from ars.domains.mcp.infrastructure import (
     PostgresBindingConfigRepository,
     PostgresCapabilityViewRepository,
@@ -84,9 +87,20 @@ def test_session_row_helpers_reject_wrong_types() -> None:
         uuid_value(row, "value")
 
 
-def test_check_expected_requires_zero_base_without_head() -> None:
+def test_check_expected_rejects_a_stale_head() -> None:
+    head = ViewHead(
+        workspace_id="ws-1",
+        head_epoch=1,
+        snapshot_revision=1,
+        snapshot_digest="sha256:" + "a" * 64,
+        overlay_revision=1,
+        overlay_digest="sha256:" + "b" * 64,
+        basis_digest="sha256:" + "c" * 64,
+        updated_at=NOW,
+        updated_by="tester",
+    )
     with pytest.raises(ExpectedBaseMismatch):
-        check_expected(None, ExpectedBase(1, 1, 1))
+        check_expected(head, ExpectedBase(2, 1, 1))
 
 
 def _entry(identifier, revision: int) -> RouteAvailabilityEntry:
@@ -106,7 +120,7 @@ def _overlay(entries) -> RouteAvailabilityOverlay:
         workspace_id="ws-1",
         snapshot_revision=1,
         overlay_revision=1,
-        overlay_digest="sha256:" + "a" * 64,
+        overlay_digest=overlay_digest("ws-1", 1, tuple(entries)),
         basis_digest="sha256:" + "b" * 64,
         mapping_count=len(entries),
         entries=tuple(entries),
@@ -169,6 +183,7 @@ def _snapshot_publication():
         expected=ExpectedBase(0, 0, 0),
         actor="tester",
         facts_factory=facts_factory(),
+        candidate_validator=accept_candidate,
     )
 
 

@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from mcp.capability.capability_support import (
     NOW,
+    alias_entries,
     key_pair,
     make_entry,
     make_mapping,
@@ -25,6 +26,7 @@ from ars.domains.mcp.domain.head import ViewHead
 from ars.domains.mcp.domain.identity import ControlFacts, control_facts_digest
 from ars.domains.mcp.domain.keys import KeyState, SigningKey
 from ars.domains.mcp.domain.overlay import RouteAvailabilityOverlay
+from ars.domains.mcp.domain.overlay_builder import overlay_digest
 from ars.domains.mcp.domain.scope import CallerScope
 from ars.domains.mcp.domain.signing import JwsSnapshotSigner, envelope_payload
 from ars.domains.mcp.domain.view import ViewHandle
@@ -58,7 +60,10 @@ class FakeViews:
         if self.snapshot is None:
             return None
         return StoredSnapshot(
-            snapshot=self.snapshot, mappings=self.snapshot.mappings, alias_entries=(), migrations=()
+            snapshot=self.snapshot,
+            mappings=self.snapshot.mappings,
+            alias_entries=tuple(alias_entries(self.snapshot.mappings)),
+            migrations=(),
         )
 
     async def load_overlay(self, scope, snapshot_revision: int, overlay_revision: int):
@@ -122,14 +127,16 @@ def _signed_view(
         )
     elif revision != sign_revision:
         key = replace(key, key_revision=revision)
+    entry = make_entry(mapping)
+    digest = overlay_digest("ws-1", 1, (entry,))
     overlay = RouteAvailabilityOverlay(
         workspace_id="ws-1",
         snapshot_revision=1,
         overlay_revision=1,
-        overlay_digest=DIGEST_D,
+        overlay_digest=digest,
         basis_digest=DIGEST_E,
         mapping_count=1,
-        entries=(make_entry(mapping),),
+        entries=(entry,),
         created_at=NOW,
     )
     head = ViewHead(
@@ -138,7 +145,7 @@ def _signed_view(
         snapshot_revision=1,
         snapshot_digest=signed.snapshot_digest,
         overlay_revision=1,
-        overlay_digest=DIGEST_D,
+        overlay_digest=digest,
         basis_digest=DIGEST_E,
         updated_at=NOW,
         updated_by="admin",

@@ -16,7 +16,12 @@ from ars.domains.mcp.application.ports import (
     SnapshotPublication,
     StoredSnapshot,
 )
-from ars.domains.mcp.domain.catalog import CapabilitySnapshot, SourceBinding, SourceType
+from ars.domains.mcp.domain.catalog import (
+    CapabilitySnapshot,
+    SourceBinding,
+    SourceType,
+    validate_catalog,
+)
 from ars.domains.mcp.domain.errors import CapabilityViewChanged
 from ars.domains.mcp.domain.head import ViewHead
 from ars.domains.mcp.domain.identity import source_set_digest
@@ -48,6 +53,7 @@ from ._view_rows import (
     alias_from_row,
     basis_from_facts,
     check_expected,
+    check_snapshot_expected,
     ensure_migration_base,
     entry_from_row,
     has_lower_revision,
@@ -62,6 +68,7 @@ from ._view_rows import (
     validate_alias_coverage,
     validate_overlay,
 )
+from .publication_events import insert_publication_event
 
 
 class PostgresCapabilityViewRepository:
@@ -119,7 +126,9 @@ class PostgresCapabilityViewRepository:
         async with caller_transaction(self._factory, scope) as session:
             await self._lock(session, scope)
             head = await self._locked_head(session, scope)
-            check_expected(head, publication.expected)
+            check_snapshot_expected(head, publication.expected)
+            await publication.candidate_validator(publication.candidate)
+            validate_catalog(publication.candidate.mappings)
             await self._ensure_source_set(session, scope, publication)
             snapshot_revision = (head.snapshot_revision if head else 0) + 1
             ensure_migration_base(publication.candidate, snapshot_revision)
@@ -153,6 +162,7 @@ class PostgresCapabilityViewRepository:
                     updated_at=publication.candidate.created_at,
                 ),
             )
+            await insert_publication_event(session, scope, new_head, publication.actor)
             return PublishOutcome(head=new_head, status="published")
 
     async def publish_overlay(

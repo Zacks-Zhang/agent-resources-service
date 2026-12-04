@@ -136,7 +136,7 @@ class MappingMigration:
     from_mapping_id: UUID
     to_mapping_id: UUID
     reason: str
-    approval_evidence: str
+    approval_evidence: str | None
     effective_snapshot_revision: int
 
     def __post_init__(self) -> None:
@@ -145,7 +145,8 @@ class MappingMigration:
         if self.from_mapping_id == self.to_mapping_id:
             raise ValueError("migration endpoints must differ")
         ensure_nonempty(self.reason, "reason")
-        ensure_nonempty(self.approval_evidence, "approval_evidence")
+        if self.approval_evidence is not None:
+            ensure_nonempty(self.approval_evidence, "approval_evidence")
         ensure_positive(self.effective_snapshot_revision, "effective_snapshot_revision")
 
 

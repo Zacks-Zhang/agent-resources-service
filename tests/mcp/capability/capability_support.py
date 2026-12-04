@@ -16,7 +16,12 @@ from ars.domains.mcp.domain.catalog import (
     CapabilitySnapshot,
     SourceType,
 )
-from ars.domains.mcp.domain.identity import descriptor_digest, mapping_id, snapshot_digest
+from ars.domains.mcp.domain.identity import (
+    alias_map_digest,
+    descriptor_digest,
+    mapping_id,
+    snapshot_digest,
+)
 from ars.domains.mcp.domain.keys import KeyState, SigningKey
 from ars.domains.mcp.domain.overlay import AvailabilityReason, RouteAvailabilityEntry
 
@@ -108,6 +113,7 @@ def make_snapshot(
     mappings: Sequence[CapabilityMapping], spec: SnapshotSpec | None = None
 ) -> CapabilitySnapshot:
     resolved = spec or SnapshotSpec()
+    aliases = tuple(alias_entries(mappings))
     return CapabilitySnapshot(
         workspace_id=resolved.workspace_id,
         snapshot_revision=resolved.revision,
@@ -117,7 +123,7 @@ def make_snapshot(
             schema_version=SCHEMA_VERSION,
             mappings=mappings,
         ),
-        alias_map_digest=DIGEST_B,
+        alias_map_digest=alias_map_digest(workspace_id=resolved.workspace_id, entries=aliases),
         source_set_digest=DIGEST_C,
         signing_key_id=resolved.signing_key_id,
         signing_key_revision=resolved.signing_key_revision,

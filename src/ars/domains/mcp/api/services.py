@@ -42,6 +42,7 @@ from ars.domains.mcp.application.publish import (
 )
 from ars.domains.mcp.application.view_service import (
     CapabilityViewService,
+    verify_view_integrity,
 )
 from ars.domains.mcp.domain.catalog import SourceBinding
 from ars.domains.mcp.domain.errors import (
@@ -149,13 +150,14 @@ class ApplicationControlPlaneServices:
         overlay = await self.views.load_overlay(scope, snapshot_revision, overlay_revision)
         if stored is None or overlay is None:
             raise CapabilityViewUnavailable("requested capability view is not visible")
+        snapshot = verify_view_integrity(head, stored, overlay)
         key = await self.keys.current_key(stored.snapshot.signing_key_id)
         if key is None:
             raise SigningKeyUnusable("current signing key state is unavailable")
         try:
             self.signer.verify(
-                stored.snapshot.view_signature,
-                snapshot=stored.snapshot,
+                snapshot.view_signature,
+                snapshot=snapshot,
                 key=key,
                 now=self.clock.now(),
             )
@@ -177,18 +179,18 @@ class ApplicationControlPlaneServices:
         handle = ViewHandle(
             head_epoch=_head_epoch(head),
             snapshot_revision=snapshot_revision,
-            snapshot_digest=stored.snapshot.snapshot_digest,
+            snapshot_digest=snapshot.snapshot_digest,
             overlay_revision=overlay_revision,
             overlay_digest=overlay.overlay_digest,
             basis_digest=overlay.basis_digest,
-            signing_key_id=stored.snapshot.signing_key_id,
-            signing_key_revision=stored.snapshot.signing_key_revision,
+            signing_key_id=snapshot.signing_key_id,
+            signing_key_revision=snapshot.signing_key_revision,
             key_state=key.state,
             control_facts_digest=control_facts_digest(facts),
             signature_valid=signature_valid,
             usable=signature_valid and key.state in (KeyState.ACTIVE, KeyState.RETIRING),
         )
-        return ViewDiagnostics(handle, stored.snapshot, overlay)
+        return ViewDiagnostics(handle, snapshot, overlay)
 
     async def start_refresh(
         self, scope: CallerScope, *, expected: ExpectedBase, idempotency_key: str | None
@@ -198,12 +200,8 @@ class ApplicationControlPlaneServices:
             if existing is not None:
                 return existing
         head = await self.views.load_head(scope)
-        observed = (
-            ExpectedBase(head.head_epoch, head.snapshot_revision, head.overlay_revision)
-            if head is not None
-            else ExpectedBase(0, 0, 0)
-        )
-        if observed != expected:
+        observed_snapshot_revision = head.snapshot_revision if head is not None else 0
+        if observed_snapshot_revision != expected.snapshot_revision:
             raise ExpectedBaseMismatch("head advanced since the requested expected base")
         task_id = str(uuid4())
         created = await self.tasks.create(
@@ -230,7 +228,7 @@ class ApplicationControlPlaneServices:
                     expected=expected,
                     discovered=discovered,
                     actor="api-refresh",
-                    migration_approval_evidence="api-refresh",
+                    migration_approval_evidence=None,
                 ),
             )
             await self.tasks.finish(

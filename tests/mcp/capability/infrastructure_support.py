@@ -123,3 +123,9 @@ def facts_factory(
         return facts
 
     return factory
+
+
+async def accept_candidate(candidate):
+    """仓储测试聚焦锁/CAS；签名验证由应用层专项测试覆盖。"""
+
+    return None

@@ -38,7 +38,7 @@ class RefreshRequest:
     expected: ExpectedBase
     discovered: Sequence[DiscoveredCapability]
     actor: str
-    migration_approval_evidence: str
+    migration_approval_evidence: str | None
 
 
 class CapabilityViewPublisher:
@@ -76,6 +76,7 @@ class CapabilityViewPublisher:
             expected=request.expected,
             actor=request.actor,
             facts_factory=self._facts_factory(scope, candidate.mappings),
+            candidate_validator=self._builder.validate_candidate,
         )
         return await self._views.publish_snapshot(scope, publication=publication)
 

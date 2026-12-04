@@ -9,9 +9,11 @@
 - `McpCapabilitySnapshot`：workspace 内单调递增的不可变目录 revision，保存 `snapshot_digest`、`alias_map_digest`、`source_set_digest`、`signing_key_id/revision` 与 `view_signature`。snapshot 不保存 enabled、授权、健康或 trust 等动态状态。
 - `McpCapabilityMapping`：属于某个 snapshot 的不可变映射行。`mapping_id = UUIDv5(workspace namespace, JCS({source_type, binding_id, capability_kind, original_locator}))`，刻意排除 snapshot_revision、binding_revision 与 public alias，因此同源同能力的刷新与 provider revision 升级保持稳定；upstream locator 改变才生成新 ID。JCS 复用 `ars.contracts.canonicalization.canonical_bytes`。
 - `McpAliasMapEntry`：随 snapshot 原子发布的不可变双向行。同一 workspace/snapshot 内源侧唯一键为 `(binding_id, capability_kind, original_locator)`，public 暴露唯一键为 `(capability_kind, public name/URI)`。不同 binding 的同名原始 locator 可并存但必须映射到不同 public alias；任何冲突拒绝整次发布，且不改写旧字节或 head。
-- `McpMappingMigration`：仅在 upstream locator 改变或绑定替换等无法保持派生身份时显式记录 from -> to、原因、审批证据与生效 snapshot。新 mapping 的动态状态按当前控制事实重算，不因 public alias 相同继承 available。
+- `McpMappingMigration`：仅在 upstream locator 改变或绑定替换等无法保持派生身份时显式记录 from -> to、原因、审批证据与生效 snapshot。判定按 mapping 身份集合：旧 mapping 消失且同 binding/kind 出现新 mapping 才配对；新增能力不记录迁移；多能力 binding 的 locator 改变逐条配对记录。`approval_evidence` 只来自显式刷新证据，未提供时留空，不自动填写。新 mapping 的动态状态按当前控制事实重算，不因 public alias 相同继承 available。
 - `McpRouteAvailabilityOverlay`：绑定一个 snapshot revision，按 `(workspace_id, snapshot_revision, overlay_revision)` 发布；`overlay_revision` 在 workspace 内单调。保存 `overlay_digest`、`basis_digest` 与 `mapping_count`，且每个 mapping 必须有一行显式 available/unavailable 与原因。缺失行、重复行或计数不符都是发布错误；控制事实缺失、trust view 过期或健康未知一律 unavailable。
 - `McpCapabilityViewHead`：每个 workspace 唯一的当前指针，保存 `head_epoch`、snapshot/overlay revision 与 digest、`basis_digest`。任何发布只更新这一行。
+
+读取路径按行重算信任：`open_capability_view` 从加载的 mapping 行重算 `snapshot_digest`、从 AliasMap 行重算 `alias_map_digest`，调用 overlay 完整性校验并比较 `head.snapshot_digest`、`head.overlay_digest`、`head.basis_digest` 与 overlay 行。JWS 验签覆盖重算后的 digest；只有行等于已签名摘要时才返回 `signature_valid=true`，任何不匹配都 fail closed。
 
 ## 管理与诊断 API
 
@@ -32,9 +34,9 @@
 ## 发布事务与 CAS
 
 1. 在无共享可变状态的任务中完成发现、去重、alias 冲突检查、mapping_id 派生与 canonical 编码；条目或页数超限必须失败，不能截断后发布。
-2. 进入 MCP 域 primary 事务，按 workspace 取得 advisory lock 并锁定 head 行；复核 expected base 与 `source_set_digest`。binding/provider/alias 配置已变则放弃候选重建；只有 overlay 前进则在锁内以最新控制事实重算完整 overlay；已有新 snapshot 则 CAS 失败并重建。
+2. 进入 MCP 域 primary 事务，按 workspace 取得 advisory lock 并锁定 head 行；复核 expected base（刷新只比较 `snapshot_revision`，仅 overlay 前进不阻止刷新）与 `source_set_digest`。锁内重新读取签名 key，要求其仍为 ACTIVE 且 revision 一致；重算候选 digest、验签、复核 AliasMap 两侧唯一键与 migration。binding/provider/alias 配置已变则放弃候选重建；只有 overlay 前进则在锁内以最新控制事实重算完整 overlay；已有新 snapshot 则 CAS 失败并重建。
 3. 同一事务内为每个 mapping 计算显式 overlay 行；新 mapping 不得因无历史状态默认 available。
-4. 插入不可变 snapshot、mapping、AliasMap 与完整 overlay，更新唯一 head 并递增 `head_epoch`，写入 outbox 后提交。提交是组合视图发布的线性化点；失败时丢弃候选并保留旧 head 与旧字节。
+4. 插入不可变 snapshot、mapping、AliasMap 与完整 overlay，更新唯一 head 并递增 `head_epoch`，在同一事务提交前写入 `mcp.capability_view_events` outbox 事件（domain=`mcp`、aggregate=workspace、`aggregate_seq` 连续、payload hash 与 kernel.events 语义一致）。提交是组合视图发布的线性化点；事务回滚时事件与所有行一起回滚，失败时丢弃候选并保留旧 head 与旧字节。
 5. 非 snapshot 的路由状态变化同样在 head 锁内基于当前 snapshot 的全部 mapping 插入新的完整 overlay revision 并 CAS 切换；等锁期间 snapshot 已变则按新 snapshot 重算；任一 mapping 的输入 revision 低于已应用 basis 则丢弃；重算后的 `overlay_digest` 与当前相同则不递增 head。
 
 ## 签名 key 生命周期与恢复

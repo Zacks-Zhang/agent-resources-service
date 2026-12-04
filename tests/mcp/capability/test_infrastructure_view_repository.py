@@ -11,6 +11,7 @@ from mcp.capability.infrastructure_support import (
     NOW,
     OTHER_SCOPE,
     SCOPE,
+    accept_candidate,
     bindings,
     candidate,
     facts_factory,
@@ -18,7 +19,6 @@ from mcp.capability.infrastructure_support import (
     source_digest,
 )
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
 
 from ars.domains.mcp.application.config import ViewConfig
 from ars.domains.mcp.application.ports import (
@@ -29,6 +29,7 @@ from ars.domains.mcp.application.ports import (
 )
 from ars.domains.mcp.domain.catalog import MappingMigration
 from ars.domains.mcp.domain.errors import (
+    AliasConflict,
     CapabilityViewChanged,
     ExpectedBaseMismatch,
     OverlayIncomplete,
@@ -66,6 +67,7 @@ async def publish(repository, *, candidate_value=None, expected=None, facts=None
             expected=expected or ExpectedBase(0, 0, 0),
             actor="tester",
             facts_factory=facts or facts_factory(),
+            candidate_validator=accept_candidate,
         ),
     )
 
@@ -178,7 +180,7 @@ async def test_duplicate_public_alias_is_rejected_by_storage(
     await seed_bindings(binding_repository)
     duplicate = make_mapping(MappingSpec(original_locator="tool://gamma", public_name="alpha"))
     conflicting = candidate(mapping_set=(mappings()[0], duplicate))
-    with pytest.raises(DBAPIError):
+    with pytest.raises(AliasConflict):
         await publish(repository, candidate_value=conflicting)
     assert await repository.load_head(SCOPE) is None
 

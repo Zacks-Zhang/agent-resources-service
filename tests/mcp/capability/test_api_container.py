@@ -15,6 +15,7 @@ from mcp.capability.capability_support import (
     DIGEST_C,
     NOW,
     SnapshotSpec,
+    alias_entries,
     make_entry,
     make_key,
     make_mapping,
@@ -58,7 +59,7 @@ from ars.domains.mcp.domain.head import ViewHead
 from ars.domains.mcp.domain.identity import ControlFacts, control_facts_digest
 from ars.domains.mcp.domain.keys import KeyEvent, KeyState, SigningKey
 from ars.domains.mcp.domain.overlay import RouteAvailabilityOverlay
-from ars.domains.mcp.domain.overlay_builder import MappingControlFacts
+from ars.domains.mcp.domain.overlay_builder import MappingControlFacts, overlay_digest
 from ars.domains.mcp.domain.ports import Clock, DiscoveryPort, SnapshotSigner
 from ars.domains.mcp.domain.scope import CallerScope
 from ars.domains.mcp.domain.signing import (
@@ -276,13 +277,15 @@ class FakeViewService:
 
 
 def _head(*, epoch: int = 1) -> ViewHead:
+    entry = make_entry(make_mapping())
+    snapshot = make_snapshot([make_mapping()], SnapshotSpec(revision=2))
     return ViewHead(
         workspace_id="ws-1",
         head_epoch=epoch,
         snapshot_revision=2,
-        snapshot_digest=DIGEST_B,
+        snapshot_digest=snapshot.snapshot_digest,
         overlay_revision=4,
-        overlay_digest=DIGEST_C,
+        overlay_digest=overlay_digest("ws-1", 2, (entry,)),
         basis_digest=DIGEST_B,
         updated_at=NOW,
         updated_by="tester",
@@ -291,14 +294,15 @@ def _head(*, epoch: int = 1) -> ViewHead:
 
 def _overlay() -> RouteAvailabilityOverlay:
     mapping = make_mapping()
+    entry = make_entry(mapping)
     return RouteAvailabilityOverlay(
         workspace_id="ws-1",
         snapshot_revision=2,
         overlay_revision=4,
-        overlay_digest=DIGEST_C,
+        overlay_digest=overlay_digest("ws-1", 2, (entry,)),
         basis_digest=DIGEST_B,
         mapping_count=1,
-        entries=(make_entry(mapping),),
+        entries=(entry,),
         created_at=NOW,
     )
 
@@ -308,7 +312,7 @@ def _stored() -> StoredSnapshot:
     return StoredSnapshot(
         snapshot=make_snapshot([mapping], SnapshotSpec(revision=2)),
         mappings=(mapping,),
-        alias_entries=(),
+        alias_entries=tuple(alias_entries((mapping,))),
         migrations=(),
     )
 
@@ -678,7 +682,12 @@ def _signed_snapshot(
 
 
 def _stored_with(snapshot: CapabilitySnapshot) -> StoredSnapshot:
-    return StoredSnapshot(snapshot=snapshot, mappings=(), alias_entries=(), migrations=())
+    return StoredSnapshot(
+        snapshot=snapshot,
+        mappings=snapshot.mappings,
+        alias_entries=tuple(alias_entries(snapshot.mappings)),
+        migrations=(),
+    )
 
 
 @pytest.mark.asyncio

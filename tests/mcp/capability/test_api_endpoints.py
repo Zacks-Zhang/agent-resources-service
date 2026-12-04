@@ -45,6 +45,7 @@ from ars.domains.mcp.domain.errors import (
 from ars.domains.mcp.domain.identity import ControlFacts, control_facts_digest
 from ars.domains.mcp.domain.keys import KeyEvent, KeyState, SigningKey
 from ars.domains.mcp.domain.overlay import RouteAvailabilityOverlay
+from ars.domains.mcp.domain.overlay_builder import overlay_digest
 from ars.domains.mcp.domain.scope import CallerScope
 from ars.domains.mcp.domain.view import ViewHandle
 
@@ -60,14 +61,19 @@ BINDING_COUNT = 2
 BASE = "/api/v1/callers/caller-a/mcp/workspaces/ws-1"
 
 
-def _handle(*, state: KeyState = KeyState.ACTIVE) -> ViewHandle:
+def _handle(
+    *,
+    state: KeyState = KeyState.ACTIVE,
+    overlay_digest_value: str = DIGEST_C,
+    snapshot_digest_value: str = DIGEST_B,
+) -> ViewHandle:
     valid = state is not KeyState.REVOKED
     return ViewHandle(
         head_epoch=3,
         snapshot_revision=2,
-        snapshot_digest=DIGEST_B,
+        snapshot_digest=snapshot_digest_value,
         overlay_revision=4,
-        overlay_digest=DIGEST_C,
+        overlay_digest=overlay_digest_value,
         basis_digest=DIGEST_B,
         signing_key_id="key-1",
         signing_key_revision=1,
@@ -91,17 +97,22 @@ def _diagnostics(*, state: KeyState = KeyState.ACTIVE) -> tuple[HeadDiagnostics,
     mapping = make_mapping()
     snapshot = make_snapshot([mapping], SnapshotSpec(revision=2))
     entry = make_entry(mapping, available=False, reason="upstream_unavailable")
+    digest = overlay_digest("ws-1", 2, (entry,))
     overlay = RouteAvailabilityOverlay(
         workspace_id="ws-1",
         snapshot_revision=2,
         overlay_revision=4,
-        overlay_digest=DIGEST_C,
+        overlay_digest=digest,
         basis_digest=DIGEST_B,
         mapping_count=1,
         entries=(entry,),
         created_at=NOW,
     )
-    handle = _handle(state=state)
+    handle = _handle(
+        state=state,
+        overlay_digest_value=digest,
+        snapshot_digest_value=snapshot.snapshot_digest,
+    )
     return (
         HeadDiagnostics(
             handle=handle,
@@ -251,9 +262,9 @@ def test_head_returns_digests_and_revision() -> None:
     body = client.get(f"{BASE}/capability-view/head").json()
     assert body["head_epoch"] == HEAD_EPOCH
     assert body["snapshot_revision"] == SNAPSHOT_REVISION
-    assert body["snapshot_digest"] == DIGEST_B
+    assert body["snapshot_digest"] == _diagnostics()[0].handle.snapshot_digest
     assert body["overlay_revision"] == OVERLAY_REVISION
-    assert body["overlay_digest"] == DIGEST_C
+    assert body["overlay_digest"] == _diagnostics()[1].overlay.overlay_digest
     assert body["usable"] is True
 
 

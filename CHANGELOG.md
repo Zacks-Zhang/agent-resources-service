@@ -4,6 +4,7 @@
 
 ### 变更
 
+- MCP 能力视图控制面返工：读取路径按加载行重算 snapshot/AliasMap/overlay digest 并校验 overlay 完整性，任何不匹配 fail closed；发布事务在 head 锁内重算 digest、验签、复核 AliasMap 唯一键与 migration，并要求签名 key 仍为 ACTIVE；发布在同一事务写入 `mcp.capability_view_events` outbox（kernel.events 语义、连续 aggregate_seq）；刷新 expected base 只比较 snapshot revision，仅 overlay 前进不再返回 409；迁移记录只在 locator 改变或绑定替换时按 mapping 身份配对，新增能力不记录，多能力 binding 逐条记录，审批证据未提供时留空。
 - 运行环境统一为 Python 3.12，应用包迁移为 `ars`，启动入口改为 `ars.main:app`。
 - 增加分支覆盖率、Ruff 复杂度与函数规模、模块大小、类型、依赖方向、Gherkin 和夜间变异测试门禁。
 - L1 executor 返工：调用方取消已进入 transport 的副作用请求时，在释放 revision lease 后发出 `outcome_unknown` audit 并原样重抛取消；明文 HTTP endpoint 默认拒绝 secret，只有管理员显式 `allow_plaintext_secrets=true` 才允许；补强 revoke 两段式回归断言；文档明确审计满载丢弃语义与公开构造器调用约定。

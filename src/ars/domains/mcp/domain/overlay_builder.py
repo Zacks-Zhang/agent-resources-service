@@ -86,7 +86,7 @@ def build_overlay(request: OverlayRequest) -> RouteAvailabilityOverlay:
         workspace_id=request.workspace_id,
         snapshot_revision=request.snapshot_revision,
         overlay_revision=request.overlay_revision,
-        overlay_digest=_overlay_digest(request.workspace_id, request.snapshot_revision, entries),
+        overlay_digest=overlay_digest(request.workspace_id, request.snapshot_revision, entries),
         basis_digest=overlay_basis_digest(request.basis),
         mapping_count=len(entries),
         entries=tuple(entries),
@@ -94,9 +94,11 @@ def build_overlay(request: OverlayRequest) -> RouteAvailabilityOverlay:
     )
 
 
-def _overlay_digest(
+def overlay_digest(
     workspace_id: str, snapshot_revision: int, entries: Sequence[RouteAvailabilityEntry]
 ) -> str:
+    """重算 overlay 摘要；读取路径用它证明加载的行等于已发布摘要。"""
+
     return digest_payload(
         {
             "workspace_id": workspace_id,

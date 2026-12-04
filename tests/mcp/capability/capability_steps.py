@@ -32,6 +32,8 @@ from ars.domains.mcp.domain.scope import CallerScope
 
 OVERLAY_EPOCH = 2
 INVALID_OVERLAY_CASES = 3
+SECOND_REVISION = 2
+THIRD_REVISION = 3
 
 
 @pytest.fixture
@@ -487,3 +489,32 @@ def indistinguishable(capability_state: dict[str, Any]) -> None:
     assert capability_state["cross_head"] is None
     assert capability_state["cross_snapshot"] is None
     assert capability_state["cross_overlay"] is None
+
+
+@when("an overlay-only change advances the head")
+def overlay_only_change(runner: LoopRunner, capability_state: dict[str, Any]) -> None:
+    stack: CapabilityStack = capability_state["stack"]
+    view = runner.run(stack.view_service.open_capability_view(_scope()))
+    stack.facts.set(
+        str(view.snapshot.mappings[0].mapping_id), available=False, binding_control_revision=2
+    )
+    runner.run(stack.publish_overlay())
+
+
+@when("the caller refreshes with the current snapshot revision and a stale overlay revision")
+def refresh_with_stale_overlay(runner: LoopRunner, capability_state: dict[str, Any]) -> None:
+    head = runner.run(capability_state["stack"].head())
+    assert head is not None
+    capability_state["refresh_outcome"] = runner.run(
+        capability_state["stack"].refresh(
+            expected=ExpectedBase(head.head_epoch, head.snapshot_revision, 0)
+        )
+    )
+
+
+@then("the refresh publishes a new snapshot on the latest overlay")
+def refresh_uses_latest_overlay(capability_state: dict[str, Any]) -> None:
+    outcome = capability_state["refresh_outcome"]
+    assert outcome.status == "published"
+    assert outcome.head.snapshot_revision == SECOND_REVISION
+    assert outcome.head.overlay_revision == THIRD_REVISION

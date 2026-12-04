@@ -67,16 +67,20 @@ def scope_parameters(scope: CallerScope, **extra: object) -> dict[str, object]:
     }
 
 
-def check_expected(head: ViewHead | None, expected: ExpectedBase) -> None:
-    """head 缺失时只接受全零 base；否则三项必须完全一致。"""
+def check_expected(head: ViewHead, expected: ExpectedBase) -> None:
+    """overlay 发布严格比较 head 三元组。"""
 
-    if head is None:
-        if expected != ExpectedBase(0, 0, 0):
-            raise ExpectedBaseMismatch("no published head for the requested base")
-        return
     observed = (head.head_epoch, head.snapshot_revision, head.overlay_revision)
     if observed != (expected.head_epoch, expected.snapshot_revision, expected.overlay_revision):
         raise ExpectedBaseMismatch("head advanced since the candidate was built")
+
+
+def check_snapshot_expected(head: ViewHead | None, expected: ExpectedBase) -> None:
+    """刷新只固定 snapshot 身份；仅 overlay 前进不阻止刷新。"""
+
+    observed = head.snapshot_revision if head is not None else 0
+    if observed != expected.snapshot_revision:
+        raise ExpectedBaseMismatch("snapshot advanced since the candidate was built")
 
 
 def head_from_row(row: Mapping[str, Any], scope: CallerScope) -> ViewHead:
@@ -139,7 +143,7 @@ def migration_from_row(row: Mapping[str, Any]) -> MappingMigration:
         from_mapping_id=uuid_value(row, "from_mapping_id"),
         to_mapping_id=uuid_value(row, "to_mapping_id"),
         reason=text_value(row, "reason"),
-        approval_evidence=text_value(row, "approval_evidence"),
+        approval_evidence=optional_text(row, "approval_evidence"),
         effective_snapshot_revision=int_value(row, "effective_snapshot_revision"),
     )
 

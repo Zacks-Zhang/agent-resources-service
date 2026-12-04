@@ -55,3 +55,9 @@ Feature: MCP capability view control plane
     Given caller A and caller B have views in the same workspace id
     When caller A reads caller B's head, snapshot, overlay or cursor
     Then the result is indistinguishable from an absent view
+
+  Scenario: Overlay-only changes do not block a snapshot refresh
+    Given a published capability view head
+    When an overlay-only change advances the head
+    And the caller refreshes with the current snapshot revision and a stale overlay revision
+    Then the refresh publishes a new snapshot on the latest overlay
