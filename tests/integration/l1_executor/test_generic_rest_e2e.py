@@ -433,6 +433,32 @@ async def test_malformed_redirect_location_is_invalid_response_and_unknown() -> 
 
 
 @pytest.mark.asyncio
+async def test_unexpected_post_response_failure_preserves_outcome_unknown(monkeypatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"ok": True})
+
+    def unexpected(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError("unexpected response processing detail")
+
+    async with harness(handler, manifest=POST_MANIFEST) as (executor, trust, _, _):
+        audit = RecordingAudit()
+        executor.services = ExecutorServices(trust, Secrets(), audit)
+        monkeypatch.setattr(executor_support, "result_from_http", unexpected)
+        with pytest.raises(ExecutorError) as failed:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="send",
+                input_value={"item_id": "a-1"},
+                context=context(),
+            )
+    assert failed.value.code is ExecutorErrorCode.UNAVAILABLE
+    assert failed.value.outcome_unknown
+    assert audit.events[-1].outcome == "outcome_unknown"
+
+
+@pytest.mark.asyncio
 async def test_secret_reflection_and_invalid_input_do_not_escape() -> None:
     def reflect(request: httpx.Request) -> httpx.Response:
         del request

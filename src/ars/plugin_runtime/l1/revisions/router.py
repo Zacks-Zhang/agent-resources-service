@@ -129,10 +129,10 @@ class RevisionRouter[PayloadT]:
                 self._revisions.get(plugin_id, {}).pop(revision_id, None)
 
     async def acquire(self, plugin_id: str) -> RevisionLease[PayloadT]:
-        desired = await self.registry.head(plugin_id)
-        if desired is None:
-            raise RevisionUnavailable("not_loaded")
         async with self._lock:
+            desired = await self.registry.head(plugin_id)
+            if desired is None:
+                raise RevisionUnavailable("not_loaded")
             current_id = self._heads.get(plugin_id)
             if current_id is None or desired.revision_id != current_id:
                 raise RevisionUnavailable("not_loaded")

@@ -444,6 +444,30 @@ async def test_late_activation_cannot_regress_local_head() -> None:
 
 
 @pytest.mark.asyncio
+async def test_acquire_rechecks_desired_head_after_router_lock_wait() -> None:
+    registry = InMemoryAtomicHeadRegistry()
+    router = RevisionRouter[str](registry)
+    one = envelope(1)
+    two = envelope(_SECOND_REVISION)
+    await registry.compare_and_swap("plugin", None, HeadDescriptor(1, one.artifact_digest))
+    await router.install_verified("plugin", one)
+    await router.stage_verified("plugin", two)
+
+    await router._lock.acquire()
+    acquire = asyncio.create_task(router.acquire("plugin"))
+    await asyncio.sleep(0)
+    await registry.compare_and_swap(
+        "plugin",
+        1,
+        HeadDescriptor(_SECOND_REVISION, two.artifact_digest),
+    )
+    router._lock.release()
+
+    with pytest.raises(RevisionUnavailable):
+        await acquire
+
+
+@pytest.mark.asyncio
 async def test_drain_wait_succeeds_after_last_two_leases_release() -> None:
     registry = InMemoryAtomicHeadRegistry()
     router = RevisionRouter[str](registry)

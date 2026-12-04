@@ -79,6 +79,8 @@ F11 自带 `InMemoryAtomicHeadRegistry` 作为 contract 与双 runtime 测试适
 
 正常 publish 使 desired head 单调前进时，已签发的旧 lease 保持 pinned 并可完成或进入 `draining`；只有显式 `revoke`/`revoke_revision` 才取消在途调用。新调用只接受当前本地 head。
 
+`acquire` 在路由器锁内读取 desired head 并与本地 head 比较，避免锁外旧读数让新调用签发已被 CAS 超越的 revision；尚未激活新 desired head 时 fail closed。
+
 `revoke_revision(plugin_id, revision_id)` 可隔离已加载的旧 revision；`revoke(plugin_id)` 是当前 head 的便捷入口。两者只关闭该 artifact revision，不切换或重放到其他 revision。
 
 `revoke(plugin_id)` 在同一本地锁内取得当前 head、确认 record 并设置 revoked/revocation event；并发的 desired-head 激活只能在该撤销完成后取得锁，不会出现“报告撤销成功但新本地 head 继续服务”。
@@ -198,6 +200,8 @@ HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可
 | `revoked` | revision 在调用阶段被撤销 |
 
 所有公开异常消息固定，不包含 URL userinfo、上游响应、provider 异常正文或 secret。只有请求实际进入 transport send 后，非幂等调用的失败才携带 `outcome_unknown=True`；renderer、输入、header/body 本地校验和发送前 deadline 失败均不携带。上层只能在协议允许重试且已确认无副作用时重试。
+
+非预期异常统一映射为 `unavailable`；若发生在副作用请求可能已离开宿主之后，公开错误与 audit 都使用 `outcome_unknown`，两者不得不一致。
 
 `total_timeout_seconds` 从 executor invocation 入口统一计时，revision acquire、renderer、DNS 全部解析、secret provider、TrustGateway、pool acquire、redirect revalidation、HTTP send 与 audit emit 共享同一 deadline；单个阶段没有额外的不受限等待。
 

@@ -116,7 +116,10 @@ class L1Executor:
                 ),
                 deadline=deadline,
             )
-            raise ExecutorError(ExecutorErrorCode.UNAVAILABLE) from None
+            raise ExecutorError(
+                ExecutorErrorCode.UNAVAILABLE,
+                outcome_unknown=progress.may_have_sent and progress.side_effect,
+            ) from None
         else:
             await lease.release()
             await self._audit(
