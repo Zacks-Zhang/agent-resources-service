@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
 
 from .models import (
     AtomicHeadRegistry,
@@ -12,7 +10,6 @@ from .models import (
     HeadDescriptor,
     RevisionEnvelope,
     RevisionUnavailable,
-    utc_now,
 )
 
 
@@ -79,11 +76,8 @@ class RevisionRouter[PayloadT]:
     def __init__(
         self,
         registry: AtomicHeadRegistry,
-        *,
-        now: Callable[[], datetime] = utc_now,
     ) -> None:
         self.registry = registry
-        self._now = now
         self._heads: dict[str, int] = {}
         self._revisions: dict[str, dict[int, _RevisionRecord[PayloadT]]] = {}
         self._lock = asyncio.Lock()
@@ -135,11 +129,7 @@ class RevisionRouter[PayloadT]:
             if current_id is None or desired.revision_id != current_id:
                 raise RevisionUnavailable("not_loaded")
             record = self._revisions[plugin_id][current_id]
-            if (
-                record.revoked
-                or record.envelope.artifact_digest != desired.artifact_digest
-                or not record.envelope.trust.current(self._now())
-            ):
+            if record.revoked or record.envelope.artifact_digest != desired.artifact_digest:
                 raise RevisionUnavailable("revoked_or_stale")
             record.leases += 1
             record.drain_event.clear()

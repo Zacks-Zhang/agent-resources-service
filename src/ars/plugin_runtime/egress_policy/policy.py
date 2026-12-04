@@ -87,6 +87,8 @@ def _parse_target(url: str) -> tuple[str, str, int, str, str]:
         not path.startswith("/")
         or "%2f" in path.lower()
         or "%5c" in path.lower()
+        or "%3f" in path.lower()
+        or "%23" in path.lower()
         or any(segment in {".", ".."} for segment in decoded_path.split("/"))
         or "//" in decoded_path
         or any(ord(character) < _ASCII_CONTROL_LIMIT for character in decoded_path)
@@ -135,7 +137,11 @@ class EgressPolicy:
     def build_url(self, endpoint_name: str, path: str, query: Sequence[tuple[str, str]]) -> str:
         self.endpoint(endpoint_name)
         scheme, host, port, base_path = self._canonical[endpoint_name]
-        if not path.startswith("/"):
+        if (
+            not path.startswith("/")
+            or any(character in path for character in "?#\\")
+            or any(ord(character) < _ASCII_CONTROL_LIMIT for character in path)
+        ):
             raise EgressError(EgressErrorCode.INVALID_TARGET)
         full_path = (base_path.rstrip("/") + path) or "/"
         default_port = 443 if scheme == "https" else 80

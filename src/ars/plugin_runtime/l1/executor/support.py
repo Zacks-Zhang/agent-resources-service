@@ -53,6 +53,14 @@ class AuditDetails:
     error_code: ExecutorErrorCode | None
 
 
+@dataclass(slots=True)
+class ExecutionProgress:
+    redirects: int = 0
+    response_status: int | None = None
+    may_have_sent: bool = False
+    side_effect: bool = False
+
+
 def error_from_egress(error: EgressError) -> ExecutorError:
     return ExecutorError(
         ExecutorErrorCode(error.code.value),

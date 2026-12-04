@@ -115,19 +115,19 @@ class L1Executor:
             lease = await self.router.acquire(plugin_id)
         except Exception:
             raise ExecutorError(ExecutorErrorCode.UNAVAILABLE) from None
-        redirects = 0
-        response_status: int | None = None
+        progress = support.ExecutionProgress()
         try:
             payload = lease.payload
             if payload.plugin_id != plugin_id:
                 raise ExecutorError(ExecutorErrorCode.INVALID_CONFIG)
             operation = payload.operation(operation_id)
             checked_input = payload.input_schema.validate(input_value)
-            result, response_status, redirects = await self._run(
+            result = await self._run(
                 lease=lease,
                 operation=operation,
                 input_value=checked_input,
                 context=context,
+                progress=progress,
             )
         except ExecutorError as error:
             await self._audit(
@@ -136,9 +136,13 @@ class L1Executor:
                 details=support.AuditDetails(
                     plugin_id=plugin_id,
                     operation_id=operation_id,
-                    outcome="outcome_unknown" if error.outcome_unknown else "failed",
-                    redirects=redirects,
-                    response_status=response_status,
+                    outcome=(
+                        "outcome_unknown"
+                        if error.outcome_unknown or progress.may_have_sent and progress.side_effect
+                        else "failed"
+                    ),
+                    redirects=progress.redirects,
+                    response_status=progress.response_status,
                     error_code=error.code,
                 ),
             )
@@ -150,9 +154,13 @@ class L1Executor:
                 details=support.AuditDetails(
                     plugin_id=plugin_id,
                     operation_id=operation_id,
-                    outcome="outcome_unknown",
-                    redirects=redirects,
-                    response_status=response_status,
+                    outcome=(
+                        "outcome_unknown"
+                        if progress.may_have_sent and progress.side_effect
+                        else "failed"
+                    ),
+                    redirects=progress.redirects,
+                    response_status=progress.response_status,
                     error_code=ExecutorErrorCode.UNAVAILABLE,
                 ),
             )
@@ -165,8 +173,8 @@ class L1Executor:
                     plugin_id=plugin_id,
                     operation_id=operation_id,
                     outcome="success",
-                    redirects=redirects,
-                    response_status=response_status,
+                    redirects=progress.redirects,
+                    response_status=progress.response_status,
                     error_code=None,
                 ),
             )
@@ -254,6 +262,21 @@ class L1Executor:
                 send_task.cancel()
             await asyncio.gather(revocation_task, send_task, return_exceptions=True)
 
+    async def _admit_hop(
+        self,
+        lease: RevisionLease[L1RevisionPayload],
+        context: ToolInvocationContext,
+    ) -> None:
+        await self._verify_trust(
+            plugin_id=lease.payload.plugin_id,
+            artifact_digest=lease.artifact_digest,
+            context=context,
+        )
+        try:
+            await lease.ensure_current()
+        except Exception:
+            raise ExecutorError(ExecutorErrorCode.REVOKED) from None
+
     async def _run(
         self,
         *,
@@ -261,7 +284,9 @@ class L1Executor:
         operation: L1Operation,
         input_value: dict[str, JsonScalar],
         context: ToolInvocationContext,
-    ) -> tuple[McpToolResult, int, int]:
+        progress: support.ExecutionProgress,
+    ) -> McpToolResult:
+        progress.side_effect = operation.method.has_side_effect
         deadline = self._deadline(context, self.egress.limits.total_timeout_seconds)
         rendered = await self._render(operation, input_value)
         try:
@@ -286,18 +311,7 @@ class L1Executor:
         try:
             while True:
                 hop = initial
-                await self._verify_trust(
-                    plugin_id=lease.payload.plugin_id,
-                    artifact_digest=lease.artifact_digest,
-                    context=context,
-                )
-                try:
-                    await lease.ensure_current()
-                except Exception:
-                    raise ExecutorError(
-                        ExecutorErrorCode.REVOKED,
-                        outcome_unknown=hop.request.method.has_side_effect,
-                    ) from None
+                await self._admit_hop(lease, context)
                 headers, body = support.apply_secrets(
                     hop.request,
                     operation,
@@ -306,6 +320,7 @@ class L1Executor:
                     eligible=hop.eligible,
                 )
                 try:
+                    progress.may_have_sent = True
                     response = await self._send(
                         request=TransportRequest(
                             pool_lease.client,
@@ -319,31 +334,23 @@ class L1Executor:
                 except EgressError as error:
                     await pool_lease.report_failure()
                     raise support.error_from_egress(error) from None
+                progress.response_status = response.status_code
                 support.assert_no_reflection(response, secrets)
-                await self._verify_trust(
-                    plugin_id=lease.payload.plugin_id,
-                    artifact_digest=lease.artifact_digest,
-                    context=context,
-                )
-                try:
-                    await lease.ensure_current()
-                except Exception:
-                    raise ExecutorError(
-                        ExecutorErrorCode.REVOKED,
-                        outcome_unknown=hop.request.method.has_side_effect,
-                    ) from None
+                await self._admit_hop(lease, context)
                 if response.status_code in operation.allowed_statuses:
                     await pool_lease.report_success()
-                    return (
-                        support.result_from_http(operation, response),
-                        response.status_code,
-                        hop.redirects,
-                    )
+                    progress.redirects = hop.redirects
+                    return support.result_from_http(operation, response)
                 initial = await self._next_hop(
                     response,
                     hop,
                     initial_origin,
                 )
+                progress.redirects = initial.redirects
+        except ExecutorError as error:
+            if progress.side_effect and progress.may_have_sent and not error.outcome_unknown:
+                raise ExecutorError(error.code, outcome_unknown=True) from None
+            raise
         finally:
             await pool_lease.release()
 

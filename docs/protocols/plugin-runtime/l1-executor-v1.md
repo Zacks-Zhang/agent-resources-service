@@ -58,6 +58,8 @@ result = await executor.invoke(
 
 revision 必须严格递增；重复、降级和 stale expected-head 均失败。多实例共同使用同一 `AtomicHeadRegistry` 时，尚未加载 desired head 的实例不会继续使用旧模板，而是返回 unavailable。
 
+router 保存发布时的 trust evidence 供审计，但每次 executor invocation 都必须重新调用 `TrustGateway`；稳定 revision 不因存储 evidence 超过 60 秒而自动停止服务，只有最新策略、撤销或调用时不可用才拒绝。
+
 F11 自带 `InMemoryAtomicHeadRegistry` 作为 contract 与双 runtime 测试适配。生产 PostgreSQL/分布式 CAS adapter、跨实例事件传播和持久 desired revision 不属于本次“已实现”声明。
 
 ## 路由与 drain
@@ -69,7 +71,7 @@ F11 自带 `InMemoryAtomicHeadRegistry` 作为 contract 与双 runtime 测试适
 - `draining`：不再是 head，但仍有固定该 revision 的 lease。
 - `revoked`：新调用拒绝，已有 lease 的 revocation event 被触发。
 
-每个调用只持有一个 revision lease。release 使用引用计数；旧 revision 只有在 lease 归零、`drain(timeout)` 完成或显式对账后才移出本地保留表。drain 超时返回 `OUTCOME_UNKNOWN` 和剩余 lease 数，不宣称上游工作已停止。撤销会取消仍处于宿主 HTTP 阶段的任务；可能已发出的副作用调用标记 outcome unknown，不盲目重发。
+每个调用只持有一个 revision lease。release 使用引用计数；旧 revision 只有在 lease 归零、`drain(timeout)` 完成或显式对账后才移出本地保留表。drain 超时返回 `OUTCOME_UNKNOWN` 和剩余 lease 数，不宣称上游工作已停止。撤销会取消仍处于宿主 HTTP 阶段的任务；可能已发出的副作用请求标记 outcome unknown，不盲目重发。
 
 `revoke_revision(plugin_id, revision_id)` 可隔离已加载的旧 revision；`revoke(plugin_id)` 是当前 head 的便捷入口。两者只关闭该 artifact revision，不切换或重放到其他 revision。
 

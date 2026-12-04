@@ -45,6 +45,9 @@ from ars.plugin_runtime.trust import DecisionCode, TrustDecision
 PLUGIN = Path("plugins/l1/generic-rest-tool/plugin.yaml")
 _EXPECTED_REDIRECT_REQUESTS = 6
 _EXPECTED_CROSS_ORIGIN_REQUESTS = 2
+_EXPECTED_AUDITED_REDIRECTS = 5
+_REDIRECT_STATUS = 307
+_UPSTREAM_UNAVAILABLE = 503
 POST_MANIFEST = """schema: ars.l1.generic-rest-tool/v1
 plugin_id: generic-rest-tool
 input:
@@ -282,7 +285,9 @@ async def test_redirect_limit_and_current_trust_denial_stop_before_extra_request
         count += 1
         return httpx.Response(307, headers={"location": "/v1/users/u-1"})
 
-    async with harness(redirect) as (executor, _, _, _):
+    async with harness(redirect) as (executor, trust, _, _):
+        audit = RecordingAudit()
+        executor.services = ExecutorServices(trust, Secrets(), audit)
         with pytest.raises(ExecutorError) as raised:
             await executor.invoke(
                 plugin_id="generic-rest-tool",
@@ -291,11 +296,15 @@ async def test_redirect_limit_and_current_trust_denial_stop_before_extra_request
                 context=context(),
             )
         assert raised.value.code is ExecutorErrorCode.TOO_MANY_REDIRECTS
+        assert audit.events[-1].redirects == _EXPECTED_AUDITED_REDIRECTS
+        assert audit.events[-1].response_status == _REDIRECT_STATUS
     assert count == _EXPECTED_REDIRECT_REQUESTS
 
     count = 0
 
     async with harness(redirect) as (executor, trust, _, _):
+        audit = RecordingAudit()
+        executor.services = ExecutorServices(trust, Secrets(), audit)
         trust.allowed = False
         with pytest.raises(ExecutorError) as denied:
             await executor.invoke(
@@ -305,6 +314,7 @@ async def test_redirect_limit_and_current_trust_denial_stop_before_extra_request
                 context=context(),
             )
         assert denied.value.code is ExecutorErrorCode.TRUST_DENIED
+        assert audit.events[-1].outcome == "failed"
     assert count == 0
 
 
@@ -411,7 +421,9 @@ async def test_http_status_body_and_redirect_contract_failures_are_classified() 
         del request
         return httpx.Response(503, content=b"private upstream body")
 
-    async with harness(unavailable) as (executor, _, _, _):
+    async with harness(unavailable) as (executor, trust, _, _):
+        audit = RecordingAudit()
+        executor.services = ExecutorServices(trust, Secrets(), audit)
         with pytest.raises(ExecutorError) as status_error:
             await executor.invoke(
                 plugin_id="generic-rest-tool",
@@ -421,6 +433,8 @@ async def test_http_status_body_and_redirect_contract_failures_are_classified() 
             )
     assert status_error.value.code is ExecutorErrorCode.UPSTREAM_STATUS
     assert "private upstream body" not in str(status_error.value)
+    assert audit.events[-1].redirects == 0
+    assert audit.events[-1].response_status == _UPSTREAM_UNAVAILABLE
 
     def malformed(request: httpx.Request) -> httpx.Response:
         del request
@@ -748,6 +762,8 @@ async def test_renderer_failure_and_revocation_before_send_are_stable(monkeypatc
             assert render_error.value.code is expected
 
     async with harness(ok) as (executor, trust, router, _):
+        audit = RecordingAudit()
+        executor.services = ExecutorServices(trust, Secrets(), audit)
 
         async def revoke() -> None:
             await router.revoke("generic-rest-tool")
@@ -761,8 +777,16 @@ async def test_renderer_failure_and_revocation_before_send_are_stable(monkeypatc
                 context=context(),
             )
         assert revoked.value.code is ExecutorErrorCode.REVOKED
+        assert not revoked.value.outcome_unknown
+        assert audit.events[-1].outcome == "failed"
 
-    async with harness(ok) as (executor, trust, router, _):
+    def ok_post(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"ok": True})
+
+    async with harness(ok_post, manifest=POST_MANIFEST) as (executor, trust, router, _):
+        audit = RecordingAudit()
+        executor.services = ExecutorServices(trust, Secrets(), audit)
 
         async def revoke_after_response() -> None:
             await router.revoke("generic-rest-tool")
@@ -772,11 +796,13 @@ async def test_renderer_failure_and_revocation_before_send_are_stable(monkeypatc
         with pytest.raises(ExecutorError) as post_response_revoke:
             await executor.invoke(
                 plugin_id="generic-rest-tool",
-                operation_id="get_user",
-                input_value={"user_id": "u-1", "include": "profile"},
+                operation_id="send",
+                input_value={"item_id": "a-1"},
                 context=context(),
             )
         assert post_response_revoke.value.code is ExecutorErrorCode.REVOKED
+        assert post_response_revoke.value.outcome_unknown
+        assert audit.events[-1].outcome == "outcome_unknown"
 
 
 @pytest.mark.asyncio
@@ -806,3 +832,25 @@ async def test_non_absolute_rendered_path_is_invalid_target_without_network() ->
     assert invalid.value.code is ExecutorErrorCode.INVALID_TARGET
     assert calls == 0
     assert audit.events[-1].outcome == "failed"
+
+
+@pytest.mark.asyncio
+async def test_rendered_path_cannot_inject_query_or_fragment() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    async with harness(handler) as (executor, _, _, _):
+        with pytest.raises(ExecutorError) as injected:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1?admin=1", "include": "profile"},
+                context=context(),
+            )
+    assert injected.value.code is ExecutorErrorCode.INVALID_TARGET
+    assert calls == 0

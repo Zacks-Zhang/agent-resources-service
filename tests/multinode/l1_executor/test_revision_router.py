@@ -281,6 +281,27 @@ async def test_registry_rejects_wrong_expected_head_and_downgrade() -> None:
 
 
 @pytest.mark.asyncio
+async def test_router_can_serve_stable_revision_after_stored_evidence_expires() -> None:
+    stale_envelope = RevisionEnvelope(
+        revision_id=1,
+        artifact_digest=envelope(1).artifact_digest,
+        payload="stable",
+        trust=trust(expires_in=1, checked_ago=2),
+    )
+    registry = InMemoryAtomicHeadRegistry()
+    await registry.compare_and_swap(
+        "plugin",
+        None,
+        HeadDescriptor(1, stale_envelope.artifact_digest),
+    )
+    router = RevisionRouter[str](registry)
+    await router.install_verified("plugin", stale_envelope)
+    lease = await router.acquire("plugin")
+    assert lease.payload == "stable"
+    await lease.release()
+
+
+@pytest.mark.asyncio
 async def test_router_rejects_mismatch_duplicate_downgrade_and_released_lease() -> None:
     registry = InMemoryAtomicHeadRegistry()
     router = RevisionRouter[str](registry)
