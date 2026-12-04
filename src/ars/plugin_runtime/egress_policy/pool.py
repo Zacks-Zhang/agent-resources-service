@@ -181,7 +181,8 @@ class IsolatedHttpPool:
                 state.drain.set()
         await state.drain.wait()
         async with self._lock:
-            self._states.pop(key, None)
+            if self._states.get(key) is state:
+                self._states.pop(key)
         await state.client.aclose()
 
     async def close(self) -> None:

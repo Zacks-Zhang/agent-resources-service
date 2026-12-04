@@ -107,6 +107,36 @@ async def test_close_does_not_hang_for_state_without_active_lease() -> None:
 
 
 @pytest.mark.asyncio
+async def test_close_only_removes_the_state_instance_it_started_with() -> None:
+    created: list[httpx.AsyncClient] = []
+    subject = IsolatedHttpPool(client_factory=factory(created))
+    key = PoolKey("mcp", "provider", "caller")
+    old_state = subject._state(key)
+    old_state.drain.set()
+    replacement: list[httpx.AsyncClient] = []
+
+    class ReplaceBeforeFinalLock(asyncio.Lock):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entries = 0
+
+        async def __aenter__(self) -> None:
+            self.entries += 1
+            if self.entries == _SECOND_LOCK_ENTRY:
+                subject._states.pop(key)
+                replacement.append(subject._state(key).client)
+            await super().__aenter__()
+
+    subject._lock = ReplaceBeforeFinalLock()
+    await subject.close_pool(key)
+
+    assert subject._states[key].client is replacement[0]
+    assert old_state.client.is_closed
+    assert not replacement[0].is_closed
+    await subject.close_pool(key)
+
+
+@pytest.mark.asyncio
 async def test_cancelled_waiter_releases_capacity_counter() -> None:
     created: list[httpx.AsyncClient] = []
     subject = IsolatedHttpPool(

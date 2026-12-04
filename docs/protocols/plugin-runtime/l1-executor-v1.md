@@ -207,7 +207,7 @@ HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可
 
 `PoolStats` 暴露 in-flight、waiters、faulted；`ExecutorAuditEvent` 是稳定 audit port，只含 request/plugin/operation/revision/trust revision、outcome、redirect count、status 和 error code。executor 在 audit 前先释放 revision lease；audit emit 受同一 invocation deadline 约束，sink 慢、异常或超时不改变主结果。
 
-pool closing 会先停止该 key 接受新 lease，再等待 active lease 归零和 HTTPX 连接关闭。全局关闭不执行网络 I/O 于全局锁内。
+pool closing 会先停止该 key 接受新 lease，再等待 active lease 归零和 HTTPX 连接关闭。关闭结束时只移除本次开始时持有的同一 state 实例；延迟的旧 closer 不得移除同 key 后续重建的 partition。全局关闭不执行网络 I/O 于全局锁内。
 
 ## 回滚
 
