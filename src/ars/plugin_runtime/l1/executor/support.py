@@ -182,6 +182,8 @@ def redirect_method(
     body: bytes | None,
     status: int,
 ) -> tuple[HttpMethod, bytes | None]:
-    if status == _SEE_OTHER or (status in {301, 302} and method is HttpMethod.POST):
+    if (status == _SEE_OTHER and method is not HttpMethod.HEAD) or (
+        status in {301, 302} and method is HttpMethod.POST
+    ):
         return HttpMethod.GET, None
     return method, body

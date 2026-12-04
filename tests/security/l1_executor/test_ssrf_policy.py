@@ -63,6 +63,8 @@ async def test_domain_resolution_validates_all_records_and_pins_ipv4() -> None:
         "0.0.0.0",
         "::ffff:127.0.0.1",
         "fe80::1%lo0",
+        "100.64.0.1",
+        "192.0.0.8",
     ],
 )
 async def test_dangerous_dns_answers_are_rejected(record: str) -> None:

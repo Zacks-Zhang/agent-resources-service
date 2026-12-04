@@ -114,7 +114,7 @@ response mapping 使用 JSON Pointer 子集。仅命名字段离开宿主；缺�
 每次 URL 校验执行以下步骤：
 
 1. 只接受 http/https，拒绝 userinfo、fragment、反斜杠、控制字符、危险端口语法、encoded path separator、dot segment 与双斜杠路径。
-2. 对目标 hostname 解析全部 DNS 记录；任一记录为 loopback、private、link-local、multicast、reserved、unspecified、metadata 或 IPv4-mapped 私网/loopback 地址即整体拒绝。
+2. 对目标 hostname 解析全部 DNS 记录；任一记录不是 globally routable（包括 CGNAT）、loopback、private、link-local、multicast、reserved、unspecified、metadata 或 IPv4-mapped 私网/loopback 地址即整体拒绝。
 3. DNS 记录先全部校验，再选出一个 IP；连接 URL 使用该 IP literal。原 hostname 仅进入 Host 与 TLS SNI，使证书继续按原 hostname 校验。
 4. 每次逻辑请求只复用本次解析结果；redirect 的每个 hop 重新执行 allowlist、URL 与 DNS 校验，因此不能通过 rebinding 让已进入连接的 hostname 改指向私网。
 5. HTTPX client 使用 `trust_env=False`、`follow_redirects=False`、`retries=0`，环境代理和 SDK 隐式重试不参与目标选择。
@@ -208,7 +208,7 @@ fixture 位于 `plugins/l1/generic-rest-tool/`：
 
 F11 测试覆盖：
 
-- IP literal/domain、双栈、private/loopback/link-local/multicast/reserved/unspecified、metadata、IPv4-mapped IPv6、userinfo、危险 scheme、encoded path 与 DNS rebinding 形态。
+- IP literal/domain、双栈、非 global/CGNAT、private/loopback/link-local/multicast/reserved/unspecified、metadata、IPv4-mapped IPv6、userinfo、危险 scheme、encoded path 与 DNS rebinding 形态。
 - 同源 redirect、跨 origin credential 永久剥离、循环/超限、最终 target、畸形与重复 Location。
 - secret header/body 允许位置、非法位置、snapshot/repr/exception 脱敏、响应反射与跨 origin 不传播。
 - request/header/raw/decompressed response 上限、gzip bomb、损坏/尾随 gzip、慢流 timeout 与 HTTP transport failure。

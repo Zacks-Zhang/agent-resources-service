@@ -107,14 +107,21 @@ class IsolatedHttpPool:
             async with self._lock:
                 state.waiters -= 1
             raise
-        async with self._lock:
-            state.waiters -= 1
-            if self._closed or state.closing:
-                state.semaphore.release()
-                raise EgressError(EgressErrorCode.UNAVAILABLE)
-            state.in_flight += 1
-            state.active_leases += 1
-            state.drain.clear()
+        waiter_counted = True
+        try:
+            async with self._lock:
+                state.waiters -= 1
+                waiter_counted = False
+                if self._closed or state.closing:
+                    raise EgressError(EgressErrorCode.UNAVAILABLE)
+                state.in_flight += 1
+                state.active_leases += 1
+                state.drain.clear()
+        except BaseException:
+            if waiter_counted:
+                state.waiters -= 1
+            state.semaphore.release()
+            raise
         return PoolLease(self, key)
 
     def _state(self, key: PoolKey) -> _PoolState:

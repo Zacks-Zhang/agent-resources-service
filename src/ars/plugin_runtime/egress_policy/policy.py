@@ -39,7 +39,8 @@ def _dangerous(address: IpAddress) -> bool:
     mapped = address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) else None
     candidates = (address,) if mapped is None else (address, mapped)
     return any(
-        candidate.is_loopback
+        not candidate.is_global
+        or candidate.is_loopback
         or candidate.is_private
         or candidate.is_link_local
         or candidate.is_multicast

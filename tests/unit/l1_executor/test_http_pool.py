@@ -8,6 +8,8 @@ import pytest
 from ars.plugin_runtime.egress_policy import EgressError, PoolKey, PoolLimits
 from ars.plugin_runtime.egress_policy.pool import IsolatedHttpPool
 
+_SECOND_LOCK_ENTRY = 2
+
 
 def factory(created: list[httpx.AsyncClient]):
     def make(key: PoolKey, limits: PoolLimits) -> httpx.AsyncClient:
@@ -109,6 +111,41 @@ async def test_cancelled_waiter_releases_capacity_counter() -> None:
     assert subject.stats(key).waiters == 0
     await lease.release()
     await subject.close_pool(key)
+    await subject.close()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_semaphore_acquire_releases_permit_and_waiter() -> None:
+    created: list[httpx.AsyncClient] = []
+    subject = IsolatedHttpPool(
+        PoolLimits(max_connections=1, max_keepalive_connections=0),
+        client_factory=factory(created),
+    )
+    key = PoolKey("mcp", "provider", "caller")
+    lease = await subject.acquire(key)
+    state = subject._states[key]
+
+    class CancelAfterPermitLock(asyncio.Lock):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entries = 0
+
+        async def __aenter__(self) -> None:
+            self.entries += 1
+            if self.entries == _SECOND_LOCK_ENTRY:
+                raise asyncio.CancelledError
+            await super().__aenter__()
+
+    subject._lock = CancelAfterPermitLock()
+    waiter = asyncio.create_task(subject.acquire(key))
+    while subject.stats(key).waiters != 1:
+        await asyncio.sleep(0)
+    state.semaphore.release()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert subject.stats(key).waiters == 0
+    assert state.semaphore._value == 1
+    await lease.release()
     await subject.close()
 
 

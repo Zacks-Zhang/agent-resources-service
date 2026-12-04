@@ -98,6 +98,7 @@ def test_secret_variants_and_reflection_cover_headers_and_body() -> None:
 
 def test_redirect_method_policy_and_egress_error_mapping() -> None:
     assert _redirect_method(HttpMethod.POST, b"{}", 303) == (HttpMethod.GET, None)
+    assert _redirect_method(HttpMethod.HEAD, None, 303) == (HttpMethod.HEAD, None)
     assert _redirect_method(HttpMethod.POST, b"{}", 301) == (HttpMethod.GET, None)
     assert _redirect_method(HttpMethod.POST, b"{}", 307) == (HttpMethod.POST, b"{}")
     error = _error_from_egress(EgressError(EgressErrorCode.TIMEOUT, outcome_unknown=True))
