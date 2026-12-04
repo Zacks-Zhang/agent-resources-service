@@ -236,9 +236,15 @@ class L1Executor:
         request: TransportRequest,
         lease: RevisionLease[L1RevisionPayload],
         deadline: float,
+        progress: support.ExecutionProgress,
     ) -> RawHttpResponse:
         send_task = asyncio.create_task(
-            send_once(request, limits=self.egress.limits, deadline=deadline)
+            send_once(
+                request,
+                limits=self.egress.limits,
+                deadline=deadline,
+                on_send=progress.mark_send_attempted,
+            )
         )
         revocation_task = asyncio.create_task(lease.revocation_wait())
         try:
@@ -251,7 +257,7 @@ class L1Executor:
                 await asyncio.gather(send_task, return_exceptions=True)
                 raise ExecutorError(
                     ExecutorErrorCode.REVOKED,
-                    outcome_unknown=request.target.method.has_side_effect,
+                    outcome_unknown=progress.side_effect and progress.may_have_sent,
                 )
             revocation_task.cancel()
             await asyncio.gather(revocation_task, return_exceptions=True)
@@ -320,7 +326,6 @@ class L1Executor:
                     eligible=hop.eligible,
                 )
                 try:
-                    progress.may_have_sent = True
                     response = await self._send(
                         request=TransportRequest(
                             pool_lease.client,
@@ -330,9 +335,14 @@ class L1Executor:
                         ),
                         lease=lease,
                         deadline=deadline,
+                        progress=progress,
                     )
                 except EgressError as error:
-                    await pool_lease.report_failure()
+                    await support.report_transport_failure(
+                        pool_lease=pool_lease,
+                        error=error,
+                        progress=progress,
+                    )
                     raise support.error_from_egress(error) from None
                 progress.response_status = response.status_code
                 support.assert_no_reflection(response, secrets)

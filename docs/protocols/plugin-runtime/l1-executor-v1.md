@@ -105,7 +105,7 @@ operations:
 
 模板只能引用经过大小与深度校验的 JSON 输入。文件、网络、Python 对象、dunder/private 属性、函数调用、集合构造、算术、宏、include/import、动态下标与放大 filter 由 F10 renderer 拒绝。模板输出只进入固定 endpoint 的 path/query/header/body；完整 URL 不在模板能力内。
 
-response mapping 使用 JSON Pointer 子集。仅命名字段离开宿主；缺字段、非法 JSON、非有限数字或非 UTF-8 body 返回 sanitized invalid response。
+response mapping 使用 JSON Pointer 子集。仅命名字段离开宿主；缺字段、非法 JSON、非有限数字或非 UTF-8 body 返回 sanitized invalid response。HEAD、204 或其他显式允许的空 body 成功响应返回空 structured mapping `{}`，不执行 JSON pointer。
 
 ## Endpoint 与 SSRF
 
@@ -155,7 +155,7 @@ secret 不进入 YAML、revision payload、public snapshot、input、query、pat
 | 单次逻辑请求总时间 | 10 s |
 | connect timeout | 3 s |
 
-HTTPX 以 stream 模式读取，raw body 与解压后 body 分别计数；只接受 identity 与单层 gzip。gzip 超限、损坏、截断、尾随数据或未支持的 content-encoding 均拒绝。header 超限、响应 body 超限和总 deadline 超限均在构造公开结果前停止。response 在成功和所有异常路径关闭。
+HTTPX 以 stream 模式读取，raw body 与解压后 body 分别计数；只接受 identity 与单层 gzip。非空 gzip body 超限、损坏、截断、尾随数据或未支持的 content-encoding 均拒绝；空 body 不进入解压，以支持 HEAD 与 204。header 超限、响应 body 超限和总 deadline 超限均在构造公开结果前停止。response 在成功和所有异常路径关闭。
 
 状态码必须精确匹配 operation 的 `allowed_statuses`；2xx 不自动视为允许。redirect 状态先由宿主处理，其他未允许状态返回 `upstream_status`，不反射上游 body。
 
@@ -179,11 +179,11 @@ HTTPX 以 stream 模式读取，raw body 与解压后 body 分别计数；只接
 | `trust_denied` | 当前 Trust evidence 拒绝或过期 |
 | `revoked` | revision 在调用阶段被撤销 |
 
-所有公开异常消息固定，不包含 URL userinfo、上游响应、provider 异常正文或 secret。非幂等请求在可能已发送后失败时随错误携带 `outcome_unknown=True`；上层只能在协议允许重试且已确认无副作用时重试。
+所有公开异常消息固定，不包含 URL userinfo、上游响应、provider 异常正文或 secret。只有请求实际进入 transport send 后，非幂等调用的失败才携带 `outcome_unknown=True`；renderer、输入、header/body 本地校验和发送前 deadline 失败均不携带。上层只能在协议允许重试且已确认无副作用时重试。
 
 ## 连接池
 
-`IsolatedHttpPool` 的 key 至少包含 `(domain, provider, caller)`。每个 key 独立 client、semaphore、keepalive、fault cooldown 和 drain event；一个 key 的连接耗尽或故障不占满其他 key。每池有 `max_partitions`、`max_connections`、`max_keepalive_connections`、`acquire_timeout_seconds` 与 `fault_cooldown_seconds`，超限不无限排队。
+`IsolatedHttpPool` 的 key 至少包含 `(domain, provider, caller)`。每个 key 独立 client、semaphore、keepalive、fault cooldown 和 drain event；一个 key 的连接耗尽或故障不占满其他 key。每池有 `max_partitions`、`max_connections`、`max_keepalive_connections`、`acquire_timeout_seconds` 与 `fault_cooldown_seconds`，超限不无限排队。只有 transport 已开始后的 timeout/transport failure 会触发 partition fault cooldown；输入导致的 request 超限、header/body 校验失败和发送前 deadline 失败不污染连接池。
 
 `PoolStats` 暴露 in-flight、waiters、faulted；`ExecutorAuditEvent` 是稳定 audit port，只含 request/plugin/operation/revision/trust revision、outcome、redirect count、status 和 error code。audit sink 异常不改变主结果。
 

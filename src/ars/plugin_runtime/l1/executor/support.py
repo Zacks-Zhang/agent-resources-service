@@ -7,9 +7,11 @@ from urllib.parse import quote, quote_plus
 
 from ars.plugin_runtime.egress_policy import (
     EgressError,
+    EgressErrorCode,
     Header,
     HttpMethod,
     PinnedTarget,
+    PoolLease,
     RawHttpResponse,
     SecretMaterial,
 )
@@ -25,6 +27,7 @@ from .models import (
 )
 
 _SEE_OTHER = 303
+_POOL_FAULT_CODES = frozenset({EgressErrorCode.TIMEOUT, EgressErrorCode.TRANSPORT_FAILURE})
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,12 +63,25 @@ class ExecutionProgress:
     may_have_sent: bool = False
     side_effect: bool = False
 
+    def mark_send_attempted(self) -> None:
+        self.may_have_sent = True
+
 
 def error_from_egress(error: EgressError) -> ExecutorError:
     return ExecutorError(
         ExecutorErrorCode(error.code.value),
         outcome_unknown=error.outcome_unknown,
     )
+
+
+async def report_transport_failure(
+    *,
+    pool_lease: PoolLease,
+    error: EgressError,
+    progress: ExecutionProgress,
+) -> None:
+    if progress.may_have_sent and error.code in _POOL_FAULT_CODES:
+        await pool_lease.report_failure()
 
 
 def parse_json(text: str) -> JsonValue:
@@ -165,6 +181,11 @@ def apply_secrets(
 
 
 def result_from_http(operation: L1Operation, response: RawHttpResponse) -> McpToolResult:
+    if not response.body:
+        return McpToolResult(
+            content=(McpTextContent(type="text", text="{}"),),
+            structured_content={},
+        )
     try:
         document = parse_json(response.body.decode("utf-8"))
     except UnicodeDecodeError as error:

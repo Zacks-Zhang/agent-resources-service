@@ -31,6 +31,7 @@ from ars.plugin_runtime.l1.executor import (
     RevisionValidator,
     ToolInvocationContext,
 )
+from ars.plugin_runtime.l1.executor import runtime as executor_runtime
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
 from ars.plugin_runtime.l1.revisions import (
     HeadDescriptor,
@@ -72,6 +73,26 @@ operations:
     allowed_statuses: [200]
     output:
       ok: /ok
+"""
+HEAD_MANIFEST = """schema: ars.l1.generic-rest-tool/v1
+plugin_id: generic-rest-tool
+input:
+  required: [user_id]
+  properties:
+    user_id: string
+operations:
+  - id: check
+    method: HEAD
+    endpoint: example-api
+    path_template: /v1/users/{{ input.user_id }}
+    query: {}
+    headers:
+      accept: application/json
+    body_template: null
+    secrets: []
+    allowed_statuses: [200]
+    output:
+      id: /data/id
 """
 
 
@@ -137,7 +158,12 @@ class RecordingAudit:
 
 
 @asynccontextmanager
-async def harness(handler, *, manifest: str | None = None):
+async def harness(
+    handler,
+    *,
+    manifest: str | None = None,
+    limits: EgressLimits | None = None,
+):
     renderer = L1Renderer()
     await renderer.__aenter__()
     trust = Trust()
@@ -150,7 +176,7 @@ async def harness(handler, *, manifest: str | None = None):
                 EndpointDefinition(
                     "example-api",
                     "https://api.example.test",
-                    frozenset({HttpMethod.GET, HttpMethod.POST}),
+                    frozenset({HttpMethod.GET, HttpMethod.HEAD, HttpMethod.POST}),
                 ),
                 EndpointDefinition(
                     "other-api",
@@ -202,7 +228,7 @@ async def harness(handler, *, manifest: str | None = None):
                 "mcp",
                 policy,
                 pool,
-                EgressLimits(total_timeout_seconds=2),
+                limits or EgressLimits(total_timeout_seconds=2),
             ),
         )
         yield executor, trust, router, pool
@@ -854,3 +880,101 @@ async def test_rendered_path_cannot_inject_query_or_fragment() -> None:
             )
     assert injected.value.code is ExecutorErrorCode.INVALID_TARGET
     assert calls == 0
+
+
+@pytest.mark.asyncio
+async def test_bodyless_head_and_204_success_return_empty_mapping() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers = {"content-encoding": "gzip"}
+        if request.method == "HEAD":
+            return httpx.Response(200, headers=headers)
+        return httpx.Response(204, headers=headers)
+
+    async with harness(handler, manifest=HEAD_MANIFEST) as (executor, _, _, _):
+        head_result = await executor.invoke(
+            plugin_id="generic-rest-tool",
+            operation_id="check",
+            input_value={"user_id": "u-1"},
+            context=context(),
+        )
+    assert head_result.structured_content == {}
+
+    empty_post = POST_MANIFEST.replace("allowed_statuses: [200]", "allowed_statuses: [204]")
+    async with harness(handler, manifest=empty_post) as (executor, _, _, _):
+        post_result = await executor.invoke(
+            plugin_id="generic-rest-tool",
+            operation_id="send",
+            input_value={"item_id": "a-1"},
+            context=context(),
+        )
+    assert post_result.structured_content == {}
+
+
+@pytest.mark.asyncio
+async def test_local_request_failure_does_not_poison_partition() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        return httpx.Response(200, json={"ok": True})
+
+    key = PoolKey("mcp", "generic-rest-tool", "caller")
+    limits = EgressLimits(max_request_body_bytes=1, total_timeout_seconds=2)
+    async with harness(handler, manifest=POST_MANIFEST, limits=limits) as (
+        executor,
+        trust,
+        _,
+        pool,
+    ):
+        audit = RecordingAudit()
+        executor.services = ExecutorServices(trust, Secrets(), audit)
+        for _ in range(2):
+            with pytest.raises(ExecutorError) as oversized:
+                await executor.invoke(
+                    plugin_id="generic-rest-tool",
+                    operation_id="send",
+                    input_value={"item_id": "a-1"},
+                    context=context(),
+                )
+            assert oversized.value.code is ExecutorErrorCode.REQUEST_TOO_LARGE
+            assert not oversized.value.outcome_unknown
+            assert audit.events[-1].outcome == "failed"
+        assert not pool.stats(key).faulted
+    assert calls == 0
+
+
+@pytest.mark.asyncio
+async def test_revocation_before_transport_entry_is_not_outcome_unknown(monkeypatch) -> None:
+    started = asyncio.Event()
+
+    async def blocked_before_send(*args, **kwargs):
+        del args, kwargs
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(executor_runtime, "send_once", blocked_before_send)
+    async with harness(lambda request: httpx.Response(200), manifest=POST_MANIFEST) as (
+        executor,
+        trust,
+        router,
+        _,
+    ):
+        audit = RecordingAudit()
+        executor.services = ExecutorServices(trust, Secrets(), audit)
+        task = asyncio.create_task(
+            executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="send",
+                input_value={"item_id": "a-1"},
+                context=context(),
+            )
+        )
+        await asyncio.wait_for(started.wait(), 1)
+        await router.revoke("generic-rest-tool")
+        with pytest.raises(ExecutorError) as revoked:
+            await task
+    assert revoked.value.code is ExecutorErrorCode.REVOKED
+    assert not revoked.value.outcome_unknown
+    assert audit.events[-1].outcome == "failed"

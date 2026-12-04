@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import zlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 import httpx
@@ -74,6 +74,8 @@ def _decompress_gzip(raw: bytes, limit: int) -> bytes:
 
 
 def _decode_content(headers: Sequence[Header], raw: bytes, limits: EgressLimits) -> bytes:
+    if not raw:
+        return raw
     encodings = [
         header.value.strip().lower()
         for header in headers
@@ -124,6 +126,7 @@ async def send_once(
     *,
     limits: EgressLimits,
     deadline: float | None = None,
+    on_send: Callable[[], None] | None = None,
 ) -> RawHttpResponse:
     client = request_value.client
     target = request_value.target
@@ -148,6 +151,8 @@ async def send_once(
     )
     try:
         async with asyncio.timeout(timeout_seconds):
+            if on_send is not None:
+                on_send()
             response = await client.send(
                 request,
                 stream=True,
