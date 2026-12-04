@@ -15,6 +15,8 @@ from ars.domains.mcp.domain.overlay_builder import (
     build_overlay,
 )
 
+HEALTH_REVISION = 4
+
 
 def _basis() -> OverlayBasis:
     return OverlayBasis(
@@ -67,7 +69,7 @@ def test_supplied_facts_produce_available_rows() -> None:
     assert entry.available is True
     assert entry.reason is None
     assert (entry.binding_control_revision, entry.trust_view_revision) == (2, 3)
-    assert entry.health_revision == 4
+    assert entry.health_revision == HEALTH_REVISION
 
 
 @pytest.mark.parametrize(
