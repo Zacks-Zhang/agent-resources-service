@@ -1,0 +1,712 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import pytest
+
+from ars.plugin_runtime.egress_policy import (
+    EgressLimits,
+    EgressPolicy,
+    EndpointDefinition,
+    HttpMethod,
+    IsolatedHttpPool,
+    PoolKey,
+    PoolLimits,
+    SecretMaterial,
+)
+from ars.plugin_runtime.l1.executor import (
+    EgressRuntime,
+    ExecutorError,
+    ExecutorErrorCode,
+    ExecutorServices,
+    L1Executor,
+    NullAuditSink,
+    RevisionBuilder,
+    RevisionValidator,
+    ToolInvocationContext,
+)
+from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
+from ars.plugin_runtime.l1.revisions import (
+    HeadDescriptor,
+    InMemoryAtomicHeadRegistry,
+    RevisionEnvelope,
+    RevisionPublisher,
+    RevisionRouter,
+    TrustEvidence,
+)
+from ars.plugin_runtime.trust import DecisionCode, TrustDecision
+
+PLUGIN = Path("plugins/l1/generic-rest-tool/plugin.yaml")
+_EXPECTED_REDIRECT_REQUESTS = 6
+_EXPECTED_CROSS_ORIGIN_REQUESTS = 2
+POST_MANIFEST = """schema: ars.l1.generic-rest-tool/v1
+plugin_id: generic-rest-tool
+input:
+  required: [item_id]
+  properties:
+    item_id: string
+operations:
+  - id: send
+    method: POST
+    endpoint: example-api
+    path_template: /v1/actions
+    query: {}
+    headers:
+      content-type: application/json
+    body_template: '{"id":"placeholder","token":"placeholder"}'
+    secrets:
+      - reference: body_key
+        location: body
+        name: body
+        prefix: ""
+        body_path: [token]
+    allowed_statuses: [200]
+    output:
+      ok: /ok
+"""
+
+
+class Resolver:
+    async def resolve(self, host: str, port: int):
+        del port
+        return {
+            "api.example.test": ("8.8.8.8",),
+            "other.example.test": ("1.1.1.1",),
+        }[host]
+
+
+class Secrets:
+    async def resolve(self, *, reference: str, context: ToolInvocationContext):
+        del reference, context
+        return SecretMaterial("s3cret-value")
+
+
+class Trust:
+    def __init__(self) -> None:
+        self.allowed = True
+        self.raise_error = False
+        self.on_check: Callable[[], Awaitable[None]] | None = None
+        self.on_check_after = 1
+        self.check_calls = 0
+
+    async def check(self, **kwargs):
+        del kwargs
+        self.check_calls += 1
+        if self.raise_error:
+            raise RuntimeError("trust secret")
+        if self.on_check is not None and self.check_calls >= self.on_check_after:
+            callback = self.on_check
+            self.on_check = None
+            await callback()
+        now = datetime.now(UTC)
+        decision = (
+            TrustDecision.trusted(("anchor",))
+            if self.allowed
+            else TrustDecision.denied(DecisionCode.ARTIFACT_REVOKED, "revoked")
+        )
+        return TrustEvidence(decision, 9, now, now + timedelta(minutes=1))
+
+
+class BrokenSecrets:
+    async def resolve(self, *, reference: str, context: ToolInvocationContext):
+        del reference, context
+        raise RuntimeError("secret provider failure")
+
+
+class FailingAudit:
+    async def emit(self, event):
+        del event
+        raise RuntimeError("audit unavailable")
+
+
+@asynccontextmanager
+async def harness(handler, *, manifest: str | None = None):
+    renderer = L1Renderer()
+    await renderer.__aenter__()
+    trust = Trust()
+    pool = None
+    try:
+        builder = RevisionBuilder(renderer=renderer)
+        built = await builder.build(manifest or PLUGIN.read_text())
+        policy = EgressPolicy(
+            (
+                EndpointDefinition(
+                    "example-api",
+                    "https://api.example.test",
+                    frozenset({HttpMethod.GET, HttpMethod.POST}),
+                ),
+                EndpointDefinition(
+                    "other-api",
+                    "https://other.example.test",
+                    frozenset({HttpMethod.GET}),
+                ),
+            ),
+            resolver=Resolver(),
+        )
+        validated = RevisionValidator().validate(built=built, policy=policy)
+        now = datetime.now(UTC)
+        envelope = RevisionEnvelope(
+            revision_id=1,
+            artifact_digest=validated.artifact_digest,
+            payload=validated.payload,
+            trust=TrustEvidence(
+                TrustDecision.denied(DecisionCode.POLICY_UNAVAILABLE, "unassessed"),
+                0,
+                now,
+                now + timedelta(seconds=1),
+            ),
+        )
+        registry = InMemoryAtomicHeadRegistry()
+        router = RevisionRouter(registry)
+        publisher = RevisionPublisher(
+            registry=registry,
+            router=router,
+            trust_gateway=trust,
+        )
+        published = await publisher.publish(
+            plugin_id="generic-rest-tool",
+            tenant_id="tenant",
+            caller_id="caller",
+            envelope=envelope,
+            expected_head=None,
+        )
+        assert published.published
+        pool = IsolatedHttpPool(
+            client_factory=lambda key, limits: httpx.AsyncClient(
+                transport=httpx.MockTransport(handler),
+                trust_env=False,
+            )
+        )
+        executor = L1Executor(
+            renderer=renderer,
+            router=router,
+            services=ExecutorServices(trust, Secrets(), NullAuditSink()),
+            egress=EgressRuntime(
+                "mcp",
+                policy,
+                pool,
+                EgressLimits(total_timeout_seconds=2),
+            ),
+        )
+        yield executor, trust, router, pool
+    finally:
+        if pool is not None:
+            await pool.close()
+        await renderer.__aexit__(None, None, None)
+
+
+def context() -> ToolInvocationContext:
+    return ToolInvocationContext(
+        tenant_id="tenant",
+        caller_id="caller",
+        principal_id="principal",
+        request_id="request",
+        deadline=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_fixture_runs_yaml_renderer_egress_and_mcp_envelope_once() -> None:
+    observed: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.append(request)
+        return httpx.Response(
+            200,
+            json={"data": {"id": "u-1", "name": "Ada"}, "hidden": "not exposed"},
+        )
+
+    async with harness(handler) as (executor, _, _, _):
+        result = await executor.invoke(
+            plugin_id="generic-rest-tool",
+            operation_id="get_user",
+            input_value={"user_id": "u-1", "include": "profile"},
+            context=context(),
+        )
+    assert len(observed) == 1
+    request = observed[0]
+    assert request.url.path == "/v1/users/u-1"
+    assert request.url.params["include"] == "profile"
+    assert request.headers["host"] == "api.example.test"
+    assert request.headers["authorization"] == "Bearer s3cret-value"
+    assert result.structured_content == {"id": "u-1", "name": "Ada"}
+    assert result.content[0].text == '{"id":"u-1","name":"Ada"}'
+    assert "hidden" not in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_cross_origin_redirect_revalidates_and_strips_secret() -> None:
+    observed: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.append(request)
+        if request.headers["host"] == "api.example.test":
+            return httpx.Response(
+                302,
+                headers={"location": "https://other.example.test/v2/users/u-1"},
+            )
+        assert "authorization" not in request.headers
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    async with harness(handler) as (executor, _, _, _):
+        result = await executor.invoke(
+            plugin_id="generic-rest-tool",
+            operation_id="get_user",
+            input_value={"user_id": "u-1", "include": "profile"},
+            context=context(),
+        )
+    assert len(observed) == _EXPECTED_CROSS_ORIGIN_REQUESTS
+    assert result.structured_content["id"] == "u-1"
+
+
+@pytest.mark.asyncio
+async def test_redirect_limit_and_current_trust_denial_stop_before_extra_requests() -> None:
+    count = 0
+
+    def redirect(request: httpx.Request) -> httpx.Response:
+        nonlocal count
+        count += 1
+        return httpx.Response(307, headers={"location": "/v1/users/u-1"})
+
+    async with harness(redirect) as (executor, _, _, _):
+        with pytest.raises(ExecutorError) as raised:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert raised.value.code is ExecutorErrorCode.TOO_MANY_REDIRECTS
+    assert count == _EXPECTED_REDIRECT_REQUESTS
+
+    count = 0
+
+    async with harness(redirect) as (executor, trust, _, _):
+        trust.allowed = False
+        with pytest.raises(ExecutorError) as denied:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert denied.value.code is ExecutorErrorCode.TRUST_DENIED
+    assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_secret_reflection_and_invalid_input_do_not_escape() -> None:
+    def reflect(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={"data": {"id": "s3cret-value", "name": "Ada"}},
+        )
+
+    async with harness(reflect) as (executor, _, _, _):
+        with pytest.raises(ExecutorError) as raised:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert raised.value.code is ExecutorErrorCode.SECRET_REFLECTION
+        assert "s3cret-value" not in str(raised.value)
+        with pytest.raises(ExecutorError) as invalid:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": 1, "include": "profile"},
+                context=context(),
+            )
+        assert invalid.value.code is ExecutorErrorCode.INPUT_INVALID
+
+
+@pytest.mark.asyncio
+async def test_body_secret_is_injected_and_post_revocation_is_outcome_unknown() -> None:
+    observed: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True})
+
+    async with harness(handler, manifest=POST_MANIFEST) as (executor, _, _, _):
+        result = await executor.invoke(
+            plugin_id="generic-rest-tool",
+            operation_id="send",
+            input_value={"item_id": "a-1"},
+            context=context(),
+        )
+    assert result.structured_content == {"ok": True}
+    assert observed == [{"id": "placeholder", "token": "s3cret-value"}]
+
+    started = asyncio.Event()
+
+    async def blocked(request: httpx.Request) -> httpx.Response:
+        del request
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async with harness(blocked, manifest=POST_MANIFEST) as (executor, _, router, _):
+        task = asyncio.create_task(
+            executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="send",
+                input_value={"item_id": "a-1"},
+                context=context(),
+            )
+        )
+        await asyncio.wait_for(started.wait(), 1)
+        await router.revoke("generic-rest-tool")
+        with pytest.raises(ExecutorError) as revoked:
+            await task
+    assert revoked.value.code is ExecutorErrorCode.REVOKED
+    assert revoked.value.outcome_unknown
+
+
+@pytest.mark.asyncio
+async def test_http_status_body_and_redirect_contract_failures_are_classified() -> None:
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(503, content=b"private upstream body")
+
+    async with harness(unavailable) as (executor, _, _, _):
+        with pytest.raises(ExecutorError) as status_error:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+    assert status_error.value.code is ExecutorErrorCode.UPSTREAM_STATUS
+    assert "private upstream body" not in str(status_error.value)
+
+    def malformed(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, content=b"not-json")
+
+    async with harness(malformed) as (executor, _, _, _):
+        with pytest.raises(ExecutorError) as body_error:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+    assert body_error.value.code is ExecutorErrorCode.INVALID_RESPONSE
+
+    def duplicate_location(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            302,
+            headers=[("location", "/v1/one"), ("location", "/v1/two")],
+        )
+
+    async with harness(duplicate_location) as (executor, _, _, _):
+        with pytest.raises(ExecutorError) as redirect_error:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+    assert redirect_error.value.code is ExecutorErrorCode.INVALID_RESPONSE
+
+
+@pytest.mark.asyncio
+async def test_trust_secret_pool_and_unexpected_runtime_failures_are_sanitized(
+    monkeypatch,
+) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    async with harness(handler) as (executor, trust, _, pool):
+        executor.services = ExecutorServices(trust, Secrets(), FailingAudit())
+        result = await executor.invoke(
+            plugin_id="generic-rest-tool",
+            operation_id="get_user",
+            input_value={"user_id": "u-1", "include": "profile"},
+            context=context(),
+        )
+        assert result.structured_content["id"] == "u-1"
+
+        executor.services = ExecutorServices(trust, BrokenSecrets(), NullAuditSink())
+        with pytest.raises(ExecutorError) as secret_error:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert secret_error.value.code is ExecutorErrorCode.UNAVAILABLE
+
+        executor.services = ExecutorServices(trust, Secrets(), NullAuditSink())
+        trust.raise_error = True
+        with pytest.raises(ExecutorError) as trust_error:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert trust_error.value.code is ExecutorErrorCode.TRUST_DENIED
+        assert "trust secret" not in str(trust_error.value)
+
+        trust.raise_error = False
+        key = PoolKey("mcp", "generic-rest-tool", "caller")
+        held = [await pool.acquire(key) for _ in range(pool.limits.max_connections)]
+        pool.limits = PoolLimits(acquire_timeout_seconds=1)
+        try:
+            with pytest.raises(ExecutorError) as pool_error:
+                near_deadline = ToolInvocationContext(
+                    tenant_id="tenant",
+                    caller_id="caller",
+                    principal_id="principal",
+                    request_id="pool-timeout",
+                    deadline=asyncio.get_running_loop().time() + 0.5,
+                )
+                await executor.invoke(
+                    plugin_id="generic-rest-tool",
+                    operation_id="get_user",
+                    input_value={"user_id": "u-1", "include": "profile"},
+                    context=near_deadline,
+                )
+            assert pool_error.value.code is ExecutorErrorCode.UNAVAILABLE
+        finally:
+            for lease in held:
+                await lease.release()
+
+    async def boom(**kwargs):
+        del kwargs
+        raise RuntimeError("unexpected internal detail")
+
+    async with harness(handler) as (executor, _, _, _):
+        monkeypatch.setattr(executor, "_run", boom)
+        with pytest.raises(ExecutorError) as runtime_error:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+    assert runtime_error.value.code is ExecutorErrorCode.UNAVAILABLE
+    assert "unexpected internal detail" not in str(runtime_error.value)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_missing_operation_payload_mismatch_and_cancellation() -> None:
+    def ok(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    async with harness(ok) as (executor, _, router, _):
+        with pytest.raises(ExecutorError) as missing_operation:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="missing",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert missing_operation.value.code is ExecutorErrorCode.INVALID_CONFIG
+
+        lease = await router.acquire("generic-rest-tool")
+        payload = lease.payload
+        evidence = lease.trust
+        artifact_digest = lease.artifact_digest
+        await lease.release()
+        await router.registry.compare_and_swap(
+            "alias",
+            None,
+            HeadDescriptor(1, artifact_digest),
+        )
+        await router.install_verified(
+            "alias",
+            RevisionEnvelope(
+                revision_id=1,
+                artifact_digest=artifact_digest,
+                payload=payload,
+                trust=evidence,
+            ),
+        )
+        with pytest.raises(ExecutorError) as mismatch:
+            await executor.invoke(
+                plugin_id="alias",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert mismatch.value.code is ExecutorErrorCode.INVALID_CONFIG
+
+        empty_router = RevisionRouter(InMemoryAtomicHeadRegistry())
+        unavailable = L1Executor(
+            renderer=executor.renderer,
+            router=empty_router,
+            services=executor.services,
+            egress=executor.egress,
+        )
+        with pytest.raises(ExecutorError) as no_revision:
+            await unavailable.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert no_revision.value.code is ExecutorErrorCode.UNAVAILABLE
+
+    started = asyncio.Event()
+
+    async def blocked(request: httpx.Request) -> httpx.Response:
+        del request
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async with harness(blocked) as (executor, _, _, _):
+        task = asyncio.create_task(
+            executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        )
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_rendered_target_deadline_transport_and_redirect_policy_fail_closed() -> None:
+    calls = 0
+
+    def ok(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    async with harness(ok) as (executor, _, _, _):
+        with pytest.raises(ExecutorError) as invalid_target:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "../../", "include": "profile"},
+                context=context(),
+            )
+        assert invalid_target.value.code is ExecutorErrorCode.INVALID_TARGET
+
+        expired = ToolInvocationContext(
+            tenant_id="tenant",
+            caller_id="caller",
+            principal_id="principal",
+            request_id="expired",
+            deadline=asyncio.get_running_loop().time() - 1,
+        )
+        with pytest.raises(ExecutorError) as timeout:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=expired,
+            )
+        assert timeout.value.code is ExecutorErrorCode.TIMEOUT
+    assert calls == 0
+
+    def transport_failure(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection reflected-private-data", request=request)
+
+    async with harness(transport_failure) as (executor, _, _, _):
+        with pytest.raises(ExecutorError) as transport:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert transport.value.code is ExecutorErrorCode.TRANSPORT_FAILURE
+        assert "reflected-private-data" not in str(transport.value)
+
+    def redirect_external(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            302,
+            headers={"location": "https://unlisted.example.test/v1"},
+        )
+
+    async with harness(redirect_external) as (executor, _, _, _):
+        with pytest.raises(ExecutorError) as redirect_policy:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert redirect_policy.value.code is ExecutorErrorCode.POLICY_DENIED
+
+
+@pytest.mark.asyncio
+async def test_renderer_failure_and_revocation_before_send_are_stable(monkeypatch) -> None:
+    def ok(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    async with harness(ok) as (executor, _, _, _):
+
+        async def renderer_failure(*args, **kwargs):
+            del args, kwargs
+            raise RendererError(ErrorCode.INVALID_CONFIG)
+
+        monkeypatch.setattr(executor.renderer, "render", renderer_failure)
+        with pytest.raises(ExecutorError) as render_error:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert render_error.value.code is ExecutorErrorCode.INVALID_CONFIG
+
+    async with harness(ok) as (executor, trust, router, _):
+
+        async def revoke() -> None:
+            await router.revoke("generic-rest-tool")
+
+        trust.on_check = revoke
+        with pytest.raises(ExecutorError) as revoked:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert revoked.value.code is ExecutorErrorCode.REVOKED
+
+    async with harness(ok) as (executor, trust, router, _):
+
+        async def revoke_after_response() -> None:
+            await router.revoke("generic-rest-tool")
+
+        trust.on_check = revoke_after_response
+        trust.on_check_after = 3
+        with pytest.raises(ExecutorError) as post_response_revoke:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+        assert post_response_revoke.value.code is ExecutorErrorCode.REVOKED

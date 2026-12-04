@@ -1,0 +1,5 @@
+endpoints:
+  - name: example-api
+    base_url: https://api.example.invalid
+    methods:
+      - GET

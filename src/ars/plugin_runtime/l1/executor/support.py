@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+import base64
+import json
+from dataclasses import dataclass
+from urllib.parse import quote, quote_plus
+
+from ars.plugin_runtime.egress_policy import (
+    EgressError,
+    Header,
+    HttpMethod,
+    PinnedTarget,
+    RawHttpResponse,
+    SecretMaterial,
+)
+
+from .models import (
+    ExecutorError,
+    ExecutorErrorCode,
+    JsonValue,
+    L1Operation,
+    McpTextContent,
+    McpToolResult,
+    SecretLocation,
+)
+
+_SEE_OTHER = 303
+
+
+@dataclass(frozen=True, slots=True)
+class RenderedRequest:
+    method: HttpMethod
+    url: str
+    headers: tuple[Header, ...]
+    body: bytes | None
+
+
+@dataclass(frozen=True, slots=True)
+class HopState:
+    request: RenderedRequest
+    target: PinnedTarget
+    eligible: bool
+    redirects: int
+
+
+@dataclass(frozen=True, slots=True)
+class AuditDetails:
+    plugin_id: str
+    operation_id: str
+    outcome: str
+    redirects: int
+    response_status: int | None
+    error_code: ExecutorErrorCode | None
+
+
+def error_from_egress(error: EgressError) -> ExecutorError:
+    return ExecutorError(
+        ExecutorErrorCode(error.code.value),
+        outcome_unknown=error.outcome_unknown,
+    )
+
+
+def parse_json(text: str) -> JsonValue:
+    try:
+        return json.loads(
+            text,
+            parse_constant=lambda item: (_ for _ in ()).throw(ValueError(item)),
+        )
+    except (json.JSONDecodeError, ValueError, RecursionError) as error:
+        raise ExecutorError(ExecutorErrorCode.INVALID_RESPONSE) from error
+
+
+def inject_body_secret(body: bytes, path: tuple[str, ...], value: str) -> bytes:
+    try:
+        root = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        raise ExecutorError(ExecutorErrorCode.INVALID_CONFIG) from error
+    if not isinstance(root, dict) or not path:
+        raise ExecutorError(ExecutorErrorCode.INVALID_CONFIG)
+    node = root
+    for segment in path[:-1]:
+        child = node.get(segment)
+        if not isinstance(child, dict):
+            raise ExecutorError(ExecutorErrorCode.INVALID_CONFIG)
+        node = child
+    node[path[-1]] = value
+    return json.dumps(root, allow_nan=False, separators=(",", ":")).encode()
+
+
+def secret_variants(secret: SecretMaterial) -> tuple[bytes, ...]:
+    text = secret.revealed
+    raw = text.encode()
+    return tuple(
+        dict.fromkeys(
+            (
+                raw,
+                quote(text, safe="").encode(),
+                quote_plus(text, safe="").encode(),
+                base64.b64encode(raw),
+                base64.urlsafe_b64encode(raw),
+                json.dumps(text)[1:-1].encode(),
+            )
+        )
+    )
+
+
+def assert_no_reflection(response: RawHttpResponse, secrets: tuple[SecretMaterial, ...]) -> None:
+    if not secrets:
+        return
+    header_bytes = b"\n".join(
+        header.name.encode("latin-1") + b":" + header.value.encode("latin-1")
+        for header in response.headers
+    )
+    for secret in secrets:
+        variants = secret_variants(secret)
+        if any(item in header_bytes for item in variants) or any(
+            item in response.body for item in variants
+        ):
+            raise ExecutorError(ExecutorErrorCode.SECRET_REFLECTION)
+
+
+def pointer(value: JsonValue, tokens: tuple[str, ...]) -> JsonValue:
+    node = value
+    for token in tokens:
+        if isinstance(node, dict) and token in node:
+            node = node[token]
+        elif isinstance(node, list) and token.isdecimal() and int(token) < len(node):
+            node = node[int(token)]
+        else:
+            raise ExecutorError(ExecutorErrorCode.INVALID_RESPONSE)
+    return node
+
+
+def apply_secrets(
+    request: RenderedRequest,
+    operation: L1Operation,
+    origin: str,
+    resolved: dict[str, SecretMaterial],
+    *,
+    eligible: bool,
+) -> tuple[tuple[Header, ...], bytes | None]:
+    if not eligible:
+        return request.headers, request.body
+    headers = list(request.headers)
+    body = request.body
+    for binding in operation.secrets:
+        if binding.allowed_origin != origin:
+            continue
+        material = resolved[binding.reference]
+        value = binding.prefix + material.revealed
+        if binding.location is SecretLocation.HEADER:
+            headers = [header for header in headers if header.name.lower() != binding.name]
+            headers.append(Header(binding.name, value))
+        else:
+            if body is None:
+                raise ExecutorError(ExecutorErrorCode.INVALID_CONFIG)
+            body = inject_body_secret(body, binding.body_path, value)
+    return tuple(headers), body
+
+
+def result_from_http(operation: L1Operation, response: RawHttpResponse) -> McpToolResult:
+    try:
+        document = parse_json(response.body.decode("utf-8"))
+    except UnicodeDecodeError as error:
+        raise ExecutorError(ExecutorErrorCode.INVALID_RESPONSE) from error
+    structured = {field.name: pointer(document, field.pointer) for field in operation.output}
+    text = json.dumps(structured, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+    return McpToolResult(
+        content=(McpTextContent(type="text", text=text),),
+        structured_content=structured,
+    )
+
+
+def redirect_method(
+    method: HttpMethod,
+    body: bytes | None,
+    status: int,
+) -> tuple[HttpMethod, bytes | None]:
+    if status == _SEE_OTHER or (status in {301, 302} and method is HttpMethod.POST):
+        return HttpMethod.GET, None
+    return method, body

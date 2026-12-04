@@ -1,0 +1,30 @@
+schema: ars.l1.generic-rest-tool/v1
+plugin_id: generic-rest-tool
+input:
+  required:
+    - user_id
+    - include
+  properties:
+    user_id: string
+    include: string
+operations:
+  - id: get_user
+    method: GET
+    endpoint: example-api
+    path_template: "/v1/users/{{ input.user_id }}"
+    query:
+      include: "{{ input.include }}"
+    headers:
+      accept: application/json
+    body_template: null
+    secrets:
+      - reference: example_api_key
+        location: header
+        name: Authorization
+        prefix: "Bearer "
+        body_path: []
+    allowed_statuses:
+      - 200
+    output:
+      id: /data/id
+      name: /data/name

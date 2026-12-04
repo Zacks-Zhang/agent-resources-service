@@ -1,0 +1,223 @@
+# L1 单请求 executor 与 revision 发布协议 v1
+
+## 状态与边界
+
+本协议定义 F11 交付的 L1 声明式 REST 执行面。一次 SPI operation 最多对应一个逻辑上游请求；宿主负责有界重定向、egress 策略、响应读取、secret 注入、错误分类和 revision 固定。L1 模板不能执行插件代码、打开文件、创建 socket、构造第二个请求或覆盖已登记 endpoint。
+
+`generic-rest-tool` 是受审 fixture，不是通用代理，也不是跨域 SPI。真实 KMS/Vault、sender-constrained broker、生产信任视图同步、生产多实例 CAS 存储和真实第三方上游合同分别由 F09、P03、部署适配与运营验收负责。
+
+## Public API
+
+```python
+from ars.plugin_runtime.egress_policy import (
+    EgressLimits,
+    EgressPolicy,
+    EndpointDefinition,
+    HttpMethod,
+    IsolatedHttpPool,
+)
+from ars.plugin_runtime.l1.executor import (
+    EgressRuntime,
+    ExecutorServices,
+    L1Executor,
+    RevisionBuilder,
+    RevisionValidator,
+    ToolInvocationContext,
+)
+from ars.plugin_runtime.l1.revisions import (
+    InMemoryAtomicHeadRegistry,
+    RevisionEnvelope,
+    RevisionPublisher,
+    RevisionRouter,
+    RevisionUnavailable,
+)
+```
+
+公开构造器使用 keyword-only 参数。影响执行的模型是 frozen dataclass；revision payload 使用 tuple，不在原位修改共享 Jinja 环境或路由字典。调用入口：
+
+```python
+result = await executor.invoke(
+    plugin_id="fixed-plugin",
+    operation_id="fixed-operation",
+    input_value={"field": "value"},
+    context=context,
+)
+```
+
+`result` 含一个 MCP text content 以及同值的 `structured_content`。宿主不返回原始 body、上游 header、Location 或自由文本错误。
+
+## 构建、验证、信任与发布
+
+发布顺序固定为：
+
+1. `RevisionBuilder.build(source)` 通过 F10 renderer 的 SafeLoader 路径解析 YAML，严格检查固定根字段，并编译 path/query/header/body 模板。
+2. `RevisionValidator.validate(built, policy)` 对照宿主 endpoint allowlist 检查 method、endpoint 和 secret 位置。
+3. `RevisionPublisher.publish(...)` 在发布时重新调用当前 `TrustGateway`；Trust evidence 最长为 60 秒，拒绝、过期或超长证据不进入候选。
+4. router 先暂存已验证 payload，再以 `(expected_revision, next_revision)` 做全局 head CAS。CAS 失败会丢弃暂存候选。
+5. CAS 赢家把本地新 head 原子切换；新调用只取新 head。失败不会修改本地已验证 head。
+
+revision 必须严格递增；重复、降级和 stale expected-head 均失败。多实例共同使用同一 `AtomicHeadRegistry` 时，尚未加载 desired head 的实例不会继续使用旧模板，而是返回 unavailable。
+
+F11 自带 `InMemoryAtomicHeadRegistry` 作为 contract 与双 runtime 测试适配。生产 PostgreSQL/分布式 CAS adapter、跨实例事件传播和持久 desired revision 不属于本次“已实现”声明。
+
+## 路由与 drain
+
+本地 revision 状态按路由事实推导：
+
+- `staged`：payload 已构建、验证并通过当前信任检查，尚未成为本地 head。
+- `active`：与全局 desired head 一致，可签发 lease。
+- `draining`：不再是 head，但仍有固定该 revision 的 lease。
+- `revoked`：新调用拒绝，已有 lease 的 revocation event 被触发。
+
+每个调用只持有一个 revision lease。release 使用引用计数；旧 revision 只有在 lease 归零、`drain(timeout)` 完成或显式对账后才移出本地保留表。drain 超时返回 `OUTCOME_UNKNOWN` 和剩余 lease 数，不宣称上游工作已停止。撤销会取消仍处于宿主 HTTP 阶段的任务；可能已发出的副作用调用标记 outcome unknown，不盲目重发。
+
+`revoke_revision(plugin_id, revision_id)` 可隔离已加载的旧 revision；`revoke(plugin_id)` 是当前 head 的便捷入口。两者只关闭该 artifact revision，不切换或重放到其他 revision。
+
+## YAML 与模板约束
+
+v1 根对象只允许：
+
+```yaml
+schema: ars.l1.generic-rest-tool/v1
+plugin_id: generic-rest-tool
+input:
+  required: [user_id]
+  properties:
+    user_id: string
+operations:
+  - id: get_user
+    method: GET
+    endpoint: example-api
+    path_template: /v1/users/{{ input.user_id }}
+    query: {}
+    headers:
+      accept: application/json
+    body_template: null
+    secrets: []
+    allowed_statuses: [200]
+    output:
+      id: /data/id
+```
+
+每个 operation 的字段集合必须完全匹配 schema；未知字段、重复 operation、未知输入类型、非法状态码、受限 header、相对 response pointer、混合 secret 位置和 GET/HEAD body secret 均拒绝。输入字段仅允许 string、integer、boolean；调用输入不得含未知 key。
+
+模板只能引用经过大小与深度校验的 JSON 输入。文件、网络、Python 对象、dunder/private 属性、函数调用、集合构造、算术、宏、include/import、动态下标与放大 filter 由 F10 renderer 拒绝。模板输出只进入固定 endpoint 的 path/query/header/body；完整 URL 不在模板能力内。
+
+response mapping 使用 JSON Pointer 子集。仅命名字段离开宿主；缺字段、非法 JSON、非有限数字或非 UTF-8 body 返回 sanitized invalid response。
+
+## Endpoint 与 SSRF
+
+宿主用 `EndpointDefinition(name, base_url, methods)` 建立 allowlist。YAML 只引用 endpoint name，不能声明 origin、完整 URL 或额外 method。请求必须同时匹配 origin、base path 和 method。
+
+每次 URL 校验执行以下步骤：
+
+1. 只接受 http/https，拒绝 userinfo、fragment、反斜杠、控制字符、危险端口语法、encoded path separator、dot segment 与双斜杠路径。
+2. 对目标 hostname 解析全部 DNS 记录；任一记录为 loopback、private、link-local、multicast、reserved、unspecified、metadata 或 IPv4-mapped 私网/loopback 地址即整体拒绝。
+3. DNS 记录先全部校验，再选出一个 IP；连接 URL 使用该 IP literal。原 hostname 仅进入 Host 与 TLS SNI，使证书继续按原 hostname 校验。
+4. 每次逻辑请求只复用本次解析结果；redirect 的每个 hop 重新执行 allowlist、URL 与 DNS 校验，因此不能通过 rebinding 让已进入连接的 hostname 改指向私网。
+5. HTTPX client 使用 `trust_env=False`、`follow_redirects=False`、`retries=0`，环境代理和 SDK 隐式重试不参与目标选择。
+
+HTTP、Host、Content-Length、Transfer-Encoding、代理认证等 hop-by-hop 或连接控制 header 由宿主管理，模板不能覆盖。
+
+## Redirect 与 credential origin
+
+301/302 + POST 转为 GET 并丢弃 body；303 转为 GET（HEAD 保持 HEAD）；307/308 保持 method/body。
+
+默认最多跟随 5 次 redirect，即最多 6 个物理 HTTP 请求。达到上限后停止，不额外发送探测请求。每个 Location 必须恰好一个，并重新进入 SSRF allowlist；循环、超限、畸形 Location 与未登记 origin 分别返回 `too_many_redirects`、`invalid_response` 或 `policy_denied`。
+
+secret 绑定携带唯一允许 origin。初始请求只在精确 origin 注入；一旦 redirect 跨到其他 origin，credential eligibility 永久关闭，后续 hop 即使返回原 origin 也不重新注入。重定向链不自动重放失败请求。
+
+## Secret 边界
+
+secret reference 只能由受信 `SecretProvider` 在单次调用中解析。v1 允许两个位置：
+
+- HTTP header：固定 header name，可配置固定非秘密 prefix；模板不能持有值。
+- JSON body：body 必须是已渲染 JSON object，按固定 string path 写入；GET/HEAD 禁止 body secret。
+
+secret 不进入 YAML、revision payload、public snapshot、input、query、path、argv、环境变量、日志或 audit event。`SecretMaterial.__repr__` 始终脱敏。解析失败只返回 `unavailable`，不附 provider 异常正文。
+
+成功或错误响应在 mapping 前扫描 plaintext、URL/path encoded、form encoded、standard/URL-safe Base64 与 JSON escape 变体。命中任一需返回值或 header 即返回 `secret_reflection`；原 body 与 header 不进入异常、日志或公开结果。这是对已知反射形式的 fail-closed 检查，不是对任意可逆 ciphertext 的完整不可读证明。
+
+## 响应限制
+
+默认与允许下调的硬上限：
+
+| 项目 | 默认 |
+| --- | ---: |
+| request body | 1 MiB |
+| response headers | 64 KiB |
+| raw response body | 8 MiB |
+| decompressed body | 8 MiB |
+| 单次逻辑请求总时间 | 10 s |
+| connect timeout | 3 s |
+
+HTTPX 以 stream 模式读取，raw body 与解压后 body 分别计数；只接受 identity 与单层 gzip。gzip 超限、损坏、截断、尾随数据或未支持的 content-encoding 均拒绝。header 超限、响应 body 超限和总 deadline 超限均在构造公开结果前停止。response 在成功和所有异常路径关闭。
+
+状态码必须精确匹配 operation 的 `allowed_statuses`；2xx 不自动视为允许。redirect 状态先由宿主处理，其他未允许状态返回 `upstream_status`，不反射上游 body。
+
+## 错误分类
+
+| code | 含义 |
+| --- | --- |
+| `invalid_config` | YAML、模板、输出 mapping 或 operation schema 非法 |
+| `invalid_input` | caller input 不符合冻结 schema |
+| `policy_denied` | allowlist 或危险 IP 拒绝 |
+| `invalid_target` | URL/DNS 结构非法 |
+| `too_many_redirects` | 超过固定 hop 上限 |
+| `request_too_large` | rendered request body 超限 |
+| `response_too_large` | 响应 header、raw body 或解压 body 超限 |
+| `timeout` | deadline 超限 |
+| `transport_failure` | 连接、TLS 或读取传输失败 |
+| `unavailable` | renderer、pool、secret provider 或未加载 revision 不可用 |
+| `secret_reflection` | 响应命中 secret 变体 |
+| `invalid_response` | JSON、encoding、redirect 或 pointer 非法 |
+| `upstream_status` | 状态未列入允许集合 |
+| `trust_denied` | 当前 Trust evidence 拒绝或过期 |
+| `revoked` | revision 在调用阶段被撤销 |
+
+所有公开异常消息固定，不包含 URL userinfo、上游响应、provider 异常正文或 secret。非幂等请求在可能已发送后失败时随错误携带 `outcome_unknown=True`；上层只能在协议允许重试且已确认无副作用时重试。
+
+## 连接池
+
+`IsolatedHttpPool` 的 key 至少包含 `(domain, provider, caller)`。每个 key 独立 client、semaphore、keepalive、fault cooldown 和 drain event；一个 key 的连接耗尽或故障不占满其他 key。每池有 `max_partitions`、`max_connections`、`max_keepalive_connections`、`acquire_timeout_seconds` 与 `fault_cooldown_seconds`，超限不无限排队。
+
+`PoolStats` 暴露 in-flight、waiters、faulted；`ExecutorAuditEvent` 是稳定 audit port，只含 request/plugin/operation/revision/trust revision、outcome、redirect count、status 和 error code。audit sink 异常不改变主结果。
+
+pool closing 会先停止该 key 接受新 lease，再等待 active lease 归零和 HTTPX 连接关闭。全局关闭不执行网络 I/O 于全局锁内。
+
+## 回滚
+
+回滚 revision 只改变新调用 desired head：先发布上一个已验证 payload，验证 CAS 与 Trust evidence，再观察新调用。已有 lease 继续固定原 revision，完成、撤销、drain 或对账后才释放。安全撤销与普通回滚分开；不可安全停止的外部副作用不得通过“重新调用旧 revision”修复。
+
+## generic-rest-tool fixture
+
+fixture 位于 `plugins/l1/generic-rest-tool/`：
+
+- `plugin.yaml`：一个 GET operation、固定 endpoint ID、header secret、窄 response mapping。
+- `input.schema.json`：输入契约说明。
+- `config.example.yaml`：不含 secret 的宿主 endpoint 示例。
+- `README.md`：运行边界与未覆盖项。
+
+验证链为 `plugin.yaml -> L1Renderer parse/compile/render -> EgressPolicy -> pinned HTTPX request -> bounded/decompressed response -> JSON Pointer mapping -> McpToolResult`。集成测试用隔离 HTTP transport 断言每次成功读取只发生一次物理请求、secret 不跨 origin、取消后没有遗留传输任务。
+
+## 审计与多实例证据
+
+F11 测试覆盖：
+
+- IP literal/domain、双栈、private/loopback/link-local/multicast/reserved/unspecified、metadata、IPv4-mapped IPv6、userinfo、危险 scheme、encoded path 与 DNS rebinding 形态。
+- 同源 redirect、跨 origin credential 永久剥离、循环/超限、最终 target、畸形与重复 Location。
+- secret header/body 允许位置、非法位置、snapshot/repr/exception 脱敏、响应反射与跨 origin 不传播。
+- request/header/raw/decompressed response 上限、gzip bomb、损坏/尾随 gzip、慢流 timeout 与 HTTP transport failure。
+- `(domain, provider, caller)` 隔离、capacity、wait timeout、closing、故障 cooldown 与不跨分区扩散。
+- expected-head CAS 单赢家、重复/降级、trust 失败保留旧 head、partial runtime 不回落旧 revision、旧 lease drain timeout、release 后完成、撤销 outcome unknown。
+- 双 runtime 共享 CAS 注册表的部分加载与原子可见性；这是同进程 contract 适配，不是跨机器网络分区证据。
+
+## UNCOVERED
+
+- 真实 PostgreSQL/控制面 `AtomicHeadRegistry`、跨节点事件/心跳/readiness 与多机网络分区。
+- 真实 KMS/Vault secret provider、F09 envelope encryption、P03 sender-constrained broker、DPoP/mTLS 和租约恢复。
+- 真实第三方上游认证、生产证书链、企业代理、CDN/hop 拓扑及其响应合同。
+- HTTPX parser 在 application 计数前对单次 header block 的内部缓冲上限；当前实现对已解析 header 建索引后硬拒绝，未宣称 wire-level header parser 上限。
+- gzip 以外压缩编码、流式 client response 和 L1 stream；v1 固定为有界单请求/有限 redirect，不使用长流。
+- Linux namespace、生产网络隔离与真实 multinode 环境的 F11 executor 侧证据；renderer 的 Linux 隔离由 F10 单独验收。
+- 正式 MCP facade 绑定、OpenAPI/CLI 和真实 UI；本轮仅交付 typed runtime envelope。

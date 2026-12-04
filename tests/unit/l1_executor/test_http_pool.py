@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import asyncio
+
+import httpx
+import pytest
+
+from ars.plugin_runtime.egress_policy import EgressError, PoolKey, PoolLimits
+from ars.plugin_runtime.egress_policy.pool import IsolatedHttpPool
+
+
+def factory(created: list[httpx.AsyncClient]):
+    def make(key: PoolKey, limits: PoolLimits) -> httpx.AsyncClient:
+        del key, limits
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200))
+        )
+        created.append(client)
+        return client
+
+    return make
+
+
+@pytest.mark.asyncio
+async def test_partitions_capacity_timeout_and_release() -> None:
+    created: list[httpx.AsyncClient] = []
+    subject = IsolatedHttpPool(
+        PoolLimits(max_connections=1, max_keepalive_connections=0, acquire_timeout_seconds=0.01),
+        client_factory=factory(created),
+    )
+    a = PoolKey("mcp", "provider", "caller-a")
+    b = PoolKey("mcp", "provider", "caller-b")
+    lease = await subject.acquire(a)
+    assert subject.stats(a).in_flight == 1
+    waiter = asyncio.create_task(subject.acquire(a))
+    await asyncio.sleep(0)
+    assert subject.stats(a).waiters == 1
+    with pytest.raises(EgressError, match="unavailable"):
+        await waiter
+    other = await subject.acquire(b)
+    assert created[0] is not created[1]
+    await lease.report_success()
+    await lease.release()
+    await lease.release()
+    await other.release()
+    await other.report_failure()
+    await other.report_success()
+    await subject.close()
+    await subject.close()
+    assert all(client.is_closed for client in created)
+    with pytest.raises(EgressError, match="unavailable"):
+        await subject.acquire(a)
+
+
+@pytest.mark.asyncio
+async def test_fault_is_isolated_and_expires() -> None:
+    created: list[httpx.AsyncClient] = []
+    subject = IsolatedHttpPool(
+        PoolLimits(fault_cooldown_seconds=0.01),
+        client_factory=factory(created),
+    )
+    a = PoolKey("mcp", "provider", "caller-a")
+    b = PoolKey("mcp", "provider", "caller-b")
+    lease = await subject.acquire(a)
+    await lease.report_failure()
+    assert subject.stats(a).faulted
+    assert not subject.stats(b).faulted
+    with pytest.raises(EgressError):
+        await subject.acquire(a)
+    other = await subject.acquire(b)
+    await other.release()
+    await lease.release()
+    await asyncio.sleep(0.02)
+    assert not subject.stats(a).faulted
+    fresh = await subject.acquire(a)
+    await fresh.release()
+    await subject.close()
+
+
+@pytest.mark.asyncio
+async def test_close_waits_for_active_lease_and_unknown_key_is_noop() -> None:
+    created: list[httpx.AsyncClient] = []
+    subject = IsolatedHttpPool(client_factory=factory(created))
+    key = PoolKey("mcp", "provider", "caller")
+    unknown = PoolKey("mcp", "provider", "unknown")
+    await subject.close_pool(unknown)
+    lease = await subject.acquire(key)
+    closing = asyncio.create_task(subject.close())
+    await asyncio.sleep(0)
+    assert not closing.done()
+    await lease.release()
+    await closing
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_releases_capacity_counter() -> None:
+    created: list[httpx.AsyncClient] = []
+    subject = IsolatedHttpPool(
+        PoolLimits(max_connections=1, max_keepalive_connections=0),
+        client_factory=factory(created),
+    )
+    key = PoolKey("mcp", "provider", "caller")
+    lease = await subject.acquire(key)
+    waiter = asyncio.create_task(subject.acquire(key))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert subject.stats(key).waiters == 0
+    await lease.release()
+    await subject.close_pool(key)
+    await subject.close()
+
+
+@pytest.mark.asyncio
+async def test_default_client_context_two_leases_and_unknown_observations() -> None:
+    subject = IsolatedHttpPool(
+        PoolLimits(max_connections=2, max_keepalive_connections=1),
+    )
+    key = PoolKey("mcp", "provider", "caller")
+    unknown = PoolKey("mcp", "provider", "unknown")
+    await subject.report_failure(unknown)
+    await subject.report_success(unknown)
+    assert subject.stats(unknown).in_flight == 0
+    first = await subject.acquire(key)
+    second = await subject.acquire(key)
+    async with first:
+        pass
+    assert not subject.stats(key).faulted
+    await second.release()
+    await subject.close_pool(key)
+    await subject.close()
+
+
+@pytest.mark.asyncio
+async def test_close_all_and_close_pool_race_observe_removed_state() -> None:
+    created: list[httpx.AsyncClient] = []
+    subject = IsolatedHttpPool(client_factory=factory(created))
+    key = PoolKey("mcp", "provider", "caller")
+    lease = await subject.acquire(key)
+    closing_pool = asyncio.create_task(subject.close_pool(key))
+    closing_all = asyncio.create_task(subject.close())
+    while not subject._states[key].closing:
+        await asyncio.sleep(0)
+    with pytest.raises(EgressError):
+        await subject.acquire(key)
+    await lease.release()
+    await asyncio.gather(closing_pool, closing_all)
+
+
+@pytest.mark.asyncio
+async def test_closing_partition_rejects_new_leases() -> None:
+    created: list[httpx.AsyncClient] = []
+    subject = IsolatedHttpPool(client_factory=factory(created))
+    key = PoolKey("mcp", "provider", "caller")
+    lease = await subject.acquire(key)
+    closing = asyncio.create_task(subject.close_pool(key))
+    while not subject._states[key].closing:
+        await asyncio.sleep(0)
+    with pytest.raises(EgressError):
+        await subject.acquire(key)
+    await lease.release()
+    await closing
+
+
+@pytest.mark.asyncio
+async def test_partition_count_is_bounded_and_freed_by_close() -> None:
+    created: list[httpx.AsyncClient] = []
+    subject = IsolatedHttpPool(
+        PoolLimits(max_partitions=1),
+        client_factory=factory(created),
+    )
+    first = PoolKey("mcp", "provider", "caller-a")
+    second = PoolKey("mcp", "provider", "caller-b")
+    lease = await subject.acquire(first)
+    with pytest.raises(EgressError):
+        await subject.acquire(second)
+    await lease.release()
+    await subject.close_pool(first)
+    replacement = await subject.acquire(second)
+    await replacement.release()
+    await subject.close()
