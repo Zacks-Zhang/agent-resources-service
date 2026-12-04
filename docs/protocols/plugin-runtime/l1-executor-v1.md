@@ -209,7 +209,7 @@ HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可
 
 非预期异常统一映射为 `unavailable`；若发生在副作用请求可能已离开宿主之后，公开错误与 audit 都使用 `outcome_unknown`，两者不得不一致。
 
-`total_timeout_seconds` 从 executor invocation 入口统一计时，revision acquire、renderer、DNS 全部解析、secret provider、TrustGateway、pool acquire、redirect revalidation、HTTP send 与 audit emit 共享同一 deadline；单个阶段没有额外的不受限等待。
+`total_timeout_seconds` 从 executor invocation 入口统一计时，revision acquire、renderer、DNS 全部解析、secret provider、TrustGateway、pool acquire、redirect revalidation 与 HTTP send 共享同一 deadline；单个阶段没有额外的不受限等待。
 
 ## 连接池
 
@@ -221,7 +221,7 @@ HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可
 
 semaphore acquire 的 timeout/cancel 路径显式记录是否已获得 permit，并在异常返回前返还；取消发生在 permit 转移之后时也不会缩小 partition 容量。
 
-`PoolStats` 暴露 in-flight、waiters、faulted；`ExecutorAuditEvent` 是稳定 audit port，只含 request/plugin/operation/revision/trust revision、outcome、redirect count、status 和 error code。executor 在 audit 前先释放 revision lease；audit emit 受同一 invocation deadline 约束，sink 慢、异常或超时不改变主结果。
+`PoolStats` 暴露 in-flight、waiters、faulted；`ExecutorAuditEvent` 是稳定 audit port，只含 request/plugin/operation/revision/trust revision、outcome、redirect count、status 和 error code。executor 在 audit 前先释放 revision lease；audit emit 在后台执行，最多保留 32 个待处理任务，每个任务最多 0.1 秒，满载时丢弃新 audit，sink 慢、异常或超时不阻塞也不改变主结果。
 
 pool closing 会先停止该 key 接受新 lease，再等待 active lease 归零和 HTTPX 连接关闭。关闭结束时只移除本次开始时持有的同一 state 实例；延迟的旧 closer 不得移除同 key 后续重建的 partition。全局关闭不执行网络 I/O 于全局锁内。
 

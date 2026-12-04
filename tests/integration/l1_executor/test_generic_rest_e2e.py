@@ -52,6 +52,8 @@ _EXPECTED_CROSS_ORIGIN_REQUESTS = 2
 _EXPECTED_AUDITED_REDIRECTS = 5
 _EXPECTED_REDIRECT_STATUS_REQUESTS = 2
 _SECOND_HOP_SEND = 2
+_AUDIT_RESPONSE_BOUND_SECONDS = 0.8
+_MAX_AUDIT_QUEUE = 32
 _REDIRECT_STATUS = 307
 _UPSTREAM_UNAVAILABLE = 503
 POST_MANIFEST = """schema: ars.l1.generic-rest-tool/v1
@@ -336,6 +338,7 @@ async def test_redirect_limit_and_current_trust_denial_stop_before_extra_request
                 context=context(),
             )
         assert raised.value.code is ExecutorErrorCode.TOO_MANY_REDIRECTS
+        await executor.audit_idle()
         assert audit.events[-1].redirects == _EXPECTED_AUDITED_REDIRECTS
         assert audit.events[-1].response_status == _REDIRECT_STATUS
     assert count == _EXPECTED_REDIRECT_REQUESTS
@@ -354,6 +357,7 @@ async def test_redirect_limit_and_current_trust_denial_stop_before_extra_request
                 context=context(),
             )
         assert denied.value.code is ExecutorErrorCode.TRUST_DENIED
+        await executor.audit_idle()
         assert audit.events[-1].outcome == "failed"
     assert count == 0
 
@@ -488,6 +492,7 @@ async def test_unexpected_post_response_failure_preserves_outcome_unknown(monkey
                 input_value={"item_id": "a-1"},
                 context=context(),
             )
+        await executor.audit_idle()
     assert failed.value.code is ExecutorErrorCode.UNAVAILABLE
     assert failed.value.outcome_unknown
     assert audit.events[-1].outcome == "outcome_unknown"
@@ -641,6 +646,7 @@ async def test_http_status_body_and_redirect_contract_failures_are_classified() 
                 input_value={"user_id": "u-1", "include": "profile"},
                 context=context(),
             )
+        await executor.audit_idle()
     assert status_error.value.code is ExecutorErrorCode.UPSTREAM_STATUS
     assert "private upstream body" not in str(status_error.value)
     assert audit.events[-1].redirects == 0
@@ -768,6 +774,7 @@ async def test_pool_deadline_and_capacity_failures_audit_as_failed_not_unknown()
                     context=near_deadline,
                 )
             assert deadline_error.value.code is ExecutorErrorCode.TIMEOUT
+            await executor.audit_idle()
             assert audit.events[-1].outcome == "failed"
             assert audit.events[-1].error_code is ExecutorErrorCode.TIMEOUT
         finally:
@@ -785,6 +792,7 @@ async def test_pool_deadline_and_capacity_failures_audit_as_failed_not_unknown()
                     context=context(),
                 )
             assert capacity_error.value.code is ExecutorErrorCode.UNAVAILABLE
+            await executor.audit_idle()
             assert audit.events[-1].outcome == "failed"
         finally:
             for lease in exhausted:
@@ -1057,6 +1065,7 @@ async def test_hanging_audit_is_bounded_and_does_not_change_result() -> None:
     limits = EgressLimits(total_timeout_seconds=1)
     async with harness(handler, limits=limits) as (executor, trust, _, _):
         executor.services = ExecutorServices(trust, Secrets(), HangingAudit())
+        started_at = asyncio.get_running_loop().time()
         result = await asyncio.wait_for(
             executor.invoke(
                 plugin_id="generic-rest-tool",
@@ -1066,8 +1075,46 @@ async def test_hanging_audit_is_bounded_and_does_not_change_result() -> None:
             ),
             2,
         )
+        await asyncio.wait_for(started.wait(), 0.5)
+        assert asyncio.get_running_loop().time() - started_at < _AUDIT_RESPONSE_BOUND_SECONDS
+        await executor.audit_idle()
     assert started.is_set()
     assert result.structured_content == {"id": "u-1", "name": "Ada"}
+
+
+@pytest.mark.asyncio
+async def test_audit_queue_is_bounded_and_reaps_cancelled_tasks() -> None:
+    class HangingAudit:
+        async def emit(self, event) -> None:
+            del event
+            await asyncio.Event().wait()
+
+    async with harness(lambda request: httpx.Response(200)) as (executor, trust, router, _):
+        await executor.audit_idle()
+        executor.services = ExecutorServices(trust, Secrets(), HangingAudit())
+        lease = await router.acquire("generic-rest-tool")
+        details = executor_support.AuditDetails(
+            plugin_id="generic-rest-tool",
+            operation_id="get_user",
+            outcome="success",
+            redirects=0,
+            response_status=200,
+            error_code=None,
+        )
+        for _ in range(_MAX_AUDIT_QUEUE + 1):
+            executor._audit(context=context(), lease=lease, details=details)
+        assert executor._audit_pending == _MAX_AUDIT_QUEUE
+        await lease.release()
+        await executor.audit_idle()
+
+        cancelled = asyncio.create_task(asyncio.sleep(10))
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        executor._audit_pending = 1
+        executor._audit_tasks.add(cancelled)
+        executor._finish_audit(cancelled)
+        assert executor._audit_pending == 0
 
 
 @pytest.mark.asyncio
@@ -1115,6 +1162,7 @@ async def test_renderer_failure_and_revocation_before_send_are_stable(monkeypatc
             )
         assert revoked.value.code is ExecutorErrorCode.REVOKED
         assert not revoked.value.outcome_unknown
+        await executor.audit_idle()
         assert audit.events[-1].outcome == "failed"
 
     def ok_post(request: httpx.Request) -> httpx.Response:
@@ -1139,6 +1187,7 @@ async def test_renderer_failure_and_revocation_before_send_are_stable(monkeypatc
             )
         assert post_response_revoke.value.code is ExecutorErrorCode.REVOKED
         assert post_response_revoke.value.outcome_unknown
+        await executor.audit_idle()
         assert audit.events[-1].outcome == "outcome_unknown"
 
 
@@ -1166,6 +1215,7 @@ async def test_non_absolute_rendered_path_is_invalid_target_without_network() ->
                 input_value={"user_id": "u-1", "include": "profile"},
                 context=context(),
             )
+        await executor.audit_idle()
     assert invalid.value.code is ExecutorErrorCode.INVALID_TARGET
     assert calls == 0
     assert audit.events[-1].outcome == "failed"
@@ -1301,6 +1351,7 @@ async def test_local_request_failure_does_not_poison_partition() -> None:
                 )
             assert oversized.value.code is ExecutorErrorCode.REQUEST_TOO_LARGE
             assert not oversized.value.outcome_unknown
+            await executor.audit_idle()
             assert audit.events[-1].outcome == "failed"
         assert not pool.stats(key).faulted
     assert calls == 0
@@ -1336,6 +1387,7 @@ async def test_revocation_before_transport_entry_is_not_outcome_unknown(monkeypa
         await router.revoke("generic-rest-tool")
         with pytest.raises(ExecutorError) as revoked:
             await task
+        await executor.audit_idle()
     assert revoked.value.code is ExecutorErrorCode.REVOKED
     assert not revoked.value.outcome_unknown
     assert audit.events[-1].outcome == "failed"

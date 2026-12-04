@@ -31,6 +31,8 @@ from .models import (
 )
 
 _SEE_OTHER = 303
+_MAX_PENDING_AUDITS = 32
+_AUDIT_EMIT_TIMEOUT_SECONDS = 0.1
 
 
 class L1Executor:
@@ -46,6 +48,8 @@ class L1Executor:
         self.router = router
         self.services = services
         self.egress = egress
+        self._audit_tasks: set[asyncio.Task[None]] = set()
+        self._audit_pending = 0
 
     async def invoke(
         self,
@@ -79,7 +83,7 @@ class L1Executor:
             )
         except ExecutorError as error:
             await lease.release()
-            await self._audit(
+            self._audit(
                 context=context,
                 lease=lease,
                 details=support.AuditDetails(
@@ -94,12 +98,11 @@ class L1Executor:
                     response_status=progress.response_status,
                     error_code=error.code,
                 ),
-                deadline=deadline,
             )
             raise
         except Exception:
             await lease.release()
-            await self._audit(
+            self._audit(
                 context=context,
                 lease=lease,
                 details=support.AuditDetails(
@@ -114,7 +117,6 @@ class L1Executor:
                     response_status=progress.response_status,
                     error_code=ExecutorErrorCode.UNAVAILABLE,
                 ),
-                deadline=deadline,
             )
             raise ExecutorError(
                 ExecutorErrorCode.UNAVAILABLE,
@@ -122,7 +124,7 @@ class L1Executor:
             ) from None
         else:
             await lease.release()
-            await self._audit(
+            self._audit(
                 context=context,
                 lease=lease,
                 details=support.AuditDetails(
@@ -133,20 +135,20 @@ class L1Executor:
                     response_status=progress.response_status,
                     error_code=None,
                 ),
-                deadline=deadline,
             )
             return result
         finally:
             await lease.release()
 
-    async def _audit(
+    def _audit(
         self,
         *,
         context: ToolInvocationContext,
         lease,
         details: support.AuditDetails,
-        deadline: float,
     ) -> None:
+        if self._audit_pending >= _MAX_PENDING_AUDITS:
+            return
         event = ExecutorAuditEvent(
             request_id=context.request_id,
             plugin_id=details.plugin_id,
@@ -158,8 +160,24 @@ class L1Executor:
             response_status=details.response_status,
             error_code=details.error_code,
         )
+        self._audit_pending += 1
+        task = asyncio.create_task(self._emit_audit(event))
+        self._audit_tasks.add(task)
+        task.add_done_callback(self._finish_audit)
+
+    def _finish_audit(self, task: asyncio.Task[None]) -> None:
+        self._audit_tasks.discard(task)
+        self._audit_pending -= 1
+        if not task.cancelled():
+            task.exception()
+
+    async def audit_idle(self) -> None:
+        if self._audit_tasks:
+            await asyncio.gather(*tuple(self._audit_tasks), return_exceptions=True)
+
+    async def _emit_audit(self, event: ExecutorAuditEvent) -> None:
         try:
-            async with asyncio.timeout_at(deadline):
+            async with asyncio.timeout(_AUDIT_EMIT_TIMEOUT_SECONDS):
                 await self.services.audit.emit(event)
         except Exception:
             return
