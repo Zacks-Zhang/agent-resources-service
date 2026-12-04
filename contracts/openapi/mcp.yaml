@@ -1,0 +1,478 @@
+openapi: 3.1.0
+info:
+  title: ARS MCP Capability View Control Plane
+  version: 1.0.0
+  description: |
+    MCP 能力视图控制面的管理/诊断 API。所有 caller 端点按
+    (tenant_id, caller_id, workspace_id) 的 CallerScope/RLS 读取；跨 caller 访问
+    与资源不存在返回相同的不可区分结果。普通 MCP 客户端不能 pin 任意 snapshot
+    执行新调用；请求级授权过滤属于后续切片。
+servers:
+  - url: /
+security:
+  - callerScope: []
+paths:
+  /api/v1/callers/{caller_id}/mcp/workspaces/{workspace_id}/capability-snapshots:refresh:
+    post:
+      tags: [mcp-capability-view]
+      operationId: refreshCapabilitySnapshot
+      summary: 触发一次 snapshot 刷新（长刷新返回 202）
+      description: |
+        服务端执行发现、目录校验、mapping 身份派生与签名，并在 head 行锁内以最新
+        控制事实重算完整 overlay 后 CAS 发布。请求不接受任何客户端可用性结论。
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/WorkspaceId'
+        - name: If-Match
+          in: header
+          required: false
+          schema: { type: string }
+          description: "<snapshot_revision>:<overlay_revision>:<head_epoch>"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '202':
+          description: 已受理；Location 指向刷新任务
+          headers:
+            Location:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RefreshAccepted' }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/callers/{caller_id}/mcp/workspaces/{workspace_id}/capability-view/head:
+    get:
+      tags: [mcp-capability-view]
+      operationId: readCapabilityViewHead
+      summary: 读取唯一 head、摘要、控制事实 revision 与签名 key 状态
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/WorkspaceId'
+      responses:
+        '200':
+          description: 当前组合视图 head
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Head' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/callers/{caller_id}/mcp/workspaces/{workspace_id}/capability-view/{snapshot_revision}/{overlay_revision}:
+    get:
+      tags: [mcp-capability-view]
+      operationId: readCapabilityView
+      summary: 读取固定 snapshot/overlay 组合的 mapping 与路由状态
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/WorkspaceId'
+        - $ref: '#/components/parameters/SnapshotRevision'
+        - $ref: '#/components/parameters/OverlayRevision'
+      responses:
+        '200':
+          description: 固定组合视图
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/View' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/mcp/capability-view-signing-keys/{key_id}:revoke:
+    post:
+      tags: [mcp-capability-view]
+      operationId: revokeSigningKey
+      summary: 撤销签名 key（不可逆）
+      description: |
+        key 状态写入与签名 key 事件在同一 PostgreSQL 事务提交；REVOKED 提交即
+        全部验签结论失效的线性化点。已撤销的 key 再次撤销返回 409。
+      parameters:
+        - $ref: '#/components/parameters/KeyId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RevokeKeyRequest' }
+      responses:
+        '200':
+          description: 撤销后的 key 与事件
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RevokeKeyResponse' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/mcp/capability-view-signing-keys/{key_id}/events:replay:
+    get:
+      tags: [mcp-capability-view]
+      operationId: replaySigningKeyEvents
+      summary: 按 revision 重放签名 key 事件
+      description: |
+        返回大于 after_revision 的连续事件；缺口返回 409 key_event_gap，重复与
+        迟到事件由消费方忽略，游标由消费方持久化。
+      parameters:
+        - $ref: '#/components/parameters/KeyId'
+        - name: after_revision
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+      responses:
+        '200':
+          description: 事件与下一页游标
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Replay' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/mcp/capability-view-refresh-tasks/{task_id}:
+    get:
+      tags: [mcp-capability-view]
+      operationId: readRefreshTask
+      summary: 读取刷新任务状态
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - name: workspace_id
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/Identifier' }
+      responses:
+        '200':
+          description: 刷新任务
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RefreshTask' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/callers/{caller_id}/mcp/workspaces/{workspace_id}/bindings:
+    put:
+      tags: [mcp-capability-view]
+      operationId: replaceWorkspaceBindings
+      summary: 替换 workspace 绑定与视图配置 revision（管理端）
+      description: |
+        为刷新锁内的 source_set_digest 复核提供持久配置；配置变化会使旧候选失效。
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/WorkspaceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BindingsRequest' }
+      responses:
+        '200':
+          description: 已写入的绑定数量
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BindingsResponse' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/InvalidRequest'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  securitySchemes:
+    callerScope:
+      type: apiKey
+      in: header
+      name: X-ARS-Caller-Scope
+      description: |
+        v1.<b64url(payload)>.<b64url(hmac_sha256)>；payload 为
+        {"tenant_id","caller_id","scopes":[...],"exp"}。生产签发属 Foundation/G02。
+  parameters:
+    CallerId:
+      name: caller_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Identifier' }
+    WorkspaceId:
+      name: workspace_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Identifier' }
+    KeyId:
+      name: key_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Identifier' }
+    TaskId:
+      name: task_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Identifier' }
+    SnapshotRevision:
+      name: snapshot_revision
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+    OverlayRevision:
+      name: overlay_revision
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+  schemas:
+    Identifier:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
+    Digest:
+      type: string
+      pattern: '^sha256:[0-9a-f]{64}$'
+    ExpectedBase:
+      type: object
+      required: [head_epoch, snapshot_revision, overlay_revision]
+      properties:
+        head_epoch: { type: integer, minimum: 0 }
+        snapshot_revision: { type: integer, minimum: 0 }
+        overlay_revision: { type: integer, minimum: 0 }
+    RefreshRequest:
+      type: object
+      description: 只接受 expected_base；可用性字段会被 400 拒绝。
+      properties:
+        expected_base: { $ref: '#/components/schemas/ExpectedBase' }
+    RefreshAccepted:
+      type: object
+      required: [task_id, status]
+      properties:
+        task_id: { type: string }
+        status: { type: string, enum: [queued] }
+    Problem:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+    SigningKeyState:
+      type: string
+      enum: [ACTIVE, RETIRING, REVOKED]
+    ControlFacts:
+      type: object
+      required: [binding_control_revisions, trust_view_revision, health_revision]
+      properties:
+        binding_control_revisions:
+          type: object
+          additionalProperties: { type: integer, minimum: 0 }
+        trust_view_revision: { type: integer, minimum: 0 }
+        health_revision: { type: integer, minimum: 0 }
+    SigningKeyView:
+      type: object
+      required: [key_id, key_revision, state]
+      properties:
+        key_id: { type: string }
+        key_revision: { type: integer, minimum: 1 }
+        state: { $ref: '#/components/schemas/SigningKeyState' }
+    Head:
+      type: object
+      required:
+        [head_epoch, snapshot_revision, snapshot_digest, overlay_revision, overlay_digest,
+         basis_digest, control_facts, signing_key, signature_valid, usable]
+      properties:
+        head_epoch: { type: integer, minimum: 1 }
+        snapshot_revision: { type: integer, minimum: 1 }
+        snapshot_digest: { $ref: '#/components/schemas/Digest' }
+        overlay_revision: { type: integer, minimum: 1 }
+        overlay_digest: { $ref: '#/components/schemas/Digest' }
+        basis_digest: { $ref: '#/components/schemas/Digest' }
+        control_facts: { $ref: '#/components/schemas/ControlFacts' }
+        signing_key: { $ref: '#/components/schemas/SigningKeyView' }
+        signature_valid: { type: boolean }
+        usable: { type: boolean }
+    Route:
+      type: object
+      required:
+        [available, reason, binding_control_revision, trust_view_revision, health_revision,
+         observed_at]
+      properties:
+        available: { type: boolean }
+        reason:
+          type: [string, 'null']
+          enum:
+            [unbound, disabled, binding_revision_missing, upstream_unavailable,
+             trust_revoked, trust_view_stale, state_unknown, null]
+        binding_control_revision: { type: integer, minimum: 0 }
+        trust_view_revision: { type: integer, minimum: 0 }
+        health_revision: { type: integer, minimum: 0 }
+        observed_at: { type: string, format: date-time }
+        retry_after: { type: [string, 'null'], format: date-time }
+    Mapping:
+      type: object
+      required: [mapping_id, capability_kind, public_name, route, upstream_locator]
+      properties:
+        mapping_id: { type: string, format: uuid }
+        capability_kind:
+          type: string
+          enum: [tool, resource, resource_template, prompt, extension]
+        public_name: { type: string }
+        route: { $ref: '#/components/schemas/Route' }
+        upstream_locator:
+          type: [string, 'null']
+          description: 仅 mcp:admin 作用域返回。
+    View:
+      type: object
+      required:
+        [snapshot_revision, overlay_revision, snapshot_digest, overlay_digest,
+         basis_digest, mapping_count, mappings]
+      properties:
+        snapshot_revision: { type: integer, minimum: 1 }
+        overlay_revision: { type: integer, minimum: 1 }
+        snapshot_digest: { $ref: '#/components/schemas/Digest' }
+        overlay_digest: { $ref: '#/components/schemas/Digest' }
+        basis_digest: { $ref: '#/components/schemas/Digest' }
+        mapping_count: { type: integer, minimum: 0 }
+        mappings:
+          type: array
+          items: { $ref: '#/components/schemas/Mapping' }
+    RevokeKeyRequest:
+      type: object
+      required: [reason, evidence_ref]
+      properties:
+        reason: { type: string, minLength: 1 }
+        evidence_ref: { type: string, minLength: 1 }
+        revocation_id: { type: [string, 'null'] }
+    RevokeKeyResponse:
+      type: object
+      required: [key_id, key_revision, state, event_id]
+      properties:
+        key_id: { type: string }
+        key_revision: { type: integer, minimum: 1 }
+        state: { type: string, enum: [REVOKED] }
+        event_id: { type: string }
+    KeyEvent:
+      type: object
+      required: [event_id, key_revision, state, effective_at, reason, evidence_ref]
+      properties:
+        event_id: { type: string }
+        key_revision: { type: integer, minimum: 1 }
+        state: { $ref: '#/components/schemas/SigningKeyState' }
+        effective_at: { type: string, format: date-time }
+        revocation_id: { type: [string, 'null'] }
+        reason: { type: string }
+        evidence_ref: { type: string }
+    Replay:
+      type: object
+      required: [key_id, events, next_after_revision]
+      properties:
+        key_id: { type: string }
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/KeyEvent' }
+        next_after_revision: { type: integer, minimum: 0 }
+    RefreshTask:
+      type: object
+      required: [task_id, status]
+      properties:
+        task_id: { type: string }
+        status: { type: string, enum: [queued, running, succeeded, failed] }
+        snapshot_revision: { type: [integer, 'null'], minimum: 1 }
+        error_code: { type: [string, 'null'] }
+    Binding:
+      type: object
+      required: [binding_id, binding_revision, source_type]
+      properties:
+        binding_id: { type: string, minLength: 1 }
+        binding_revision: { type: string, minLength: 1 }
+        source_type: { type: string, enum: [upstream_server, domain_facade] }
+        facade_contract_revision: { type: [string, 'null'] }
+    BindingsRequest:
+      type: object
+      required: [bindings, exposure_config_revision, alias_config_revision]
+      properties:
+        bindings:
+          type: array
+          items: { $ref: '#/components/schemas/Binding' }
+        exposure_config_revision: { type: integer, minimum: 0 }
+        alias_config_revision: { type: integer, minimum: 0 }
+    BindingsResponse:
+      type: object
+      required: [binding_count]
+      properties:
+        binding_count: { type: integer, minimum: 0 }
+  responses:
+    BadRequest:
+      description: 请求不满足契约（如可用性字段、无效 If-Match）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: 缺失或无效的 caller scope 令牌
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: 令牌缺少所需 scope
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: 资源不存在或跨 caller 访问（不可区分）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: CAS 失败、视图已变化或 key 事件缺口
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    InvalidRequest:
+      description: 请求体无效
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unavailable:
+      description: 控制面或 caller scope 校验不可用（fail closed）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }

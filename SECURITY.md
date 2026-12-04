@@ -25,3 +25,11 @@ L1 只加载管理员审核的声明式 YAML，并在 F10 可杀死 renderer 中
 审计 emit 在后台有界执行，最多保留 32 个待处理任务，每个任务最多 0.1 秒；满载时丢弃新 audit，sink 慢、异常或超时不阻塞主结果。当前不提供 dropped 计数器，不能把审计无丢失作为保证；需要可靠审计事实的部署应使用外部持久审计通道并监测审计队列。
 
 安全报告应包含受影响 revision/操作、endpoint allowlist 与 redirect 形态、DNS 答案、secret 注入位置、响应 size/encoding，以及是否已发生上游副作用。请勿提交真实 credential、完整 secret-bearing request 或未脱敏上游响应。F11 的 `SecretProvider` 与 `InMemoryAtomicHeadRegistry` 是可替换端口和测试适配；真实 KMS/Vault、sender-constrained broker、生产 CAS 存储和第三方上游合同必须按 F09/P03/部署验收。
+
+## MCP 管理 API 的 CallerScope 令牌信任边界
+
+MCP 能力视图管理/诊断 API 使用 `X-ARS-Caller-Scope` 对称令牌认证调用方作用域：`v1.<b64url(payload)>.<b64url(HMAC-SHA256)>`，payload 含 `tenant_id`、`caller_id`、`scopes` 与 `exp`。验证密钥只来自环境变量 `ARS_CALLER_SCOPE_HMAC_KEY`（至少 32 字节）；缺失或过短时服务返回 503 `caller_scope_unavailable` 并 fail closed，不存在默认密钥。
+
+持有该对称密钥的任何进程都可以签发任意 tenant/caller/scope（包括 `mcp:platform-admin`），因此密钥等同于调用方身份与全局签名 key 撤销权限的根凭证。密钥泄露意味着攻击者可冒充任意 caller、读取其 RLS 可见数据并撤销全局 capability-view 签名 key。令牌没有 `iss`/`aud`/`jti`/`iat`/`nbf`，也不能在 `exp` 前撤销。
+
+该令牌只做 caller 级认证与 RLS 作用域设置，不替代请求级 ACL/ABAC、actor 授权或 Foundation 身份；`mcp:platform-admin` 仅用于全局签名 key 的撤销与事件重放，租户管理员不能撤销全局 key。生产签发、轮换、撤销与密钥管理（KMS/HSM、每环境独立密钥、轮换与泄露处置）属于 Foundation/G02，当前为 UNCOVERED；在接入生产身份前不得把该密钥交给外部客户端或跨服务共享。

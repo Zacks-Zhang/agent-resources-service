@@ -1,0 +1,63 @@
+# MCP 能力视图控制面
+
+本文说明 G01 切片交付的控制面协议：不可变能力目录、AliasMap、路由就绪 overlay、唯一 head 的原子发布与 CAS、签名 key 的版本化信任与撤销闭环，以及管理/诊断 API。权威设计见 [agent-resources-service-design.md](../../agent-resources-service-design.md) 第 5.2 节；机器可读接口见 [contracts/openapi/mcp.yaml](../../../contracts/openapi/mcp.yaml)。
+
+本切片不交付北向原生 MCP endpoint、请求级授权过滤、McpCall/McpTask 与真实上游发现协议。发现能力通过可注入端口提供，测试使用 fake；请求级 ACL/ABAC 与 authorize_mapping 属于后续切片。
+
+## 公开模型与不变量
+
+- `McpCapabilitySnapshot`：workspace 内单调递增的不可变目录 revision，保存 `snapshot_digest`、`alias_map_digest`、`source_set_digest`、`signing_key_id/revision` 与 `view_signature`。snapshot 不保存 enabled、授权、健康或 trust 等动态状态。
+- `McpCapabilityMapping`：属于某个 snapshot 的不可变映射行。`mapping_id = UUIDv5(workspace namespace, JCS({source_type, binding_id, capability_kind, original_locator}))`，刻意排除 snapshot_revision、binding_revision 与 public alias，因此同源同能力的刷新与 provider revision 升级保持稳定；upstream locator 改变才生成新 ID。JCS 复用 `ars.contracts.canonicalization.canonical_bytes`。
+- `McpAliasMapEntry`：随 snapshot 原子发布的不可变双向行。同一 workspace/snapshot 内源侧唯一键为 `(binding_id, capability_kind, original_locator)`，public 暴露唯一键为 `(capability_kind, public name/URI)`。不同 binding 的同名原始 locator 可并存但必须映射到不同 public alias；任何冲突拒绝整次发布，且不改写旧字节或 head。
+- `McpMappingMigration`：仅在 upstream locator 改变或绑定替换等无法保持派生身份时显式记录 from -> to、原因、审批证据与生效 snapshot。判定按 mapping 身份集合：旧 mapping 消失且同 binding/kind 出现新 mapping 才配对；新增能力不记录迁移；多能力 binding 的 locator 改变逐条配对记录。`approval_evidence` 只来自显式刷新证据，未提供时留空，不自动填写。新 mapping 的动态状态按当前控制事实重算，不因 public alias 相同继承 available。
+- `McpRouteAvailabilityOverlay`：绑定一个 snapshot revision，按 `(workspace_id, snapshot_revision, overlay_revision)` 发布；`overlay_revision` 在 workspace 内单调。保存 `overlay_digest`、`basis_digest` 与 `mapping_count`，且每个 mapping 必须有一行显式 available/unavailable 与原因。缺失行、重复行或计数不符都是发布错误；控制事实缺失、trust view 过期或健康未知一律 unavailable。
+- `McpCapabilityViewHead`：每个 workspace 唯一的当前指针，保存 `head_epoch`、snapshot/overlay revision 与 digest、`basis_digest`。任何发布只更新这一行。
+
+读取路径按行重算信任：`open_capability_view` 从加载的 mapping 行重算 `snapshot_digest`、从 AliasMap 行重算 `alias_map_digest`，调用 overlay 完整性校验并比较 `head.snapshot_digest`、`head.overlay_digest`、`head.basis_digest` 与 overlay 行。JWS 验签覆盖重算后的 digest；只有行等于已签名摘要时才返回 `signature_valid=true`，任何不匹配都 fail closed。
+
+## 管理与诊断 API
+
+所有端点要求 `X-ARS-Caller-Scope` 令牌，格式为 `v1.<b64url(payload)>.<b64url(hmac_sha256)>`，payload 含 `tenant_id`、`caller_id`、`scopes` 与 `exp`。caller 端点需要 `mcp:caller`；bindings 端点需要 `mcp:caller` + `mcp:admin`；签名 key 的撤销与事件重放作用于全局信任事实，需要平台级 `mcp:platform-admin`，租户管理员不能撤销全局 key。路径 `caller_id` 必须等于令牌 `caller_id`，否则与资源不存在返回相同的 404。令牌缺失、无效或过期返回 401；缺少 scope 返回 403；密钥未配置或过短返回 503 并 fail closed。
+
+| 方法与路径 | 语义 |
+| --- | --- |
+| `POST /api/v1/callers/{caller_id}/mcp/workspaces/{workspace_id}/capability-snapshots:refresh` | 触发刷新。请求可用 `If-Match: <snapshot>:<overlay>:<epoch>` 或 body 的 `expected_base` 提供 CAS 基线；不接受任何客户端可用性结论。长刷新返回 202 + `task_id` + `Location`。 |
+| `GET .../capability-view/head` | 返回唯一 head、snapshot/overlay digest、`basis_digest`、各控制事实 revision、签名 key id/revision/state 与验签结果；key 已撤销时 `usable=false`。 |
+| `GET .../capability-view/{snapshot_revision}/{overlay_revision}` | 返回该固定组合视图的 mapping、路由状态、原因与输入 revision；`upstream_locator` 仅对 `mcp:admin` 返回。 |
+| `POST /api/v1/mcp/capability-view-signing-keys/{key_id}:revoke` | 撤销签名 key，返回撤销后的 revision 与事件 ID；重复撤销返回 409。 |
+| `GET /api/v1/mcp/capability-view-signing-keys/{key_id}/events:replay` | 按 `after_revision` 与 `limit` 重放连续事件；缺口返回 409 `key_event_gap`。 |
+| `GET /api/v1/mcp/capability-view-refresh-tasks/{task_id}?workspace_id=...` | 返回刷新任务状态、结果 snapshot revision 与错误码。 |
+| `PUT /api/v1/callers/{caller_id}/mcp/workspaces/{workspace_id}/bindings` | 替换绑定与视图配置 revision，为锁内 `source_set_digest` 复核提供持久事实。 |
+
+错误统一为 `{"error":{"code":"...","message":"..."}}`。稳定错误码包括：`expected_base_mismatch`、`capability_view_changed`、`alias_conflict`、`source_locator_duplicate`、`overlay_incomplete`、`signing_key_unusable`、`signing_key_transition_invalid`、`key_event_gap`、`availability_not_accepted`、`caller_scope_mismatch`、`authentication_required`、`permission_denied`、`caller_scope_unavailable` 与 `control_plane_unavailable`。
+
+## 发布事务与 CAS
+
+1. 在无共享可变状态的任务中完成发现、去重、alias 冲突检查、mapping_id 派生与 canonical 编码；条目或页数超限必须失败，不能截断后发布。
+2. 进入 MCP 域 primary 事务，按 workspace 取得 advisory lock 并锁定 head 行；复核 expected base（刷新只比较 `snapshot_revision`，仅 overlay 前进不阻止刷新）与 `source_set_digest`。锁内重新读取签名 key，要求其仍为 ACTIVE 且 revision 一致；重算候选 digest、验签、复核 AliasMap 两侧唯一键与 migration。binding/provider/alias 配置已变则放弃候选重建；只有 overlay 前进则在锁内以最新控制事实重算完整 overlay；已有新 snapshot 则 CAS 失败并重建。
+3. 同一事务内为每个 mapping 计算显式 overlay 行；新 mapping 不得因无历史状态默认 available。
+4. 插入不可变 snapshot、mapping、AliasMap 与完整 overlay，更新唯一 head 并递增 `head_epoch`，在同一事务提交前写入 `mcp.capability_view_events` outbox 事件（domain=`mcp`、aggregate=workspace、`aggregate_seq` 连续、payload hash 与 kernel.events 语义一致）。提交是组合视图发布的线性化点；事务回滚时事件与所有行一起回滚，失败时丢弃候选并保留旧 head 与旧字节。
+5. 非 snapshot 的路由状态变化同样在 head 锁内基于当前 snapshot 的全部 mapping 插入新的完整 overlay revision 并 CAS 切换；等锁期间 snapshot 已变则按新 snapshot 重算；任一 mapping 的输入 revision 低于已应用 basis 则丢弃；重算后的 `overlay_digest` 与当前相同则不递增 head。
+
+## 签名 key 生命周期与恢复
+
+`McpCapabilityViewSigningKey` 是追加写、`key_revision` 单调的版本化信任事实，状态为 ACTIVE、RETIRING 或 REVOKED。只有 ACTIVE 可签新 snapshot；RETIRING 只可在有效期内验签既有 snapshot；REVOKED 立即作废该 key 的全部验签结论且不可回退、复活或复用。读取签名 snapshot 时同时验证 envelope、key id/revision、当前 revision、状态与有效期：ACTIVE 要求 snapshot 的 `signing_key_revision` 等于当前 revision，RETIRING 只接受由更早 revision 签署的既有 snapshot；轮换只切换新签名，不改写旧 snapshot 字节。进入 RETIRING 不改写 `retire_at`：未显式设置时以 `not_after` 为 drain 上限，已设置的未来 `retire_at` 继续生效。
+
+key 状态写入与 `McpCapabilityViewSigningKeyEvent` outbox 事件在同一 PostgreSQL 事务提交，REVOKED 事件提交是线性化点。事件按 key 连续单调 revision 重放；缺口暂停派生状态更新并对新调用 fail-closed；重复与迟到事件忽略；consumer cursor 持久化。
+
+撤销不可恢复。只有发布新的 ACTIVE key、用它对规范化目录重新签名生成新的 `snapshot_revision`、在同一事务发布完整 overlay 并 CAS 切换 head 后，新 discover/list/call 才允许恢复。仅创建 key、仅移动 head 指针或对旧 snapshot 原地换签都不满足恢复条件。
+
+## 本地信任 epoch 与缓存/cursor 失效
+
+每个进程维护不可变的 `(key_id, key_revision, state)` 信任 epoch。head 验签结果缓存、discover/list 响应缓存与 keyset cursor 校验显式绑定这三项，不能只依赖 `head_epoch`、snapshot digest 或 `resolved_view_digest`。观察到更高 revision 或 REVOKED 时在单个临界区切换 epoch，旧 epoch 的命中在读取前被拒绝；事件缺口期间暂停该 key 的派生状态更新并对新调用 fail-closed；无法从 primary 确认当前 key revision/state 时缓存与 cursor 校验 fail-closed。撤销后旧 cursor 的后续页返回 `capability_view_changed` 并要求从第一页重试。
+
+## RLS 边界
+
+snapshot、mapping、AliasMap、overlay、head、缓存与 cursor 都按 `(tenant_id, caller_id, workspace_id)` 的 CallerScope/RLS 读取；不存在跨 caller 的全局 head。caller A 用自己的 view/cursor/digest 访问 caller B 的 workspace 时，结果与资源不存在不可区分。管理诊断同样先校验 caller，不返回跨 caller 的存在性、状态或错误差异。
+
+## UNCOVERED
+
+- 生产 caller scope 令牌的签发、轮换与撤销由 Foundation/G02 负责；本切片只验证网关签发的 HMAC 令牌。
+- 签名私钥由 KMS/HSM 或等效私钥提供者持有；本地测试使用进程内 Ed25519 私钥，生产挂载与轮换不在本切片范围。
+- 真实上游发现协议与 provider 适配器未实现；本切片只提供可注入的发现端口与测试 fake。
+- 两个 runtime 进程对同一 PostgreSQL 的原子可见性已由 `tests/mcp/capability/test_multinode_publish.py` 用两个独立进程验证（单赢家、head 仅前进一次、失败方不写字节）；跨主机多实例、网络分区与生产部署拓扑仍未覆盖。
