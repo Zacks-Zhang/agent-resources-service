@@ -33,7 +33,7 @@ from ars.plugin_runtime.l1.revisions import (
 )
 ```
 
-公开构造器使用 keyword-only 参数。影响执行的模型是 frozen dataclass；revision payload 使用 tuple，不在原位修改共享 Jinja 环境或路由字典。调用入口：
+调用公开构造器时应使用关键字参数。影响执行的模型是 frozen dataclass；revision payload 使用 tuple，不在原位修改共享 Jinja 环境或路由字典。调用入口：
 
 ```python
 result = await executor.invoke(
@@ -123,7 +123,11 @@ response mapping 使用 JSON Pointer 子集。仅命名字段离开宿主；缺�
 
 ## Endpoint 与 SSRF
 
-宿主用 `EndpointDefinition(name, base_url, methods)` 建立 allowlist。YAML 只引用 endpoint name，不能声明 origin、完整 URL 或额外 method。请求必须同时匹配 origin、base path 和 method。
+宿主用 `EndpointDefinition(name, base_url, methods, allow_plaintext_secrets=False)` 建立 allowlist。YAML 只引用 endpoint name，不能声明 origin、完整 URL 或额外 method。请求必须同时匹配 origin、base path 和 method。
+
+`allow_plaintext_secrets` 默认 `false`。当 operation 声明任何 header 或 body secret，且 endpoint scheme 为 `http` 时，validator 与执行边界都会在解析 secret 和发送网络请求前返回 `invalid_config`。只有管理员在 endpoint 定义中显式设置 `allow_plaintext_secrets: true` 才允许明文链路承载 secret；`https` 无需该开关。该 opt-in 只承担明文链路被窃听或篡改的风险，不绕过 DNS/IP、redirect、origin 或 secret 位置检查。
+
+该 opt-in 按 endpoint 的 origin 生效。同一 origin 登记多个 endpoint 时，管理员必须把该 origin 的所有明文路径视为已接受 secret 风险，否则应拆分 origin。
 
 endpoint 可直接使用 IPv6 literal；Host、SNI、origin、redirect 与 build URL 始终保留 RFC 3986 方括号 authority，不允许把 IPv6 错解析成 host/port。
 
@@ -208,6 +212,8 @@ HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可
 所有公开异常消息固定，不包含 URL userinfo、上游响应、provider 异常正文或 secret。只有请求实际进入 transport send 后，非幂等调用的失败才携带 `outcome_unknown=True`；renderer、输入、header/body 本地校验和发送前 deadline 失败均不携带。上层只能在协议允许重试且已确认无副作用时重试。
 
 非预期异常统一映射为 `unavailable`；若发生在副作用请求可能已离开宿主之后，公开错误与 audit 都使用 `outcome_unknown`，两者不得不一致。
+
+调用方取消 `invoke` 时，若副作用请求已进入 transport send，executor 必须在释放 revision lease 后发出 `outcome_unknown` audit，再原样重抛 `asyncio.CancelledError`；取消不转换为普通结果，audit 也不得阻塞取消传播。请求尚未进入 send 时，取消不标记 `outcome_unknown`。
 
 `total_timeout_seconds` 从 executor invocation 入口统一计时，revision acquire、renderer、DNS 全部解析、secret provider、TrustGateway、pool acquire、redirect revalidation 与 HTTP send 共享同一 deadline；单个阶段没有额外的不受限等待。
 

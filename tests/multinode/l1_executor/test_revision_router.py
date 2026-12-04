@@ -312,7 +312,9 @@ async def test_router_can_serve_stable_revision_after_stored_evidence_expires() 
 
 
 @pytest.mark.asyncio
-async def test_revoke_neutralizes_local_head_before_desired_head_can_switch() -> None:
+async def test_revoke_neutralizes_local_head_before_desired_head_can_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     registry = InMemoryAtomicHeadRegistry()
     router = RevisionRouter[str](registry)
     one = envelope(1)
@@ -323,15 +325,31 @@ async def test_revoke_neutralizes_local_head_before_desired_head_can_switch() ->
     await router.stage_verified("plugin", two)
     await registry.compare_and_swap("plugin", 1, HeadDescriptor(2, two.artifact_digest))
 
+    second_phase_started = asyncio.Event()
+    release_second_phase = asyncio.Event()
+    original_revoke_revision = router.revoke_revision
+
+    async def blocking_revoke_revision(plugin_id: str, revision_id: int) -> bool:
+        second_phase_started.set()
+        await release_second_phase.wait()
+        return await original_revoke_revision(plugin_id, revision_id)
+
+    monkeypatch.setattr(router, "revoke_revision", blocking_revoke_revision)
     await router._lock.acquire()
     revoke = asyncio.create_task(router.revoke("plugin"))
     await asyncio.sleep(0)
     activate = asyncio.create_task(router.activate_if_desired("plugin", _SECOND_REVISION))
     await asyncio.sleep(0)
     router._lock.release()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
 
+    try:
+        await activate
+        assert router._revisions["plugin"][1].revoked is True
+    finally:
+        release_second_phase.set()
     assert await revoke == 1
-    await activate
     with pytest.raises(RevisionUnavailable) as revoked:
         await lease.ensure_usable()
     assert revoked.value.reason == "revoked"

@@ -14,7 +14,6 @@ from ars.plugin_runtime.l1.renderer import L1Renderer
 from ars.plugin_runtime.l1.revisions import (
     RevisionLease,
     RevisionRouter,
-    utc_now,
 )
 
 from . import support
@@ -81,6 +80,18 @@ class L1Executor:
                 context=context,
                 progress=progress,
             )
+        except asyncio.CancelledError:
+            await lease.release()
+            self._audit(
+                context=context,
+                lease=lease,
+                details=support.cancellation_audit_details(
+                    plugin_id=plugin_id,
+                    operation_id=operation_id,
+                    progress=progress,
+                ),
+            )
+            raise
         except ExecutorError as error:
             await lease.release()
             self._audit(
@@ -182,25 +193,6 @@ class L1Executor:
         except Exception:
             return
 
-    async def _verify_trust(
-        self,
-        *,
-        plugin_id: str,
-        artifact_digest: str,
-        context: ToolInvocationContext,
-    ) -> None:
-        try:
-            trust = await self.services.trust_gateway.check(
-                plugin_id=plugin_id,
-                artifact_digest=artifact_digest,
-                tenant_id=context.tenant_id,
-                caller_id=context.caller_id,
-            )
-        except Exception:
-            raise ExecutorError(ExecutorErrorCode.TRUST_DENIED) from None
-        if not trust.current(utc_now()):
-            raise ExecutorError(ExecutorErrorCode.TRUST_DENIED)
-
     async def _send(
         self,
         *,
@@ -247,7 +239,8 @@ class L1Executor:
     ) -> None:
         try:
             async with asyncio.timeout_at(deadline):
-                await self._verify_trust(
+                await support.verify_trust(
+                    trust_gateway=self.services.trust_gateway,
                     plugin_id=lease.payload.plugin_id,
                     artifact_digest=lease.artifact_digest,
                     context=context,

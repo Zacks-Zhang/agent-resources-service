@@ -6,6 +6,7 @@
 
 - 运行环境统一为 Python 3.12，应用包迁移为 `ars`，启动入口改为 `ars.main:app`。
 - 增加分支覆盖率、Ruff 复杂度与函数规模、模块大小、类型、依赖方向、Gherkin 和夜间变异测试门禁。
+- L1 executor 返工：调用方取消已进入 transport 的副作用请求时，在释放 revision lease 后发出 `outcome_unknown` audit 并原样重抛取消；明文 HTTP endpoint 默认拒绝 secret，只有管理员显式 `allow_plaintext_secrets=true` 才允许；补强 revoke 两段式回归断言；文档明确审计满载丢弃语义与公开构造器调用约定。
 
 ### 新增
 - 新增有界 L1 单请求 executor 与公开协议：严格验证声明式 YAML、复用 F10 renderer、执行 endpoint/path/method allowlist，对全部 DNS 地址做危险 IP 检查并将连接固定到已校验 IP，同时保留 Host 与 TLS SNI；宿主逐跳重验 redirect、跨 origin 永久剥离 secret，并对 header/raw body/解压 body/总时间实施硬上限。连接池按 domain/provider/caller/host 分区，提供有界 capacity、等待、关闭、故障隔离和脱敏 audit port。

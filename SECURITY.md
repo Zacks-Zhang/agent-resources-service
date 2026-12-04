@@ -20,4 +20,8 @@
 
 L1 只加载管理员审核的声明式 YAML，并在 F10 可杀死 renderer 中解析、编译和渲染。宿主负责 endpoint allowlist、DNS 全地址检查、危险 IP 拒绝、固定 IP 连接、原 hostname Host/SNI、逐跳 redirect 重验、secret 位置约束、有界响应读取和非阻塞脱敏审计。模板不能创建 socket、读取文件、执行插件代码或覆盖 endpoint。
 
+明文 HTTP 默认不能承载 secret。若 operation 声明 header 或 body secret 且 endpoint scheme 为 `http`，validator 与 executor 会在解析 secret 和发送请求前 fail-closed 为 `invalid_config`。只有管理员在 `EndpointDefinition` 中显式设置 `allow_plaintext_secrets=true` 才允许，且只应使用在已受控的明文网络；`https` 无需该开关。该开关按 endpoint origin 生效，不降低 DNS/IP、redirect、origin 或 secret 位置检查；同一 origin 登记多个 endpoint 时，管理员必须把该 origin 的所有明文路径视为已接受 secret 风险，否则应拆分 origin。
+
+审计 emit 在后台有界执行，最多保留 32 个待处理任务，每个任务最多 0.1 秒；满载时丢弃新 audit，sink 慢、异常或超时不阻塞主结果。当前不提供 dropped 计数器，不能把审计无丢失作为保证；需要可靠审计事实的部署应使用外部持久审计通道并监测审计队列。
+
 安全报告应包含受影响 revision/操作、endpoint allowlist 与 redirect 形态、DNS 答案、secret 注入位置、响应 size/encoding，以及是否已发生上游副作用。请勿提交真实 credential、完整 secret-bearing request 或未脱敏上游响应。F11 的 `SecretProvider` 与 `InMemoryAtomicHeadRegistry` 是可替换端口和测试适配；真实 KMS/Vault、sender-constrained broker、生产 CAS 存储和第三方上游合同必须按 F09/P03/部署验收。

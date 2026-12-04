@@ -147,6 +147,9 @@ class EgressPolicy:
         default_port = 443 if scheme == "https" else 80
         return f"{scheme}://{_authority(host, port, default_port)}"
 
+    def allows_plaintext_secrets(self, name: str) -> bool:
+        return self.endpoint(name).allow_plaintext_secrets
+
     def build_url(self, endpoint_name: str, path: str, query: Sequence[tuple[str, str]]) -> str:
         self.endpoint(endpoint_name)
         scheme, host, port, base_path = self._canonical[endpoint_name]

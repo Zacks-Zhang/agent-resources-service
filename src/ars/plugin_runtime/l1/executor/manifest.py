@@ -254,6 +254,12 @@ class RevisionValidator:
                 raise _error() from error
             if operation.method not in endpoint.methods:
                 raise _error()
+            if (
+                operation.secrets
+                and origin.startswith("http://")
+                and not endpoint.allow_plaintext_secrets
+            ):
+                raise _error()
             secrets: list[SecretDestination] = []
             for secret in operation.secrets:
                 if secret.location is SecretLocation.BODY and (

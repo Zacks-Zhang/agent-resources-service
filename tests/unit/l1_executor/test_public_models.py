@@ -39,6 +39,13 @@ def test_egress_model_validation_and_secret_redaction() -> None:
             "https://api.example.test",
             cast(Any, frozenset({"GET"})),
         )
+    with pytest.raises(TypeError):
+        EndpointDefinition(
+            "api",
+            "https://api.example.test",
+            frozenset({HttpMethod.GET}),
+            cast(Any, 1),
+        )
     with pytest.raises(ValueError):
         RawHttpResponse(99, (), b"")
     with pytest.raises(TypeError):

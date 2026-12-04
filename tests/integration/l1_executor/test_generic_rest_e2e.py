@@ -170,6 +170,8 @@ async def harness(
     *,
     manifest: str | None = None,
     limits: EgressLimits | None = None,
+    endpoints: tuple[EndpointDefinition, ...] | None = None,
+    validate: bool = True,
 ):
     renderer = L1Renderer()
     await renderer.__aenter__()
@@ -179,7 +181,8 @@ async def harness(
         builder = RevisionBuilder(renderer=renderer)
         built = await builder.build(manifest or PLUGIN.read_text())
         policy = EgressPolicy(
-            (
+            endpoints
+            or (
                 EndpointDefinition(
                     "example-api",
                     "https://api.example.test",
@@ -193,7 +196,7 @@ async def harness(
             ),
             resolver=Resolver(),
         )
-        validated = RevisionValidator().validate(built=built, policy=policy)
+        validated = RevisionValidator().validate(built=built, policy=policy) if validate else built
         now = datetime.now(UTC)
         envelope = RevisionEnvelope(
             revision_id=1,
@@ -880,6 +883,102 @@ async def test_unavailable_missing_operation_payload_mismatch_and_cancellation()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_transport_entry_emits_outcome_unknown_audit() -> None:
+    started = asyncio.Event()
+    calls = 0
+
+    async def blocked(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    audit = RecordingAudit()
+    async with harness(blocked, manifest=POST_MANIFEST) as (executor, trust, router, _):
+        executor.services = ExecutorServices(trust, Secrets(), audit)
+        task = asyncio.create_task(
+            executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="send",
+                input_value={"item_id": "a-1"},
+                context=context(),
+            )
+        )
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await executor.audit_idle()
+        record = router._revisions["generic-rest-tool"][1]
+        assert record.leases == 0
+        assert calls == 1
+        assert len(audit.events) == 1
+        assert audit.events[0].outcome == "outcome_unknown"
+        assert audit.events[0].error_code is None
+
+
+@pytest.mark.asyncio
+async def test_plaintext_secret_is_rejected_before_network_and_opt_in_allows_it() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        assert json.loads(request.content)["token"] == "s3cret-value"
+        calls += 1
+        return httpx.Response(200, json={"ok": True})
+
+    plaintext = EndpointDefinition(
+        "example-api",
+        "http://api.example.test",
+        frozenset({HttpMethod.POST}),
+    )
+    async with harness(
+        handler,
+        manifest=POST_MANIFEST,
+        endpoints=(plaintext,),
+        validate=False,
+    ) as (executor, _, _, _):
+
+        class NoNetworkResolver:
+            async def resolve(self, host: str, port: int):
+                del host, port
+                raise AssertionError("plaintext secret rejection must precede DNS")
+
+        executor.egress.policy._resolver = NoNetworkResolver()
+        with pytest.raises(ExecutorError) as rejected:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="send",
+                input_value={"item_id": "a-1"},
+                context=context(),
+            )
+        assert rejected.value.code is ExecutorErrorCode.INVALID_CONFIG
+        assert calls == 0
+
+    opted_in = EndpointDefinition(
+        "example-api",
+        "http://api.example.test",
+        frozenset({HttpMethod.POST}),
+        allow_plaintext_secrets=True,
+    )
+    async with harness(
+        handler,
+        manifest=POST_MANIFEST,
+        endpoints=(opted_in,),
+    ) as (executor, _, _, _):
+        result = await executor.invoke(
+            plugin_id="generic-rest-tool",
+            operation_id="send",
+            input_value={"item_id": "a-1"},
+            context=context(),
+        )
+        assert result.structured_content == {"ok": True}
+        assert calls == 1
 
 
 @pytest.mark.asyncio

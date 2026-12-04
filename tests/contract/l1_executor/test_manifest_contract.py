@@ -136,6 +136,47 @@ async def test_validator_unknown_endpoint_is_invalid_config() -> None:
 
 
 @pytest.mark.asyncio
+async def test_validator_rejects_plaintext_secret_unless_endpoint_opts_in() -> None:
+    renderer = L1Renderer()
+    await renderer.__aenter__()
+    try:
+        built = await RevisionBuilder(renderer=renderer).build(PLUGIN.read_bytes())
+    finally:
+        await renderer.__aexit__(None, None, None)
+
+    methods = frozenset({HttpMethod.GET})
+    plaintext = EndpointDefinition("example-api", "http://api.example.test", methods)
+    with pytest.raises(ExecutorError) as rejected:
+        RevisionValidator().validate(
+            built=built,
+            policy=EgressPolicy((plaintext,), resolver=Resolver()),
+        )
+    assert rejected.value.code is ExecutorErrorCode.INVALID_CONFIG
+
+    opted_in = EndpointDefinition(
+        "example-api",
+        "http://api.example.test",
+        methods,
+        allow_plaintext_secrets=True,
+    )
+    validated = RevisionValidator().validate(
+        built=built,
+        policy=EgressPolicy((opted_in,), resolver=Resolver()),
+    )
+    assert validated.payload.operations[0].secrets[0].allowed_origin == "http://api.example.test"
+
+    secure = EndpointDefinition("example-api", "https://api.example.test", methods)
+    validated_https = RevisionValidator().validate(
+        built=built,
+        policy=EgressPolicy((secure,), resolver=Resolver()),
+    )
+    assert (
+        validated_https.payload.operations[0].secrets[0].allowed_origin
+        == "https://api.example.test"
+    )
+
+
+@pytest.mark.asyncio
 async def test_validator_rejects_method_and_body_secret_mismatches() -> None:
     renderer = L1Renderer()
     await renderer.__aenter__()

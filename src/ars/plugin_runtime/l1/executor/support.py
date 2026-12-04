@@ -18,6 +18,7 @@ from ars.plugin_runtime.egress_policy import (
     SecretMaterial,
 )
 from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
+from ars.plugin_runtime.l1.revisions import TrustGateway, utc_now
 
 from .models import (
     ExecutorError,
@@ -62,6 +63,24 @@ class AuditDetails:
     error_code: ExecutorErrorCode | None
 
 
+def cancellation_audit_details(
+    *,
+    plugin_id: str,
+    operation_id: str,
+    progress: ExecutionProgress,
+) -> AuditDetails:
+    return AuditDetails(
+        plugin_id=plugin_id,
+        operation_id=operation_id,
+        outcome=(
+            "outcome_unknown" if progress.may_have_sent and progress.side_effect else "failed"
+        ),
+        redirects=progress.redirects,
+        response_status=progress.response_status,
+        error_code=None,
+    )
+
+
 @dataclass(slots=True)
 class ExecutionProgress:
     redirects: int = 0
@@ -96,6 +115,26 @@ def error_from_egress(error: EgressError) -> ExecutorError:
         ExecutorErrorCode(error.code.value),
         outcome_unknown=error.outcome_unknown,
     )
+
+
+async def verify_trust(
+    *,
+    trust_gateway: TrustGateway,
+    plugin_id: str,
+    artifact_digest: str,
+    context: ToolInvocationContext,
+) -> None:
+    try:
+        trust = await trust_gateway.check(
+            plugin_id=plugin_id,
+            artifact_digest=artifact_digest,
+            tenant_id=context.tenant_id,
+            caller_id=context.caller_id,
+        )
+    except Exception:
+        raise ExecutorError(ExecutorErrorCode.TRUST_DENIED) from None
+    if not trust.current(utc_now()):
+        raise ExecutorError(ExecutorErrorCode.TRUST_DENIED)
 
 
 def redirect_url(base_url: str, location: str) -> str:
@@ -193,6 +232,12 @@ async def prepare_request(
                 operation=operation,
                 input_value=input_value,
             )
+            if (
+                operation.secrets
+                and runtime.policy.endpoint_origin(operation.endpoint).startswith("http://")
+                and not runtime.policy.allows_plaintext_secrets(operation.endpoint)
+            ):
+                raise ExecutorError(ExecutorErrorCode.INVALID_CONFIG)
             target = await runtime.policy.validate(operation.method, rendered.url)
             secret_map = await resolve_secret_materials(
                 operation=operation,

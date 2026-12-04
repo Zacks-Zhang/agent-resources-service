@@ -26,12 +26,15 @@ class EndpointDefinition:
     name: str
     base_url: str
     methods: frozenset[HttpMethod]
+    allow_plaintext_secrets: bool = False
 
     def __post_init__(self) -> None:
         if not self.name or not self.base_url or not self.methods:
             raise ValueError("endpoint name, base_url, and methods are required")
         if any(not isinstance(method, HttpMethod) for method in self.methods):
             raise TypeError("endpoint methods must be HttpMethod values")
+        if not isinstance(self.allow_plaintext_secrets, bool):
+            raise TypeError("allow_plaintext_secrets must be a boolean")
 
 
 @dataclass(frozen=True, slots=True)
