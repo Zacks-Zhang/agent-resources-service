@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from ars.plugin_runtime.egress_policy import EgressError, PoolKey, PoolLimits
-from ars.plugin_runtime.egress_policy.pool import IsolatedHttpPool
+from ars.plugin_runtime.egress_policy.pool import IsolatedHttpPool, _client
 
 _SECOND_LOCK_ENTRY = 2
 
@@ -180,6 +180,23 @@ async def test_default_client_context_two_leases_and_unknown_observations() -> N
     await second.release()
     await subject.close_pool(key)
     await subject.close()
+
+
+@pytest.mark.asyncio
+async def test_default_client_discards_upstream_cookies() -> None:
+    client = _client(
+        PoolKey("mcp", "provider", "caller"),
+        PoolLimits(max_connections=1, max_keepalive_connections=0),
+    )
+    request = httpx.Request("GET", "https://8.8.8.8/v1")
+    response = httpx.Response(
+        200,
+        headers={"set-cookie": "session=must-not-persist"},
+        request=request,
+    )
+    client.cookies.extract_cookies(response)
+    assert list(client.cookies.jar) == []
+    await client.aclose()
 
 
 @pytest.mark.asyncio

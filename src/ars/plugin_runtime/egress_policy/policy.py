@@ -15,6 +15,9 @@ _METADATA_HOSTS = frozenset({"metadata", "metadata.google.internal"})
 _METADATA_ADDRESSES = frozenset({"169.254.169.254", "100.100.100.200", "fd00:ec2::254"})
 _ASCII_CONTROL_LIMIT = 32
 _IPV6_VERSION = 6
+_IPV6_TRANSITION_NETWORKS = tuple(
+    ipaddress.ip_network(value) for value in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16")
+)
 
 
 def _authority(host: str, port: int, default_port: int) -> str:
@@ -41,6 +44,10 @@ class SystemResolver:
 
 
 def _dangerous(address: IpAddress) -> bool:
+    if isinstance(address, ipaddress.IPv6Address) and any(
+        address in network for network in _IPV6_TRANSITION_NETWORKS
+    ):
+        return True
     mapped = address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) else None
     candidates = (address,) if mapped is None else (address, mapped)
     return any(

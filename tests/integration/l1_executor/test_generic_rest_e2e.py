@@ -346,6 +346,44 @@ async def test_redirect_limit_and_current_trust_denial_stop_before_extra_request
 
 
 @pytest.mark.asyncio
+async def test_redirect_dns_uses_the_total_deadline() -> None:
+    started = asyncio.Event()
+    calls = 0
+
+    def redirect(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        return httpx.Response(302, headers={"location": "https://other.example.test/v1"})
+
+    class SlowRedirectResolver:
+        async def resolve(self, host: str, port: int):
+            del port
+            if host == "other.example.test":
+                started.set()
+                await asyncio.Event().wait()
+            return ("8.8.8.8",)
+
+    limits = EgressLimits(total_timeout_seconds=2)
+    async with harness(redirect, limits=limits) as (executor, _, _, _):
+        executor.egress.policy._resolver = SlowRedirectResolver()
+        with pytest.raises(ExecutorError) as timed_out:
+            await asyncio.wait_for(
+                executor.invoke(
+                    plugin_id="generic-rest-tool",
+                    operation_id="get_user",
+                    input_value={"user_id": "u-1", "include": "profile"},
+                    context=context(),
+                ),
+                4,
+            )
+    assert started.is_set()
+    assert timed_out.value.code is ExecutorErrorCode.TIMEOUT
+    assert not timed_out.value.outcome_unknown
+    assert calls == 1
+
+
+@pytest.mark.asyncio
 async def test_secret_reflection_and_invalid_input_do_not_escape() -> None:
     def reflect(request: httpx.Request) -> httpx.Response:
         del request

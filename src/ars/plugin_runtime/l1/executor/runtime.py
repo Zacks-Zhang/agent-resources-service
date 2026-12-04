@@ -295,6 +295,7 @@ class L1Executor:
                     response,
                     hop,
                     initial_origin,
+                    deadline,
                 )
                 progress.redirects = initial.redirects
         except ExecutorError as error:
@@ -309,6 +310,7 @@ class L1Executor:
         response: RawHttpResponse,
         hop: support.HopState,
         initial_origin: str,
+        deadline: float,
     ) -> support.HopState:
         if response.status_code not in REDIRECT_STATUSES:
             raise ExecutorError(ExecutorErrorCode.UPSTREAM_STATUS)
@@ -326,7 +328,10 @@ class L1Executor:
         )
         next_url = urljoin(hop.request.url, locations[0])
         try:
-            target = await self.egress.policy.validate(next_method, next_url)
+            async with asyncio.timeout_at(deadline):
+                target = await self.egress.policy.validate(next_method, next_url)
+        except TimeoutError:
+            raise ExecutorError(ExecutorErrorCode.TIMEOUT) from None
         except EgressError as error:
             raise support.error_from_egress(error) from None
         request = support.RenderedRequest(next_method, next_url, hop.request.headers, next_body)

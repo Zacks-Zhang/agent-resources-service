@@ -120,7 +120,7 @@ endpoint 可直接使用 IPv6 literal；Host、SNI、origin、redirect 与 build
 每次 URL 校验执行以下步骤：
 
 1. 只接受 http/https，拒绝 userinfo、fragment、反斜杠、控制字符、危险端口语法、encoded path separator、dot segment 与双斜杠路径。
-2. 对目标 hostname 解析全部 DNS 记录；任一记录不是 globally routable（包括 CGNAT）、loopback、private、link-local、multicast、reserved、unspecified、metadata 或 IPv4-mapped 私网/loopback 地址即整体拒绝。
+2. 对目标 hostname 解析全部 DNS 记录；任一记录不是 globally routable（包括 CGNAT）、loopback、private、link-local、multicast、reserved、unspecified、metadata、IPv4-mapped 私网/loopback、NAT64 `64:ff9b::/96`、`64:ff9b:1::/48` 或 6to4 `2002::/16` 地址即整体拒绝。IPv6 transition prefix 被 fail closed，避免网络侧把嵌入 IPv4 转成内网/metadata 目标。
 3. DNS 记录先全部校验，再选出一个 IP；连接 URL 使用该 IP literal。原 hostname 仅进入 Host 与 TLS SNI，使证书继续按原 hostname 校验。
 4. 每次逻辑请求只复用本次解析结果；redirect 的每个 hop 重新执行 allowlist、URL 与 DNS 校验，因此不能通过 rebinding 让已进入连接的 hostname 改指向私网。
 5. HTTPX client 使用 `trust_env=False`、`follow_redirects=False`、`retries=0`，环境代理和 SDK 隐式重试不参与目标选择。
@@ -130,6 +130,8 @@ HTTP、Host、Content-Length、Transfer-Encoding、Accept-Encoding、代理认�
 ## Redirect 与 credential origin
 
 301/302 + POST 转为 GET 并丢弃 body；303 转为 GET（HEAD 保持 HEAD）；307/308 保持 method/body。
+
+每个 redirect hop 的 URL 与 DNS 校验都在原 invocation 的剩余总 deadline 内执行；redirect resolver 悬挂不能绕过 `total_timeout_seconds`。
 
 默认最多跟随 5 次 redirect，即最多 6 个物理 HTTP 请求。达到上限后停止，不额外发送探测请求。每个 Location 必须恰好一个，并重新进入 SSRF allowlist；循环、超限、畸形 Location 与未登记 origin 分别返回 `too_many_redirects`、`invalid_response` 或 `policy_denied`。
 
@@ -194,6 +196,8 @@ HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可
 ## 连接池
 
 `IsolatedHttpPool` 的 key 至少包含 `(domain, provider, caller)`。每个 key 独立 client、semaphore、keepalive、fault cooldown 和 drain event；一个 key 的连接耗尽或故障不占满其他 key。每池有 `max_partitions`、`max_connections`、`max_keepalive_connections`、`acquire_timeout_seconds` 与 `fault_cooldown_seconds`，超限不无限排队。只有 transport 已开始后的 timeout/transport failure 会触发 partition fault cooldown；输入导致的 request 超限、header/body 校验失败和发送前 deadline 失败不污染连接池。
+
+连接池 client 使用拒绝存储 Cookie 的 jar；上游 `Set-Cookie` 不会进入后续 invocation 或 redirect hop，避免同一 IP partition 上的虚拟 host/session 状态泄漏。
 
 `acquire_timeout_seconds` 必须严格大于 0；partition capacity 的等待超限返回 `unavailable`。若 executor 的总 deadline 先到，则返回 `timeout`。连接池关闭对 active lease 归零的 partition 立即 set drain，不把“从未成功签发 lease”的故障状态变成无界关闭等待。
 

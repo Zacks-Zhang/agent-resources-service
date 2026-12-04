@@ -315,10 +315,14 @@ async def test_revoke_neutralizes_local_head_before_desired_head_can_switch() ->
     two = envelope(2)
     await registry.compare_and_swap("plugin", None, HeadDescriptor(1, one.artifact_digest))
     await router.install_verified("plugin", one)
+    lease = await router.acquire("plugin")
     await router.stage_verified("plugin", two)
     await registry.compare_and_swap("plugin", 1, HeadDescriptor(2, two.artifact_digest))
 
     assert await router.revoke("plugin") == 1
+    with pytest.raises(RevisionUnavailable) as revoked:
+        await lease.ensure_usable()
+    assert revoked.value.reason == "revoked"
     with pytest.raises(RevisionUnavailable):
         await router.acquire("plugin")
 

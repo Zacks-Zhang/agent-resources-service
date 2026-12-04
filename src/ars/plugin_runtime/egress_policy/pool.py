@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from http.cookiejar import Cookie, CookieJar
 
 import httpx
 
@@ -10,6 +11,11 @@ from .errors import EgressError, EgressErrorCode
 from .models import PoolKey, PoolLimits, PoolStats
 
 ClientFactory = Callable[[PoolKey, PoolLimits], httpx.AsyncClient]
+
+
+class _DiscardCookieJar(CookieJar):
+    def set_cookie(self, cookie: Cookie) -> None:
+        del cookie
 
 
 @dataclass(slots=True)
@@ -33,7 +39,7 @@ def _client(key: PoolKey, limits: PoolLimits) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         trust_env=False,
         follow_redirects=False,
-        cookies=None,
+        cookies=_DiscardCookieJar(),
         headers={"accept-encoding": "gzip"},
         limits=http_limits,
         transport=httpx.AsyncHTTPTransport(retries=0, limits=http_limits),
