@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any, cast
 
 import pytest
 from capability_support import NOW, MappingSpec, make_mapping, make_snapshot
@@ -95,4 +96,4 @@ def test_invalid_control_facts_are_rejected(changes: dict[str, object]) -> None:
     }
     values.update(changes)
     with pytest.raises((TypeError, ValueError)):
-        MappingControlFacts(**values)  # type: ignore[arg-type]
+        MappingControlFacts(**cast(dict[str, Any], values))
