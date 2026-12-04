@@ -23,6 +23,7 @@ ENV_KEY = "ARS_CALLER_SCOPE_HMAC_KEY"
 MIN_KEY_BYTES = 32
 CALLER_SCOPE = "mcp:caller"
 ADMIN_SCOPE = "mcp:admin"
+PLATFORM_ADMIN_SCOPE = "mcp:platform-admin"
 _PAYLOAD_MEMBERS = frozenset({"tenant_id", "caller_id", "scopes", "exp"})
 _TOKEN_SEGMENTS = 3
 
@@ -134,7 +135,7 @@ def decode_scope_token(token: str, *, key: bytes, now: datetime) -> Authenticate
     if len(parts) != _TOKEN_SEGMENTS or parts[0] != TOKEN_PREFIX:
         raise AuthenticationRequired("caller scope token is malformed")
     payload = _unb64url(parts[1])
-    if not hmac.compare_digest(_signature(payload, key), parts[2]):
+    if not hmac.compare_digest(_signature(payload, key).encode("utf-8"), parts[2].encode("utf-8")):
         raise AuthenticationRequired("caller scope token signature is invalid")
     try:
         parsed = json.loads(payload.decode("utf-8"))

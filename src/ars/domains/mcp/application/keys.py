@@ -66,7 +66,6 @@ class SigningKeyService:
             current,
             key_revision=current.key_revision + 1,
             state=KeyState.RETIRING,
-            retire_at=self._clock.now(),
             evidence_ref=evidence_ref,
             supersedes_revision=current.key_revision,
         )

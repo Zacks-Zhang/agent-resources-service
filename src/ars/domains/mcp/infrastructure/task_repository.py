@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from sqlalchemy import text
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ars.domains.mcp.application.ports import RefreshTask
@@ -20,7 +21,7 @@ class PostgresRefreshTaskRepository:
     def __init__(self, factory: async_sessionmaker[AsyncSession]) -> None:
         self._factory = factory
 
-    async def create(self, scope: CallerScope, *, task_id: str, idempotency_key: str) -> None:
+    async def create(self, scope: CallerScope, *, task_id: str, idempotency_key: str) -> bool:
         request_digest = digest_payload({"task_id": task_id, "idempotency_key": idempotency_key})
         async with caller_transaction(self._factory, scope) as session:
             parameters = _scope(scope) | {"task_id": task_id}
@@ -38,7 +39,7 @@ class PostgresRefreshTaskRepository:
                 ),
                 parameters,
             )
-            await session.execute(
+            receipt = await session.execute(
                 text(
                     """
                     INSERT INTO mcp.refresh_requests (
@@ -48,10 +49,26 @@ class PostgresRefreshTaskRepository:
                         :tenant_id, :caller_id, :workspace_id, :idempotency_key,
                         :request_digest, :task_id, clock_timestamp()
                     )
+                    ON CONFLICT (tenant_id, caller_id, workspace_id, idempotency_key)
+                    DO NOTHING
                     """
                 ),
                 parameters | {"idempotency_key": idempotency_key, "request_digest": request_digest},
             )
+            row_count = cast(CursorResult[Any], receipt).rowcount
+            if row_count == 0:
+                await session.execute(
+                    text(
+                        """
+                        DELETE FROM mcp.refresh_tasks
+                        WHERE tenant_id = :tenant_id AND caller_id = :caller_id
+                          AND workspace_id = :workspace_id AND task_id = :task_id
+                        """
+                    ),
+                    parameters,
+                )
+                return False
+            return True
 
     async def finish(
         self,
@@ -60,6 +77,7 @@ class PostgresRefreshTaskRepository:
         task_id: str,
         status: Literal["succeeded", "failed"],
         snapshot_revision: int | None,
+        error_code: str | None = None,
     ) -> None:
         async with caller_transaction(self._factory, scope) as session:
             await session.execute(
@@ -67,13 +85,19 @@ class PostgresRefreshTaskRepository:
                     """
                     UPDATE mcp.refresh_tasks SET status = :status,
                         result_snapshot_revision = :snapshot_revision,
+                        error_code = :error_code,
                         updated_at = clock_timestamp()
                     WHERE tenant_id = :tenant_id AND caller_id = :caller_id
                       AND workspace_id = :workspace_id AND task_id = :task_id
                     """
                 ),
                 _scope(scope)
-                | {"task_id": task_id, "status": status, "snapshot_revision": snapshot_revision},
+                | {
+                    "task_id": task_id,
+                    "status": status,
+                    "snapshot_revision": snapshot_revision,
+                    "error_code": error_code,
+                },
             )
 
     async def load(self, scope: CallerScope, task_id: str) -> RefreshTask | None:

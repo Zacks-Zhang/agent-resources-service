@@ -15,7 +15,7 @@
 
 ## 管理与诊断 API
 
-所有端点要求 `X-ARS-Caller-Scope` 令牌，格式为 `v1.<b64url(payload)>.<b64url(hmac_sha256)>`，payload 含 `tenant_id`、`caller_id`、`scopes` 与 `exp`。caller 端点需要 `mcp:caller`；签名 key 与 bindings 端点需要 `mcp:admin`。路径 `caller_id` 必须等于令牌 `caller_id`，否则与资源不存在返回相同的 404。令牌缺失、无效或过期返回 401；缺少 scope 返回 403；密钥未配置或过短返回 503 并 fail closed。
+所有端点要求 `X-ARS-Caller-Scope` 令牌，格式为 `v1.<b64url(payload)>.<b64url(hmac_sha256)>`，payload 含 `tenant_id`、`caller_id`、`scopes` 与 `exp`。caller 端点需要 `mcp:caller`；bindings 端点需要 `mcp:caller` + `mcp:admin`；签名 key 的撤销与事件重放作用于全局信任事实，需要平台级 `mcp:platform-admin`，租户管理员不能撤销全局 key。路径 `caller_id` 必须等于令牌 `caller_id`，否则与资源不存在返回相同的 404。令牌缺失、无效或过期返回 401；缺少 scope 返回 403；密钥未配置或过短返回 503 并 fail closed。
 
 | 方法与路径 | 语义 |
 | --- | --- |
@@ -39,7 +39,7 @@
 
 ## 签名 key 生命周期与恢复
 
-`McpCapabilityViewSigningKey` 是追加写、`key_revision` 单调的版本化信任事实，状态为 ACTIVE、RETIRING 或 REVOKED。只有 ACTIVE 可签新 snapshot；RETIRING 只可在有效期内验签既有 snapshot；REVOKED 立即作废该 key 的全部验签结论且不可回退、复活或复用。读取签名 snapshot 时同时验证 envelope、key id/revision、当前 revision、状态与有效期：ACTIVE 要求 snapshot 的 `signing_key_revision` 等于当前 revision，RETIRING 只接受由更早 revision 签署的既有 snapshot；轮换只切换新签名，不改写旧 snapshot 字节。
+`McpCapabilityViewSigningKey` 是追加写、`key_revision` 单调的版本化信任事实，状态为 ACTIVE、RETIRING 或 REVOKED。只有 ACTIVE 可签新 snapshot；RETIRING 只可在有效期内验签既有 snapshot；REVOKED 立即作废该 key 的全部验签结论且不可回退、复活或复用。读取签名 snapshot 时同时验证 envelope、key id/revision、当前 revision、状态与有效期：ACTIVE 要求 snapshot 的 `signing_key_revision` 等于当前 revision，RETIRING 只接受由更早 revision 签署的既有 snapshot；轮换只切换新签名，不改写旧 snapshot 字节。进入 RETIRING 不改写 `retire_at`：未显式设置时以 `not_after` 为 drain 上限，已设置的未来 `retire_at` 继续生效。
 
 key 状态写入与 `McpCapabilityViewSigningKeyEvent` outbox 事件在同一 PostgreSQL 事务提交，REVOKED 事件提交是线性化点。事件按 key 连续单调 revision 重放；缺口暂停派生状态更新并对新调用 fail-closed；重复与迟到事件忽略；consumer cursor 持久化。
 

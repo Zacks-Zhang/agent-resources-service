@@ -157,7 +157,7 @@ class RefreshTask:
 
 @runtime_checkable
 class RefreshTaskRepository(Protocol):
-    async def create(self, scope: CallerScope, *, task_id: str, idempotency_key: str) -> None: ...
+    async def create(self, scope: CallerScope, *, task_id: str, idempotency_key: str) -> bool: ...
 
     async def finish(
         self,
@@ -166,6 +166,7 @@ class RefreshTaskRepository(Protocol):
         task_id: str,
         status: Literal["succeeded", "failed"],
         snapshot_revision: int | None,
+        error_code: str | None = None,
     ) -> None: ...
 
     async def load(self, scope: CallerScope, task_id: str) -> RefreshTask | None: ...

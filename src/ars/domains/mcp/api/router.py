@@ -15,6 +15,7 @@ from fastapi.routing import APIRoute
 from ars.domains.mcp.api.auth import (
     ADMIN_SCOPE,
     CALLER_SCOPE,
+    PLATFORM_ADMIN_SCOPE,
     SCOPE_HEADER,
     AuthenticatedCallerScope,
     CallerScopeAuthenticator,
@@ -113,9 +114,11 @@ def require_caller_scope(
     return scope
 
 
-def require_admin_scope(request: Request) -> AuthenticatedCallerScope:
+def require_platform_admin_scope(request: Request) -> AuthenticatedCallerScope:
+    """全局签名 key 端点：平台管理员权限，租户管理员不能撤销全局 key。"""
+
     scope = _authenticate(request, None)
-    if not scope.allows(ADMIN_SCOPE):
+    if not scope.allows(PLATFORM_ADMIN_SCOPE):
         raise PermissionDenied()
     return scope
 
@@ -269,7 +272,7 @@ async def revoke_signing_key(
     request: Request,
     key_id: Annotated[str, Path(pattern=IDENTIFIER_PATTERN)],
     body: RevokeKeyIn,
-    scope: Annotated[AuthenticatedCallerScope, Depends(require_admin_scope)],
+    scope: Annotated[AuthenticatedCallerScope, Depends(require_platform_admin_scope)],
 ) -> RevokeKeyOut:
     revoked = await _services(request).revoke_key(
         key_id=key_id,
@@ -287,7 +290,7 @@ async def revoke_signing_key(
 async def replay_signing_key_events(
     request: Request,
     key_id: Annotated[str, Path(pattern=IDENTIFIER_PATTERN)],
-    scope: Annotated[AuthenticatedCallerScope, Depends(require_admin_scope)],
+    scope: Annotated[AuthenticatedCallerScope, Depends(require_platform_admin_scope)],
     after_revision: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
 ) -> ReplayOut:

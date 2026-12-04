@@ -48,7 +48,7 @@ async def test_view_config_defaults_to_zero_and_can_be_replaced(clean_mcp, mcp_p
 @pytest.mark.asyncio
 async def test_refresh_task_lifecycle(clean_mcp, mcp_postgres) -> None:
     repository = PostgresRefreshTaskRepository(mcp_postgres.app_factory)
-    await repository.create(SCOPE, task_id="task-1", idempotency_key="request-1")
+    assert await repository.create(SCOPE, task_id="task-1", idempotency_key="request-1")
     task = await repository.load(SCOPE, "task-1")
     assert task is not None and task.status == "queued"
     assert task.snapshot_revision is None and task.error_code is None
@@ -57,6 +57,30 @@ async def test_refresh_task_lifecycle(clean_mcp, mcp_postgres) -> None:
     finished = await repository.load(SCOPE, "task-1")
     assert finished is not None and finished.status == "succeeded"
     assert finished.snapshot_revision == 1
+    await repository.finish(
+        SCOPE,
+        task_id="task-1",
+        status="failed",
+        snapshot_revision=None,
+        error_code="overlay_incomplete",
+    )
+    failed = await repository.load(SCOPE, "task-1")
+    assert failed is not None and failed.status == "failed"
+    assert failed.error_code == "overlay_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_idempotency_key_create_race_keeps_one_task(clean_mcp, mcp_postgres) -> None:
+    repository = PostgresRefreshTaskRepository(mcp_postgres.app_factory)
+
+    async def create(task_id: str) -> bool:
+        return await repository.create(SCOPE, task_id=task_id, idempotency_key="shared-request")
+
+    assert await create("task-1") is True
+    assert await create("task-2") is False
+    assert await repository.load(SCOPE, "task-1") is not None
+    assert await repository.load(SCOPE, "task-2") is None
+    assert await repository.load_by_key(SCOPE, "shared-request") is not None
 
 
 @pytest.mark.asyncio

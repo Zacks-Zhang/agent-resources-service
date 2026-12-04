@@ -106,7 +106,6 @@ class ApplicationControlPlaneServices:
     signer: SnapshotSigner
     clock: Clock
     _background: set[asyncio.Task[None]] = field(default_factory=set)
-    _errors: dict[str, str] = field(default_factory=dict)
 
     async def head(self, scope: CallerScope) -> HeadDiagnostics:
         opened = await self.view_service.open_capability_view(scope)
@@ -203,7 +202,13 @@ class ApplicationControlPlaneServices:
         if observed != expected:
             raise ExpectedBaseMismatch("head advanced since the requested expected base")
         task_id = str(uuid4())
-        await self.tasks.create(scope, task_id=task_id, idempotency_key=idempotency_key or task_id)
+        created = await self.tasks.create(
+            scope, task_id=task_id, idempotency_key=idempotency_key or task_id
+        )
+        if not created:
+            existing = await self.tasks.load_by_key(scope, idempotency_key or task_id)
+            if existing is not None:
+                return existing
         task = asyncio.create_task(self._run_refresh(scope, expected, task_id))
         self._background.add(task)
         task.add_done_callback(self._background.discard)
@@ -231,14 +236,14 @@ class ApplicationControlPlaneServices:
                 snapshot_revision=outcome.head.snapshot_revision,
             )
         except McpControlPlaneError as error:
-            self._errors[task_id] = error.code
-            await self._finish_failed(scope, task_id)
+            await self._finish_failed(scope, task_id, error.code)
         except Exception:
-            self._errors[task_id] = "refresh_failed"
-            await self._finish_failed(scope, task_id)
+            await self._finish_failed(scope, task_id, "refresh_failed")
 
-    async def _finish_failed(self, scope: CallerScope, task_id: str) -> None:
-        await self.tasks.finish(scope, task_id=task_id, status="failed", snapshot_revision=None)
+    async def _finish_failed(self, scope: CallerScope, task_id: str, code: str) -> None:
+        await self.tasks.finish(
+            scope, task_id=task_id, status="failed", snapshot_revision=None, error_code=code
+        )
 
     async def refresh_task(self, scope: CallerScope, task_id: str) -> RefreshTask | None:
         task = await self.tasks.load(scope, task_id)
@@ -248,7 +253,7 @@ class ApplicationControlPlaneServices:
             task_id=task.task_id,
             status=task.status,
             snapshot_revision=task.snapshot_revision,
-            error_code=task.error_code or self._errors.get(task_id),
+            error_code=task.error_code,
         )
 
     async def revoke_key(

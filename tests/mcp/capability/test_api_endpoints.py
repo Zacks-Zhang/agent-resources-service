@@ -26,6 +26,7 @@ from ars.domains.mcp.api import router
 from ars.domains.mcp.api.auth import (
     ADMIN_SCOPE,
     CALLER_SCOPE,
+    PLATFORM_ADMIN_SCOPE,
     SCOPE_HEADER,
     CallerScopeAuthenticator,
     encode_scope_token,
@@ -202,7 +203,9 @@ class FakeServices:
 
 
 def _client(
-    services: FakeServices, *, scopes: tuple[str, ...] = (CALLER_SCOPE, ADMIN_SCOPE)
+    services: FakeServices,
+    *,
+    scopes: tuple[str, ...] = (CALLER_SCOPE, ADMIN_SCOPE, PLATFORM_ADMIN_SCOPE),
 ) -> TestClient:
     app = FastAPI()
     app.include_router(router)
@@ -448,11 +451,19 @@ def test_validation_message_handles_empty_errors() -> None:
     )
 
 
-def test_admin_scope_is_required_for_key_endpoints() -> None:
-    client = _client(_services(), scopes=(CALLER_SCOPE,))
+def test_platform_admin_scope_is_required_for_key_endpoints() -> None:
+    client = _client(_services(), scopes=(CALLER_SCOPE, ADMIN_SCOPE))
     response = client.get("/api/v1/mcp/capability-view-signing-keys/key-1/events:replay")
     assert response.status_code == HTTPStatus.FORBIDDEN
     assert response.json()["error"]["code"] == "permission_denied"
+
+
+def test_tenant_admin_cannot_revoke_a_global_key() -> None:
+    response = _client(_services(), scopes=(CALLER_SCOPE, ADMIN_SCOPE)).post(
+        "/api/v1/mcp/capability-view-signing-keys/key-1:revoke",
+        json={"reason": "compromised", "evidence_ref": "test:revoke"},
+    )
+    assert response.status_code == HTTPStatus.FORBIDDEN
 
 
 def test_caller_scope_is_required_for_task_endpoint() -> None:

@@ -24,6 +24,7 @@ from ars.domains.mcp.api.auth import (
     decode_scope_token,
     encode_scope_token,
 )
+from ars.domains.mcp.api.errors import AuthenticationRequired
 
 KEY = b"k" * 32
 NOW = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
@@ -93,6 +94,11 @@ def test_tampered_signature_is_rejected(client: TestClient) -> None:
     forged = f"v1.{payload}.{base64.urlsafe_b64encode(b'x' * 32).decode().rstrip('=')}"
     response = client.get(HEAD_PATH, headers={SCOPE_HEADER: forged})
     assert response.status_code == HTTPStatus.UNAUTHORIZED
+
+
+def test_non_ascii_signature_is_rejected_as_unauthenticated() -> None:
+    with pytest.raises(AuthenticationRequired):
+        decode_scope_token("v1.abc.ü", key=KEY, now=NOW)
 
 
 def test_expired_token_is_rejected(client: TestClient) -> None:

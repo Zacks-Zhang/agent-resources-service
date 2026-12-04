@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from mcp.capability.capability_support import NOW, key_pair, make_key
@@ -45,14 +45,14 @@ class FixedClock:
         return NOW
 
 
-def _registration(key_id: str = "key-1") -> KeyRegistration:
+def _registration(key_id: str = "key-1", *, retire_at: datetime | None = None) -> KeyRegistration:
     _, public = key_pair()
     return KeyRegistration(
         key_id=key_id,
         public_jwk=dict(public),
         not_before=NOW - timedelta(days=1),
         not_after=NOW + timedelta(days=1),
-        retire_at=None,
+        retire_at=retire_at,
         evidence_ref="evidence-1",
     )
 
@@ -97,9 +97,20 @@ async def test_retire_bumps_revision_and_records_the_event() -> None:
     assert retired.state is KeyState.RETIRING
     assert retired.key_revision == key.key_revision + 1
     assert retired.supersedes_revision == 1
-    assert retired.retire_at == NOW
+    assert retired.retire_at is None
     assert repository.events[-1].state is KeyState.RETIRING
     assert repository.events[-1].key_revision == retired.key_revision
+
+
+@pytest.mark.asyncio
+async def test_retire_preserves_a_scheduled_retirement_window() -> None:
+    service, _ = _service()
+    scheduled = NOW + timedelta(days=7)
+    await service.register(_registration(retire_at=scheduled))
+
+    retired = await service.retire("key-1", reason="rotating", evidence_ref="ticket-1")
+
+    assert retired.retire_at == scheduled
 
 
 @pytest.mark.asyncio

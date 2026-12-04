@@ -131,11 +131,17 @@ class FakeKeys:
 class FakeTasks:
     tasks: dict[str, RefreshTask] = field(default_factory=dict)
     by_key: dict[str, str] = field(default_factory=dict)
+    lose_create: bool = False
+    hide_first_lookup: bool = False
+    looked_up: bool = False
 
-    async def create(self, scope: CallerScope, *, task_id: str, idempotency_key: str) -> None:
+    async def create(self, scope: CallerScope, *, task_id: str, idempotency_key: str) -> bool:
         del scope
+        if self.lose_create:
+            return False
         self.tasks[task_id] = RefreshTask(task_id, "queued", None, None)
         self.by_key[idempotency_key] = task_id
+        return True
 
     async def finish(
         self,
@@ -144,9 +150,10 @@ class FakeTasks:
         task_id: str,
         status: Literal["succeeded", "failed"],
         snapshot_revision: int | None,
+        error_code: str | None = None,
     ) -> None:
         del scope
-        self.tasks[task_id] = RefreshTask(task_id, status, snapshot_revision, None)
+        self.tasks[task_id] = RefreshTask(task_id, status, snapshot_revision, error_code)
 
     async def load(self, scope: CallerScope, task_id: str) -> RefreshTask | None:
         del scope
@@ -154,6 +161,9 @@ class FakeTasks:
 
     async def load_by_key(self, scope: CallerScope, idempotency_key: str) -> RefreshTask | None:
         del scope
+        if self.hide_first_lookup and not self.looked_up:
+            self.looked_up = True
+            return None
         task_id = self.by_key.get(idempotency_key)
         return self.tasks.get(task_id) if task_id else None
 
@@ -435,6 +445,31 @@ async def test_start_refresh_returns_existing_task_for_idempotency_key() -> None
         SCOPE, expected=EXPECTED, idempotency_key="key-1"
     )
     assert task.task_id == "task-1"
+    assert task.status == "queued"
+
+
+@pytest.mark.asyncio
+async def test_start_refresh_returns_winner_when_create_loses_race() -> None:
+    tasks = FakeTasks()
+    await tasks.create(SCOPE, task_id="task-1", idempotency_key="key-1")
+    tasks.lose_create = True
+    tasks.hide_first_lookup = True
+
+    task = await _services(tasks=tasks).start_refresh(
+        SCOPE, expected=EXPECTED, idempotency_key="key-1"
+    )
+
+    assert task.task_id == "task-1"
+
+
+@pytest.mark.asyncio
+async def test_start_refresh_creates_a_new_task_when_race_has_no_existing_task() -> None:
+    tasks = FakeTasks(lose_create=True)
+
+    task = await _services(tasks=tasks).start_refresh(
+        SCOPE, expected=EXPECTED, idempotency_key="missing-key"
+    )
+
     assert task.status == "queued"
 
 
