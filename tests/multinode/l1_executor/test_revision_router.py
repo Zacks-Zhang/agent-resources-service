@@ -304,27 +304,31 @@ async def test_router_can_serve_stable_revision_after_stored_evidence_expires() 
 
 @pytest.mark.asyncio
 async def test_revoke_neutralizes_local_head_before_desired_head_can_switch() -> None:
-    class RacingRevokeRouter(RevisionRouter[str]):
-        async def revoke_revision(self, plugin_id: str, revision_id: int) -> bool:
-            await self.activate_if_desired(plugin_id, 2)
-            return await super().revoke_revision(plugin_id, revision_id)
-
     registry = InMemoryAtomicHeadRegistry()
-    router = RacingRevokeRouter(registry)
+    router = RevisionRouter[str](registry)
     one = envelope(1)
-    two = envelope(2)
+    two = envelope(_SECOND_REVISION)
     await registry.compare_and_swap("plugin", None, HeadDescriptor(1, one.artifact_digest))
     await router.install_verified("plugin", one)
     lease = await router.acquire("plugin")
     await router.stage_verified("plugin", two)
     await registry.compare_and_swap("plugin", 1, HeadDescriptor(2, two.artifact_digest))
 
-    assert await router.revoke("plugin") == 1
+    await router._lock.acquire()
+    revoke = asyncio.create_task(router.revoke("plugin"))
+    await asyncio.sleep(0)
+    activate = asyncio.create_task(router.activate_if_desired("plugin", _SECOND_REVISION))
+    await asyncio.sleep(0)
+    router._lock.release()
+
+    assert await revoke == 1
+    await activate
     with pytest.raises(RevisionUnavailable) as revoked:
         await lease.ensure_usable()
     assert revoked.value.reason == "revoked"
-    with pytest.raises(RevisionUnavailable):
-        await router.acquire("plugin")
+    active = await router.acquire("plugin")
+    assert active.revision_id == _SECOND_REVISION
+    await active.release()
 
 
 @pytest.mark.asyncio

@@ -297,7 +297,10 @@ def result_from_http(operation: L1Operation, response: RawHttpResponse) -> McpTo
     except UnicodeDecodeError as error:
         raise ExecutorError(ExecutorErrorCode.INVALID_RESPONSE) from error
     structured = {field.name: pointer(document, field.pointer) for field in operation.output}
-    text = json.dumps(structured, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+    try:
+        text = json.dumps(structured, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        raise ExecutorError(ExecutorErrorCode.INVALID_RESPONSE) from None
     return McpToolResult(
         content=(McpTextContent(type="text", text=text),),
         structured_content=structured,

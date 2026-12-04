@@ -829,6 +829,41 @@ async def test_pool_wait_uses_the_total_deadline(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_trust_check_uses_the_total_deadline() -> None:
+    started = asyncio.Event()
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    async def slow_trust() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    limits = EgressLimits(total_timeout_seconds=1)
+    async with harness(handler, limits=limits) as (executor, trust, _, _):
+        trust.on_check = slow_trust
+        trust.on_check_after = 2
+        with pytest.raises(ExecutorError) as timed_out:
+            await asyncio.wait_for(
+                executor.invoke(
+                    plugin_id="generic-rest-tool",
+                    operation_id="get_user",
+                    input_value={"user_id": "u-1", "include": "profile"},
+                    context=context(),
+                ),
+                2,
+            )
+    assert started.is_set()
+    assert timed_out.value.code is ExecutorErrorCode.TIMEOUT
+    assert not timed_out.value.outcome_unknown
+    assert calls == 0
+
+
+@pytest.mark.asyncio
 async def test_renderer_failure_and_revocation_before_send_are_stable(monkeypatch) -> None:
     def ok(request: httpx.Request) -> httpx.Response:
         del request
@@ -1137,7 +1172,7 @@ async def test_inflight_lease_continues_after_superseding_publish() -> None:
             assert result.published
 
         trust.on_check = publish_second
-        trust.on_check_after = 3
+        trust.on_check_after = 2
         result = await executor.invoke(
             plugin_id="generic-rest-tool",
             operation_id="get_user",

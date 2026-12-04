@@ -191,7 +191,7 @@ HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可
 
 所有公开异常消息固定，不包含 URL userinfo、上游响应、provider 异常正文或 secret。只有请求实际进入 transport send 后，非幂等调用的失败才携带 `outcome_unknown=True`；renderer、输入、header/body 本地校验和发送前 deadline 失败均不携带。上层只能在协议允许重试且已确认无副作用时重试。
 
-`total_timeout_seconds` 从 executor preflight 开始统一计时，renderer、DNS 全部解析、secret provider、pool acquire 与 HTTP send 共享同一 deadline；单个阶段没有额外的不受限等待。
+`total_timeout_seconds` 从 executor preflight 开始统一计时，renderer、DNS 全部解析、secret provider、TrustGateway、pool acquire、redirect revalidation 与 HTTP send 共享同一 deadline；单个阶段没有额外的不受限等待。
 
 ## 连接池
 

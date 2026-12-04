@@ -211,16 +211,21 @@ class L1Executor:
         self,
         lease: RevisionLease[L1RevisionPayload],
         context: ToolInvocationContext,
+        deadline: float,
     ) -> None:
-        await self._verify_trust(
-            plugin_id=lease.payload.plugin_id,
-            artifact_digest=lease.artifact_digest,
-            context=context,
-        )
         try:
-            await lease.ensure_usable()
-        except Exception:
-            raise ExecutorError(ExecutorErrorCode.REVOKED) from None
+            async with asyncio.timeout_at(deadline):
+                await self._verify_trust(
+                    plugin_id=lease.payload.plugin_id,
+                    artifact_digest=lease.artifact_digest,
+                    context=context,
+                )
+                try:
+                    await lease.ensure_usable()
+                except Exception:
+                    raise ExecutorError(ExecutorErrorCode.REVOKED) from None
+        except TimeoutError:
+            raise ExecutorError(ExecutorErrorCode.TIMEOUT) from None
 
     async def _run(
         self,
@@ -257,7 +262,7 @@ class L1Executor:
         try:
             while True:
                 hop = initial
-                await self._admit_hop(lease, context)
+                await self._admit_hop(lease, context, deadline)
                 headers, body = support.apply_secrets(
                     hop.request,
                     operation,
@@ -286,7 +291,7 @@ class L1Executor:
                     raise support.error_from_egress(error) from None
                 progress.response_status = response.status_code
                 support.assert_no_reflection(response, secrets)
-                await self._admit_hop(lease, context)
+                await self._admit_hop(lease, context, deadline)
                 if response.status_code in operation.allowed_statuses:
                     await pool_lease.report_success()
                     progress.redirects = hop.redirects

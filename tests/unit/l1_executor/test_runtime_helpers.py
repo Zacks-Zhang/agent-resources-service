@@ -128,6 +128,12 @@ def test_result_mapping_and_unicode_response_fail_closed() -> None:
         _result_from_http(operation, RawHttpResponse(200, (), b"{}"))
     with pytest.raises(ExecutorError):
         _result_from_http(operation, RawHttpResponse(200, (), b"not-json"))
+    with pytest.raises(ExecutorError) as non_finite:
+        _result_from_http(
+            operation,
+            RawHttpResponse(200, (), b'{"id":1e400}'),
+        )
+    assert non_finite.value.code is ExecutorErrorCode.INVALID_RESPONSE
 
 
 def test_apply_secrets_skips_other_origin_and_rejects_missing_body() -> None:
