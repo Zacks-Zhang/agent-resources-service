@@ -110,12 +110,12 @@ class IsolatedHttpPool:
         try:
             async with asyncio.timeout(self.limits.acquire_timeout_seconds):
                 await state.semaphore.acquire()
+                # No await between the permit transfer and this ownership mark.
                 acquired = True
-        except TimeoutError as error:
+        except BaseException as error:
             _abandon_acquire(state, acquired)
-            raise EgressError(EgressErrorCode.UNAVAILABLE) from error
-        except asyncio.CancelledError:
-            _abandon_acquire(state, acquired)
+            if isinstance(error, TimeoutError):
+                raise EgressError(EgressErrorCode.UNAVAILABLE) from error
             raise
         waiter_counted = True
         try:
