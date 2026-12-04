@@ -242,7 +242,7 @@ F11 测试覆盖：
 - 同源 redirect、跨 origin credential 永久剥离、循环/超限、最终 target、畸形与重复 Location。
 - secret header/body 允许位置、非法位置、snapshot/repr/exception 脱敏、响应反射与跨 origin 不传播。
 - request/header/raw/decompressed response 上限、gzip bomb、损坏/尾随 gzip、慢流 timeout 与 HTTP transport failure。
-- `(domain, provider, caller)` 隔离、capacity、wait timeout、closing、故障 cooldown 与不跨分区扩散。
+- `(domain, provider, caller, host)` 隔离、capacity、wait timeout、closing、故障 cooldown 与不跨分区扩散。
 - expected-head CAS 单赢家、重复/降级、trust 失败保留旧 head、partial runtime 不回落旧 revision、旧 lease drain timeout、release 后完成、撤销 outcome unknown。
 - 双 runtime 共享 CAS 注册表的部分加载与原子可见性；这是同进程 contract 适配，不是跨机器网络分区证据。
 

@@ -18,12 +18,6 @@ class _DiscardCookieJar(CookieJar):
         del cookie
 
 
-def _abandon_acquire(state: _PoolState, acquired: bool) -> None:
-    if acquired:
-        state.semaphore.release()
-    state.waiters -= 1
-
-
 @dataclass(slots=True)
 class _PoolState:
     client: httpx.AsyncClient
@@ -113,7 +107,9 @@ class IsolatedHttpPool:
                 # No await between the permit transfer and this ownership mark.
                 acquired = True
         except BaseException as error:
-            _abandon_acquire(state, acquired)
+            if acquired:
+                state.semaphore.release()
+            state.waiters -= 1
             if isinstance(error, TimeoutError):
                 raise EgressError(EgressErrorCode.UNAVAILABLE) from error
             raise

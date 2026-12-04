@@ -6,7 +6,8 @@ import httpx
 import pytest
 
 from ars.plugin_runtime.egress_policy import EgressError, PoolKey, PoolLimits
-from ars.plugin_runtime.egress_policy.pool import IsolatedHttpPool, _abandon_acquire, _client
+from ars.plugin_runtime.egress_policy import pool as pool_module
+from ars.plugin_runtime.egress_policy.pool import IsolatedHttpPool, _client
 
 _SECOND_LOCK_ENTRY = 2
 
@@ -247,16 +248,25 @@ async def test_default_client_discards_upstream_cookies() -> None:
 
 
 @pytest.mark.asyncio
-async def test_abandon_acquire_releases_transferred_permit() -> None:
+async def test_timeout_after_permit_transfer_releases_permit(monkeypatch) -> None:
     subject = IsolatedHttpPool()
     key = PoolKey("mcp", "provider", "caller", "api.example.test")
     state = subject._state(key)
-    state.waiters = 1
-    state.semaphore = asyncio.Semaphore(0)
+    initial_permits = state.semaphore._value
 
-    _abandon_acquire(state, True)
+    class RaisingTimeout:
+        async def __aenter__(self):
+            return self
 
-    assert state.semaphore._value == 1
+        async def __aexit__(self, exc_type, exc, tb):
+            del exc_type, exc, tb
+            raise TimeoutError
+
+    monkeypatch.setattr(pool_module.asyncio, "timeout", lambda seconds: RaisingTimeout())
+    with pytest.raises(EgressError):
+        await subject.acquire(key)
+
+    assert state.semaphore._value == initial_permits
     assert state.waiters == 0
     await subject.close()
 
