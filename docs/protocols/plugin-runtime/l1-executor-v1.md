@@ -139,6 +139,8 @@ HTTP、Host、Content-Length、Transfer-Encoding、Accept-Encoding、代理认�
 
 每个 redirect hop 的 URL 与 DNS 校验都在原 invocation 的剩余总 deadline 内执行；redirect resolver 悬挂不能绕过 `total_timeout_seconds`。
 
+畸形或非法 IPv6 `Location`（包括 HTTPX redirect 构造失败与宿主 URL join 失败）固定返回 `invalid_response`；若该 hop 的副作用请求可能已离开宿主，同时携带 `outcome_unknown=True`。
+
 默认最多跟随 5 次 redirect，即最多 6 个物理 HTTP 请求。达到上限后停止，不额外发送探测请求。每个 Location 必须恰好一个，并重新进入 SSRF allowlist；循环、超限、畸形 Location 与未登记 origin 分别返回 `too_many_redirects`、`invalid_response` 或 `policy_denied`。
 
 secret 绑定携带唯一允许 origin。初始请求只在精确 origin 注入；一旦 redirect 跨到其他 origin，credential eligibility 永久关闭，后续 hop 即使返回原 origin 也不重新注入。重定向链不自动重放失败请求。

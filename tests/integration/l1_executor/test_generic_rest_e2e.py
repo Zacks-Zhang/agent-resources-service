@@ -415,6 +415,24 @@ async def test_redirect_status_is_handled_before_allowed_status_mapping() -> Non
 
 
 @pytest.mark.asyncio
+async def test_malformed_redirect_location_is_invalid_response_and_unknown() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(302, headers={"location": "http://[zzz]/"})
+
+    async with harness(handler, manifest=POST_MANIFEST) as (executor, _, _, _):
+        with pytest.raises(ExecutorError) as malformed:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="send",
+                input_value={"item_id": "a-1"},
+                context=context(),
+            )
+    assert malformed.value.code is ExecutorErrorCode.INVALID_RESPONSE
+    assert malformed.value.outcome_unknown
+
+
+@pytest.mark.asyncio
 async def test_secret_reflection_and_invalid_input_do_not_escape() -> None:
     def reflect(request: httpx.Request) -> httpx.Response:
         del request

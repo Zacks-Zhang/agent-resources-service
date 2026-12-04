@@ -45,6 +45,9 @@ from ars.plugin_runtime.l1.executor.support import (
     redirect_method as _redirect_method,
 )
 from ars.plugin_runtime.l1.executor.support import (
+    redirect_url as _redirect_url,
+)
+from ars.plugin_runtime.l1.executor.support import (
     result_from_http as _result_from_http,
 )
 from ars.plugin_runtime.l1.executor.support import (
@@ -104,6 +107,9 @@ def test_redirect_method_policy_and_egress_error_mapping() -> None:
     error = _error_from_egress(EgressError(EgressErrorCode.TIMEOUT, outcome_unknown=True))
     assert error.code is ExecutorErrorCode.TIMEOUT
     assert error.outcome_unknown
+    with pytest.raises(ExecutorError) as malformed_location:
+        _redirect_url("https://api.example.test/v1", "http://[zzz]/")
+    assert malformed_location.value.code is ExecutorErrorCode.INVALID_RESPONSE
 
 
 def test_result_mapping_and_unicode_response_fail_closed() -> None:

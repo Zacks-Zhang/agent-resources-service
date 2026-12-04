@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from urllib.parse import urljoin
 
 from ars.plugin_runtime.egress_policy import (
     REDIRECT_STATUSES,
@@ -347,7 +346,7 @@ class L1Executor:
             hop.request.body,
             response.status_code,
         )
-        next_url = urljoin(hop.request.url, locations[0])
+        next_url = support.redirect_url(hop.request.url, locations[0])
         try:
             async with asyncio.timeout_at(deadline):
                 target = await self.egress.policy.validate(next_method, next_url)

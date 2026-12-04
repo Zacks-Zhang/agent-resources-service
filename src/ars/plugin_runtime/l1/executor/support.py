@@ -4,7 +4,7 @@ import asyncio
 import base64
 import json
 from dataclasses import dataclass
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, urljoin
 
 from ars.plugin_runtime.egress_policy import (
     EgressError,
@@ -91,6 +91,13 @@ def error_from_egress(error: EgressError) -> ExecutorError:
         ExecutorErrorCode(error.code.value),
         outcome_unknown=error.outcome_unknown,
     )
+
+
+def redirect_url(base_url: str, location: str) -> str:
+    try:
+        return urljoin(base_url, location)
+    except ValueError:
+        raise ExecutorError(ExecutorErrorCode.INVALID_RESPONSE) from None
 
 
 async def report_transport_failure(

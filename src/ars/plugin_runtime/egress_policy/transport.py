@@ -197,6 +197,11 @@ async def send_once(
             EgressErrorCode.TIMEOUT,
             outcome_unknown=target.method.has_side_effect,
         ) from error
+    except httpx.RemoteProtocolError as error:
+        raise EgressError(
+            EgressErrorCode.INVALID_RESPONSE,
+            outcome_unknown=target.method.has_side_effect,
+        ) from error
     except httpx.HTTPError as error:
         raise EgressError(
             EgressErrorCode.TRANSPORT_FAILURE,
