@@ -1,0 +1,7 @@
+endpoints:
+  - name: example-api
+    base_url: https://api.example.invalid
+    methods:
+      - GET
+    # 仅在受控明文网络中由管理员显式开启；默认 false。
+    allow_plaintext_secrets: false

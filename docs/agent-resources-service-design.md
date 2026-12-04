@@ -1086,6 +1086,8 @@ secret 只能以 schema 声明的占位符由宿主在单次渲染时注入到 a
 
 热加载是“在沙箱构建并验证不可变 revision -> 按第 6.7 节检查最新信任策略 -> 原子发布路由指针”，在途调用继续持有旧 revision 直至完成或按安全撤销取消，新调用只看新 revision；失败不影响上一指针。不得原地修改共享字典或 Jinja Environment，也不承诺微秒级生效。L1 首版一次 SPI 操作最多对应一次上游 HTTP 请求，重定向由宿主逐跳处理且有界；需要编排、轮询、签名算法或流式解析时转 L2。
 
+F11 v1 的可执行契约见 [L1 executor 协议](protocols/plugin-runtime/l1-executor-v1.md)。当前实现把 YAML 构建、allowlist 验证、当前 Trust evidence、全局 expected-head CAS、本地原子激活和旧 lease drain 分开；HTTPX 连接以校验后的 IP literal 建立，同时保留原 hostname 的 Host 与 TLS SNI。连接池按 `(domain, provider, caller, host)` 分区，并在每个 redirect hop 按 host 重新获取 client，避免不同 hostname 复用同一 TLS 连接。v1 的 `InMemoryAtomicHeadRegistry` 只证明单进程双 runtime 契约，生产 PostgreSQL adapter、可信 secret provider、sender-constrained broker 和真实多机网络分区仍按 F09/P03/部署验收追踪。
+
 #### L2 `.apkg` 离线自包含包
 
 `.apkg` 是带版本的签名归档，并以不可变 OCI artifact 分发，至少包含：
