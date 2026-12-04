@@ -214,7 +214,10 @@ def inject_body_secret(body: bytes, path: tuple[str, ...], value: str) -> bytes:
             raise ExecutorError(ExecutorErrorCode.INVALID_CONFIG)
         node = child
     node[path[-1]] = value
-    return json.dumps(root, allow_nan=False, separators=(",", ":")).encode()
+    try:
+        return json.dumps(root, allow_nan=False, separators=(",", ":")).encode()
+    except (TypeError, ValueError):
+        raise ExecutorError(ExecutorErrorCode.INVALID_CONFIG) from None
 
 
 def secret_variants(secret: SecretMaterial) -> tuple[bytes, ...]:

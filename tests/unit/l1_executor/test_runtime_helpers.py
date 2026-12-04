@@ -65,6 +65,9 @@ def test_json_body_secret_injection_and_pointer_mapping() -> None:
         _inject_body_secret(b"{}", (), "secret")
     with pytest.raises(ExecutorError):
         _inject_body_secret(b"{}", ("missing", "token"), "secret")
+    with pytest.raises(ExecutorError) as non_finite:
+        _inject_body_secret(b'{"value":1e400}', ("token",), "secret")
+    assert non_finite.value.code is ExecutorErrorCode.INVALID_CONFIG
     document = _parse_json('{"items":[{"id":1}]}')
     assert _pointer(document, ("items", "0", "id")) == 1
     with pytest.raises(ExecutorError):
