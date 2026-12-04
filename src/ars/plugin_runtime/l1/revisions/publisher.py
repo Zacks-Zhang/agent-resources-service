@@ -53,9 +53,6 @@ class RevisionPublisher[PayloadT]:
                 envelope=envelope,
                 expected_head=expected_head,
             )
-        latest = await self.registry.head(plugin_id)
-        if latest is not None:
-            current_id = latest.revision_id
         return PublishResult(status, envelope.revision_id, current_id)
 
     async def _publish_candidate(

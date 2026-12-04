@@ -53,6 +53,8 @@ result = await executor.invoke(
 1. `RevisionBuilder.build(source)` 通过 F10 renderer 的 SafeLoader 路径解析 YAML，严格检查固定根字段，并编译 path/query/header/body 模板。
 2. `RevisionValidator.validate(built, policy)` 对照宿主 endpoint allowlist 检查 method、endpoint 和 secret 位置。
 3. `RevisionPublisher.publish(...)` 在发布时重新调用当前 `TrustGateway`；Trust evidence 最长为 60 秒，拒绝、过期或超长证据不进入候选。
+
+`PublishResult.previous_head` 是本次 publish 调用开始前观察到的 head，不随后续 CAS 或并发获胜者改写；无旧 head 时为 `None`，成功、冲突、非单调和 Trust 拒绝都保留该值用于审计与回滚。
 4. router 先暂存已验证 payload，再以 `(expected_revision, next_revision)` 做全局 head CAS。CAS 失败会丢弃暂存候选。
 5. CAS 赢家把本地新 head 原子切换；新调用只取新 head。失败不会修改本地已验证 head。
 

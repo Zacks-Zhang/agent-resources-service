@@ -123,6 +123,7 @@ async def test_publish_is_expected_head_cas_and_old_lease_drains() -> None:
         expected_head=None,
     )
     assert initial.status is PublishStatus.PUBLISHED
+    assert initial.previous_head is None
     lease = await first_router.acquire("plugin")
     assert lease.payload == "payload-1"
     assert lease.artifact_digest.startswith("sha256:")
@@ -135,6 +136,7 @@ async def test_publish_is_expected_head_cas_and_old_lease_drains() -> None:
         expected_head=1,
     )
     assert published.status is PublishStatus.PUBLISHED
+    assert published.previous_head == 1
     with pytest.raises(RevisionUnavailable):
         await lease.ensure_current()
     with pytest.raises(RevisionUnavailable):
@@ -171,6 +173,7 @@ async def test_failed_publish_preserves_old_head_and_concurrent_cas_has_one_winn
         expected_head=1,
     )
     assert duplicate.status is PublishStatus.NON_MONOTONIC
+    assert duplicate.previous_head == 1
     wrong_head = await publisher.publish(
         plugin_id="plugin",
         tenant_id="tenant",
@@ -179,6 +182,7 @@ async def test_failed_publish_preserves_old_head_and_concurrent_cas_has_one_winn
         expected_head=None,
     )
     assert wrong_head.status is PublishStatus.CONFLICT
+    assert wrong_head.previous_head == 1
     gateway.evidence = trust(allowed=False)
     denied = await publisher.publish(
         plugin_id="plugin",
@@ -188,6 +192,7 @@ async def test_failed_publish_preserves_old_head_and_concurrent_cas_has_one_winn
         expected_head=1,
     )
     assert denied.status is PublishStatus.TRUST_DENIED
+    assert denied.previous_head == 1
     guarded_head = await registry.head("plugin")
     assert guarded_head is not None
     assert guarded_head.revision_id == 1
@@ -200,6 +205,7 @@ async def test_failed_publish_preserves_old_head_and_concurrent_cas_has_one_winn
         expected_head=1,
     )
     assert stale.status is PublishStatus.TRUST_DENIED
+    assert stale.previous_head == 1
     gateway.evidence = trust()
     left, right = await asyncio.gather(
         publisher.publish(
@@ -220,6 +226,8 @@ async def test_failed_publish_preserves_old_head_and_concurrent_cas_has_one_winn
     assert sorted((left.status, right.status)) == sorted(
         (PublishStatus.PUBLISHED, PublishStatus.CONFLICT)
     )
+    assert left.previous_head == 1
+    assert right.previous_head in {1, _SECOND_REVISION}
     winner = await registry.head("plugin")
     assert winner is not None
     assert winner.revision_id in {2, 3}
