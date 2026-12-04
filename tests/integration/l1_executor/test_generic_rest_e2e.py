@@ -283,7 +283,7 @@ async def test_fixture_runs_yaml_renderer_egress_and_mcp_envelope_once() -> None
 
 
 @pytest.mark.asyncio
-async def test_cross_origin_redirect_revalidates_and_strips_secret() -> None:
+async def test_cross_origin_redirect_revalidates_and_strips_secret(monkeypatch) -> None:
     observed: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -296,7 +296,15 @@ async def test_cross_origin_redirect_revalidates_and_strips_secret() -> None:
         assert "authorization" not in request.headers
         return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
 
-    async with harness(handler) as (executor, _, _, _):
+    async with harness(handler) as (executor, _, _, pool):
+        real_acquire = pool.acquire
+        acquired_hosts: list[str] = []
+
+        async def recording_acquire(key):
+            acquired_hosts.append(key.host)
+            return await real_acquire(key)
+
+        monkeypatch.setattr(pool, "acquire", recording_acquire)
         result = await executor.invoke(
             plugin_id="generic-rest-tool",
             operation_id="get_user",
@@ -304,6 +312,7 @@ async def test_cross_origin_redirect_revalidates_and_strips_secret() -> None:
             context=context(),
         )
     assert len(observed) == _EXPECTED_CROSS_ORIGIN_REQUESTS
+    assert acquired_hosts == ["api.example.test", "other.example.test"]
     assert result.structured_content["id"] == "u-1"
 
 
@@ -922,7 +931,7 @@ async def test_pool_wait_uses_the_total_deadline(monkeypatch) -> None:
 
         async def prepared(**kwargs):
             del kwargs
-            return rendered, target, {}
+            return rendered, target, {"example_api_key": SecretMaterial("test-secret")}
 
         async def blocked_acquire(key):
             del key

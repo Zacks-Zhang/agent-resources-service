@@ -265,19 +265,6 @@ class L1Executor:
         )
         initial_origin = target.origin
         secrets = tuple(secret_map.values())
-        pool_key = PoolKey(
-            self.egress.pool_domain,
-            lease.payload.plugin_id,
-            context.caller_id,
-            target.host,
-        )
-        try:
-            async with asyncio.timeout_at(deadline):
-                pool_lease = await self.egress.pool.acquire(pool_key)
-        except EgressError as error:
-            raise support.error_from_egress(error) from None
-        except TimeoutError:
-            raise ExecutorError(ExecutorErrorCode.TIMEOUT) from None
         initial = support.HopState(rendered, target, True, 0)
         try:
             while True:
@@ -290,49 +277,63 @@ class L1Executor:
                     secret_map,
                     eligible=hop.eligible,
                 )
-                try:
-                    progress.begin_hop()
-                    response = await self._send(
-                        request=TransportRequest(
-                            pool_lease.client,
-                            hop.target,
-                            headers,
-                            body,
-                        ),
-                        lease=lease,
-                        deadline=deadline,
-                        progress=progress,
-                    )
-                except EgressError as error:
-                    await support.report_transport_failure(
-                        pool_lease=pool_lease,
-                        error=error,
-                        progress=progress,
-                    )
-                    raise support.error_from_egress(error) from None
-                progress.response_status = response.status_code
-                support.assert_no_reflection(response, secrets)
-                await self._admit_hop(lease, context, deadline)
-                if (
-                    response.status_code not in REDIRECT_STATUSES
-                    and response.status_code in operation.allowed_statuses
-                ):
-                    await pool_lease.report_success()
-                    progress.redirects = hop.redirects
-                    return support.result_from_http(operation, response)
-                initial = await self._next_hop(
-                    response,
-                    hop,
-                    initial_origin,
-                    deadline,
+                pool_key = PoolKey(
+                    self.egress.pool_domain,
+                    lease.payload.plugin_id,
+                    context.caller_id,
+                    hop.target.host,
                 )
-                progress.redirects = initial.redirects
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        pool_lease = await self.egress.pool.acquire(pool_key)
+                except EgressError as error:
+                    raise support.error_from_egress(error) from None
+                except TimeoutError:
+                    raise ExecutorError(ExecutorErrorCode.TIMEOUT) from None
+                try:
+                    try:
+                        progress.begin_hop()
+                        response = await self._send(
+                            request=TransportRequest(
+                                pool_lease.client,
+                                hop.target,
+                                headers,
+                                body,
+                            ),
+                            lease=lease,
+                            deadline=deadline,
+                            progress=progress,
+                        )
+                    except EgressError as error:
+                        await support.report_transport_failure(
+                            pool_lease=pool_lease,
+                            error=error,
+                            progress=progress,
+                        )
+                        raise support.error_from_egress(error) from None
+                    progress.response_status = response.status_code
+                    support.assert_no_reflection(response, secrets)
+                    await self._admit_hop(lease, context, deadline)
+                    if (
+                        response.status_code not in REDIRECT_STATUSES
+                        and response.status_code in operation.allowed_statuses
+                    ):
+                        await pool_lease.report_success()
+                        progress.redirects = hop.redirects
+                        return support.result_from_http(operation, response)
+                    initial = await self._next_hop(
+                        response,
+                        hop,
+                        initial_origin,
+                        deadline,
+                    )
+                    progress.redirects = initial.redirects
+                finally:
+                    await pool_lease.release()
         except ExecutorError as error:
             if progress.side_effect and progress.may_have_sent and not error.outcome_unknown:
                 raise ExecutorError(error.code, outcome_unknown=True) from None
             raise
-        finally:
-            await pool_lease.release()
 
     async def _next_hop(
         self,
