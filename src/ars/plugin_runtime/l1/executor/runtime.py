@@ -265,7 +265,12 @@ class L1Executor:
         )
         initial_origin = target.origin
         secrets = tuple(secret_map.values())
-        pool_key = PoolKey(self.egress.pool_domain, lease.payload.plugin_id, context.caller_id)
+        pool_key = PoolKey(
+            self.egress.pool_domain,
+            lease.payload.plugin_id,
+            context.caller_id,
+            target.host,
+        )
         try:
             async with asyncio.timeout_at(deadline):
                 pool_lease = await self.egress.pool.acquire(pool_key)
@@ -286,6 +291,7 @@ class L1Executor:
                     eligible=hop.eligible,
                 )
                 try:
+                    progress.begin_hop()
                     response = await self._send(
                         request=TransportRequest(
                             pool_lease.client,

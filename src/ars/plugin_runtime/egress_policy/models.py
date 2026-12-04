@@ -73,10 +73,11 @@ class PoolKey:
     domain: str
     provider: str
     caller: str
+    host: str
 
     def __post_init__(self) -> None:
-        if not self.domain or not self.provider or not self.caller:
-            raise ValueError("pool partitions require domain, provider, and caller")
+        if not self.domain or not self.provider or not self.caller or not self.host:
+            raise ValueError("pool partitions require domain, provider, caller, and host")
 
 
 @dataclass(frozen=True, slots=True)

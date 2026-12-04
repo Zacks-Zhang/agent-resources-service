@@ -69,9 +69,14 @@ class ExecutionProgress:
     may_have_sent: bool = False
     side_effect: bool = False
     deadline: float = 0.0
+    hop_send_attempted: bool = False
 
     def mark_send_attempted(self) -> None:
         self.may_have_sent = True
+        self.hop_send_attempted = True
+
+    def begin_hop(self) -> None:
+        self.hop_send_attempted = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +111,7 @@ async def report_transport_failure(
     error: EgressError,
     progress: ExecutionProgress,
 ) -> None:
-    if progress.may_have_sent and error.code in _POOL_FAULT_CODES:
+    if progress.hop_send_attempted and error.code in _POOL_FAULT_CODES:
         await pool_lease.report_failure()
 
 

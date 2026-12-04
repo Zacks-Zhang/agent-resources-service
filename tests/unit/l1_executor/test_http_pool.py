@@ -30,8 +30,8 @@ async def test_partitions_capacity_timeout_and_release() -> None:
         PoolLimits(max_connections=1, max_keepalive_connections=0, acquire_timeout_seconds=0.01),
         client_factory=factory(created),
     )
-    a = PoolKey("mcp", "provider", "caller-a")
-    b = PoolKey("mcp", "provider", "caller-b")
+    a = PoolKey("mcp", "provider", "caller-a", "api.example.test")
+    b = PoolKey("mcp", "provider", "caller-b", "api.example.test")
     lease = await subject.acquire(a)
     assert subject.stats(a).in_flight == 1
     waiter = asyncio.create_task(subject.acquire(a))
@@ -55,14 +55,29 @@ async def test_partitions_capacity_timeout_and_release() -> None:
 
 
 @pytest.mark.asyncio
+async def test_partition_key_includes_requested_host() -> None:
+    created: list[httpx.AsyncClient] = []
+    subject = IsolatedHttpPool(client_factory=factory(created))
+    first = PoolKey("mcp", "provider", "caller", "api.example.test")
+    second = PoolKey("mcp", "provider", "caller", "other.example.test")
+
+    first_lease = await subject.acquire(first)
+    second_lease = await subject.acquire(second)
+    assert first_lease.client is not second_lease.client
+    await first_lease.release()
+    await second_lease.release()
+    await subject.close()
+
+
+@pytest.mark.asyncio
 async def test_fault_is_isolated_and_expires() -> None:
     created: list[httpx.AsyncClient] = []
     subject = IsolatedHttpPool(
         PoolLimits(fault_cooldown_seconds=0.01),
         client_factory=factory(created),
     )
-    a = PoolKey("mcp", "provider", "caller-a")
-    b = PoolKey("mcp", "provider", "caller-b")
+    a = PoolKey("mcp", "provider", "caller-a", "api.example.test")
+    b = PoolKey("mcp", "provider", "caller-b", "api.example.test")
     lease = await subject.acquire(a)
     await lease.report_failure()
     assert subject.stats(a).faulted
@@ -83,8 +98,8 @@ async def test_fault_is_isolated_and_expires() -> None:
 async def test_close_waits_for_active_lease_and_unknown_key_is_noop() -> None:
     created: list[httpx.AsyncClient] = []
     subject = IsolatedHttpPool(client_factory=factory(created))
-    key = PoolKey("mcp", "provider", "caller")
-    unknown = PoolKey("mcp", "provider", "unknown")
+    key = PoolKey("mcp", "provider", "caller", "api.example.test")
+    unknown = PoolKey("mcp", "provider", "unknown", "api.example.test")
     await subject.close_pool(unknown)
     lease = await subject.acquire(key)
     closing = asyncio.create_task(subject.close())
@@ -98,7 +113,7 @@ async def test_close_waits_for_active_lease_and_unknown_key_is_noop() -> None:
 async def test_close_does_not_hang_for_state_without_active_lease() -> None:
     created: list[httpx.AsyncClient] = []
     subject = IsolatedHttpPool(client_factory=factory(created))
-    key = PoolKey("mcp", "provider", "caller")
+    key = PoolKey("mcp", "provider", "caller", "api.example.test")
     subject._state(key)
 
     await asyncio.wait_for(subject.close_pool(key), 0.1)
@@ -110,7 +125,7 @@ async def test_close_does_not_hang_for_state_without_active_lease() -> None:
 async def test_close_only_removes_the_state_instance_it_started_with() -> None:
     created: list[httpx.AsyncClient] = []
     subject = IsolatedHttpPool(client_factory=factory(created))
-    key = PoolKey("mcp", "provider", "caller")
+    key = PoolKey("mcp", "provider", "caller", "api.example.test")
     old_state = subject._state(key)
     old_state.drain.set()
     replacement: list[httpx.AsyncClient] = []
@@ -143,7 +158,7 @@ async def test_cancelled_waiter_releases_capacity_counter() -> None:
         PoolLimits(max_connections=1, max_keepalive_connections=0),
         client_factory=factory(created),
     )
-    key = PoolKey("mcp", "provider", "caller")
+    key = PoolKey("mcp", "provider", "caller", "api.example.test")
     lease = await subject.acquire(key)
     waiter = asyncio.create_task(subject.acquire(key))
     await asyncio.sleep(0)
@@ -163,7 +178,7 @@ async def test_cancellation_after_semaphore_acquire_releases_permit_and_waiter()
         PoolLimits(max_connections=1, max_keepalive_connections=0),
         client_factory=factory(created),
     )
-    key = PoolKey("mcp", "provider", "caller")
+    key = PoolKey("mcp", "provider", "caller", "api.example.test")
     lease = await subject.acquire(key)
     state = subject._states[key]
 
@@ -196,8 +211,8 @@ async def test_default_client_context_two_leases_and_unknown_observations() -> N
     subject = IsolatedHttpPool(
         PoolLimits(max_connections=2, max_keepalive_connections=1),
     )
-    key = PoolKey("mcp", "provider", "caller")
-    unknown = PoolKey("mcp", "provider", "unknown")
+    key = PoolKey("mcp", "provider", "caller", "api.example.test")
+    unknown = PoolKey("mcp", "provider", "unknown", "api.example.test")
     await subject.report_failure(unknown)
     await subject.report_success(unknown)
     assert subject.stats(unknown).in_flight == 0
@@ -215,7 +230,7 @@ async def test_default_client_context_two_leases_and_unknown_observations() -> N
 @pytest.mark.asyncio
 async def test_default_client_discards_upstream_cookies() -> None:
     client = _client(
-        PoolKey("mcp", "provider", "caller"),
+        PoolKey("mcp", "provider", "caller", "api.example.test"),
         PoolLimits(max_connections=1, max_keepalive_connections=0),
     )
     request = httpx.Request("GET", "https://8.8.8.8/v1")
@@ -233,7 +248,7 @@ async def test_default_client_discards_upstream_cookies() -> None:
 async def test_close_all_and_close_pool_race_observe_removed_state() -> None:
     created: list[httpx.AsyncClient] = []
     subject = IsolatedHttpPool(client_factory=factory(created))
-    key = PoolKey("mcp", "provider", "caller")
+    key = PoolKey("mcp", "provider", "caller", "api.example.test")
     lease = await subject.acquire(key)
     closing_pool = asyncio.create_task(subject.close_pool(key))
     closing_all = asyncio.create_task(subject.close())
@@ -249,7 +264,7 @@ async def test_close_all_and_close_pool_race_observe_removed_state() -> None:
 async def test_closing_partition_rejects_new_leases() -> None:
     created: list[httpx.AsyncClient] = []
     subject = IsolatedHttpPool(client_factory=factory(created))
-    key = PoolKey("mcp", "provider", "caller")
+    key = PoolKey("mcp", "provider", "caller", "api.example.test")
     lease = await subject.acquire(key)
     closing = asyncio.create_task(subject.close_pool(key))
     while not subject._states[key].closing:
@@ -267,8 +282,8 @@ async def test_partition_count_is_bounded_and_freed_by_close() -> None:
         PoolLimits(max_partitions=1),
         client_factory=factory(created),
     )
-    first = PoolKey("mcp", "provider", "caller-a")
-    second = PoolKey("mcp", "provider", "caller-b")
+    first = PoolKey("mcp", "provider", "caller-a", "api.example.test")
+    second = PoolKey("mcp", "provider", "caller-b", "api.example.test")
     lease = await subject.acquire(first)
     with pytest.raises(EgressError):
         await subject.acquire(second)
@@ -286,7 +301,7 @@ async def test_queued_waiter_loses_to_close_without_state_key_error() -> None:
         PoolLimits(max_connections=1, max_keepalive_connections=0),
         client_factory=factory(created),
     )
-    key = PoolKey("mcp", "provider", "caller")
+    key = PoolKey("mcp", "provider", "caller", "api.example.test")
     active = await subject.acquire(key)
     waiter = asyncio.create_task(subject.acquire(key))
     while subject.stats(key).waiters != 1:

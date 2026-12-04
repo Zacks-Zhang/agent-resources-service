@@ -44,7 +44,9 @@ def test_egress_model_validation_and_secret_redaction() -> None:
     with pytest.raises(TypeError):
         RawHttpResponse(200, (), cast(Any, "not-bytes"))
     with pytest.raises(ValueError):
-        PoolKey("", "provider", "caller")
+        PoolKey("", "provider", "caller", "api.example.test")
+    with pytest.raises(ValueError):
+        PoolKey("mcp", "provider", "caller", "")
     with pytest.raises(TypeError):
         EgressLimits(max_redirects=True)
     with pytest.raises(ValueError):

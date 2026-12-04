@@ -207,7 +207,7 @@ HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可
 
 ## 连接池
 
-`IsolatedHttpPool` 的 key 至少包含 `(domain, provider, caller)`。每个 key 独立 client、semaphore、keepalive、fault cooldown 和 drain event；一个 key 的连接耗尽或故障不占满其他 key。每池有 `max_partitions`、`max_connections`、`max_keepalive_connections`、`acquire_timeout_seconds` 与 `fault_cooldown_seconds`，超限不无限排队。只有 transport 已开始后的 timeout/transport failure 会触发 partition fault cooldown；输入导致的 request 超限、header/body 校验失败和发送前 deadline 失败不污染连接池。
+`IsolatedHttpPool` 的 key 包含 `(domain, provider, caller, host)`。host 是原始请求 hostname，确保不同 allowlisted host 即使解析到同一 IP 也不会复用彼此的 TLS 连接；SNI/证书校验始终对应本次请求的 hostname。每个 key 独立 client、semaphore、keepalive、fault cooldown 和 drain event；一个 key 的连接耗尽或故障不占满其他 key。每池有 `max_partitions`、`max_connections`、`max_keepalive_connections`、`acquire_timeout_seconds` 与 `fault_cooldown_seconds`，超限不无限排队。只有当前 hop 已进入 transport send 后的 timeout/transport failure 会触发 partition fault cooldown；输入导致的 request 超限、header/body 校验失败、发送前 deadline 失败和 redirect hop 间失败不污染连接池。
 
 连接池 client 使用拒绝存储 Cookie 的 jar；上游 `Set-Cookie` 不会进入后续 invocation 或 redirect hop，避免同一 IP partition 上的虚拟 host/session 状态泄漏。
 

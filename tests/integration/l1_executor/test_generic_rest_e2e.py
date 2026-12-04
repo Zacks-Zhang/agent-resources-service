@@ -11,6 +11,8 @@ import httpx
 import pytest
 
 from ars.plugin_runtime.egress_policy import (
+    EgressError,
+    EgressErrorCode,
     EgressLimits,
     EgressPolicy,
     EndpointDefinition,
@@ -49,6 +51,7 @@ _EXPECTED_REDIRECT_REQUESTS = 6
 _EXPECTED_CROSS_ORIGIN_REQUESTS = 2
 _EXPECTED_AUDITED_REDIRECTS = 5
 _EXPECTED_REDIRECT_STATUS_REQUESTS = 2
+_SECOND_HOP_SEND = 2
 _REDIRECT_STATUS = 307
 _UPSTREAM_UNAVAILABLE = 503
 POST_MANIFEST = """schema: ars.l1.generic-rest-tool/v1
@@ -459,6 +462,41 @@ async def test_unexpected_post_response_failure_preserves_outcome_unknown(monkey
 
 
 @pytest.mark.asyncio
+async def test_redirect_pre_send_timeout_does_not_fault_pool(monkeypatch) -> None:
+    calls = 0
+    send_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(302, headers={"location": "/v1/users/u-1"})
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    real_send = executor_runtime.send_once
+
+    async def fail_second_send(request, **kwargs):
+        nonlocal send_calls
+        send_calls += 1
+        if send_calls == _SECOND_HOP_SEND:
+            raise EgressError(EgressErrorCode.TIMEOUT)
+        return await real_send(request, **kwargs)
+
+    async with harness(handler) as (executor, _, _, pool):
+        monkeypatch.setattr(executor_runtime, "send_once", fail_second_send)
+        key = PoolKey("mcp", "generic-rest-tool", "caller", "api.example.test")
+        with pytest.raises(ExecutorError) as timed_out:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+    assert timed_out.value.code is ExecutorErrorCode.TIMEOUT
+    assert not pool.stats(key).faulted
+
+
+@pytest.mark.asyncio
 async def test_secret_reflection_and_invalid_input_do_not_escape() -> None:
     def reflect(request: httpx.Request) -> httpx.Response:
         del request
@@ -679,7 +717,7 @@ async def test_pool_deadline_and_capacity_failures_audit_as_failed_not_unknown()
     async with harness(handler) as (executor, trust, _, pool):
         audit = RecordingAudit()
         executor.services = ExecutorServices(trust, Secrets(), audit)
-        key = PoolKey("mcp", "generic-rest-tool", "caller")
+        key = PoolKey("mcp", "generic-rest-tool", "caller", "api.example.test")
         held = [await pool.acquire(key) for _ in range(pool.limits.max_connections)]
         pool.limits = PoolLimits(acquire_timeout_seconds=1)
         try:
@@ -1211,7 +1249,7 @@ async def test_local_request_failure_does_not_poison_partition() -> None:
         calls += 1
         return httpx.Response(200, json={"ok": True})
 
-    key = PoolKey("mcp", "generic-rest-tool", "caller")
+    key = PoolKey("mcp", "generic-rest-tool", "caller", "api.example.test")
     limits = EgressLimits(max_request_body_bytes=1, total_timeout_seconds=2)
     async with harness(handler, manifest=POST_MANIFEST, limits=limits) as (
         executor,
