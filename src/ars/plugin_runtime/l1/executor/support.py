@@ -307,6 +307,9 @@ def apply_secrets(
 
 def result_from_http(operation: L1Operation, response: RawHttpResponse) -> McpToolResult:
     if not response.body:
+        bodyless = operation.method is HttpMethod.HEAD or response.status_code in {204, 304}
+        if not bodyless:
+            raise ExecutorError(ExecutorErrorCode.INVALID_RESPONSE)
         return McpToolResult(
             content=(McpTextContent(type="text", text="{}"),),
             structured_content={},

@@ -115,7 +115,7 @@ operations:
 
 模板只能引用经过大小与深度校验的 JSON 输入。文件、网络、Python 对象、dunder/private 属性、函数调用、集合构造、算术、宏、include/import、动态下标与放大 filter 由 F10 renderer 拒绝。模板输出只进入固定 endpoint 的 path/query/header/body；完整 URL 不在模板能力内。
 
-response mapping 使用 JSON Pointer 子集。仅命名字段离开宿主；缺字段、非法 JSON、非有限数字或非 UTF-8 body 返回 sanitized invalid response。HEAD、204 或其他显式允许的空 body 成功响应返回空 structured mapping `{}`，不执行 JSON pointer。
+response mapping 使用 JSON Pointer 子集。仅命名字段离开宿主；缺字段、非法 JSON、非有限数字或非 UTF-8 body 返回 sanitized invalid response。只有 HEAD、204 或 304 的空 body 成功响应返回空 structured mapping `{}`，不执行 JSON pointer；普通状态（如 200）空 body 返回 `invalid_response`。
 
 ## Endpoint 与 SSRF
 
@@ -212,6 +212,8 @@ HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可
 连接池 client 使用拒绝存储 Cookie 的 jar；上游 `Set-Cookie` 不会进入后续 invocation 或 redirect hop，避免同一 IP partition 上的虚拟 host/session 状态泄漏。
 
 `acquire_timeout_seconds` 必须严格大于 0；partition capacity 的等待超限返回 `unavailable`。若 executor 的总 deadline 先到，则返回 `timeout`。连接池关闭对 active lease 归零的 partition 立即 set drain，不把“从未成功签发 lease”的故障状态变成无界关闭等待。
+
+semaphore acquire 的 timeout/cancel 路径显式记录是否已获得 permit，并在异常返回前返还；取消发生在 permit 转移之后时也不会缩小 partition 容量。
 
 `PoolStats` 暴露 in-flight、waiters、faulted；`ExecutorAuditEvent` 是稳定 audit port，只含 request/plugin/operation/revision/trust revision、outcome、redirect count、status 和 error code。executor 在 audit 前先释放 revision lease；audit emit 受同一 invocation deadline 约束，sink 慢、异常或超时不改变主结果。
 

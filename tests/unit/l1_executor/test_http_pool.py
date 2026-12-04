@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from ars.plugin_runtime.egress_policy import EgressError, PoolKey, PoolLimits
-from ars.plugin_runtime.egress_policy.pool import IsolatedHttpPool, _client
+from ars.plugin_runtime.egress_policy.pool import IsolatedHttpPool, _abandon_acquire, _client
 
 _SECOND_LOCK_ENTRY = 2
 
@@ -47,6 +47,8 @@ async def test_partitions_capacity_timeout_and_release() -> None:
     await other.release()
     await other.report_failure()
     await other.report_success()
+    retry = await subject.acquire(a)
+    await retry.release()
     await subject.close()
     await subject.close()
     assert all(client.is_closed for client in created)
@@ -242,6 +244,21 @@ async def test_default_client_discards_upstream_cookies() -> None:
     client.cookies.extract_cookies(response)
     assert list(client.cookies.jar) == []
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_abandon_acquire_releases_transferred_permit() -> None:
+    subject = IsolatedHttpPool()
+    key = PoolKey("mcp", "provider", "caller", "api.example.test")
+    state = subject._state(key)
+    state.waiters = 1
+    state.semaphore = asyncio.Semaphore(0)
+
+    _abandon_acquire(state, True)
+
+    assert state.semaphore._value == 1
+    assert state.waiters == 0
+    await subject.close()
 
 
 @pytest.mark.asyncio

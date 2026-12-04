@@ -143,6 +143,9 @@ def test_result_mapping_and_unicode_response_fail_closed() -> None:
             RawHttpResponse(200, (), b'{"id":1e400}'),
         )
     assert non_finite.value.code is ExecutorErrorCode.INVALID_RESPONSE
+    with pytest.raises(ExecutorError) as empty_200:
+        _result_from_http(operation, RawHttpResponse(200, (), b""))
+    assert empty_200.value.code is ExecutorErrorCode.INVALID_RESPONSE
 
 
 def test_apply_secrets_skips_other_origin_and_rejects_missing_body() -> None:

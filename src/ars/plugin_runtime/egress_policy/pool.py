@@ -18,6 +18,12 @@ class _DiscardCookieJar(CookieJar):
         del cookie
 
 
+def _abandon_acquire(state: _PoolState, acquired: bool) -> None:
+    if acquired:
+        state.semaphore.release()
+    state.waiters -= 1
+
+
 @dataclass(slots=True)
 class _PoolState:
     client: httpx.AsyncClient
@@ -100,18 +106,16 @@ class IsolatedHttpPool:
             if state.faulted_until > now:
                 raise EgressError(EgressErrorCode.UNAVAILABLE)
             state.waiters += 1
+        acquired = False
         try:
-            await asyncio.wait_for(
-                state.semaphore.acquire(),
-                timeout=self.limits.acquire_timeout_seconds,
-            )
+            async with asyncio.timeout(self.limits.acquire_timeout_seconds):
+                await state.semaphore.acquire()
+                acquired = True
         except TimeoutError as error:
-            async with self._lock:
-                state.waiters -= 1
+            _abandon_acquire(state, acquired)
             raise EgressError(EgressErrorCode.UNAVAILABLE) from error
         except asyncio.CancelledError:
-            async with self._lock:
-                state.waiters -= 1
+            _abandon_acquire(state, acquired)
             raise
         waiter_counted = True
         try:
