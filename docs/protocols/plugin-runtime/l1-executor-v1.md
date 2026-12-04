@@ -62,6 +62,8 @@ revision 必须严格递增；重复、降级和 stale expected-head 均失败�
 
 本地 activation 在路由器锁内再次比较当前 head；捕获到的 desired 即使对应旧 revision 且 registry 后续推进，也不能把本地 head 从较大 revision 回退到较小 revision。
 
+已标记 revoked 的 staged record 不能被 activation 提升为本地 head；激活必须失败并保持上一已验证指针。
+
 router 保存发布时的 trust evidence 供审计，但每次 executor invocation 都必须重新调用 `TrustGateway`；稳定 revision 不因存储 evidence 超过 60 秒而自动停止服务，只有最新策略、撤销或调用时不可用才拒绝。
 
 F11 自带 `InMemoryAtomicHeadRegistry` 作为 contract 与双 runtime 测试适配。生产 PostgreSQL/分布式 CAS adapter、跨实例事件传播和持久 desired revision 不属于本次“已实现”声明。
@@ -113,6 +115,8 @@ operations:
 
 每个 operation 的字段集合必须完全匹配 schema；未知字段、重复 operation、未知输入类型、非法状态码、受限 header、相对 response pointer、混合 secret 位置和 GET/HEAD body secret 均拒绝。输入字段仅允许 string、integer、boolean；调用输入不得含未知 key。
 
+operation 引用未登记 endpoint 时，validator 固定返回 `invalid_config`，不泄漏 host allowlist 的 `EgressError`。
+
 模板只能引用经过大小与深度校验的 JSON 输入。文件、网络、Python 对象、dunder/private 属性、函数调用、集合构造、算术、宏、include/import、动态下标与放大 filter 由 F10 renderer 拒绝。模板输出只进入固定 endpoint 的 path/query/header/body；完整 URL 不在模板能力内。
 
 response mapping 使用 JSON Pointer 子集。仅命名字段离开宿主；缺字段、非法 JSON、非有限数字或非 UTF-8 body 返回 sanitized invalid response。只有 HEAD、204 或 304 的空 body 成功响应返回空 structured mapping `{}`，不执行 JSON pointer；普通状态（如 200）空 body 返回 `invalid_response`。
@@ -132,6 +136,8 @@ endpoint 可直接使用 IPv6 literal；Host、SNI、origin、redirect 与 build
 5. HTTPX client 使用 `trust_env=False`、`follow_redirects=False`、`retries=0`，环境代理和 SDK 隐式重试不参与目标选择。
 
 HTTP、Host、Content-Length、Transfer-Encoding、Accept-Encoding、代理认证等 hop-by-hop 或连接控制 header 由宿主管理，模板不能覆盖。宿主只发送 `Accept-Encoding: gzip`，避免广告尚未支持的编码。
+
+宿主在构造 HTTPX request 前拒绝 CR/LF、控制字符及非 Latin-1 header value；HTTPX request build 的本地协议/编码异常统一映射为 `invalid_target`，原始值不进入错误。
 
 ## Redirect 与 credential origin
 

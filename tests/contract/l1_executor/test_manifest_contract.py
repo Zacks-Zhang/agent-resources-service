@@ -113,6 +113,29 @@ async def test_manifest_rejects_every_unknown_or_unsafe_contract_shape() -> None
 
 
 @pytest.mark.asyncio
+async def test_validator_unknown_endpoint_is_invalid_config() -> None:
+    document = base_document()
+    document["operations"][0]["endpoint"] = "missing"
+    renderer = L1Renderer()
+    await renderer.__aenter__()
+    try:
+        built = await RevisionBuilder(renderer=renderer).build(source(document))
+        policy = EgressPolicy(
+            (
+                EndpointDefinition(
+                    "example-api", "https://api.example.test", frozenset({HttpMethod.GET})
+                ),
+            ),
+            resolver=Resolver(),
+        )
+        with pytest.raises(ExecutorError) as invalid:
+            RevisionValidator().validate(built=built, policy=policy)
+        assert invalid.value.code is ExecutorErrorCode.INVALID_CONFIG
+    finally:
+        await renderer.__aexit__(None, None, None)
+
+
+@pytest.mark.asyncio
 async def test_validator_rejects_method_and_body_secret_mismatches() -> None:
     renderer = L1Renderer()
     await renderer.__aenter__()

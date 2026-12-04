@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import replace
 
-from ars.plugin_runtime.egress_policy import EgressPolicy, HttpMethod
+from ars.plugin_runtime.egress_policy import EgressError, EgressPolicy, HttpMethod
 from ars.plugin_runtime.l1.renderer import CompiledTemplate, ErrorCode, L1Renderer, RendererError
 
 from .models import (
@@ -247,10 +247,13 @@ class RevisionValidator:
     def validate(self, *, built: BuiltRevision, policy: EgressPolicy) -> BuiltRevision:
         operations: list[L1Operation] = []
         for operation in built.payload.operations:
-            endpoint = policy.endpoint(operation.endpoint)
+            try:
+                endpoint = policy.endpoint(operation.endpoint)
+                origin = policy.endpoint_origin(operation.endpoint)
+            except EgressError as error:
+                raise _error() from error
             if operation.method not in endpoint.methods:
                 raise _error()
-            origin = policy.endpoint_origin(operation.endpoint)
             secrets: list[SecretDestination] = []
             for secret in operation.secrets:
                 if secret.location is SecretLocation.BODY and (

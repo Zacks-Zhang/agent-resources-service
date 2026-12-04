@@ -353,6 +353,22 @@ async def test_revoke_fails_closed_when_local_head_record_is_missing() -> None:
 
 
 @pytest.mark.asyncio
+async def test_revoked_staged_revision_cannot_be_activated() -> None:
+    registry = InMemoryAtomicHeadRegistry()
+    router = RevisionRouter[str](registry)
+    one = envelope(1)
+    await registry.compare_and_swap("plugin", None, HeadDescriptor(1, one.artifact_digest))
+    await router.stage_verified("plugin", one)
+    assert await router.revoke_revision("plugin", 1)
+
+    with pytest.raises(RevisionUnavailable) as revoked:
+        await router.activate_if_desired("plugin", 1)
+    assert revoked.value.reason == "revoked"
+    with pytest.raises(RevisionUnavailable):
+        await router.acquire("plugin")
+
+
+@pytest.mark.asyncio
 async def test_router_rejects_mismatch_duplicate_downgrade_and_released_lease() -> None:
     registry = InMemoryAtomicHeadRegistry()
     router = RevisionRouter[str](registry)

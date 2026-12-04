@@ -27,6 +27,8 @@ _HOP_BY_HOP = frozenset(
 )
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _BODYLESS_STATUSES = frozenset({204, 304})
+_ASCII_CONTROL_LIMIT = 32
+_LATIN1_MAX = 255
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -54,7 +56,10 @@ def safe_request_headers(target: PinnedTarget, headers: Iterable[Header]) -> tup
             raise EgressError(EgressErrorCode.INVALID_TARGET)
         if normalized in _HOP_BY_HOP:
             continue
-        if "\r" in header.value or "\n" in header.value:
+        if any(
+            ord(character) < _ASCII_CONTROL_LIMIT or ord(character) > _LATIN1_MAX
+            for character in header.value
+        ):
             raise EgressError(EgressErrorCode.INVALID_TARGET)
         result.append(Header(normalized, header.value))
     result.append(Header("host", target.host_header))
@@ -160,14 +165,14 @@ async def send_once(
         write=timeout_seconds,
         pool=timeout_seconds,
     )
-    request = client.build_request(
-        target.method.value,
-        target.connect_url,
-        headers=[(item.name, item.value) for item in request_headers],
-        content=body,
-        extensions={"sni_hostname": target.sni_hostname, "timeout": timeout.as_dict()},
-    )
     try:
+        request = client.build_request(
+            target.method.value,
+            target.connect_url,
+            headers=[(item.name, item.value) for item in request_headers],
+            content=body,
+            extensions={"sni_hostname": target.sni_hostname, "timeout": timeout.as_dict()},
+        )
         async with asyncio.timeout(timeout_seconds):
             if on_send is not None:
                 on_send()
@@ -202,6 +207,8 @@ async def send_once(
             EgressErrorCode.INVALID_RESPONSE,
             outcome_unknown=target.method.has_side_effect,
         ) from error
+    except (UnicodeError, ValueError) as error:
+        raise EgressError(EgressErrorCode.INVALID_TARGET) from error
     except httpx.HTTPError as error:
         raise EgressError(
             EgressErrorCode.TRANSPORT_FAILURE,

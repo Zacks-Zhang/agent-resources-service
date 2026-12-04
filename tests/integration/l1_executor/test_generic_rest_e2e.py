@@ -445,6 +445,29 @@ async def test_malformed_redirect_location_is_invalid_response_and_unknown() -> 
 
 
 @pytest.mark.asyncio
+async def test_non_latin1_secret_header_is_invalid_target() -> None:
+    class UnicodeSecrets:
+        async def resolve(self, *, reference: str, context: ToolInvocationContext):
+            del reference, context
+            return SecretMaterial("secret-\U0001f512")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    async with harness(handler) as (executor, trust, _, _):
+        executor.services = ExecutorServices(trust, UnicodeSecrets(), NullAuditSink())
+        with pytest.raises(ExecutorError) as invalid:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+    assert invalid.value.code is ExecutorErrorCode.INVALID_TARGET
+
+
+@pytest.mark.asyncio
 async def test_unexpected_post_response_failure_preserves_outcome_unknown(monkeypatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         del request

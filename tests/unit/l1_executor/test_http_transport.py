@@ -234,6 +234,7 @@ async def test_request_limits_invalid_headers_deadline_and_content_length() -> N
         await call(ok, CallOptions(headers=(Header("x-bad", "a\r\nb"),)))
     with pytest.raises(EgressError):
         await call(ok, CallOptions(headers=(Header("", "value"),)))
+
     with pytest.raises(EgressError) as expired:
         await call(ok, CallOptions(deadline=asyncio.get_running_loop().time() - 1))
     assert expired.value.code is EgressErrorCode.TIMEOUT
@@ -265,6 +266,30 @@ async def test_request_limits_invalid_headers_deadline_and_content_length() -> N
     with pytest.raises(EgressError) as conflict:
         await call(conflicting)
     assert conflict.value.code is EgressErrorCode.INVALID_RESPONSE
+
+
+@pytest.mark.asyncio
+async def test_request_build_unicode_error_is_invalid_target(monkeypatch) -> None:
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        trust_env=False,
+        follow_redirects=False,
+    )
+
+    def fail_build(*args, **kwargs):
+        del args, kwargs
+        raise UnicodeEncodeError("latin-1", "bad", 0, 1, "illegal")
+
+    monkeypatch.setattr(client, "build_request", fail_build)
+    try:
+        with pytest.raises(EgressError) as invalid:
+            await send_once(
+                TransportRequest(client, target(), (), None),
+                limits=EgressLimits(),
+            )
+    finally:
+        await client.aclose()
+    assert invalid.value.code is EgressErrorCode.INVALID_TARGET
 
 
 @pytest.mark.asyncio

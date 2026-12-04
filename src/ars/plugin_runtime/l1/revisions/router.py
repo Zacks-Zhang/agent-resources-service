@@ -106,6 +106,8 @@ class RevisionRouter[PayloadT]:
             record = self._revisions.get(plugin_id, {}).get(revision_id)
             if record is None:
                 raise RevisionUnavailable("not_loaded")
+            if record.revoked:
+                raise RevisionUnavailable("revoked")
             if desired != HeadDescriptor(revision_id, record.envelope.artifact_digest):
                 self._revisions[plugin_id].pop(revision_id, None)
                 raise RevisionUnavailable("desired_head_mismatch")
