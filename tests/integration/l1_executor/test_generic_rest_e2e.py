@@ -885,12 +885,18 @@ async def test_rendered_path_cannot_inject_query_or_fragment() -> None:
 @pytest.mark.asyncio
 async def test_bodyless_head_and_204_success_return_empty_mapping() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        headers = {"content-encoding": "gzip"}
+        headers = {"content-encoding": "gzip", "content-length": "2"}
         if request.method == "HEAD":
             return httpx.Response(200, headers=headers)
         return httpx.Response(204, headers=headers)
 
-    async with harness(handler, manifest=HEAD_MANIFEST) as (executor, _, _, _):
+    bodyless_limits = EgressLimits(max_response_body_bytes=1, total_timeout_seconds=2)
+    async with harness(handler, manifest=HEAD_MANIFEST, limits=bodyless_limits) as (
+        executor,
+        _,
+        _,
+        _,
+    ):
         head_result = await executor.invoke(
             plugin_id="generic-rest-tool",
             operation_id="check",
@@ -900,7 +906,12 @@ async def test_bodyless_head_and_204_success_return_empty_mapping() -> None:
     assert head_result.structured_content == {}
 
     empty_post = POST_MANIFEST.replace("allowed_statuses: [200]", "allowed_statuses: [204]")
-    async with harness(handler, manifest=empty_post) as (executor, _, _, _):
+    async with harness(handler, manifest=empty_post, limits=bodyless_limits) as (
+        executor,
+        _,
+        _,
+        _,
+    ):
         post_result = await executor.invoke(
             plugin_id="generic-rest-tool",
             operation_id="send",
@@ -908,6 +919,45 @@ async def test_bodyless_head_and_204_success_return_empty_mapping() -> None:
             context=context(),
         )
     assert post_result.structured_content == {}
+
+
+@pytest.mark.asyncio
+async def test_preflight_steps_share_the_total_deadline(monkeypatch) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    async def slow_render(*args, **kwargs):
+        del args, kwargs
+        await asyncio.Event().wait()
+
+    async with harness(handler) as (executor, _, _, _):
+        monkeypatch.setattr(executor.renderer, "render", slow_render)
+        deadline = asyncio.get_running_loop().time() + 0.05
+        invocation_context = ToolInvocationContext(
+            tenant_id="tenant",
+            caller_id="caller",
+            principal_id="principal",
+            request_id="request",
+            deadline=deadline,
+        )
+        with pytest.raises(ExecutorError) as timed_out:
+            await asyncio.wait_for(
+                executor.invoke(
+                    plugin_id="generic-rest-tool",
+                    operation_id="get_user",
+                    input_value={"user_id": "u-1", "include": "profile"},
+                    context=invocation_context,
+                ),
+                0.5,
+            )
+    assert timed_out.value.code is ExecutorErrorCode.TIMEOUT
+    assert not timed_out.value.outcome_unknown
+    assert calls == 0
 
 
 @pytest.mark.asyncio

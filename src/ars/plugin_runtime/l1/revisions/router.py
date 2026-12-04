@@ -146,7 +146,11 @@ class RevisionRouter[PayloadT]:
             revision_id = self._heads.get(plugin_id)
             if revision_id is None:
                 return None
-        await self.revoke_revision(plugin_id, revision_id)
+            record = self._revisions.get(plugin_id, {}).get(revision_id)
+            if record is None:
+                return None
+            record.revoked = True
+            record.revocation_event.set()
         return revision_id
 
     async def revoke_revision(self, plugin_id: str, revision_id: int) -> bool:

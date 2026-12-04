@@ -6,14 +6,12 @@ from urllib.parse import urljoin
 from ars.plugin_runtime.egress_policy import (
     REDIRECT_STATUSES,
     EgressError,
-    Header,
     PoolKey,
     RawHttpResponse,
-    SecretMaterial,
     TransportRequest,
     send_once,
 )
-from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
+from ars.plugin_runtime.l1.renderer import L1Renderer
 from ars.plugin_runtime.l1.revisions import (
     RevisionLease,
     RevisionRouter,
@@ -49,59 +47,6 @@ class L1Executor:
         self.router = router
         self.services = services
         self.egress = egress
-
-    async def _render(
-        self,
-        operation: L1Operation,
-        input_value: dict[str, JsonScalar],
-    ) -> support.RenderedRequest:
-        try:
-            path = await self.renderer.render(operation.path_template, input_value)
-            query = tuple(
-                [
-                    (name, await self.renderer.render(template, input_value))
-                    for name, template in operation.query_templates
-                ]
-            )
-            headers = tuple(
-                [
-                    Header(name, await self.renderer.render(template, input_value))
-                    for name, template in operation.header_templates
-                ]
-            )
-            body = (
-                None
-                if operation.body_template is None
-                else (await self.renderer.render(operation.body_template, input_value)).encode()
-            )
-            url = self.egress.policy.build_url(operation.endpoint, path, query)
-            return support.RenderedRequest(operation.method, url, headers, body)
-        except EgressError as error:
-            raise support.error_from_egress(error) from None
-        except RendererError as error:
-            code = (
-                ExecutorErrorCode.UNAVAILABLE
-                if error.code
-                in {ErrorCode.TIMEOUT, ErrorCode.UNAVAILABLE, ErrorCode.WORKER_CRASHED}
-                else ExecutorErrorCode.INVALID_CONFIG
-            )
-            raise ExecutorError(code) from None
-
-    async def _resolve_secrets(
-        self,
-        operation: L1Operation,
-        context: ToolInvocationContext,
-    ) -> dict[str, SecretMaterial]:
-        resolved: dict[str, SecretMaterial] = {}
-        for reference in dict.fromkeys(binding.reference for binding in operation.secrets):
-            try:
-                resolved[reference] = await self.services.secret_provider.resolve(
-                    reference=reference,
-                    context=context,
-                )
-            except Exception:
-                raise ExecutorError(ExecutorErrorCode.UNAVAILABLE) from None
-        return resolved
 
     async def invoke(
         self,
@@ -224,12 +169,6 @@ class L1Executor:
         if not trust.current(utc_now()):
             raise ExecutorError(ExecutorErrorCode.TRUST_DENIED)
 
-    @staticmethod
-    def _deadline(context: ToolInvocationContext, maximum: float) -> float:
-        now = asyncio.get_running_loop().time()
-        configured = now + maximum
-        return configured if context.deadline is None else min(configured, context.deadline)
-
     async def _send(
         self,
         *,
@@ -293,21 +232,22 @@ class L1Executor:
         progress: support.ExecutionProgress,
     ) -> McpToolResult:
         progress.side_effect = operation.method.has_side_effect
-        deadline = self._deadline(context, self.egress.limits.total_timeout_seconds)
-        rendered = await self._render(operation, input_value)
-        try:
-            target = await self.egress.policy.validate(operation.method, rendered.url)
-        except EgressError as error:
-            raise support.error_from_egress(error) from None
+        rendered, target, secret_map, deadline = await support.prepare_request(
+            runtime=support.PreflightRuntime(
+                self.renderer,
+                self.egress.policy,
+                self.services.secret_provider,
+            ),
+            operation=operation,
+            input_value=input_value,
+            context=context,
+            maximum=self.egress.limits.total_timeout_seconds,
+        )
         initial_origin = target.origin
-        secret_map = await self._resolve_secrets(operation, context)
         secrets = tuple(secret_map.values())
         pool_key = PoolKey(self.egress.pool_domain, lease.payload.plugin_id, context.caller_id)
-        remaining = deadline - asyncio.get_running_loop().time()
-        if remaining <= 0:
-            raise ExecutorError(ExecutorErrorCode.TIMEOUT)
         try:
-            async with asyncio.timeout(remaining):
+            async with asyncio.timeout_at(deadline):
                 pool_lease = await self.egress.pool.acquire(pool_key)
         except EgressError as error:
             raise support.error_from_egress(error) from None

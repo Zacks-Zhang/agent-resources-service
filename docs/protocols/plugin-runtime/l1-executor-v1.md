@@ -75,6 +75,8 @@ F11 自带 `InMemoryAtomicHeadRegistry` 作为 contract 与双 runtime 测试适
 
 `revoke_revision(plugin_id, revision_id)` 可隔离已加载的旧 revision；`revoke(plugin_id)` 是当前 head 的便捷入口。两者只关闭该 artifact revision，不切换或重放到其他 revision。
 
+`revoke(plugin_id)` 在同一本地锁内取得当前 head、确认 record 并设置 revoked/revocation event；并发的 desired-head 激活只能在该撤销完成后取得锁，不会出现“报告撤销成功但新本地 head 继续服务”。
+
 ## YAML 与模板约束
 
 v1 根对象只允许：
@@ -157,6 +159,8 @@ secret 不进入 YAML、revision payload、public snapshot、input、query、pat
 
 HTTPX 以 stream 模式读取，raw body 与解压后 body 分别计数；只接受 identity 与单层 gzip。非空 gzip body 超限、损坏、截断、尾随数据或未支持的 content-encoding 均拒绝；空 body 不进入解压，以支持 HEAD 与 204。header 超限、响应 body 超限和总 deadline 超限均在构造公开结果前停止。response 在成功和所有异常路径关闭。
 
+HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可描述对应 GET representation 的长度，不参与实际 body 上限；实现不读取该无实体。
+
 状态码必须精确匹配 operation 的 `allowed_statuses`；2xx 不自动视为允许。redirect 状态先由宿主处理，其他未允许状态返回 `upstream_status`，不反射上游 body。
 
 ## 错误分类
@@ -180,6 +184,8 @@ HTTPX 以 stream 模式读取，raw body 与解压后 body 分别计数；只接
 | `revoked` | revision 在调用阶段被撤销 |
 
 所有公开异常消息固定，不包含 URL userinfo、上游响应、provider 异常正文或 secret。只有请求实际进入 transport send 后，非幂等调用的失败才携带 `outcome_unknown=True`；renderer、输入、header/body 本地校验和发送前 deadline 失败均不携带。上层只能在协议允许重试且已确认无副作用时重试。
+
+`total_timeout_seconds` 从 executor preflight 开始统一计时，renderer、DNS 全部解析、secret provider、pool acquire 与 HTTP send 共享同一 deadline；单个阶段没有额外的不受限等待。
 
 ## 连接池
 

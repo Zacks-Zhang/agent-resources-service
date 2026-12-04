@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 
 import pytest
@@ -20,9 +19,7 @@ from ars.plugin_runtime.l1.executor import (
     OutputField,
     SecretDestination,
     SecretLocation,
-    ToolInvocationContext,
 )
-from ars.plugin_runtime.l1.executor.runtime import L1Executor
 from ars.plugin_runtime.l1.executor.support import (
     RenderedRequest as _RenderedRequest,
 )
@@ -106,7 +103,7 @@ def test_redirect_method_policy_and_egress_error_mapping() -> None:
     assert error.outcome_unknown
 
 
-def test_result_mapping_deadline_and_unicode_response_fail_closed() -> None:
+def test_result_mapping_and_unicode_response_fail_closed() -> None:
     template = CompiledTemplate(source="", digest=template_digest(""), ast_nodes=0)
     operation = L1Operation(
         operation_id="read",
@@ -131,27 +128,6 @@ def test_result_mapping_deadline_and_unicode_response_fail_closed() -> None:
         _result_from_http(operation, RawHttpResponse(200, (), b"{}"))
     with pytest.raises(ExecutorError):
         _result_from_http(operation, RawHttpResponse(200, (), b"not-json"))
-
-    async def run_deadline() -> None:
-        context = ToolInvocationContext(
-            tenant_id="tenant",
-            caller_id="caller",
-            principal_id="principal",
-            request_id="request",
-            deadline=None,
-        )
-        configured = L1Executor._deadline(context, 1)
-        assert configured > asyncio.get_running_loop().time()
-        limited = ToolInvocationContext(
-            tenant_id="tenant",
-            caller_id="caller",
-            principal_id="principal",
-            request_id="request",
-            deadline=1.0,
-        )
-        assert L1Executor._deadline(limited, 1) == 1.0
-
-    asyncio.run(run_deadline())
 
 
 def test_apply_secrets_skips_other_origin_and_rejects_missing_body() -> None:

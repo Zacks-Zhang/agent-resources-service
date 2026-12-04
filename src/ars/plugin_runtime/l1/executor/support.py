@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from urllib.parse import quote, quote_plus
 from ars.plugin_runtime.egress_policy import (
     EgressError,
     EgressErrorCode,
+    EgressPolicy,
     Header,
     HttpMethod,
     PinnedTarget,
@@ -15,16 +17,20 @@ from ars.plugin_runtime.egress_policy import (
     RawHttpResponse,
     SecretMaterial,
 )
+from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
 
 from .models import (
     ExecutorError,
     ExecutorErrorCode,
+    JsonScalar,
     JsonValue,
     L1Operation,
     McpTextContent,
     McpToolResult,
     SecretLocation,
+    ToolInvocationContext,
 )
+from .ports import SecretProvider
 
 _SEE_OTHER = 303
 _POOL_FAULT_CODES = frozenset({EgressErrorCode.TIMEOUT, EgressErrorCode.TRANSPORT_FAILURE})
@@ -67,6 +73,13 @@ class ExecutionProgress:
         self.may_have_sent = True
 
 
+@dataclass(frozen=True, slots=True)
+class PreflightRuntime:
+    renderer: L1Renderer
+    policy: EgressPolicy
+    secret_provider: SecretProvider
+
+
 def error_from_egress(error: EgressError) -> ExecutorError:
     return ExecutorError(
         ExecutorErrorCode(error.code.value),
@@ -82,6 +95,99 @@ async def report_transport_failure(
 ) -> None:
     if progress.may_have_sent and error.code in _POOL_FAULT_CODES:
         await pool_lease.report_failure()
+
+
+async def resolve_secret_materials(
+    *,
+    operation: L1Operation,
+    context: ToolInvocationContext,
+    provider: SecretProvider,
+) -> dict[str, SecretMaterial]:
+    resolved: dict[str, SecretMaterial] = {}
+    for reference in dict.fromkeys(binding.reference for binding in operation.secrets):
+        try:
+            resolved[reference] = await provider.resolve(reference=reference, context=context)
+        except Exception:
+            raise ExecutorError(ExecutorErrorCode.UNAVAILABLE) from None
+    return resolved
+
+
+async def render_request(
+    *,
+    renderer: L1Renderer,
+    policy: EgressPolicy,
+    operation: L1Operation,
+    input_value: dict[str, JsonScalar],
+) -> RenderedRequest:
+    try:
+        path = await renderer.render(operation.path_template, input_value)
+        query = tuple(
+            [
+                (name, await renderer.render(template, input_value))
+                for name, template in operation.query_templates
+            ]
+        )
+        headers = tuple(
+            [
+                (name, await renderer.render(template, input_value))
+                for name, template in operation.header_templates
+            ]
+        )
+        body = (
+            None
+            if operation.body_template is None
+            else (await renderer.render(operation.body_template, input_value)).encode()
+        )
+        url = policy.build_url(operation.endpoint, path, query)
+        return RenderedRequest(
+            operation.method,
+            url,
+            tuple(Header(name, value) for name, value in headers),
+            body,
+        )
+    except EgressError as error:
+        raise error_from_egress(error) from None
+    except RendererError as error:
+        code = (
+            ExecutorErrorCode.UNAVAILABLE
+            if error.code in {ErrorCode.TIMEOUT, ErrorCode.UNAVAILABLE, ErrorCode.WORKER_CRASHED}
+            else ExecutorErrorCode.INVALID_CONFIG
+        )
+        raise ExecutorError(code) from None
+
+
+async def prepare_request(
+    *,
+    runtime: PreflightRuntime,
+    operation: L1Operation,
+    input_value: dict[str, JsonScalar],
+    context: ToolInvocationContext,
+    maximum: float,
+) -> tuple[RenderedRequest, PinnedTarget, dict[str, SecretMaterial], float]:
+    now = asyncio.get_running_loop().time()
+    deadline = now + maximum if context.deadline is None else min(now + maximum, context.deadline)
+    remaining = deadline - now
+    if remaining <= 0:
+        raise ExecutorError(ExecutorErrorCode.TIMEOUT)
+    try:
+        async with asyncio.timeout(remaining):
+            rendered = await render_request(
+                renderer=runtime.renderer,
+                policy=runtime.policy,
+                operation=operation,
+                input_value=input_value,
+            )
+            target = await runtime.policy.validate(operation.method, rendered.url)
+            secret_map = await resolve_secret_materials(
+                operation=operation,
+                context=context,
+                provider=runtime.secret_provider,
+            )
+    except TimeoutError:
+        raise ExecutorError(ExecutorErrorCode.TIMEOUT) from None
+    except EgressError as error:
+        raise error_from_egress(error) from None
+    return rendered, target, secret_map, deadline
 
 
 def parse_json(text: str) -> JsonValue:

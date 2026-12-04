@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import httpx
 
 from .errors import EgressError, EgressErrorCode
-from .models import EgressLimits, Header, PinnedTarget, RawHttpResponse
+from .models import EgressLimits, Header, HttpMethod, PinnedTarget, RawHttpResponse
 
 _HOP_BY_HOP = frozenset(
     {
@@ -26,6 +26,7 @@ _HOP_BY_HOP = frozenset(
     }
 )
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_BODYLESS_STATUSES = frozenset({204, 304})
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -95,20 +96,37 @@ def _header_size(headers: Sequence[Header]) -> int:
     )
 
 
-async def _read_body(response: httpx.Response, limits: EgressLimits) -> bytes:
+def _validate_declared_length(
+    response: httpx.Response,
+    limits: EgressLimits,
+    method: HttpMethod,
+) -> None:
+    bodyless = method is HttpMethod.HEAD or response.status_code in _BODYLESS_STATUSES
     content_length = response.headers.get_list("content-length")
-    if content_length:
-        try:
-            declared_values = {int(value) for value in content_length}
-        except ValueError as error:
-            raise EgressError(EgressErrorCode.INVALID_RESPONSE) from error
-        if len(declared_values) != 1:
-            raise EgressError(EgressErrorCode.INVALID_RESPONSE)
-        declared = declared_values.pop()
-        if declared < 0:
-            raise EgressError(EgressErrorCode.INVALID_RESPONSE)
-        if declared > limits.max_response_body_bytes:
-            raise EgressError(EgressErrorCode.RESPONSE_TOO_LARGE)
+    if not content_length:
+        return
+    try:
+        declared_values = {int(value) for value in content_length}
+    except ValueError as error:
+        raise EgressError(EgressErrorCode.INVALID_RESPONSE) from error
+    if len(declared_values) != 1:
+        raise EgressError(EgressErrorCode.INVALID_RESPONSE)
+    declared = declared_values.pop()
+    if declared < 0:
+        raise EgressError(EgressErrorCode.INVALID_RESPONSE)
+    if not bodyless and declared > limits.max_response_body_bytes:
+        raise EgressError(EgressErrorCode.RESPONSE_TOO_LARGE)
+
+
+async def _read_body(
+    response: httpx.Response,
+    limits: EgressLimits,
+    method: HttpMethod,
+) -> bytes:
+    bodyless = method is HttpMethod.HEAD or response.status_code in _BODYLESS_STATUSES
+    _validate_declared_length(response, limits, method)
+    if bodyless:
+        return b""
     if response.is_stream_consumed:
         if len(response.content) > limits.max_response_body_bytes:
             raise EgressError(EgressErrorCode.RESPONSE_TOO_LARGE)
@@ -164,7 +182,7 @@ async def send_once(
                 )
                 if _header_size(received_headers) > limits.max_response_header_bytes:
                     raise EgressError(EgressErrorCode.RESPONSE_TOO_LARGE)
-                raw = await _read_body(response, limits)
+                raw = await _read_body(response, limits, target.method)
                 decoded = _decode_content(received_headers, raw, limits)
                 return RawHttpResponse(response.status_code, received_headers, decoded)
             finally:

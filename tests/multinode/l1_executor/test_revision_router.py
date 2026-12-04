@@ -302,6 +302,39 @@ async def test_router_can_serve_stable_revision_after_stored_evidence_expires() 
 
 
 @pytest.mark.asyncio
+async def test_revoke_neutralizes_local_head_before_desired_head_can_switch() -> None:
+    class RacingRevokeRouter(RevisionRouter[str]):
+        async def revoke_revision(self, plugin_id: str, revision_id: int) -> bool:
+            await self.activate_if_desired(plugin_id, 2)
+            return await super().revoke_revision(plugin_id, revision_id)
+
+    registry = InMemoryAtomicHeadRegistry()
+    router = RacingRevokeRouter(registry)
+    one = envelope(1)
+    two = envelope(2)
+    await registry.compare_and_swap("plugin", None, HeadDescriptor(1, one.artifact_digest))
+    await router.install_verified("plugin", one)
+    await router.stage_verified("plugin", two)
+    await registry.compare_and_swap("plugin", 1, HeadDescriptor(2, two.artifact_digest))
+
+    assert await router.revoke("plugin") == 1
+    with pytest.raises(RevisionUnavailable):
+        await router.acquire("plugin")
+
+
+@pytest.mark.asyncio
+async def test_revoke_fails_closed_when_local_head_record_is_missing() -> None:
+    registry = InMemoryAtomicHeadRegistry()
+    router = RevisionRouter[str](registry)
+    one = envelope(1)
+    await registry.compare_and_swap("plugin", None, HeadDescriptor(1, one.artifact_digest))
+    await router.install_verified("plugin", one)
+    router._revisions["plugin"].pop(1)
+
+    assert await router.revoke("plugin") is None
+
+
+@pytest.mark.asyncio
 async def test_router_rejects_mismatch_duplicate_downgrade_and_released_lease() -> None:
     registry = InMemoryAtomicHeadRegistry()
     router = RevisionRouter[str](registry)
