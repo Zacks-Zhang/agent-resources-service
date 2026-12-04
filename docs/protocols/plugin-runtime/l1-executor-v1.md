@@ -60,6 +60,8 @@ result = await executor.invoke(
 
 revision 必须严格递增；重复、降级和 stale expected-head 均失败。多实例共同使用同一 `AtomicHeadRegistry` 时，尚未加载 desired head 的实例不会继续使用旧模板，而是返回 unavailable。
 
+本地 activation 在路由器锁内再次比较当前 head；捕获到的 desired 即使对应旧 revision 且 registry 后续推进，也不能把本地 head 从较大 revision 回退到较小 revision。
+
 router 保存发布时的 trust evidence 供审计，但每次 executor invocation 都必须重新调用 `TrustGateway`；稳定 revision 不因存储 evidence 超过 60 秒而自动停止服务，只有最新策略、撤销或调用时不可用才拒绝。
 
 F11 自带 `InMemoryAtomicHeadRegistry` 作为 contract 与双 runtime 测试适配。生产 PostgreSQL/分布式 CAS adapter、跨实例事件传播和持久 desired revision 不属于本次“已实现”声明。

@@ -109,6 +109,10 @@ class RevisionRouter[PayloadT]:
             if desired != HeadDescriptor(revision_id, record.envelope.artifact_digest):
                 self._revisions[plugin_id].pop(revision_id, None)
                 raise RevisionUnavailable("desired_head_mismatch")
+            current_id = self._heads.get(plugin_id)
+            if current_id is not None and revision_id < current_id:
+                self._revisions[plugin_id].pop(revision_id, None)
+                raise RevisionUnavailable("non_monotonic")
             self._heads[plugin_id] = revision_id
 
     async def install_verified(

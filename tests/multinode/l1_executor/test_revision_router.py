@@ -20,6 +20,7 @@ from ars.plugin_runtime.trust import DecisionCode, TrustDecision
 
 _TRUST_VIEW_REVISION = 7
 _SECOND_REVISION = 2
+_THIRD_REVISION = 3
 
 
 def trust(
@@ -417,6 +418,29 @@ async def test_local_router_rejects_digest_mismatch_and_non_monotonic_install() 
     registry.descriptor = HeadDescriptor(5, "sha256:mismatch")
     with pytest.raises(RevisionUnavailable):
         await router.acquire("plugin")
+
+
+@pytest.mark.asyncio
+async def test_late_activation_cannot_regress_local_head() -> None:
+    registry = MutableRegistry(HeadDescriptor(1, envelope(1).artifact_digest))
+    router = RevisionRouter[str](registry)
+    await router.install_verified("plugin", envelope(1))
+    await router.stage_verified("plugin", envelope(_SECOND_REVISION))
+    registry.descriptor = HeadDescriptor(_THIRD_REVISION, envelope(_THIRD_REVISION).artifact_digest)
+    await router.install_verified("plugin", envelope(_THIRD_REVISION))
+
+    registry.descriptor = HeadDescriptor(
+        _SECOND_REVISION,
+        envelope(_SECOND_REVISION).artifact_digest,
+    )
+    with pytest.raises(RevisionUnavailable) as regressed:
+        await router.activate_if_desired("plugin", _SECOND_REVISION)
+    assert regressed.value.reason == "non_monotonic"
+
+    registry.descriptor = HeadDescriptor(_THIRD_REVISION, envelope(_THIRD_REVISION).artifact_digest)
+    active = await router.acquire("plugin")
+    assert active.revision_id == _THIRD_REVISION
+    await active.release()
 
 
 @pytest.mark.asyncio
