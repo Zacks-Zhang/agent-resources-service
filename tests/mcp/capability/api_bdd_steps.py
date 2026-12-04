@@ -163,7 +163,8 @@ def accepted_refresh(capability_state: dict[str, Any]) -> None:
     assert response.status_code == HTTP_ACCEPTED
     body = response.json()
     assert body["task_id"]
-    assert response.headers["location"].endswith(body["task_id"])
+    assert body["task_id"] in response.headers["location"]
+    assert "workspace_id=ws-1" in response.headers["location"]
 
 
 @when("an authorized management caller reads the head or a pinned view")

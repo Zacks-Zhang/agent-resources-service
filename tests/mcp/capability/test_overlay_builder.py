@@ -44,6 +44,21 @@ def test_missing_facts_are_explicitly_unavailable() -> None:
     assert entry.binding_control_revision == 0
 
 
+def test_empty_catalog_builds_a_complete_empty_overlay() -> None:
+    overlay = build_overlay(
+        OverlayRequest(
+            workspace_id="ws-1",
+            snapshot_revision=1,
+            mappings=(),
+            facts={},
+            basis=_basis(),
+            now=NOW,
+        )
+    )
+    assert overlay.mapping_count == 0
+    assert overlay.entries == ()
+
+
 def test_supplied_facts_produce_available_rows() -> None:
     mapping = make_mapping(MappingSpec())
     facts = {

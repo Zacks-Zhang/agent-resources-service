@@ -283,6 +283,69 @@ async def test_unchanged_catalog_records_no_migration() -> None:
 
 
 @pytest.mark.asyncio
+async def test_locator_change_records_migration_under_default_alias_policy() -> None:
+    builder, _, _ = _builder()
+    first = await builder.build(_request(discovered=(_discovered(),)))
+    previous = StoredSnapshot(
+        snapshot=make_snapshot(first.mappings),
+        mappings=first.mappings,
+        alias_entries=first.alias_entries,
+        migrations=(),
+    )
+
+    moved = await builder.build(
+        _request(discovered=(_discovered(locator="tool://beta"),), previous=previous)
+    )
+
+    assert len(moved.migrations) == 1
+    assert moved.migrations[0].from_mapping_id == first.mappings[0].mapping_id
+    assert moved.migrations[0].to_mapping_id == moved.mappings[0].mapping_id
+
+
+@pytest.mark.asyncio
+async def test_split_mappings_do_not_duplicate_a_migration() -> None:
+    builder, _, _ = _builder()
+    first = await builder.build(_request(discovered=(_discovered(),)))
+    previous = StoredSnapshot(
+        snapshot=make_snapshot(first.mappings),
+        mappings=first.mappings,
+        alias_entries=first.alias_entries,
+        migrations=(),
+    )
+
+    split = await builder.build(
+        _request(
+            discovered=(_discovered(locator="tool://beta"), _discovered(locator="tool://gamma")),
+            previous=previous,
+        )
+    )
+
+    assert len(split.migrations) == 1
+
+
+@pytest.mark.asyncio
+async def test_new_binding_without_history_records_no_migration() -> None:
+    builder, _, _ = _builder()
+    first = await builder.build(_request(discovered=(_discovered(),)))
+    previous = StoredSnapshot(
+        snapshot=make_snapshot(first.mappings),
+        mappings=first.mappings,
+        alias_entries=first.alias_entries,
+        migrations=(),
+    )
+
+    added = await builder.build(
+        _request(
+            discovered=(_discovered(binding_id="binding-2", locator="tool://beta"),),
+            bindings=(_binding(), _binding("binding-2")),
+            previous=previous,
+        )
+    )
+
+    assert added.migrations == ()
+
+
+@pytest.mark.asyncio
 async def test_missing_active_key_or_private_key_fails_closed() -> None:
     builder, _, _ = _builder(active=False)
     with pytest.raises(SigningKeyUnusable):

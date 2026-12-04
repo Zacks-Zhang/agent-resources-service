@@ -71,7 +71,7 @@ class RouteAvailabilityOverlay:
         ensure_positive(self.overlay_revision, "overlay_revision")
         ensure_digest(self.overlay_digest, "overlay_digest")
         ensure_digest(self.basis_digest, "basis_digest")
-        ensure_positive(self.mapping_count, "mapping_count")
+        ensure_positive(self.mapping_count, "mapping_count", allow_zero=True)
         ensure_aware(self.created_at, "created_at")
         if self.mapping_count != len(self.entries):
             raise OverlayIncomplete("mapping_count does not match the overlay entries")

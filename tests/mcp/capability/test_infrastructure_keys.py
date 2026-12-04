@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import timedelta
+from dataclasses import replace
+from datetime import timedelta, timezone
 from typing import cast
 
 import pytest
@@ -20,7 +21,7 @@ from ars.domains.mcp.infrastructure import (
     PostgresSigningKeyRepository,
     SigningKeyEventConsumer,
 )
-from ars.domains.mcp.infrastructure.key_events import event_from_row
+from ars.domains.mcp.infrastructure.key_events import event_from_row, event_hash
 from ars.domains.mcp.infrastructure.key_repository import key_from_row
 
 SECOND_REVISION = 2
@@ -231,6 +232,21 @@ def test_row_helpers_reject_malformed_values() -> None:
         key_from_row(cast(Mapping[str, object], object()))
     with pytest.raises(TypeError):
         event_from_row(cast(Mapping[str, object], object()))
+
+
+def test_event_hash_normalizes_timezone_to_utc() -> None:
+    utc_event = KeyEvent(
+        event_id="event-1",
+        key_id="key-1",
+        key_revision=1,
+        state=KeyState.ACTIVE,
+        effective_at=NOW,
+        revocation_id=None,
+        reason="registered",
+        evidence_ref="test",
+    )
+    offset_event = replace(utc_event, effective_at=NOW.astimezone(timezone(timedelta(hours=8))))
+    assert event_hash(utc_event) == event_hash(offset_event)
     with pytest.raises(TypeError):
         key_from_row(
             {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import UTC
 from typing import Literal, NamedTuple
 
 from sqlalchemy import text
@@ -33,7 +34,7 @@ def event_payload(event: KeyEvent) -> dict[str, object]:
         "key_id": event.key_id,
         "key_revision": event.key_revision,
         "state": event.state.value,
-        "effective_at": event.effective_at.isoformat(),
+        "effective_at": event.effective_at.astimezone(UTC).isoformat(),
         "revocation_id": event.revocation_id,
         "reason": event.reason,
         "evidence_ref": event.evidence_ref,

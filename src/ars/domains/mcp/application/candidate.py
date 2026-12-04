@@ -205,12 +205,25 @@ class SnapshotCandidateBuilder:
             (item.binding_id, item.capability_kind, item.public_name): item
             for item in previous.mappings
         }
+        previous_by_binding: dict[tuple[str, CapabilityKind], list[CapabilityMapping]] = {}
+        for item in previous.mappings:
+            previous_by_binding.setdefault((item.binding_id, item.capability_kind), []).append(item)
         migrations = []
+        used_from: set[UUID] = set()
         for mapping in mappings:
             old = previous_by_key.get(
                 (mapping.binding_id, mapping.capability_kind, mapping.public_name)
             )
+            if old is None:
+                candidates = previous_by_binding.get(
+                    (mapping.binding_id, mapping.capability_kind), []
+                )
+                if len(candidates) == 1:
+                    old = candidates[0]
             if old is not None and old.mapping_id != mapping.mapping_id:
+                if old.mapping_id in used_from:
+                    continue
+                used_from.add(old.mapping_id)
                 migrations.append(
                     MappingMigration(
                         from_mapping_id=old.mapping_id,

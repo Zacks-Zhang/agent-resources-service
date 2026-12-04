@@ -21,6 +21,7 @@ from mcp.capability.capability_support import (
     make_mapping,
     make_snapshot,
 )
+from sqlalchemy.exc import IntegrityError
 
 from ars.domains.mcp.api import router
 from ars.domains.mcp.api.auth import (
@@ -199,6 +200,7 @@ class FakeServices:
         alias_config_revision: int,
     ) -> int:
         del scope, bindings, exposure_config_revision, alias_config_revision
+        self._maybe_raise()
         return self.binding_count
 
 
@@ -276,7 +278,10 @@ def test_refresh_accepts_if_match_and_returns_task_location() -> None:
     response = client.post(f"{BASE}/capability-snapshots:refresh", headers={"If-Match": "2:4:3"})
     assert response.status_code == HTTPStatus.ACCEPTED
     assert response.json() == {"task_id": "task-1", "status": "queued"}
-    assert response.headers["Location"] == "/api/v1/mcp/capability-view-refresh-tasks/task-1"
+    assert (
+        response.headers["Location"]
+        == "/api/v1/mcp/capability-view-refresh-tasks/task-1?workspace_id=ws-1"
+    )
     assert services.expected == ExpectedBase(head_epoch=3, snapshot_revision=2, overlay_revision=4)
 
 
@@ -464,6 +469,32 @@ def test_tenant_admin_cannot_revoke_a_global_key() -> None:
         json={"reason": "compromised", "evidence_ref": "test:revoke"},
     )
     assert response.status_code == HTTPStatus.FORBIDDEN
+
+
+def test_domain_value_error_is_rejected_as_invalid_request() -> None:
+    services = _services()
+    services.error = ValueError("padded reason")
+    response = _client(services).post(
+        "/api/v1/mcp/capability-view-signing-keys/key-1:revoke",
+        json={"reason": "compromised", "evidence_ref": "test:revoke"},
+    )
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert response.json()["error"]["code"] == "invalid_request"
+
+
+def test_integrity_error_is_translated_to_conflict() -> None:
+    services = _services()
+    services.error = IntegrityError("stmt", {}, Exception("duplicate"))
+    response = _client(services).put(
+        f"{BASE}/bindings",
+        json={
+            "bindings": [],
+            "exposure_config_revision": 1,
+            "alias_config_revision": 1,
+        },
+    )
+    assert response.status_code == HTTPStatus.CONFLICT
+    assert response.json()["error"]["code"] == "capability_view_changed"
 
 
 def test_caller_scope_is_required_for_task_endpoint() -> None:

@@ -83,7 +83,7 @@ def test_overlay_validates_counts_and_identity() -> None:
 
 
 def test_overlay_requires_at_least_one_mapping() -> None:
-    with pytest.raises(ValueError, match="mapping_count"):
+    with pytest.raises(OverlayIncomplete, match="mapping_count"):
         replace(make_overlay(()), mapping_count=1)
 
 

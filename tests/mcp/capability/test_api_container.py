@@ -487,6 +487,39 @@ async def test_start_refresh_runs_and_succeeds() -> None:
 
 
 @pytest.mark.asyncio
+async def test_view_falls_back_when_head_advances_during_open() -> None:
+    opened = _opened()
+    advanced_snapshot = replace(opened.snapshot, snapshot_revision=SNAPSHOT_REVISION + 1)
+    advanced_overlay = replace(
+        opened.overlay,
+        snapshot_revision=SNAPSHOT_REVISION + 1,
+        overlay_revision=OVERLAY_REVISION + 1,
+    )
+    advanced = replace(
+        opened,
+        handle=replace(
+            opened.handle,
+            snapshot_revision=SNAPSHOT_REVISION + 1,
+            overlay_revision=OVERLAY_REVISION + 1,
+            snapshot_digest=advanced_snapshot.snapshot_digest,
+            overlay_digest=advanced_overlay.overlay_digest,
+        ),
+        snapshot=advanced_snapshot,
+        overlay=advanced_overlay,
+    )
+    services = _services(
+        view_service=FakeViewService(opened=advanced),
+        keys=FakeKeys(key=make_key()),
+    )
+
+    diagnostics = await services.view(
+        SCOPE, snapshot_revision=SNAPSHOT_REVISION, overlay_revision=OVERLAY_REVISION
+    )
+
+    assert diagnostics.handle.snapshot_revision == SNAPSHOT_REVISION
+
+
+@pytest.mark.asyncio
 async def test_start_refresh_records_domain_failure() -> None:
     publisher = FakePublisher(error=ExpectedBaseMismatch())
     services = _services(publisher=publisher)

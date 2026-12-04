@@ -11,6 +11,7 @@ from fastapi import APIRouter, Body, Depends, Header, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
+from sqlalchemy.exc import IntegrityError
 
 from ars.domains.mcp.api.auth import (
     ADMIN_SCOPE,
@@ -52,6 +53,7 @@ from ars.domains.mcp.domain.catalog import SourceBinding, SourceType
 from ars.domains.mcp.domain.errors import (
     AvailabilityNotAccepted,
     CallerScopeMismatch,
+    CapabilityViewChanged,
     McpControlPlaneError,
 )
 from ars.domains.mcp.domain.scope import CallerScope
@@ -76,6 +78,12 @@ class McpApiRoute(APIRoute):
                 return problem_response(error)
             except RequestValidationError as error:
                 return problem_response(InvalidRequest(_validation_message(error)))
+            except ValueError as error:
+                return problem_response(InvalidRequest(str(error) or InvalidRequest.message))
+            except IntegrityError:
+                return problem_response(
+                    CapabilityViewChanged("request conflicts with committed control plane state")
+                )
 
         return handler
 
@@ -226,7 +234,9 @@ async def refresh_capability_snapshot(
         expected=command.expected,
         idempotency_key=command.idempotency_key,
     )
-    location = f"/api/v1/mcp/capability-view-refresh-tasks/{task.task_id}"
+    location = (
+        f"/api/v1/mcp/capability-view-refresh-tasks/{task.task_id}?workspace_id={workspace_id}"
+    )
     return JSONResponse(
         status_code=202,
         content={"task_id": task.task_id, "status": task.status},

@@ -134,7 +134,11 @@ class ApplicationControlPlaneServices:
             and head.overlay_revision == overlay_revision
         ):
             opened = await self.view_service.open_capability_view(scope)
-            return ViewDiagnostics(opened.handle, opened.snapshot, opened.overlay)
+            if (
+                opened.handle.snapshot_revision == snapshot_revision
+                and opened.handle.overlay_revision == overlay_revision
+            ):
+                return ViewDiagnostics(opened.handle, opened.snapshot, opened.overlay)
         return await self._pinned(scope, snapshot_revision, overlay_revision)
 
     async def _pinned(

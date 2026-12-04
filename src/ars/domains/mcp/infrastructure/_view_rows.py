@@ -236,39 +236,41 @@ async def insert_snapshot(
             created_at=snapshot.created_at,
         ),
     )
-    await session.execute(
-        text(INSERT_MAPPING),
-        [
-            scope_parameters(
-                scope,
-                snapshot_revision=snapshot.snapshot_revision,
-                mapping_id=str(mapping.mapping_id),
-                binding_id=mapping.binding_id,
-                binding_revision=mapping.binding_revision,
-                source_type=mapping.source_type.value,
-                capability_kind=mapping.capability_kind.value,
-                public_name=mapping.public_name,
-                original_locator=mapping.original_locator,
-                descriptor_digest=mapping.descriptor_digest,
-            )
-            for mapping in snapshot.mappings
-        ],
-    )
-    await session.execute(
-        text(INSERT_ALIAS),
-        [
-            scope_parameters(
-                scope,
-                snapshot_revision=snapshot.snapshot_revision,
-                mapping_id=str(entry.mapping_id),
-                binding_id=entry.binding_id,
-                capability_kind=entry.capability_kind.value,
-                original_locator=entry.original_locator,
-                public_name=entry.public_name,
-            )
-            for entry in candidate.alias_entries
-        ],
-    )
+    if snapshot.mappings:
+        await session.execute(
+            text(INSERT_MAPPING),
+            [
+                scope_parameters(
+                    scope,
+                    snapshot_revision=snapshot.snapshot_revision,
+                    mapping_id=str(mapping.mapping_id),
+                    binding_id=mapping.binding_id,
+                    binding_revision=mapping.binding_revision,
+                    source_type=mapping.source_type.value,
+                    capability_kind=mapping.capability_kind.value,
+                    public_name=mapping.public_name,
+                    original_locator=mapping.original_locator,
+                    descriptor_digest=mapping.descriptor_digest,
+                )
+                for mapping in snapshot.mappings
+            ],
+        )
+    if candidate.alias_entries:
+        await session.execute(
+            text(INSERT_ALIAS),
+            [
+                scope_parameters(
+                    scope,
+                    snapshot_revision=snapshot.snapshot_revision,
+                    mapping_id=str(entry.mapping_id),
+                    binding_id=entry.binding_id,
+                    capability_kind=entry.capability_kind.value,
+                    original_locator=entry.original_locator,
+                    public_name=entry.public_name,
+                )
+                for entry in candidate.alias_entries
+            ],
+        )
     if candidate.migrations:
         await session.execute(
             text(INSERT_MIGRATION),
@@ -302,25 +304,26 @@ async def insert_overlay(
             created_at=overlay.created_at,
         ),
     )
-    await session.execute(
-        text(INSERT_ENTRY),
-        [
-            scope_parameters(
-                scope,
-                snapshot_revision=overlay.snapshot_revision,
-                overlay_revision=overlay.overlay_revision,
-                mapping_id=str(entry.mapping_id),
-                available=entry.available,
-                reason=entry.reason.value if entry.reason is not None else None,
-                binding_control_revision=entry.binding_control_revision,
-                trust_view_revision=entry.trust_view_revision,
-                health_revision=entry.health_revision,
-                observed_at=entry.observed_at,
-                retry_after=entry.retry_after,
-            )
-            for entry in overlay.entries
-        ],
-    )
+    if overlay.entries:
+        await session.execute(
+            text(INSERT_ENTRY),
+            [
+                scope_parameters(
+                    scope,
+                    snapshot_revision=overlay.snapshot_revision,
+                    overlay_revision=overlay.overlay_revision,
+                    mapping_id=str(entry.mapping_id),
+                    available=entry.available,
+                    reason=entry.reason.value if entry.reason is not None else None,
+                    binding_control_revision=entry.binding_control_revision,
+                    trust_view_revision=entry.trust_view_revision,
+                    health_revision=entry.health_revision,
+                    observed_at=entry.observed_at,
+                    retry_after=entry.retry_after,
+                )
+                for entry in overlay.entries
+            ],
+        )
 
 
 @dataclass(frozen=True, slots=True)
