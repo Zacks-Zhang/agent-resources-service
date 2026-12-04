@@ -13,7 +13,7 @@ from ars.plugin_runtime.egress_policy import (
     TransportRequest,
     send_once,
 )
-from ars.plugin_runtime.l1.renderer import L1Renderer, RendererError
+from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
 from ars.plugin_runtime.l1.revisions import (
     RevisionLease,
     RevisionRouter,
@@ -76,8 +76,16 @@ class L1Executor:
             )
             url = self.egress.policy.build_url(operation.endpoint, path, query)
             return support.RenderedRequest(operation.method, url, headers, body)
-        except RendererError:
-            raise ExecutorError(ExecutorErrorCode.INVALID_CONFIG) from None
+        except EgressError as error:
+            raise support.error_from_egress(error) from None
+        except RendererError as error:
+            code = (
+                ExecutorErrorCode.UNAVAILABLE
+                if error.code
+                in {ErrorCode.TIMEOUT, ErrorCode.UNAVAILABLE, ErrorCode.WORKER_CRASHED}
+                else ExecutorErrorCode.INVALID_CONFIG
+            )
+            raise ExecutorError(code) from None
 
     async def _resolve_secrets(
         self,
@@ -270,6 +278,8 @@ class L1Executor:
         try:
             async with asyncio.timeout(remaining):
                 pool_lease = await self.egress.pool.acquire(pool_key)
+        except EgressError as error:
+            raise support.error_from_egress(error) from None
         except TimeoutError:
             raise ExecutorError(ExecutorErrorCode.UNAVAILABLE) from None
         initial = support.HopState(rendered, target, True, 0)

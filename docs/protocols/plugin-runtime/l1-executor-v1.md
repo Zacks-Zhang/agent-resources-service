@@ -117,7 +117,7 @@ response mapping 使用 JSON Pointer 子集。仅命名字段离开宿主；缺�
 4. 每次逻辑请求只复用本次解析结果；redirect 的每个 hop 重新执行 allowlist、URL 与 DNS 校验，因此不能通过 rebinding 让已进入连接的 hostname 改指向私网。
 5. HTTPX client 使用 `trust_env=False`、`follow_redirects=False`、`retries=0`，环境代理和 SDK 隐式重试不参与目标选择。
 
-HTTP、Host、Content-Length、Transfer-Encoding、代理认证等 hop-by-hop 或连接控制 header 由宿主管理，模板不能覆盖。
+HTTP、Host、Content-Length、Transfer-Encoding、Accept-Encoding、代理认证等 hop-by-hop 或连接控制 header 由宿主管理，模板不能覆盖。宿主只发送 `Accept-Encoding: gzip`，避免广告尚未支持的编码。
 
 ## Redirect 与 credential origin
 
@@ -126,6 +126,8 @@ HTTP、Host、Content-Length、Transfer-Encoding、代理认证等 hop-by-hop �
 默认最多跟随 5 次 redirect，即最多 6 个物理 HTTP 请求。达到上限后停止，不额外发送探测请求。每个 Location 必须恰好一个，并重新进入 SSRF allowlist；循环、超限、畸形 Location 与未登记 origin 分别返回 `too_many_redirects`、`invalid_response` 或 `policy_denied`。
 
 secret 绑定携带唯一允许 origin。初始请求只在精确 origin 注入；一旦 redirect 跨到其他 origin，credential eligibility 永久关闭，后续 hop 即使返回原 origin 也不重新注入。重定向链不自动重放失败请求。
+
+301/302/303 将 POST 降级为 GET 时 body 被丢弃，因此 body secret 也随之跳过；同 origin 的后续 GET 仍可携带允许的 header secret。
 
 ## Secret 边界
 

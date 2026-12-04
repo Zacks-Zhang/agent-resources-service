@@ -24,6 +24,7 @@ from .models import (
 _HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 _RESTRICTED_HEADERS = frozenset(
     {
+        "accept-encoding",
         "connection",
         "content-length",
         "host",

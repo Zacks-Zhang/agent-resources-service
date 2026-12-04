@@ -12,6 +12,7 @@ from .models import EgressLimits, Header, PinnedTarget, RawHttpResponse
 
 _HOP_BY_HOP = frozenset(
     {
+        "accept-encoding",
         "connection",
         "content-length",
         "host",

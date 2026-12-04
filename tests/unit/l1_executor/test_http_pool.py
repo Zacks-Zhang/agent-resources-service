@@ -123,6 +123,7 @@ async def test_default_client_context_two_leases_and_unknown_observations() -> N
     await subject.report_success(unknown)
     assert subject.stats(unknown).in_flight == 0
     first = await subject.acquire(key)
+    assert first.client.headers["accept-encoding"] == "gzip"
     second = await subject.acquire(key)
     async with first:
         pass
@@ -180,3 +181,24 @@ async def test_partition_count_is_bounded_and_freed_by_close() -> None:
     replacement = await subject.acquire(second)
     await replacement.release()
     await subject.close()
+
+
+@pytest.mark.asyncio
+async def test_queued_waiter_loses_to_close_without_state_key_error() -> None:
+    created: list[httpx.AsyncClient] = []
+    subject = IsolatedHttpPool(
+        PoolLimits(max_connections=1, max_keepalive_connections=0),
+        client_factory=factory(created),
+    )
+    key = PoolKey("mcp", "provider", "caller")
+    active = await subject.acquire(key)
+    waiter = asyncio.create_task(subject.acquire(key))
+    while subject.stats(key).waiters != 1:
+        await asyncio.sleep(0)
+    closing = asyncio.create_task(subject.close_pool(key))
+    while not subject._states[key].closing:
+        await asyncio.sleep(0)
+    await active.release()
+    with pytest.raises(EgressError):
+        await waiter
+    await closing

@@ -34,6 +34,7 @@ def _client(key: PoolKey, limits: PoolLimits) -> httpx.AsyncClient:
         trust_env=False,
         follow_redirects=False,
         cookies=None,
+        headers={"accept-encoding": "gzip"},
         limits=http_limits,
         transport=httpx.AsyncHTTPTransport(retries=0, limits=http_limits),
     )
@@ -108,6 +109,9 @@ class IsolatedHttpPool:
             raise
         async with self._lock:
             state.waiters -= 1
+            if self._closed or state.closing:
+                state.semaphore.release()
+                raise EgressError(EgressErrorCode.UNAVAILABLE)
             state.in_flight += 1
             state.active_leases += 1
             state.drain.clear()

@@ -151,9 +151,7 @@ def apply_secrets(
         if binding.location is SecretLocation.HEADER:
             headers = [header for header in headers if header.name.lower() != binding.name]
             headers.append(Header(binding.name, value))
-        else:
-            if body is None:
-                raise ExecutorError(ExecutorErrorCode.INVALID_CONFIG)
+        elif body is not None:
             body = inject_body_secret(body, binding.body_path, value)
     return tuple(headers), body
 

@@ -56,6 +56,13 @@ async def test_manifest_rejects_every_unknown_or_unsafe_contract_shape() -> None
         ("method", lambda item: item["operations"][0].__setitem__("method", "TRACE")),
         ("query-type", lambda item: item["operations"][0].__setitem__("query", [])),
         ("header", lambda item: item["operations"][0]["headers"].__setitem__("Host", "x")),
+        (
+            "header-encoding",
+            lambda item: item["operations"][0]["headers"].__setitem__(
+                "Accept-Encoding",
+                "deflate",
+            ),
+        ),
         ("body-type", lambda item: item["operations"][0].__setitem__("body_template", 1)),
         ("statuses-empty", lambda item: item["operations"][0].__setitem__("allowed_statuses", [])),
         ("statuses-type", lambda item: item["operations"][0].__setitem__("allowed_statuses", [99])),

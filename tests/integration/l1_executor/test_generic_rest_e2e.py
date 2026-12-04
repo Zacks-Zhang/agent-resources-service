@@ -125,6 +125,14 @@ class FailingAudit:
         raise RuntimeError("audit unavailable")
 
 
+class RecordingAudit:
+    def __init__(self) -> None:
+        self.events = []
+
+    async def emit(self, event) -> None:
+        self.events.append(event)
+
+
 @asynccontextmanager
 async def harness(handler, *, manifest: str | None = None):
     renderer = L1Renderer()
@@ -373,6 +381,31 @@ async def test_body_secret_is_injected_and_post_revocation_is_outcome_unknown() 
 
 
 @pytest.mark.asyncio
+async def test_post_redirect_drops_body_and_body_secret_without_failing_get() -> None:
+    methods: list[str] = []
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        bodies.append(request.content)
+        if len(methods) == 1:
+            return httpx.Response(303, headers={"location": "/v1/actions"})
+        return httpx.Response(200, json={"ok": True})
+
+    async with harness(handler, manifest=POST_MANIFEST) as (executor, _, _, _):
+        result = await executor.invoke(
+            plugin_id="generic-rest-tool",
+            operation_id="send",
+            input_value={"item_id": "a-1"},
+            context=context(),
+        )
+    assert methods == ["POST", "GET"]
+    assert bodies[0]
+    assert bodies[1] == b""
+    assert result.structured_content == {"ok": True}
+
+
+@pytest.mark.asyncio
 async def test_http_status_body_and_redirect_contract_failures_are_classified() -> None:
     def unavailable(request: httpx.Request) -> httpx.Response:
         del request
@@ -433,7 +466,7 @@ async def test_trust_secret_pool_and_unexpected_runtime_failures_are_sanitized(
         calls += 1
         return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
 
-    async with harness(handler) as (executor, trust, _, pool):
+    async with harness(handler) as (executor, trust, _, _):
         executor.services = ExecutorServices(trust, Secrets(), FailingAudit())
         result = await executor.invoke(
             plugin_id="generic-rest-tool",
@@ -465,30 +498,6 @@ async def test_trust_secret_pool_and_unexpected_runtime_failures_are_sanitized(
         assert trust_error.value.code is ExecutorErrorCode.TRUST_DENIED
         assert "trust secret" not in str(trust_error.value)
 
-        trust.raise_error = False
-        key = PoolKey("mcp", "generic-rest-tool", "caller")
-        held = [await pool.acquire(key) for _ in range(pool.limits.max_connections)]
-        pool.limits = PoolLimits(acquire_timeout_seconds=1)
-        try:
-            with pytest.raises(ExecutorError) as pool_error:
-                near_deadline = ToolInvocationContext(
-                    tenant_id="tenant",
-                    caller_id="caller",
-                    principal_id="principal",
-                    request_id="pool-timeout",
-                    deadline=asyncio.get_running_loop().time() + 0.5,
-                )
-                await executor.invoke(
-                    plugin_id="generic-rest-tool",
-                    operation_id="get_user",
-                    input_value={"user_id": "u-1", "include": "profile"},
-                    context=near_deadline,
-                )
-            assert pool_error.value.code is ExecutorErrorCode.UNAVAILABLE
-        finally:
-            for lease in held:
-                await lease.release()
-
     async def boom(**kwargs):
         del kwargs
         raise RuntimeError("unexpected internal detail")
@@ -504,6 +513,58 @@ async def test_trust_secret_pool_and_unexpected_runtime_failures_are_sanitized(
             )
     assert runtime_error.value.code is ExecutorErrorCode.UNAVAILABLE
     assert "unexpected internal detail" not in str(runtime_error.value)
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_pool_deadline_and_capacity_failures_audit_as_failed_not_unknown() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    async with harness(handler) as (executor, trust, _, pool):
+        audit = RecordingAudit()
+        executor.services = ExecutorServices(trust, Secrets(), audit)
+        key = PoolKey("mcp", "generic-rest-tool", "caller")
+        held = [await pool.acquire(key) for _ in range(pool.limits.max_connections)]
+        pool.limits = PoolLimits(acquire_timeout_seconds=1)
+        try:
+            near_deadline = ToolInvocationContext(
+                tenant_id="tenant",
+                caller_id="caller",
+                principal_id="principal",
+                request_id="pool-timeout",
+                deadline=asyncio.get_running_loop().time() + 0.5,
+            )
+            with pytest.raises(ExecutorError) as deadline_error:
+                await executor.invoke(
+                    plugin_id="generic-rest-tool",
+                    operation_id="get_user",
+                    input_value={"user_id": "u-1", "include": "profile"},
+                    context=near_deadline,
+                )
+            assert deadline_error.value.code is ExecutorErrorCode.UNAVAILABLE
+            assert audit.events[-1].outcome == "failed"
+            assert audit.events[-1].error_code is ExecutorErrorCode.UNAVAILABLE
+        finally:
+            for lease in held:
+                await lease.release()
+
+        pool.limits = PoolLimits(acquire_timeout_seconds=0.01)
+        exhausted = [await pool.acquire(key) for _ in range(pool.limits.max_connections)]
+        try:
+            with pytest.raises(ExecutorError) as capacity_error:
+                await executor.invoke(
+                    plugin_id="generic-rest-tool",
+                    operation_id="get_user",
+                    input_value={"user_id": "u-1", "include": "profile"},
+                    context=context(),
+                )
+            assert capacity_error.value.code is ExecutorErrorCode.UNAVAILABLE
+            assert audit.events[-1].outcome == "failed"
+        finally:
+            for lease in exhausted:
+                await lease.release()
 
 
 @pytest.mark.asyncio
@@ -664,21 +725,27 @@ async def test_renderer_failure_and_revocation_before_send_are_stable(monkeypatc
         del request
         return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
 
-    async with harness(ok) as (executor, _, _, _):
+    for renderer_code, expected in (
+        (ErrorCode.INVALID_CONFIG, ExecutorErrorCode.INVALID_CONFIG),
+        (ErrorCode.TIMEOUT, ExecutorErrorCode.UNAVAILABLE),
+        (ErrorCode.UNAVAILABLE, ExecutorErrorCode.UNAVAILABLE),
+        (ErrorCode.WORKER_CRASHED, ExecutorErrorCode.UNAVAILABLE),
+    ):
+        async with harness(ok) as (executor, _, _, _):
 
-        async def renderer_failure(*args, **kwargs):
-            del args, kwargs
-            raise RendererError(ErrorCode.INVALID_CONFIG)
+            async def renderer_failure(*args, renderer_code=renderer_code, **kwargs):
+                del args, kwargs
+                raise RendererError(renderer_code)
 
-        monkeypatch.setattr(executor.renderer, "render", renderer_failure)
-        with pytest.raises(ExecutorError) as render_error:
-            await executor.invoke(
-                plugin_id="generic-rest-tool",
-                operation_id="get_user",
-                input_value={"user_id": "u-1", "include": "profile"},
-                context=context(),
-            )
-        assert render_error.value.code is ExecutorErrorCode.INVALID_CONFIG
+            monkeypatch.setattr(executor.renderer, "render", renderer_failure)
+            with pytest.raises(ExecutorError) as render_error:
+                await executor.invoke(
+                    plugin_id="generic-rest-tool",
+                    operation_id="get_user",
+                    input_value={"user_id": "u-1", "include": "profile"},
+                    context=context(),
+                )
+            assert render_error.value.code is expected
 
     async with harness(ok) as (executor, trust, router, _):
 
@@ -710,3 +777,32 @@ async def test_renderer_failure_and_revocation_before_send_are_stable(monkeypatc
                 context=context(),
             )
         assert post_response_revoke.value.code is ExecutorErrorCode.REVOKED
+
+
+@pytest.mark.asyncio
+async def test_non_absolute_rendered_path_is_invalid_target_without_network() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        return httpx.Response(200, json={"ok": True})
+
+    manifest = PLUGIN.read_text().replace(
+        'path_template: "/v1/users/{{ input.user_id }}"',
+        "path_template: relative",
+    )
+    async with harness(handler, manifest=manifest) as (executor, trust, _, _):
+        audit = RecordingAudit()
+        executor.services = ExecutorServices(trust, Secrets(), audit)
+        with pytest.raises(ExecutorError) as invalid:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            )
+    assert invalid.value.code is ExecutorErrorCode.INVALID_TARGET
+    assert calls == 0
+    assert audit.events[-1].outcome == "failed"

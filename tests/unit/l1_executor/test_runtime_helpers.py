@@ -202,11 +202,12 @@ def test_apply_secrets_skips_other_origin_and_rejects_missing_body() -> None:
         allowed_statuses=(200,),
         output=(OutputField(name="id", pointer=("id",)),),
     )
-    with pytest.raises(ExecutorError):
-        _apply_secrets(
-            request,
-            unsafe,
-            "https://api.example.test",
-            {"key": SecretMaterial("value")},
-            eligible=True,
-        )
+    headers, body = _apply_secrets(
+        request,
+        unsafe,
+        "https://api.example.test",
+        {"key": SecretMaterial("value")},
+        eligible=True,
+    )
+    assert headers == ()
+    assert body is None
