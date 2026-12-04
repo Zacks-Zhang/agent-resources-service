@@ -305,7 +305,10 @@ class L1Executor:
                 progress.response_status = response.status_code
                 support.assert_no_reflection(response, secrets)
                 await self._admit_hop(lease, context, deadline)
-                if response.status_code in operation.allowed_statuses:
+                if (
+                    response.status_code not in REDIRECT_STATUSES
+                    and response.status_code in operation.allowed_statuses
+                ):
                     await pool_lease.report_success()
                     progress.redirects = hop.redirects
                     return support.result_from_http(operation, response)

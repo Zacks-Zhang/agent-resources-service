@@ -135,6 +135,8 @@ HTTP、Host、Content-Length、Transfer-Encoding、Accept-Encoding、代理认�
 
 301/302 + POST 转为 GET 并丢弃 body；303 转为 GET（HEAD 保持 HEAD）；307/308 保持 method/body。
 
+301/302/303/307/308 始终先进入 host redirect 处理，即使同时出现在 `allowed_statuses` 也不能作为普通成功响应直接 mapping；只有最终非 redirect 响应才使用 operation 的允许状态集合。
+
 每个 redirect hop 的 URL 与 DNS 校验都在原 invocation 的剩余总 deadline 内执行；redirect resolver 悬挂不能绕过 `total_timeout_seconds`。
 
 默认最多跟随 5 次 redirect，即最多 6 个物理 HTTP 请求。达到上限后停止，不额外发送探测请求。每个 Location 必须恰好一个，并重新进入 SSRF allowlist；循环、超限、畸形 Location 与未登记 origin 分别返回 `too_many_redirects`、`invalid_response` 或 `policy_denied`。

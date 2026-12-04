@@ -48,6 +48,7 @@ PLUGIN = Path("plugins/l1/generic-rest-tool/plugin.yaml")
 _EXPECTED_REDIRECT_REQUESTS = 6
 _EXPECTED_CROSS_ORIGIN_REQUESTS = 2
 _EXPECTED_AUDITED_REDIRECTS = 5
+_EXPECTED_REDIRECT_STATUS_REQUESTS = 2
 _REDIRECT_STATUS = 307
 _UPSTREAM_UNAVAILABLE = 503
 POST_MANIFEST = """schema: ars.l1.generic-rest-tool/v1
@@ -381,6 +382,36 @@ async def test_redirect_dns_uses_the_total_deadline() -> None:
     assert timed_out.value.code is ExecutorErrorCode.TIMEOUT
     assert not timed_out.value.outcome_unknown
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_redirect_status_is_handled_before_allowed_status_mapping() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                302,
+                headers={"location": "https://other.example.test/v1/users/u-1"},
+                json={"data": {"id": "redirect-body", "name": "must-not-map"}},
+            )
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    manifest = PLUGIN.read_text().replace(
+        "      - 200\n",
+        "      - 200\n      - 302\n",
+    )
+    async with harness(handler, manifest=manifest) as (executor, _, _, _):
+        result = await executor.invoke(
+            plugin_id="generic-rest-tool",
+            operation_id="get_user",
+            input_value={"user_id": "u-1", "include": "profile"},
+            context=context(),
+        )
+    assert calls == _EXPECTED_REDIRECT_STATUS_REQUESTS
+    assert result.structured_content == {"id": "u-1", "name": "Ada"}
 
 
 @pytest.mark.asyncio
