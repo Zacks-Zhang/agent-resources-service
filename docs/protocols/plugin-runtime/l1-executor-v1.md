@@ -119,7 +119,7 @@ endpoint 可直接使用 IPv6 literal；Host、SNI、origin、redirect 与 build
 
 每次 URL 校验执行以下步骤：
 
-1. 只接受 http/https，拒绝 userinfo、fragment、反斜杠、控制字符、危险端口语法、encoded path separator、dot segment 与双斜杠路径。
+1. 只接受 http/https，拒绝 userinfo、fragment、反斜杠、控制字符、危险端口语法、encoded path separator、嵌套 percent 编码（防止 `%252f` 二次解码）、dot segment 与双斜杠路径。
 2. 对目标 hostname 解析全部 DNS 记录；任一记录不是 globally routable（包括 CGNAT）、loopback、private、link-local、multicast、reserved、unspecified、metadata、IPv4-mapped 私网/loopback、NAT64 `64:ff9b::/96`、`64:ff9b:1::/48` 或 6to4 `2002::/16` 地址即整体拒绝。IPv6 transition prefix 被 fail closed，避免网络侧把嵌入 IPv4 转成内网/metadata 目标。
 3. DNS 记录先全部校验，再选出一个 IP；连接 URL 使用该 IP literal。原 hostname 仅进入 Host 与 TLS SNI，使证书继续按原 hostname 校验。
 4. 每次逻辑请求只复用本次解析结果；redirect 的每个 hop 重新执行 allowlist、URL 与 DNS 校验，因此不能通过 rebinding 让已进入连接的 hostname 改指向私网。
@@ -191,7 +191,7 @@ HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可
 
 所有公开异常消息固定，不包含 URL userinfo、上游响应、provider 异常正文或 secret。只有请求实际进入 transport send 后，非幂等调用的失败才携带 `outcome_unknown=True`；renderer、输入、header/body 本地校验和发送前 deadline 失败均不携带。上层只能在协议允许重试且已确认无副作用时重试。
 
-`total_timeout_seconds` 从 executor preflight 开始统一计时，renderer、DNS 全部解析、secret provider、TrustGateway、pool acquire、redirect revalidation 与 HTTP send 共享同一 deadline；单个阶段没有额外的不受限等待。
+`total_timeout_seconds` 从 executor invocation 入口统一计时，revision acquire、renderer、DNS 全部解析、secret provider、TrustGateway、pool acquire、redirect revalidation、HTTP send 与 audit emit 共享同一 deadline；单个阶段没有额外的不受限等待。
 
 ## 连接池
 
@@ -201,7 +201,7 @@ HEAD 以及状态 204/304 按无实体响应处理：声明 `Content-Length` 可
 
 `acquire_timeout_seconds` 必须严格大于 0；partition capacity 的等待超限返回 `unavailable`。若 executor 的总 deadline 先到，则返回 `timeout`。连接池关闭对 active lease 归零的 partition 立即 set drain，不把“从未成功签发 lease”的故障状态变成无界关闭等待。
 
-`PoolStats` 暴露 in-flight、waiters、faulted；`ExecutorAuditEvent` 是稳定 audit port，只含 request/plugin/operation/revision/trust revision、outcome、redirect count、status 和 error code。audit sink 异常不改变主结果。
+`PoolStats` 暴露 in-flight、waiters、faulted；`ExecutorAuditEvent` 是稳定 audit port，只含 request/plugin/operation/revision/trust revision、outcome、redirect count、status 和 error code。executor 在 audit 前先释放 revision lease；audit emit 受同一 invocation deadline 约束，sink 慢、异常或超时不改变主结果。
 
 pool closing 会先停止该 key 接受新 lease，再等待 active lease 归零和 HTTPX 连接关闭。全局关闭不执行网络 I/O 于全局锁内。
 

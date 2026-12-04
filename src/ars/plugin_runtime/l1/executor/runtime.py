@@ -56,11 +56,15 @@ class L1Executor:
         input_value: object,
         context: ToolInvocationContext,
     ) -> McpToolResult:
+        deadline = support.invocation_deadline(context, self.egress.limits.total_timeout_seconds)
         try:
-            lease = await self.router.acquire(plugin_id)
+            async with asyncio.timeout_at(deadline):
+                lease = await self.router.acquire(plugin_id)
+        except TimeoutError:
+            raise ExecutorError(ExecutorErrorCode.TIMEOUT) from None
         except Exception:
             raise ExecutorError(ExecutorErrorCode.UNAVAILABLE) from None
-        progress = support.ExecutionProgress()
+        progress = support.ExecutionProgress(deadline=deadline)
         try:
             payload = lease.payload
             if payload.plugin_id != plugin_id:
@@ -75,6 +79,7 @@ class L1Executor:
                 progress=progress,
             )
         except ExecutorError as error:
+            await lease.release()
             await self._audit(
                 context=context,
                 lease=lease,
@@ -90,9 +95,11 @@ class L1Executor:
                     response_status=progress.response_status,
                     error_code=error.code,
                 ),
+                deadline=deadline,
             )
             raise
         except Exception:
+            await lease.release()
             await self._audit(
                 context=context,
                 lease=lease,
@@ -108,9 +115,11 @@ class L1Executor:
                     response_status=progress.response_status,
                     error_code=ExecutorErrorCode.UNAVAILABLE,
                 ),
+                deadline=deadline,
             )
             raise ExecutorError(ExecutorErrorCode.UNAVAILABLE) from None
         else:
+            await lease.release()
             await self._audit(
                 context=context,
                 lease=lease,
@@ -122,6 +131,7 @@ class L1Executor:
                     response_status=progress.response_status,
                     error_code=None,
                 ),
+                deadline=deadline,
             )
             return result
         finally:
@@ -133,6 +143,7 @@ class L1Executor:
         context: ToolInvocationContext,
         lease,
         details: support.AuditDetails,
+        deadline: float,
     ) -> None:
         event = ExecutorAuditEvent(
             request_id=context.request_id,
@@ -146,7 +157,8 @@ class L1Executor:
             error_code=details.error_code,
         )
         try:
-            await self.services.audit.emit(event)
+            async with asyncio.timeout_at(deadline):
+                await self.services.audit.emit(event)
         except Exception:
             return
 
@@ -237,7 +249,8 @@ class L1Executor:
         progress: support.ExecutionProgress,
     ) -> McpToolResult:
         progress.side_effect = operation.method.has_side_effect
-        rendered, target, secret_map, deadline = await support.prepare_request(
+        deadline = progress.deadline
+        rendered, target, secret_map = await support.prepare_request(
             runtime=support.PreflightRuntime(
                 self.renderer,
                 self.egress.policy,
@@ -246,7 +259,7 @@ class L1Executor:
             operation=operation,
             input_value=input_value,
             context=context,
-            maximum=self.egress.limits.total_timeout_seconds,
+            deadline=deadline,
         )
         initial_origin = target.origin
         secrets = tuple(secret_map.values())

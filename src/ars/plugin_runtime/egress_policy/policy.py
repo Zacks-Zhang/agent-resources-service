@@ -102,6 +102,7 @@ def _parse_target(url: str) -> tuple[str, str, int, str, str]:
         or "%5c" in path.lower()
         or "%3f" in path.lower()
         or "%23" in path.lower()
+        or "%25" in path.lower()
         or any(segment in {".", ".."} for segment in decoded_path.split("/"))
         or "//" in decoded_path
         or any(ord(character) < _ASCII_CONTROL_LIMIT for character in decoded_path)

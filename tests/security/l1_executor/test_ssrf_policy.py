@@ -105,6 +105,8 @@ async def test_mixed_public_and_private_records_fail_closed() -> None:
         "https:\\api.example.test\\v1",
         "https://api.example.test/%00",
         "https://api.example.test/v1%3fadmin=1",
+        "https://api.example.test/v1/users/..%252f..%252fadmin",
+        "https://api.example.test/v1/users/segment%2523fragment",
         "https://\ud800.example.test/v1",
     ],
 )

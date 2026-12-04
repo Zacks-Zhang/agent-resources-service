@@ -68,6 +68,7 @@ class ExecutionProgress:
     response_status: int | None = None
     may_have_sent: bool = False
     side_effect: bool = False
+    deadline: float = 0.0
 
     def mark_send_attempted(self) -> None:
         self.may_have_sent = True
@@ -78,6 +79,11 @@ class PreflightRuntime:
     renderer: L1Renderer
     policy: EgressPolicy
     secret_provider: SecretProvider
+
+
+def invocation_deadline(context: ToolInvocationContext, maximum: float) -> float:
+    now = asyncio.get_running_loop().time()
+    return now + maximum if context.deadline is None else min(now + maximum, context.deadline)
 
 
 def error_from_egress(error: EgressError) -> ExecutorError:
@@ -162,11 +168,9 @@ async def prepare_request(
     operation: L1Operation,
     input_value: dict[str, JsonScalar],
     context: ToolInvocationContext,
-    maximum: float,
-) -> tuple[RenderedRequest, PinnedTarget, dict[str, SecretMaterial], float]:
-    now = asyncio.get_running_loop().time()
-    deadline = now + maximum if context.deadline is None else min(now + maximum, context.deadline)
-    remaining = deadline - now
+    deadline: float,
+) -> tuple[RenderedRequest, PinnedTarget, dict[str, SecretMaterial]]:
+    remaining = deadline - asyncio.get_running_loop().time()
     if remaining <= 0:
         raise ExecutorError(ExecutorErrorCode.TIMEOUT)
     try:
@@ -187,7 +191,7 @@ async def prepare_request(
         raise ExecutorError(ExecutorErrorCode.TIMEOUT) from None
     except EgressError as error:
         raise error_from_egress(error) from None
-    return rendered, target, secret_map, deadline
+    return rendered, target, secret_map
 
 
 def parse_json(text: str) -> JsonValue:

@@ -809,8 +809,7 @@ async def test_pool_wait_uses_the_total_deadline(monkeypatch) -> None:
 
         async def prepared(**kwargs):
             del kwargs
-            deadline = asyncio.get_running_loop().time() + 0.02
-            return rendered, target, {}, deadline
+            return rendered, target, {}
 
         async def blocked_acquire(key):
             del key
@@ -818,12 +817,45 @@ async def test_pool_wait_uses_the_total_deadline(monkeypatch) -> None:
 
         monkeypatch.setattr(executor_runtime.support, "prepare_request", prepared)
         monkeypatch.setattr(executor.egress.pool, "acquire", blocked_acquire)
+        deadline = asyncio.get_running_loop().time() + 0.02
+        invocation_context = ToolInvocationContext(
+            tenant_id="tenant",
+            caller_id="caller",
+            principal_id="principal",
+            request_id="request",
+            deadline=deadline,
+        )
         with pytest.raises(ExecutorError) as timed_out:
             await executor.invoke(
                 plugin_id="generic-rest-tool",
                 operation_id="get_user",
                 input_value={"user_id": "u-1", "include": "profile"},
-                context=context(),
+                context=invocation_context,
+            )
+    assert timed_out.value.code is ExecutorErrorCode.TIMEOUT
+
+
+@pytest.mark.asyncio
+async def test_revision_acquire_uses_the_total_deadline(monkeypatch) -> None:
+    async def blocked_acquire(plugin_id: str):
+        del plugin_id
+        await asyncio.Event().wait()
+
+    async with harness(lambda request: httpx.Response(200)) as (executor, _, _, _):
+        monkeypatch.setattr(executor.router, "acquire", blocked_acquire)
+        invocation_context = ToolInvocationContext(
+            tenant_id="tenant",
+            caller_id="caller",
+            principal_id="principal",
+            request_id="request",
+            deadline=asyncio.get_running_loop().time() + 0.02,
+        )
+        with pytest.raises(ExecutorError) as timed_out:
+            await executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=invocation_context,
             )
     assert timed_out.value.code is ExecutorErrorCode.TIMEOUT
 
@@ -861,6 +893,36 @@ async def test_trust_check_uses_the_total_deadline() -> None:
     assert timed_out.value.code is ExecutorErrorCode.TIMEOUT
     assert not timed_out.value.outcome_unknown
     assert calls == 0
+
+
+@pytest.mark.asyncio
+async def test_hanging_audit_is_bounded_and_does_not_change_result() -> None:
+    started = asyncio.Event()
+
+    class HangingAudit:
+        async def emit(self, event) -> None:
+            del event
+            started.set()
+            await asyncio.Event().wait()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
+
+    limits = EgressLimits(total_timeout_seconds=1)
+    async with harness(handler, limits=limits) as (executor, trust, _, _):
+        executor.services = ExecutorServices(trust, Secrets(), HangingAudit())
+        result = await asyncio.wait_for(
+            executor.invoke(
+                plugin_id="generic-rest-tool",
+                operation_id="get_user",
+                input_value={"user_id": "u-1", "include": "profile"},
+                context=context(),
+            ),
+            2,
+        )
+    assert started.is_set()
+    assert result.structured_content == {"id": "u-1", "name": "Ada"}
 
 
 @pytest.mark.asyncio
