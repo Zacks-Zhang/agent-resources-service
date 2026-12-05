@@ -1,0 +1,860 @@
+openapi: 3.1.0
+info:
+  title: ARS Memory API v1
+  version: 1.0.0
+  description: |
+    手工记忆（manual memory）的北向管理 API。记忆是 caller 内面向 user、agent、session 的
+    可遗忘主体状态，与知识库共用协议边界但不共用表。写入不依赖 LLM；每次写入产生不可变
+    MemoryRevision，并与状态变化在同一 PostgreSQL 事务写入 memory 域 outbox。
+    所有端点按 (tenant_id, caller_id) 的 CallerScope/RLS 读取，跨 caller 访问与资源不存在
+    返回相同的不可区分结果；user/agent/session 过滤只能收窄已验证的 ActorContext。
+servers:
+  - url: /
+security:
+  - callerScope: []
+paths:
+  /api/v1/callers/{caller_id}/memory-spaces:
+    post:
+      tags: [memory]
+      operationId: create_space
+      summary: 创建记忆空间（需要 memory:admin）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SpaceCreateIn' }
+      responses:
+        '201': { $ref: '#/components/responses/SpaceCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory-spaces/{space_id}:
+    get:
+      tags: [memory]
+      operationId: read_space
+      summary: 读取记忆空间（forgotten 空间仍返回 200）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/SpaceId'
+      responses:
+        '200': { $ref: '#/components/responses/Space' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory-spaces/{space_id}/episodes:
+    post:
+      tags: [memory]
+      operationId: append_episode
+      summary: 同步追加原始事件（可同步确认落库）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/SpaceId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EpisodeAppendIn' }
+      responses:
+        '201': { $ref: '#/components/responses/Episode' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory-spaces/{space_id}/episodes/{episode_id}:
+    get:
+      tags: [memory]
+      operationId: read_episode
+      summary: 读取 episode（空间 forgotten 后不可见）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/SpaceId'
+        - $ref: '#/components/parameters/EpisodeId'
+      responses:
+        '200': { $ref: '#/components/responses/Episode' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory-items:
+    post:
+      tags: [memory]
+      operationId: create_item
+      summary: 创建记忆条目（scope 来自已验证 actor，不接受请求体 scope）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ItemCreateIn' }
+      responses:
+        '201': { $ref: '#/components/responses/Item' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory-items/{item_id}:
+    get:
+      tags: [memory]
+      operationId: read_item
+      summary: 读取记忆条目（forgotten/tombstone 一律 404）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/ItemId'
+      responses:
+        '200': { $ref: '#/components/responses/Item' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    patch:
+      tags: [memory]
+      operationId: patch_item
+      summary: 人工修订；expected_revision 过期时保留 competing revision 并返回 409
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/ItemId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ItemPatchIn' }
+      responses:
+        '200': { $ref: '#/components/responses/Item' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [memory]
+      operationId: delete_item
+      summary: 同步 tombstone；重复删除幂等返回当前视图
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/ItemId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ItemDeleteIn' }
+      responses:
+        '200': { $ref: '#/components/responses/Item' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory-items/{item_id}/revisions:
+    get:
+      tags: [memory]
+      operationId: read_revisions
+      summary: 审计读取全部 revision（含 competing；需要 memory:admin）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/ItemId'
+      responses:
+        '200': { $ref: '#/components/responses/RevisionList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory-items/{item_id}/revisions/{revision}:resolve:
+    post:
+      tags: [memory]
+      operationId: resolve_revision
+      summary: 接受或拒绝 competing revision（需要 memory:admin）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/ItemId'
+        - $ref: '#/components/parameters/Revision'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResolveIn' }
+      responses:
+        '200': { $ref: '#/components/responses/Item' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory-search:query:
+    post:
+      tags: [memory]
+      operationId: search_memory
+      summary: 按 space、actor scope 收窄、valid time 与全文检索当前有效记忆
+      description: |
+        FTS 与 scope/valid/tombstone 过滤在同一 SQL 中下推；filter 只能收窄已验证的
+        ActorContext，任何试图扩展到其他 user/agent/session 的过滤返回 403 scope_violation。
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SearchIn' }
+      responses:
+        '200': { $ref: '#/components/responses/SearchPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory-spaces/{space_id}:forget:
+    post:
+      tags: [memory]
+      operationId: forget_space
+      summary: 遗忘整个空间（需要 memory:admin）：同步 tombstone，异步清理任务
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/SpaceId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ForgetIn' }
+      responses:
+        '202':
+          description: 已受理；tombstone 已同步生效，Location 指向任务
+          headers:
+            Location:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Task' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory-spaces/{space_id}:export:
+    post:
+      tags: [memory]
+      operationId: export_space
+      summary: 导出 item/revision/provenance 当前视图（需要 memory:admin；有界异步任务）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/SpaceId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExportIn' }
+      responses:
+        '202':
+          description: 已受理；Location 指向任务
+          headers:
+            Location:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Task' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory/tasks/{task_id}:
+    get:
+      tags: [memory]
+      operationId: read_task
+      summary: 读取 forget/export 任务状态与合规状态
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200': { $ref: '#/components/responses/Task' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory/tasks/{task_id}/export:
+    get:
+      tags: [memory]
+      operationId: read_export
+      summary: 下载导出产物（需要 memory:admin；仅 succeeded 任务；跨 caller 不可读）
+      description: |
+        产物包含空间内全部 actor 的 item 正文、provenance 与全部 revision（历史仅审计角色可见），
+        因此下载需要 memory:admin；仅 memory:caller 的令牌返回 403 permission_denied。
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200': { $ref: '#/components/responses/ExportDocument' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+components:
+  securitySchemes:
+    callerScope:
+      type: apiKey
+      in: header
+      name: X-ARS-Caller-Scope
+      description: |
+        v1.<b64url(payload)>.<b64url(hmac_sha256)>；payload 为
+        {"tenant_id","caller_id","scopes":[...],"exp"}。所有端点需要 memory:caller，
+        空间创建、forget、export、revision 审计与 resolve 另需 memory:admin。
+        可选 X-ARS-Actor-Assertion（compact JWS，Ed25519）提供已验证 actor，
+        user/agent/session scope 只能从中派生；路径 caller_id 必须等于令牌 caller_id。
+  parameters:
+    CallerId:
+      name: caller_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Identifier' }
+    SpaceId:
+      name: space_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Identifier' }
+    ItemId:
+      name: item_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    EpisodeId:
+      name: episode_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    TaskId:
+      name: task_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Revision:
+      name: revision
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, pattern: '^[A-Za-z0-9._:-]{1,255}$' }
+  schemas:
+    Identifier:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
+    Digest:
+      type: string
+      pattern: '^sha256:[0-9a-f]{64}$'
+    DateTime:
+      type: string
+      format: date-time
+      description: RFC3339，必须带时区；服务端统一输出 UTC。
+    ItemKind:
+      type: string
+      enum: [semantic, episodic, preference, procedural]
+    ItemStatus:
+      type: string
+      enum: [active, invalidated, forgotten]
+    Sensitivity:
+      type: string
+      enum: [normal, sensitive]
+    ActorKind:
+      type: string
+      enum: [user, agent, system, caller]
+    ProvenanceKind:
+      type: string
+      enum: [episode, document, external]
+    ChangeType:
+      type: string
+      enum: [create, update, invalidate, forget, conflict, resolve]
+    RevisionState:
+      type: string
+      enum: [current, superseded, competing]
+    Resolution:
+      type: string
+      enum: [accepted, pending, rejected]
+    Scope:
+      type: object
+      required: [user, agent, session]
+      additionalProperties: false
+      properties:
+        user:
+          type: [object, 'null']
+          required: [issuer, subject]
+          additionalProperties: false
+          properties:
+            issuer: { type: string }
+            subject: { type: string }
+        agent:
+          type: [object, 'null']
+          required: [issuer, id]
+          additionalProperties: false
+          properties:
+            issuer: { type: string }
+            id: { type: string }
+        session:
+          type: [object, 'null']
+          required: [issuer, id, epoch]
+          additionalProperties: false
+          properties:
+            issuer: { type: string }
+            id: { type: string }
+            epoch: { type: string }
+    Provenance:
+      type: object
+      required: [provenance_id, source_kind, source_ref, episode_id]
+      additionalProperties: false
+      properties:
+        provenance_id: { type: string, format: uuid }
+        source_kind: { $ref: '#/components/schemas/ProvenanceKind' }
+        source_ref: { type: string }
+        episode_id: { type: [string, 'null'], format: uuid }
+    Space:
+      type: object
+      required: [space_id, status, retention_days, revision, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        space_id: { $ref: '#/components/schemas/Identifier' }
+        status: { type: string, enum: [active, forgotten] }
+        retention_days: { type: [integer, 'null'], minimum: 1, maximum: 36500 }
+        revision: { type: integer, minimum: 1 }
+        created_at: { $ref: '#/components/schemas/DateTime' }
+        updated_at: { $ref: '#/components/schemas/DateTime' }
+    SpaceCreateIn:
+      type: object
+      required: [space_id, retention_days]
+      additionalProperties: false
+      properties:
+        space_id: { $ref: '#/components/schemas/Identifier' }
+        retention_days: { type: [integer, 'null'], minimum: 1, maximum: 36500 }
+    Episode:
+      type: object
+      required:
+        [episode_id, space_id, actor, occurred_at, observed_at, source_ref, sensitivity,
+         content, content_digest]
+      additionalProperties: false
+      properties:
+        episode_id: { type: string, format: uuid }
+        space_id: { $ref: '#/components/schemas/Identifier' }
+        actor:
+          type: object
+          required: [kind, ref]
+          additionalProperties: false
+          properties:
+            kind: { $ref: '#/components/schemas/ActorKind' }
+            ref: { type: string }
+        occurred_at: { $ref: '#/components/schemas/DateTime' }
+        observed_at: { $ref: '#/components/schemas/DateTime' }
+        source_ref: { type: string }
+        sensitivity: { $ref: '#/components/schemas/Sensitivity' }
+        content: { type: string }
+        content_digest: { $ref: '#/components/schemas/Digest' }
+    EpisodeAppendIn:
+      type: object
+      required: [actor, occurred_at, source_ref, sensitivity, content]
+      additionalProperties: false
+      properties:
+        actor:
+          type: object
+          required: [kind, ref]
+          additionalProperties: false
+          properties:
+            kind: { $ref: '#/components/schemas/ActorKind' }
+            ref:
+              type: string
+              minLength: 1
+              maxLength: 255
+              description: 不得含 NUL（U+0000）字符。
+        occurred_at: { $ref: '#/components/schemas/DateTime' }
+        source_ref:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          description: 不得含 NUL（U+0000）字符。
+        sensitivity: { $ref: '#/components/schemas/Sensitivity' }
+        content:
+          type: string
+          minLength: 1
+          maxLength: 16384
+          description: 不得含 NUL（U+0000）字符。
+    Item:
+      type: object
+      required:
+        [item_id, space_id, kind, content, scope, valid_from, valid_until, importance, status,
+         revision, observed_at, created_at, updated_at, tombstoned_at, provenance]
+      additionalProperties: false
+      properties:
+        item_id: { type: string, format: uuid }
+        space_id: { $ref: '#/components/schemas/Identifier' }
+        kind: { $ref: '#/components/schemas/ItemKind' }
+        content: { type: string }
+        scope: { $ref: '#/components/schemas/Scope' }
+        valid_from: { $ref: '#/components/schemas/DateTime' }
+        valid_until: { type: [string, 'null'], format: date-time }
+        importance: { type: integer, minimum: 0, maximum: 100 }
+        status: { $ref: '#/components/schemas/ItemStatus' }
+        revision: { type: integer, minimum: 1 }
+        observed_at: { $ref: '#/components/schemas/DateTime' }
+        created_at: { $ref: '#/components/schemas/DateTime' }
+        updated_at: { $ref: '#/components/schemas/DateTime' }
+        tombstoned_at: { type: [string, 'null'], format: date-time }
+        provenance:
+          type: array
+          maxItems: 16
+          items: { $ref: '#/components/schemas/Provenance' }
+    ItemCreateIn:
+      type: object
+      required: [space_id, kind, content, valid_from, valid_until, importance, provenance]
+      additionalProperties: false
+      properties:
+        space_id: { $ref: '#/components/schemas/Identifier' }
+        kind: { $ref: '#/components/schemas/ItemKind' }
+        content: { type: string, minLength: 1, maxLength: 16384 }
+        valid_from: { $ref: '#/components/schemas/DateTime' }
+        valid_until: { type: [string, 'null'], format: date-time }
+        importance: { type: integer, minimum: 0, maximum: 100 }
+        provenance:
+          type: array
+          maxItems: 16
+          items:
+            type: object
+            required: [source_kind, source_ref, episode_id]
+            additionalProperties: false
+            properties:
+              source_kind: { $ref: '#/components/schemas/ProvenanceKind' }
+              source_ref: { type: string, minLength: 1 }
+              episode_id: { type: [string, 'null'], format: uuid }
+    ItemPatchIn:
+      type: object
+      required: [expected_revision, reason]
+      additionalProperties: false
+      description: content/valid_from/valid_until/importance 至少出现一个；valid_until 显式 null 表示清空。
+      properties:
+        expected_revision: { type: integer, minimum: 1 }
+        reason: { type: string, minLength: 1, maxLength: 512 }
+        content: { type: string, minLength: 1, maxLength: 16384 }
+        valid_from: { $ref: '#/components/schemas/DateTime' }
+        valid_until: { type: [string, 'null'], format: date-time }
+        importance: { type: integer, minimum: 0, maximum: 100 }
+    ItemDeleteIn:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 512 }
+    Revision:
+      type: object
+      required:
+        [revision, parent_revision, change_type, state, resolution, content, valid_from,
+         valid_until, importance, item_status, reason, actor_ref, created_at]
+      additionalProperties: false
+      properties:
+        revision: { type: integer, minimum: 1 }
+        parent_revision: { type: [integer, 'null'], minimum: 1 }
+        change_type: { $ref: '#/components/schemas/ChangeType' }
+        state: { $ref: '#/components/schemas/RevisionState' }
+        resolution: { $ref: '#/components/schemas/Resolution' }
+        content: { type: string }
+        valid_from: { $ref: '#/components/schemas/DateTime' }
+        valid_until: { type: [string, 'null'], format: date-time }
+        importance: { type: integer, minimum: 0, maximum: 100 }
+        item_status: { $ref: '#/components/schemas/ItemStatus' }
+        reason: { type: string }
+        actor_ref: { type: string }
+        created_at: { $ref: '#/components/schemas/DateTime' }
+    ResolveIn:
+      type: object
+      required: [resolution, expected_current_revision, reason]
+      additionalProperties: false
+      properties:
+        resolution: { type: string, enum: [accepted, rejected] }
+        expected_current_revision: { type: integer, minimum: 1 }
+        reason: { type: string, minLength: 1, maxLength: 512 }
+    SearchIn:
+      type: object
+      required:
+        [space_id, as_of, valid_only, top_k, query, kind, user, agent, session]
+      additionalProperties: false
+      properties:
+        space_id: { $ref: '#/components/schemas/Identifier' }
+        as_of: { type: [string, 'null'], format: date-time }
+        valid_only: { type: boolean }
+        top_k: { type: integer, minimum: 1, maximum: 100 }
+        query:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 1024
+          description: 不得含 NUL（U+0000）字符；非空且非纯空白。
+        kind: { type: [string, 'null'], enum: [semantic, episodic, preference, procedural, null] }
+        user:
+          type: [object, 'null']
+          description: 只能与已验证 ActorContext 的 user 维度完全相等，否则 403 scope_violation。
+        agent:
+          type: [object, 'null']
+          description: 只能与已验证 ActorContext 的 agent 维度完全相等，否则 403 scope_violation。
+        session:
+          type: [object, 'null']
+          description: 只能与已验证 ActorContext 的 session（含 epoch）维度完全相等，否则 403 scope_violation。
+    SearchItem:
+      type: object
+      required:
+        [item_id, space_id, kind, content, scope, valid_from, valid_until, importance, status,
+         revision, observed_at, updated_at]
+      additionalProperties: false
+      properties:
+        item_id: { type: string, format: uuid }
+        space_id: { $ref: '#/components/schemas/Identifier' }
+        kind: { $ref: '#/components/schemas/ItemKind' }
+        content: { type: string }
+        scope: { $ref: '#/components/schemas/Scope' }
+        valid_from: { $ref: '#/components/schemas/DateTime' }
+        valid_until: { type: [string, 'null'], format: date-time }
+        importance: { type: integer, minimum: 0, maximum: 100 }
+        status: { $ref: '#/components/schemas/ItemStatus' }
+        revision: { type: integer, minimum: 1 }
+        observed_at: { $ref: '#/components/schemas/DateTime' }
+        updated_at: { $ref: '#/components/schemas/DateTime' }
+    SearchPage:
+      type: object
+      required: [space_id, space_revision, items]
+      additionalProperties: false
+      properties:
+        space_id: { $ref: '#/components/schemas/Identifier' }
+        space_revision: { type: integer, minimum: 1 }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SearchItem' }
+    RevisionList:
+      type: object
+      required: [item_id, revisions]
+      additionalProperties: false
+      properties:
+        item_id: { type: string, format: uuid }
+        revisions:
+          type: array
+          items: { $ref: '#/components/schemas/Revision' }
+    ForgetIn:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 512 }
+    ExportIn:
+      type: object
+      required: [max_items]
+      additionalProperties: false
+      properties:
+        max_items: { type: integer, minimum: 1, maximum: 1000 }
+    Task:
+      type: object
+      required:
+        [task_id, tenant_id, caller_id, domain, operation, status, request_hash,
+         task_owner_identity_digest, authz_context_hash, attempt, created_at, updated_at,
+         deadline_at, extensions]
+      additionalProperties: false
+      description: 必须通过 contracts/common/task.schema.json 校验；domain 固定为 memory。
+      properties:
+        task_id: { type: string, format: uuid }
+        tenant_id: { $ref: '#/components/schemas/Identifier' }
+        caller_id: { $ref: '#/components/schemas/Identifier' }
+        domain: { type: string, enum: [memory] }
+        operation: { type: string, enum: [forget, export] }
+        status: { type: string, enum: [queued, running, succeeded, failed] }
+        request_hash: { $ref: '#/components/schemas/Digest' }
+        task_owner_identity_digest: { $ref: '#/components/schemas/Digest' }
+        authz_context_hash: { $ref: '#/components/schemas/Digest' }
+        attempt: { type: integer, minimum: 0 }
+        created_at: { $ref: '#/components/schemas/DateTime' }
+        updated_at: { $ref: '#/components/schemas/DateTime' }
+        deadline_at: { $ref: '#/components/schemas/DateTime' }
+        started_at: { type: [string, 'null'], format: date-time }
+        finished_at: { type: [string, 'null'], format: date-time }
+        lease:
+          type: [object, 'null']
+          required: [lease_owner, lease_epoch, fencing_epoch, acquired_at, lease_expires_at, heartbeat_at]
+          additionalProperties: false
+          properties:
+            lease_owner: { $ref: '#/components/schemas/Identifier' }
+            lease_epoch: { type: integer, minimum: 1 }
+            fencing_epoch: { type: integer, minimum: 1 }
+            acquired_at: { $ref: '#/components/schemas/DateTime' }
+            lease_expires_at: { $ref: '#/components/schemas/DateTime' }
+            heartbeat_at: { $ref: '#/components/schemas/DateTime' }
+        result_ref: { type: [string, 'null'] }
+        error:
+          type: [object, 'null']
+          $ref: '#/components/schemas/Problem'
+        extensions:
+          type: object
+          required: [com.omniagent.ars/memory]
+          additionalProperties: false
+          properties:
+            com.omniagent.ars/memory:
+              type: object
+              required: [space_id, kind, external_cleanup, compliance, max_items]
+              additionalProperties: false
+              properties:
+                space_id: { $ref: '#/components/schemas/Identifier' }
+                kind: { type: string, enum: [forget, export] }
+                external_cleanup:
+                  type: string
+                  enum: [pending_reconciliation, not_required, confirmed, unconfirmed]
+                compliance: { type: string, enum: [compliant, non_compliant] }
+                max_items: { type: [integer, 'null'], minimum: 1 }
+    ExportDocument:
+      type: object
+      required: [schema_version, space_id, generated_at, item_count, items]
+      additionalProperties: false
+      properties:
+        schema_version: { type: string, enum: ['1.0.0'] }
+        space_id: { $ref: '#/components/schemas/Identifier' }
+        generated_at: { $ref: '#/components/schemas/DateTime' }
+        item_count: { type: integer, minimum: 0 }
+        items:
+          type: array
+          items:
+            type: object
+            required: [item, revisions]
+            additionalProperties: false
+            properties:
+              item: { $ref: '#/components/schemas/Item' }
+              revisions:
+                type: array
+                items: { $ref: '#/components/schemas/Revision' }
+    Problem:
+      type: object
+      description: RFC 9457 problem details（contracts/common/problem-details.schema.json）
+      required: [type, title, status, detail, code, request_id, retryable]
+      additionalProperties: false
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer, minimum: 100, maximum: 599 }
+        detail: { type: string }
+        code: { type: string }
+        request_id: { type: string }
+        retryable: { type: boolean }
+        retry_after_ms: { type: integer, minimum: 0 }
+        details:
+          type: array
+          items:
+            type: object
+            required: [code, message]
+            additionalProperties: false
+            properties:
+              field: { type: string }
+              code: { type: string }
+              message: { type: string }
+        extensions:
+          type: object
+          description: 反向域名扩展键（如 com.omniagent.ars/memory），revision_conflict 的 current_revision/competing_revision 放在这里
+          propertyNames:
+            pattern: '^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?:/[A-Za-z0-9][A-Za-z0-9._/-]*)?$'
+  responses:
+    SpaceCreated:
+      description: 空间已创建
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Space' }
+    Space:
+      description: 记忆空间
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Space' }
+    Episode:
+      description: 原始事件
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Episode' }
+    Item:
+      description: 记忆条目
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Item' }
+    RevisionList:
+      description: 全部 revision（按 revision 升序）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RevisionList' }
+    SearchPage:
+      description: 检索结果页
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SearchPage' }
+    Task:
+      description: 任务视图
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Task' }
+    ExportDocument:
+      description: 导出产物
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ExportDocument' }
+    BadRequest:
+      description: 缺少 Idempotency-Key 等契约错误
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: 缺失、无效或过期的 caller scope 令牌，或无效 actor assertion
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: 令牌缺少所需 scope，或过滤试图扩展 actor scope（scope_violation）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: 资源不存在或跨 caller 访问（不可区分）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: |
+        409：revision_conflict（PATCH/resolve）、idempotency_key_conflict（同键异体重放，
+        含 create_item/delete_item/forget_space）、space_already_exists、space_not_active、
+        export_not_ready。响应为 application/problem+json。
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    InvalidRequest:
+      description: 请求体无效
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unavailable:
+      description: 服务、caller scope 校验或 actor 校验不可用（fail closed）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
