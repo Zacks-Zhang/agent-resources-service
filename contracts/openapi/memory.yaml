@@ -740,7 +740,7 @@ components:
           type: array
           items:
             type: object
-            required: [field, code, message]
+            required: [code, message]
             additionalProperties: false
             properties:
               field: { type: string }

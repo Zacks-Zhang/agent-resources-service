@@ -155,6 +155,8 @@ class ExportRepository(Protocol):
 
     async def get(self, scope: CallerScope, task_id: UUID) -> ExportArtifact | None: ...
 
+    async def delete_space(self, scope: CallerScope, space_id: str) -> int: ...
+
 
 @runtime_checkable
 class EventOutbox(Protocol):

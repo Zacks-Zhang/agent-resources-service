@@ -305,6 +305,11 @@ FROM memory.memory_export_artifacts
 WHERE tenant_id = :tenant_id AND caller_id = :caller_id AND task_id = :task_id
 """
 
+DELETE_EXPORTS_SPACE = f"""
+DELETE FROM memory.memory_export_artifacts
+WHERE {SCOPE} AND space_id = :space_id
+"""
+
 INSERT_EVENT = """
 INSERT INTO memory.memory_events (
     domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id, event_type, occurred_at,

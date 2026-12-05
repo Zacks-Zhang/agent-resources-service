@@ -171,8 +171,10 @@ class ConsolidationService:
             ),
             now=now,
         )
-        # 遗忘后同键重放不得读回已遗忘正文：先清除该空间的幂等响应，再写入本次 forget 的记录。
+        # 遗忘后同键重放不得读回已遗忘正文，既有导出产物也不可再下载：
+        # 清除该空间的幂等响应与导出产物，再写入本次 forget 的记录。
         await tx.idempotency.delete_space(scope, space_id)
+        await tx.exports.delete_space(scope, space_id)
         context = ForgetContext(reason=reason, reason_code=SPACE_FORGET, task_id=task.task_id)
         items = await tx.items.list_unforgotten_for_update(scope, space_id)
         for item in items:

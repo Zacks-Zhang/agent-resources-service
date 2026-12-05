@@ -14,6 +14,7 @@ from memory.manual.support import (
     NOW,
     ActorSpec,
     ItemSeed,
+    LoopRunner,
     MemoryStack,
     actor_principal,
     api_headers,
@@ -45,6 +46,7 @@ from ars.domains.memory.domain import (
     TaskStatus,
 )
 from ars.domains.memory.domain.errors import (
+    ExportNotReady,
     IdempotencyConflict,
     ItemNotFound,
     MemoryError,
@@ -276,7 +278,7 @@ async def test_f4_same_caller_different_actors_do_not_share_idempotency_keys(
 
 async def test_f5_forgotten_space_replays_neither_episodes_nor_items(stack: MemoryStack) -> None:
     owner = await _actor_space(stack)
-    episode = await stack.services.episodes.append(owner, _episode(), idempotency_key="ep-1")
+    await stack.services.episodes.append(owner, _episode(), idempotency_key="ep-1")
     await stack.services.items.create(owner, _item(), idempotency_key="item-1")
     await stack.services.consolidation.forget(
         owner, space_id=SPACE, reason="cleanup", idempotency_key="forget-1"
@@ -285,7 +287,6 @@ async def test_f5_forgotten_space_replays_neither_episodes_nor_items(stack: Memo
         await stack.services.episodes.append(owner, _episode(), idempotency_key="ep-1")
     with pytest.raises(SpaceNotActive):
         await stack.services.items.create(owner, _item(), idempotency_key="item-1")
-    assert "原始记录" not in str(episode.body) or episode.body["content"] == "原始记录"
 
 
 async def test_f6_concurrent_same_key_creates_single_item(stack: MemoryStack) -> None:
@@ -463,3 +464,118 @@ async def test_f9_actor_cannot_resolve_own_forgotten_item(stack: MemoryStack) ->
             ),
             idempotency_key="resolve-2",
         )
+
+
+async def test_f9_admin_resolve_in_forgotten_space_is_not_found(stack: MemoryStack) -> None:
+    """整空间遗忘后，管理员通过 revision 日志仍能定位 item，但锁定阶段因空间非活跃而 404。"""
+
+    principal = await caller_only_principal()
+    await _space(principal, stack)
+    created = await stack.services.items.create(principal, _item(), idempotency_key="item-1")
+    item_id = UUID(str(created.body["item_id"]))
+    await stack.services.consolidation.forget(
+        principal, space_id=SPACE, reason="cleanup", idempotency_key="forget-1"
+    )
+    revisions_before = await stack.services.items.revisions(principal, item_id)
+    events_before = len(await read_events(db(stack)))
+    for index, resolution in enumerate((Resolution.ACCEPTED, Resolution.REJECTED)):
+        with pytest.raises(ItemNotFound):
+            await stack.services.items.resolve(
+                principal,
+                item_id,
+                RevisionResolve(
+                    revision=1,
+                    resolution=resolution,
+                    expected_current_revision=2,
+                    reason="late",
+                ),
+                idempotency_key=f"resolve-{index}",
+            )
+    assert await stack.services.items.revisions(principal, item_id) == revisions_before
+    assert len(await read_events(db(stack))) == events_before
+
+
+async def test_forgotten_space_removes_export_artifacts_and_hides_download(
+    stack: MemoryStack,
+) -> None:
+    principal = await caller_only_principal()
+    await _space(principal, stack)
+    await stack.services.items.create(principal, _item(), idempotency_key="item-1")
+    accepted = await stack.services.consolidation.export(
+        principal, space_id=SPACE, max_items=10, idempotency_key="export-1"
+    )
+    done = await stack.services.consolidation.run_once(
+        CALLER_A, accepted.task.task_id, owner="worker"
+    )
+    assert done is not None and done.status is TaskStatus.SUCCEEDED
+    artifact = await stack.services.consolidation.export_artifact(principal, accepted.task.task_id)
+    assert artifact["item_count"] == 1
+    await stack.services.consolidation.forget(
+        principal, space_id=SPACE, reason="cleanup", idempotency_key="forget-1"
+    )
+    with pytest.raises(ExportNotReady):
+        await stack.services.consolidation.export_artifact(principal, accepted.task.task_id)
+    async with db(stack).admin_engine.connect() as connection:
+        remaining = await connection.scalar(
+            text("SELECT count(*) FROM memory.memory_export_artifacts WHERE space_id = :space_id"),
+            {"space_id": SPACE},
+        )
+    assert remaining == 0
+
+
+def test_forgotten_space_export_download_is_409_over_http(
+    memory_postgres: MemoryPostgres,
+) -> None:
+    harness = build_api_harness(memory_postgres)
+    admin = api_headers()
+    with harness.client:
+        assert (
+            harness.client.post(
+                "/api/v1/callers/caller-a/memory-spaces",
+                headers={**admin, "Idempotency-Key": "space-1"},
+                json={"space_id": SPACE, "retention_days": None},
+            ).status_code
+            == HTTPStatus.CREATED
+        )
+        assert (
+            harness.client.post(
+                "/api/v1/callers/caller-a/memory-items",
+                headers={**admin, "Idempotency-Key": "item-1"},
+                json={
+                    "space_id": SPACE,
+                    "kind": "semantic",
+                    "content": "可导出",
+                    "valid_from": "2026-12-05T12:00:00Z",
+                    "valid_until": None,
+                    "importance": 1,
+                    "provenance": [],
+                },
+            ).status_code
+            == HTTPStatus.CREATED
+        )
+        accepted = harness.client.post(
+            f"/api/v1/callers/caller-a/memory-spaces/{SPACE}:export",
+            headers={**admin, "Idempotency-Key": "export-1"},
+            json={"max_items": 10},
+        )
+        assert accepted.status_code == HTTPStatus.ACCEPTED
+        task_id = accepted.json()["task_id"]
+        runner = LoopRunner()
+        try:
+            runner.run(harness.services.consolidation.run_once(CALLER_A, UUID(task_id), owner="w"))
+        finally:
+            runner.close()
+        download = f"/api/v1/callers/caller-a/memory/tasks/{task_id}/export"
+        assert harness.client.get(download, headers=admin).status_code == HTTPStatus.OK
+        assert (
+            harness.client.post(
+                f"/api/v1/callers/caller-a/memory-spaces/{SPACE}:forget",
+                headers={**admin, "Idempotency-Key": "forget-1"},
+                json={"reason": "cleanup"},
+            ).status_code
+            == HTTPStatus.ACCEPTED
+        )
+        hidden = harness.client.get(download, headers=admin)
+        assert hidden.status_code == HTTPStatus.CONFLICT
+        assert hidden.headers["content-type"].startswith("application/problem+json")
+        assert hidden.json()["code"] == "export_not_ready"

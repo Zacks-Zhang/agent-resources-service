@@ -12,8 +12,8 @@ from ars.domains.memory.domain.scope import CallerScope
 from ars.domains.memory.domain.tasks import ExportArtifact
 
 from ._rows import export_from_row
-from ._session import scope_parameters
-from ._sql import EXPORT_BY_TASK, INSERT_EXPORT
+from ._session import row_count, scope_parameters
+from ._sql import DELETE_EXPORTS_SPACE, EXPORT_BY_TASK, INSERT_EXPORT
 
 
 class PostgresExportRepository:
@@ -44,3 +44,11 @@ class PostgresExportRepository:
             .one_or_none()
         )
         return None if row is None else export_from_row(row)
+
+    async def delete_space(self, scope: CallerScope, space_id: str) -> int:
+        """forget 时清除含正文派生副本的导出产物；返回删除行数。"""
+
+        result = await self._session.execute(
+            text(DELETE_EXPORTS_SPACE), scope_parameters(scope) | {"space_id": space_id}
+        )
+        return row_count(result)

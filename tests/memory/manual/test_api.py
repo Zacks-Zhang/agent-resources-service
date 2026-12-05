@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from datetime import timedelta
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -704,3 +704,60 @@ def test_request_id_is_echoed_or_replaced(api: ApiHarness) -> None:
         f"{BASE}/memory-spaces/{SPACE}", headers=api_headers(request_id="bad id")
     )
     assert _problem(replaced)["request_id"] != "bad id"
+
+
+def _openapi_problem_details_item_schema() -> dict[str, Any]:
+    spec = yaml.safe_load((CONTRACTS / "openapi" / "memory.yaml").read_text(encoding="utf-8"))
+    problem = spec["components"]["schemas"]["Problem"]
+    item_schema = cast(dict[str, Any], problem["properties"]["details"]["items"])
+    assert item_schema["required"] == ["code", "message"]
+    return item_schema
+
+
+def _assert_details_match_contracts(body: dict[str, Any]) -> None:
+    validate_contract(body, _load("common/problem-details.schema.json"))
+    item_schema = _openapi_problem_details_item_schema()
+    assert body["details"]
+    for item in body["details"]:
+        validate_contract(item, item_schema)
+        assert set(item) <= {"field", "code", "message"}
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("post", f"{BASE}/memory-spaces", {"space_id": SPACE, "retention_days": None}),
+        ("post", f"{BASE}/memory-spaces/{SPACE}/episodes", {"actor": {"kind": "user", "ref": "u"}}),
+        ("post", f"{BASE}/memory-items", {"space_id": SPACE, "kind": "semantic"}),
+        ("patch", f"{BASE}/memory-items/{ABSENT}", {"expected_revision": 1, "reason": "r"}),
+        ("delete", f"{BASE}/memory-items/{ABSENT}", {"reason": "r"}),
+        (
+            "post",
+            f"{BASE}/memory-items/{ABSENT}/revisions/1:resolve",
+            {"resolution": "accepted", "expected_current_revision": 1, "reason": "r"},
+        ),
+        ("post", f"{BASE}/memory-search:query", {"space_id": SPACE}),
+        ("post", f"{BASE}/memory-spaces/{SPACE}:forget", {"reason": "r"}),
+        ("post", f"{BASE}/memory-spaces/{SPACE}:export", {"max_items": 1}),
+    ],
+)
+def test_invalid_top_level_body_is_422_problem_matching_contracts(
+    api: ApiHarness, method: str, path: str, body: dict[str, Any]
+) -> None:
+    headers = api_headers(idempotency_key="k")
+    for payload in (None, "{not json", {"unexpected_top_level": True}):
+        response = api.client.request(
+            method.upper(),
+            path,
+            headers=headers,
+            json=payload if isinstance(payload, dict) else None,
+            content=None if isinstance(payload, dict) else payload,
+        )
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY, (
+            path,
+            payload,
+            response.text,
+        )
+        problem = response.json()
+        assert problem["code"] == "invalid_request"
+        _assert_details_match_contracts(problem)
