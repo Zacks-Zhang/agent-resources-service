@@ -1,0 +1,920 @@
+openapi: 3.1.0
+info:
+  title: ARS Model API v1
+  version: 1.0.0
+  description: |
+    模型域的北向契约：ARS 自管 registry、alias 与 route revision，原生同步调用
+    /model-chat-completions、/model-embeddings、/model-rerank，以及 OpenAI-compatible
+    profile v1 的非流式 Chat Completions 与 Embeddings 入口。两个入口共用同一应用契约、
+    配额、幂等与审计；响应返回实际模型、route revision、provider request ID、usage 与
+    finish reason，不暴露上游密钥与内部 endpoint。所有原生端点按 (tenant_id, caller_id)
+    的 CallerScope/RLS 隔离，跨 caller 的 alias 与不存在的 alias 不可区分。
+    /model-responses、/model-batches、/openai/v1/responses 与 OpenAI rerank 端点首版不开放
+    （自然 404）。流式 SSE 与 async execution_mode 不在本版本。
+servers:
+  - url: /
+security:
+  - callerScope: []
+tags:
+  - name: model
+    description: ARS 原生模型管理、能力与同步调用（RFC 9457 错误）
+  - name: model-openai
+    description: ARS OpenAI-compatible profile v1（OpenAI error envelope）
+paths:
+  /api/v1/callers/{caller_id}/models:
+    post:
+      tags: [model]
+      operationId: create_model
+      summary: 注册逻辑模型与能力（需要 model:admin）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ModelCreateIn' }
+      responses:
+        '201': { $ref: '#/components/responses/ModelCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+    get:
+      tags: [model]
+      operationId: list_models
+      summary: 列出当前 caller 已发布路由的 alias（需要 model:caller）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+      responses:
+        '200': { $ref: '#/components/responses/ModelList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/callers/{caller_id}/models/{alias}/capabilities:
+    get:
+      tags: [model]
+      operationId: get_model_capabilities
+      summary: 查询 alias 的能力、限制与已满足的 OpenAI profile（需要 model:caller）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/Alias'
+      responses:
+        '200': { $ref: '#/components/responses/Capabilities' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/callers/{caller_id}/models/{alias}/route-revisions:
+    post:
+      tags: [model]
+      operationId: publish_route_revision
+      summary: 发布 alias 的 route revision（需要 model:admin）
+      description: |
+        revision = 该 alias 已发布最大 revision + 1（首版 1）；alias 不存在时自动创建。
+        同事务更新 current_revision 并写入 model.route_revision_published outbox 事件。
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/Alias'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RouteRevisionCreateIn' }
+      responses:
+        '201': { $ref: '#/components/responses/RouteRevisionCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+  /api/v1/callers/{caller_id}/model-endpoints:
+    post:
+      tags: [model]
+      operationId: create_model_endpoint
+      summary: 注册 provider 端点（需要 model:admin）
+      description: |
+        base_url 只接受 https；secret_ref 只接受 env:VAR_NAME 形式的密钥引用，
+        响应与日志永不返回 secret_ref 与 base_url。
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EndpointCreateIn' }
+      responses:
+        '201': { $ref: '#/components/responses/EndpointCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+  /api/v1/callers/{caller_id}/model-chat-completions:
+    post:
+      tags: [model]
+      operationId: chat_completions
+      summary: 同步 chat completions（需要 model:caller）
+      description: |
+        execution_mode=async 返回 422 execution_mode_unsupported 且不执行；
+        幂等重放返回原响应且不再次调用上游；只有确认未发送且策略允许时才切换候选。
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatCompletionsIn' }
+      responses:
+        '200': { $ref: '#/components/responses/ChatCompletion' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '502': { $ref: '#/components/responses/UpstreamFailed' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/model-embeddings:
+    post:
+      tags: [model]
+      operationId: embeddings
+      summary: 同步 embeddings（需要 model:caller）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmbeddingsIn' }
+      responses:
+        '200': { $ref: '#/components/responses/Embeddings' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '502': { $ref: '#/components/responses/UpstreamFailed' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/model-rerank:
+    post:
+      tags: [model]
+      operationId: rerank
+      summary: 同步 rerank（需要 model:caller；ARS 原生操作，无 OpenAI 标准端点）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RerankIn' }
+      responses:
+        '200': { $ref: '#/components/responses/Rerank' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '502': { $ref: '#/components/responses/UpstreamFailed' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /openai/v1/chat/completions:
+    post:
+      tags: [model-openai]
+      operationId: openai_chat_completions
+      summary: ARS OpenAI Chat Completions Profile v1（非流式 JSON）
+      description: |
+        model 只解析为当前 caller 的 alias；未知字段返回 400 unsupported_parameter；
+        usage 未知时省略整个 usage；Idempotency-Key 可选，同键同体重放原响应字节。
+      security:
+        - bearerToken: []
+        - callerScope: []
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OpenAIChatCompletionsIn' }
+      responses:
+        '200': { $ref: '#/components/responses/OpenAIChatCompletion' }
+        '400': { $ref: '#/components/responses/OpenAIBadRequest' }
+        '401': { $ref: '#/components/responses/OpenAIUnauthorized' }
+        '403': { $ref: '#/components/responses/OpenAIForbidden' }
+        '404': { $ref: '#/components/responses/OpenAINotFound' }
+        '409': { $ref: '#/components/responses/OpenAIConflict' }
+        '413': { $ref: '#/components/responses/OpenAITooLarge' }
+        '429': { $ref: '#/components/responses/OpenAIRateLimited' }
+        '502': { $ref: '#/components/responses/OpenAIUpstreamFailed' }
+        '503': { $ref: '#/components/responses/OpenAIUnavailable' }
+  /openai/v1/embeddings:
+    post:
+      tags: [model-openai]
+      operationId: openai_embeddings
+      summary: ARS OpenAI Embeddings Profile v1（非流式 JSON）
+      description: |
+        请求体上限 1 MiB；usage 未知时返回 502 usage_unavailable 且 x-should-retry:false，
+        不以 0 伪造用量。
+      security:
+        - bearerToken: []
+        - callerScope: []
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OpenAIEmbeddingsIn' }
+      responses:
+        '200': { $ref: '#/components/responses/OpenAIEmbeddings' }
+        '400': { $ref: '#/components/responses/OpenAIBadRequest' }
+        '401': { $ref: '#/components/responses/OpenAIUnauthorized' }
+        '403': { $ref: '#/components/responses/OpenAIForbidden' }
+        '404': { $ref: '#/components/responses/OpenAINotFound' }
+        '409': { $ref: '#/components/responses/OpenAIConflict' }
+        '413': { $ref: '#/components/responses/OpenAITooLarge' }
+        '429': { $ref: '#/components/responses/OpenAIRateLimited' }
+        '502': { $ref: '#/components/responses/OpenAIUpstreamFailed' }
+        '503': { $ref: '#/components/responses/OpenAIUnavailable' }
+  /openai/v1/models:
+    get:
+      tags: [model-openai]
+      operationId: openai_list_models
+      summary: 当前 caller 至少满足一个已开放 profile 的 alias 并集
+      security:
+        - bearerToken: []
+        - callerScope: []
+      parameters:
+        - name: profile
+          in: query
+          required: false
+          schema: { type: string, enum: [chat_completions, embeddings] }
+          description: ARS 扩展；其他值返回 400 unsupported_profile
+      responses:
+        '200': { $ref: '#/components/responses/OpenAIModelList' }
+        '400': { $ref: '#/components/responses/OpenAIBadRequest' }
+        '401': { $ref: '#/components/responses/OpenAIUnauthorized' }
+        '403': { $ref: '#/components/responses/OpenAIForbidden' }
+components:
+  securitySchemes:
+    callerScope:
+      type: apiKey
+      in: header
+      name: X-ARS-Caller-Scope
+      description: |
+        与 memory 域相同的 caller scope 令牌；模型调用与读取需要 model:caller，
+        注册模型/端点与发布 route revision 需要 model:admin。路径 caller_id 必须等于
+        令牌 caller_id。OpenAI 兼容路径的令牌必须绑定唯一 caller 并含 model:caller。
+    bearerToken:
+      type: http
+      scheme: bearer
+      description: 'Authorization: Bearer <同一 caller scope 令牌>；不能用任何头或字段切换 caller。'
+  parameters:
+    CallerId:
+      name: caller_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Identifier' }
+    Alias:
+      name: alias
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Identifier' }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, pattern: '^[A-Za-z0-9._:-]{1,255}$' }
+    OptionalIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema: { type: string, pattern: '^[A-Za-z0-9._:-]{1,255}$' }
+  schemas:
+    Identifier:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
+    Digest:
+      type: string
+      pattern: '^sha256:[0-9a-f]{64}$'
+    DateTime: { type: string, format: date-time }
+    Capabilities:
+      type: object
+      additionalProperties: false
+      required: [chat, tools, vision, embedding, rerank, json_schema, stream]
+      properties:
+        chat: { type: boolean }
+        tools: { type: boolean }
+        vision: { type: boolean }
+        embedding: { type: boolean }
+        rerank: { type: boolean }
+        json_schema: { type: boolean }
+        stream: { type: boolean }
+    ModelCreateIn:
+      type: object
+      additionalProperties: false
+      required: [model_id, display_name, capabilities, max_context_tokens, max_output_tokens]
+      properties:
+        model_id: { $ref: '#/components/schemas/Identifier' }
+        display_name: { type: string, minLength: 1, maxLength: 255 }
+        capabilities: { $ref: '#/components/schemas/Capabilities' }
+        max_context_tokens: { type: integer, minimum: 1 }
+        max_output_tokens: { type: integer, minimum: 1 }
+    ModelView:
+      type: object
+      additionalProperties: false
+      required: [model_id, display_name, capabilities, max_context_tokens, max_output_tokens]
+      properties:
+        model_id: { $ref: '#/components/schemas/Identifier' }
+        display_name: { type: string }
+        capabilities: { $ref: '#/components/schemas/Capabilities' }
+        max_context_tokens: { type: integer }
+        max_output_tokens: { type: integer }
+    EndpointCreateIn:
+      type: object
+      additionalProperties: false
+      required: [endpoint_id, model_id, provider_model_id, base_url, secret_ref, data_region]
+      properties:
+        endpoint_id: { $ref: '#/components/schemas/Identifier' }
+        model_id: { $ref: '#/components/schemas/Identifier' }
+        provider_model_id: { type: string, minLength: 1, maxLength: 255 }
+        base_url: { type: string, pattern: '^https://' }
+        secret_ref: { type: string, pattern: '^env:[A-Za-z_][A-Za-z0-9_]*$' }
+        data_region: { $ref: '#/components/schemas/Identifier' }
+    EndpointView:
+      type: object
+      additionalProperties: false
+      description: 不含 base_url 与 secret_ref
+      required: [endpoint_id, model_id, provider_id, provider_model_id, data_region]
+      properties:
+        endpoint_id: { $ref: '#/components/schemas/Identifier' }
+        model_id: { $ref: '#/components/schemas/Identifier' }
+        provider_id: { type: string, enum: [direct-model] }
+        provider_model_id: { type: string }
+        data_region: { $ref: '#/components/schemas/Identifier' }
+    RouteCandidateIn:
+      type: object
+      additionalProperties: false
+      required: [endpoint_id, weight]
+      properties:
+        endpoint_id: { $ref: '#/components/schemas/Identifier' }
+        weight: { type: integer, minimum: 1 }
+    RoutePolicyIn:
+      type: object
+      additionalProperties: false
+      required: [allow_failover, data_region]
+      properties:
+        allow_failover: { type: boolean }
+        data_region: { $ref: '#/components/schemas/Identifier' }
+    RouteRevisionCreateIn:
+      type: object
+      additionalProperties: false
+      required: [model_id, candidates, policy]
+      properties:
+        model_id: { $ref: '#/components/schemas/Identifier' }
+        candidates:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/RouteCandidateIn' }
+        policy: { $ref: '#/components/schemas/RoutePolicyIn' }
+    RouteRevisionView:
+      type: object
+      additionalProperties: false
+      required: [alias, revision, model_id, candidates, policy, published_at]
+      properties:
+        alias: { $ref: '#/components/schemas/Identifier' }
+        revision: { type: integer, minimum: 1 }
+        model_id: { $ref: '#/components/schemas/Identifier' }
+        candidates:
+          type: array
+          items: { $ref: '#/components/schemas/RouteCandidateIn' }
+        policy: { $ref: '#/components/schemas/RoutePolicyIn' }
+        published_at: { $ref: '#/components/schemas/DateTime' }
+    ModelListEntry:
+      type: object
+      additionalProperties: false
+      required: [alias, model_id, route_revision, capabilities]
+      properties:
+        alias: { $ref: '#/components/schemas/Identifier' }
+        model_id: { $ref: '#/components/schemas/Identifier' }
+        route_revision: { type: integer, minimum: 1 }
+        capabilities: { $ref: '#/components/schemas/Capabilities' }
+    ModelList:
+      type: object
+      additionalProperties: false
+      required: [object, data]
+      properties:
+        object: { type: string, enum: [list] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/ModelListEntry' }
+    CapabilitiesView:
+      type: object
+      additionalProperties: false
+      required: [alias, model_id, route_revision, capabilities, limits, profiles, execution_modes, stream, responses, batches]
+      properties:
+        alias: { $ref: '#/components/schemas/Identifier' }
+        model_id: { $ref: '#/components/schemas/Identifier' }
+        route_revision: { type: integer, minimum: 1 }
+        capabilities: { $ref: '#/components/schemas/Capabilities' }
+        limits:
+          type: object
+          additionalProperties: false
+          required: [max_context_tokens, max_output_tokens]
+          properties:
+            max_context_tokens: { type: integer }
+            max_output_tokens: { type: integer }
+        profiles:
+          type: array
+          items: { type: string, enum: [chat_completions, embeddings] }
+        execution_modes:
+          type: array
+          items: { type: string, enum: [sync] }
+        stream: { type: boolean, enum: [false] }
+        responses: { type: boolean, enum: [false] }
+        batches: { type: boolean, enum: [false] }
+    UsageKnown:
+      type: object
+      additionalProperties: false
+      required: [status, prompt_tokens, completion_tokens, total_tokens]
+      properties:
+        status: { type: string, enum: [known] }
+        prompt_tokens: { type: integer, minimum: 0 }
+        completion_tokens: { type: integer, minimum: 0 }
+        total_tokens: { type: integer, minimum: 0 }
+    UsageUnknown:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [unknown] }
+    Usage:
+      oneOf:
+        - $ref: '#/components/schemas/UsageKnown'
+        - $ref: '#/components/schemas/UsageUnknown'
+    InvocationFields:
+      type: object
+      required: [invocation_id, alias, model, route_revision, provider_request_id, usage]
+      properties:
+        invocation_id: { type: string, format: uuid }
+        alias: { $ref: '#/components/schemas/Identifier' }
+        model: { type: string, description: 实际 provider 模型标识 }
+        route_revision: { type: integer, minimum: 1 }
+        provider_request_id: { type: [string, 'null'], maxLength: 255 }
+        usage: { $ref: '#/components/schemas/Usage' }
+    ChatMessageIn:
+      type: object
+      additionalProperties: false
+      required: [role, content]
+      properties:
+        role: { type: string, enum: [system, user, assistant] }
+        content: { type: string, minLength: 1 }
+    ExecutionMode:
+      type: string
+      enum: [sync, async]
+      default: sync
+    ChatCompletionsIn:
+      type: object
+      additionalProperties: false
+      required: [alias, messages]
+      properties:
+        alias: { $ref: '#/components/schemas/Identifier' }
+        execution_mode: { $ref: '#/components/schemas/ExecutionMode' }
+        messages:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/ChatMessageIn' }
+        max_completion_tokens: { type: integer, minimum: 1 }
+        temperature: { type: number, minimum: 0, maximum: 2 }
+        top_p: { type: number, minimum: 0, maximum: 1 }
+        frequency_penalty: { type: number, minimum: -2, maximum: 2 }
+        presence_penalty: { type: number, minimum: -2, maximum: 2 }
+        stop:
+          oneOf:
+            - { type: string, minLength: 1 }
+            - { type: array, minItems: 1, maxItems: 4, items: { type: string, minLength: 1 } }
+        user: { type: string, maxLength: 255 }
+    ChatCompletionView:
+      allOf:
+        - $ref: '#/components/schemas/InvocationFields'
+        - type: object
+          required: [finish_reason, content]
+          properties:
+            finish_reason: { type: string, enum: [stop, length, content_filter] }
+            content: { type: string }
+    EmbeddingsIn:
+      type: object
+      additionalProperties: false
+      required: [alias, input]
+      properties:
+        alias: { $ref: '#/components/schemas/Identifier' }
+        execution_mode: { $ref: '#/components/schemas/ExecutionMode' }
+        input:
+          oneOf:
+            - { type: string, minLength: 1 }
+            - { type: array, minItems: 1, maxItems: 2048, items: { type: string, minLength: 1 } }
+        dimensions: { type: integer, minimum: 1 }
+        encoding_format: { type: string, enum: [float, base64], default: float }
+        user: { type: string, maxLength: 255 }
+    EmbeddingView:
+      allOf:
+        - $ref: '#/components/schemas/InvocationFields'
+        - type: object
+          required: [dimensions, encoding_format, data]
+          properties:
+            dimensions: { type: integer, minimum: 1 }
+            encoding_format: { type: string, enum: [float, base64] }
+            data:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [index, embedding]
+                properties:
+                  index: { type: integer, minimum: 0 }
+                  embedding:
+                    oneOf:
+                      - { type: array, items: { type: number } }
+                      - { type: string }
+    RerankIn:
+      type: object
+      additionalProperties: false
+      required: [alias, query, documents]
+      properties:
+        alias: { $ref: '#/components/schemas/Identifier' }
+        execution_mode: { $ref: '#/components/schemas/ExecutionMode' }
+        query: { type: string, minLength: 1 }
+        documents:
+          type: array
+          minItems: 1
+          items: { type: string, minLength: 1 }
+        top_n: { type: integer, minimum: 1 }
+    RerankView:
+      allOf:
+        - $ref: '#/components/schemas/InvocationFields'
+        - type: object
+          required: [results]
+          properties:
+            results:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [index, relevance_score]
+                properties:
+                  index: { type: integer, minimum: 0 }
+                  relevance_score: { type: number }
+    Problem:
+      type: object
+      description: RFC 9457 problem details（contracts/common/problem-details.schema.json）
+      required: [type, title, status, detail, code, request_id, retryable]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer, minimum: 100, maximum: 599 }
+        detail: { type: string }
+        code:
+          type: string
+          enum: [invalid_request, authentication_required, caller_scope_mismatch, permission_denied, caller_scope_unavailable, idempotency_key_required, idempotency_key_conflict, idempotency_in_progress, execution_mode_unsupported, alias_not_found, model_already_exists, endpoint_already_exists, capability_unsupported, unsupported_dimensions, route_unavailable, circuit_open, rate_limit_exceeded, upstream_failed, invalid_upstream_response, usage_unavailable, outcome_unknown, invalid_config, model_unavailable, invocation_state_conflict]
+        request_id: { type: string }
+        retryable: { type: boolean }
+        retry_after_ms: { type: integer, minimum: 1 }
+        details:
+          type: array
+          items:
+            type: object
+            required: [code, message]
+            properties:
+              field: { type: string }
+              code: { type: string }
+              message: { type: string }
+    OpenAIError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [message, type, param, code]
+          properties:
+            message: { type: string }
+            type: { type: string }
+            param: { type: [string, 'null'] }
+            code: { type: string }
+    OpenAIChatMessageIn:
+      type: object
+      additionalProperties: false
+      required: [role, content]
+      properties:
+        role: { type: string, enum: [system, user, assistant] }
+        content: { type: string, minLength: 1 }
+    OpenAIChatCompletionsIn:
+      type: object
+      additionalProperties: false
+      description: 任何未列字段均返回 400 unsupported_parameter，不得静默忽略
+      required: [model, messages]
+      properties:
+        model: { type: string, minLength: 1 }
+        messages:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/OpenAIChatMessageIn' }
+        max_completion_tokens: { type: integer, minimum: 1 }
+        temperature: { type: number, minimum: 0, maximum: 2 }
+        top_p: { type: number, minimum: 0, maximum: 1 }
+        frequency_penalty: { type: number, minimum: -2, maximum: 2 }
+        presence_penalty: { type: number, minimum: -2, maximum: 2 }
+        stop:
+          oneOf:
+            - { type: string, minLength: 1 }
+            - { type: array, minItems: 1, maxItems: 4, items: { type: string, minLength: 1 } }
+        n: { type: integer, enum: [1], nullable: true }
+        stream: { type: boolean, enum: [false] }
+        response_format:
+          type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: { type: string, enum: [text] }
+        user: { type: string, maxLength: 255 }
+    OpenAIChatCompletion:
+      type: object
+      additionalProperties: false
+      required: [id, object, created, model, choices]
+      properties:
+        id: { type: string, pattern: '^chatcmpl-[0-9a-f]{32}$' }
+        object: { type: string, enum: [chat.completion] }
+        created: { type: integer }
+        model: { type: string, description: 回显请求中的 alias }
+        choices:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [index, message, finish_reason]
+            properties:
+              index: { type: integer, enum: [0] }
+              message:
+                type: object
+                additionalProperties: false
+                required: [role, content]
+                properties:
+                  role: { type: string, enum: [assistant] }
+                  content: { type: string }
+              finish_reason: { type: string, enum: [stop, length, content_filter] }
+        usage:
+          type: object
+          additionalProperties: false
+          description: 仅 usage 已知时出现
+          required: [prompt_tokens, completion_tokens, total_tokens]
+          properties:
+            prompt_tokens: { type: integer, minimum: 0 }
+            completion_tokens: { type: integer, minimum: 0 }
+            total_tokens: { type: integer, minimum: 0 }
+    OpenAIEmbeddingsIn:
+      type: object
+      additionalProperties: false
+      required: [model, input]
+      properties:
+        model: { type: string, minLength: 1 }
+        input:
+          oneOf:
+            - { type: string, minLength: 1 }
+            - { type: array, minItems: 1, maxItems: 2048, items: { type: string, minLength: 1 } }
+        encoding_format: { type: string, enum: [float, base64], default: float }
+        dimensions: { type: integer, minimum: 1 }
+        user: { type: string, maxLength: 255 }
+    OpenAIEmbeddingList:
+      type: object
+      additionalProperties: false
+      required: [object, data, model, usage]
+      properties:
+        object: { type: string, enum: [list] }
+        model: { type: string }
+        data:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [index, object, embedding]
+            properties:
+              index: { type: integer, minimum: 0 }
+              object: { type: string, enum: [embedding] }
+              embedding:
+                oneOf:
+                  - { type: array, items: { type: number } }
+                  - { type: string }
+        usage:
+          type: object
+          additionalProperties: false
+          required: [prompt_tokens, total_tokens]
+          properties:
+            prompt_tokens: { type: integer, minimum: 0 }
+            total_tokens: { type: integer, minimum: 0 }
+    OpenAIModelList:
+      type: object
+      additionalProperties: false
+      required: [object, data]
+      properties:
+        object: { type: string, enum: [list] }
+        data:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, object, created, owned_by]
+            properties:
+              id: { $ref: '#/components/schemas/Identifier' }
+              object: { type: string, enum: [model] }
+              created: { type: integer }
+              owned_by: { type: string, enum: [ars] }
+  responses:
+    ModelCreated:
+      description: 模型已注册；同键同体重放返回同一视图
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ModelView' }
+    EndpointCreated:
+      description: 端点已注册
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/EndpointView' }
+    RouteRevisionCreated:
+      description: route revision 已发布
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RouteRevisionView' }
+    ModelList:
+      description: 当前 caller 已发布路由的 alias
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ModelList' }
+    Capabilities:
+      description: 能力、限制与已满足的 profile
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CapabilitiesView' }
+    ChatCompletion:
+      description: 同步 chat 结果
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ChatCompletionView' }
+    Embeddings:
+      description: 同步 embeddings 结果
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/EmbeddingView' }
+    Rerank:
+      description: 同步 rerank 结果
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RerankView' }
+    BadRequest:
+      description: invalid_request / idempotency_key_required / unsupported_dimensions
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: authentication_required
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: permission_denied / caller_scope_mismatch
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: alias_not_found
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: idempotency_key_conflict / idempotency_in_progress / model_already_exists / endpoint_already_exists
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    InvalidRequest:
+      description: 字段校验失败或 execution_mode_unsupported / capability_unsupported
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    TooManyRequests:
+      description: rate_limit_exceeded；携带 Retry-After
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          description: 秒
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    UpstreamFailed:
+      description: upstream_failed / invalid_upstream_response / usage_unavailable
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unavailable:
+      description: route_unavailable / circuit_open / outcome_unknown / invalid_config / model_unavailable
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    OpenAIChatCompletion:
+      description: Chat Completions v1 非流式响应
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenAIChatCompletion' }
+    OpenAIEmbeddings:
+      description: Embeddings v1 响应
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenAIEmbeddingList' }
+    OpenAIModelList:
+      description: alias 列表
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenAIModelList' }
+    OpenAIBadRequest:
+      description: invalid_request / unsupported_parameter / unsupported_dimensions / unsupported_profile / model_not_found 的 400 变体
+      headers:
+        x-should-retry:
+          schema: { type: string, enum: ['false'] }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenAIError' }
+    OpenAIUnauthorized:
+      description: authentication_error
+      headers:
+        x-should-retry:
+          schema: { type: string, enum: ['false'] }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenAIError' }
+    OpenAIForbidden:
+      description: permission_error
+      headers:
+        x-should-retry:
+          schema: { type: string, enum: ['false'] }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenAIError' }
+    OpenAINotFound:
+      description: model_not_found / unsupported_endpoint
+      headers:
+        x-should-retry:
+          schema: { type: string, enum: ['false'] }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenAIError' }
+    OpenAIConflict:
+      description: idempotency_key_conflict / idempotency_in_progress
+      headers:
+        x-should-retry:
+          schema: { type: string, enum: ['false'] }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenAIError' }
+    OpenAITooLarge:
+      description: request_too_large
+      headers:
+        x-should-retry:
+          schema: { type: string, enum: ['false'] }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenAIError' }
+    OpenAIRateLimited:
+      description: rate_limit_exceeded；携带 Retry-After
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenAIError' }
+    OpenAIUpstreamFailed:
+      description: usage_unavailable / invalid_upstream_response / upstream_failed
+      headers:
+        x-should-retry:
+          schema: { type: string, enum: ['false'] }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenAIError' }
+    OpenAIUnavailable:
+      description: outcome_unknown / route_unavailable / circuit_open / model_unavailable / internal_error
+      headers:
+        x-should-retry:
+          schema: { type: string, enum: ['false'] }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenAIError' }

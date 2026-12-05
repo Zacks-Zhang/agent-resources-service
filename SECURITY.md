@@ -43,3 +43,13 @@ MCP 能力视图管理/诊断 API 使用 `X-ARS-Caller-Scope` 对称令牌认证
 记忆正文、导出产物与幂等响应副本都按敏感数据处理：它们不进入事件、日志与错误正文，forget 在同一事务删除该空间的幂等响应副本；revision 历史与导出产物只在 `memory:admin` 下可读。默认不提供 payload tracing。
 
 记忆域的生产入口尚未接线：服务容器没有装配记忆服务时，所有记忆端点返回 503 `space_unavailable`（fail closed），不会退化为无认证或无 RLS 的访问。生产认证挂载、持久 worker 与部署拓扑属于 UNCOVERED。
+
+## 模型域的密钥引用与不泄露边界
+
+模型域端点（`/api/v1/callers/{caller_id}` 下的 `/models`、`/models/{alias}/capabilities`、`/models/{alias}/route-revisions`、`/model-endpoints`、`/model-chat-completions`、`/model-embeddings`、`/model-rerank`，以及 `/openai/v1/*`）复用同一 `X-ARS-Caller-Scope` 令牌与 `ARS_CALLER_SCOPE_HMAC_KEY`：`model:caller` 可列出 alias、读取能力并发起调用，`model:admin` 另可注册模型与端点、发布 route revision；持有该密钥即可签发带 `model:admin` 的令牌，因此前述密钥保管与令牌局限同样适用。OpenAI 兼容路径另接受 `Authorization: Bearer <同一 caller scope 令牌>`，路径与请求体都不能切换 caller；Bearer 只是把同一对称令牌放进标准头，不提供更强的身份保证。
+
+端点密钥只以引用登记：`secret_ref` 必须匹配 `env:VAR_NAME`，`base_url` 只允许 https 且不含 userinfo、query 或 fragment。默认解析器在调用时从进程环境变量读取密钥，变量缺失或为空即 fail closed 为 503 `invalid_config`；密钥值只进入发往该端点 origin 的 `Authorization` 头，经 F11 L1 egress 规则（endpoint allowlist、DNS/IP 固定、redirect 重验、`allow_plaintext_secrets=false`、有界响应）发送，不跟随重定向、不隐式重试。`EndpointView`、调用响应、错误正文、日志与 outbox 事件都不包含 `base_url`、`secret_ref` 或密钥值；上游响应回显密钥材料时按 `invalid_upstream_response` 拒绝，响应中不携带该内容。限流使用的 provider account 维度是 `secret_ref` 的 SHA-256 前 16 位，不是密钥值。
+
+幂等响应副本按敏感数据处理：同步调用的原响应字节（含 chat 正文或向量）与白名单头以 `response_body` 保存在 `model.model_idempotency`，受 CallerScope/RLS 隔离，默认保留 24 小时，过期后只在该键再次被访问时删除；调用记录 `model.model_invocations` 与事件只保存请求 hash、路由、用量、时延与 finish reason，不保存请求或响应正文，默认也没有 payload tracing。
+
+真实 KMS/Vault、密钥轮换、生产 secret 分发与多实例共享的限流/熔断状态属于 UNCOVERED；部署方不得把真实 provider 凭据写入仓库、请求体或日志。协议细节见 [docs/protocols/model/model-api-v1.md](docs/protocols/model/model-api-v1.md)。

@@ -9,6 +9,7 @@
 - `GET /health`：返回服务健康状态。
 - 提供有界 L1 单请求执行面：F10 renderer 构建不可变 revision，宿主执行 endpoint allowlist、DNS/IP 固定、逐跳 redirect 重验、secret 位置约束、有界响应读取和按 domain/provider/caller/host 分区连接池；旧 revision 按 lease drain，撤销后的副作用调用进入对账。协议见 [L1 executor v1](docs/protocols/plugin-runtime/l1-executor-v1.md)，样例见 [generic-rest-tool](plugins/l1/generic-rest-tool/README.md)。
 - 记忆域提供 caller 内手工记忆的同步写入、不可变 revision、按已验证 actor 收窄的全文检索、同步 tombstone 与异步 forget/export 任务，数据落在启用 FORCED RLS 的 PostgreSQL；协议见 [docs/protocols/memory/README.md](docs/protocols/memory/README.md)。记忆域生产入口尚未接线（由集成任务承接），缺少服务装配时记忆端点返回 503 `space_unavailable`。
+- 模型域提供 caller 内自管的模型注册表、alias 与不可变 route revision，原生同步 `/model-chat-completions`、`/model-embeddings`、`/model-rerank` 调用，`/models` 目录与能力视图，以及 OpenAI-compatible profile v1 的非流式 Chat Completions、Embeddings 与 `/openai/v1/models`；默认 `direct-model` provider 经 L1 egress 直连 OpenAI-compatible 端点，调用记录与事件落在启用 FORCED RLS 的 PostgreSQL；协议见 [docs/protocols/model/README.md](docs/protocols/model/README.md) 与 [docs/compatibility/openai/README.md](docs/compatibility/openai/README.md)。模型域生产入口尚未接线（由集成任务承接），缺少服务装配时模型端点返回 503 `model_unavailable`。
 - 同一 React 应用可作为独立 WebUI 或 Portal remote 构建，并展示权限、RFC 9457 错误、完整冻结任务状态（含 `cancel_requested`）、任务对账和只写 secret 的公共组件；BFF session 的 caller scope 必须唯一，Portal 可分发样式全部限制在 `.app-shell` 前缀内，不修改宿主文档。
 
 ## 环境要求
@@ -71,6 +72,8 @@ uv build
 测试包含分支覆盖率、健康检查 Gherkin 场景和依赖方向负向验证。覆盖率下限按本次实测基线设为 100%，不得在后续变更中通过下调门槛掩盖未覆盖代码。
 
 记忆域测试会自行启动 PostgreSQL、创建 `memory_migrator` 与 `memory_app` 角色，并通过 `uv run python -m migrations._runner --domain memory` 应用 `migrations/memory`，无需手工迁移。
+
+模型域测试同样自行启动 PostgreSQL：通过 `deploy/compose/compose.yml` 的 docker compose 服务拉起实例（需要本机 Docker），创建 `model_migrator` 与 `model_app` 角色，并用 `uv run python -m migrations._runner --domain model` 应用 `migrations/model`。上游 OpenAI-compatible 服务由测试进程内的本地假 HTTP 服务（绑定 127.0.0.1 随机端口）模拟，egress 策略仍按公网地址校验，不会访问真实外部 provider。
 
 Web 端质量门禁与双构建：
 
