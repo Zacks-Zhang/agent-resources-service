@@ -113,7 +113,7 @@ CI 与 Quality Nightly 不使用任何仓库 Secret 或 Variable。AI Review 使
 | runs-on | `ubuntu-latest` | `ubuntu-latest` | — |
 | 步骤 | Check configuration；Run PR Agent | 相同 | PR-Agent 固定到 `e673a02076ce09a4726c3d0c3cc85780e59ca52b`（v0.50.0） |
 | 超时 | `fromJSON(vars.AI_REVIEW_TIMEOUT_MINUTES \|\| '60')` 分钟 | 相同 | — |
-| 并发 | `ai-pr-review-<repo>-<pr>`，cancel-in-progress | 相同 | — |
+| 并发 | `ai-pr-review-<repo>-<pr>`，cancel-in-progress | `ai-pr-review-gitea-<repo>-<pr>`，cancel-in-progress | 组名加 `-gitea` 后缀：迁移合并到 main 之前，Gitea 对 `pull_request_target` 事件读取默认分支上的 `.github/workflows/ai-pr-review.yml`，同名组会取消 Gitea 版运行；合并后 `.gitea/workflows` 优先生效，该差异不再产生影响 |
 | Secrets | OPENAI_API_KEY；AI_REVIEW_BASE_URL；AI_REVIEW_MODEL；AI_REVIEW_MAX_INPUT_TOKENS；AI_REVIEW_PROMPT_TOKEN_BUDGET；GITHUB_TOKEN | 相同；另将 GITHUB_TOKEN 同时映射到 `GITEA__PERSONAL_ACCESS_TOKEN` | Secret 名称与含义不变 |
 | Variables | AI_REVIEW_TIMEOUT_MINUTES；AI_REVIEW_MODEL_TIMEOUT_SECONDS | 相同，新增 `AI_REVIEW_TRUSTED_LOGINS` | `AI_REVIEW_TRUSTED_LOGINS` 用于评论触发白名单（Gitea 无 author_association）。`AI_REVIEW_PROMPT_TOKEN_BUDGET` 两端均作为 Secret 存放，名称不变 |
 | provider 配置 | 无（GitHub provider 默认） | `CONFIG__GIT_PROVIDER=gitea`、`GITEA__URL=${{ github.server_url }}` | 同一固定版本 PR-Agent 内置 gitea provider，通过环境变量切换 |
@@ -125,6 +125,14 @@ GitHub 仓库 `Zacks-Zhang/agent-resources-service` 保留为历史与审计来�
 - 不在 GitHub 上创建或合并 PR；`.github/**` 不再修改，其工作流不再作为门禁依据。
 - GitHub 上的分支与标签会被同步到 Gitea；同步只推送 `refs/heads/*` 与 `refs/tags/*`，不推送 `refs/pull/*`。
 - GitHub 是否下线由维护者另行决定，本文不预设时间。
+
+### 过渡期的实际行为
+
+Gitea 按 `.gitea/workflows`、`.github/workflows` 的顺序只读取第一个存在的目录：
+
+- PR 的 `pull_request` 运行读取 PR 头提交。头提交含 `.gitea/workflows` 时使用 Gitea 版工作流；在迁移合并前创建的分支（例如 `feat/d03-knowledge-text`）不含该目录，会回退到分支自带的 `.github/workflows/ci.yml`：job 标签为 `ubuntu-24.04`，且不会触发 Gitea 版 AI Review。这类分支需要合并最新 `main` 后才能使用 Gitea 版流程；runner 应同时提供 `ubuntu-latest` 与 `ubuntu-24.04` 标签。
+- `push`、`schedule` 与 `pull_request_target` 读取默认分支。迁移 PR 合并前，`main` 只有 `.github/workflows`，Gitea 仍会为其创建 `push`、夜间与 `pull_request_target` 运行（GitHub 版 AI 工作流在 Gitea 上因缺少 `OPENAI_API_KEY` 记录 notice 并跳过）；合并后 `.gitea/workflows` 优先，`.github/workflows` 不再被 Gitea 读取。
+- 如需彻底忽略 `.github/workflows`，可由实例管理员设置 `[actions] WORKFLOW_DIRS = .gitea/workflows`；该设置属于实例配置，不在本仓库变更范围内。
 
 ## 8. 排障
 
