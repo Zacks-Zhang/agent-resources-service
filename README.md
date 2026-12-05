@@ -8,7 +8,7 @@
 
 - `GET /health`：返回服务健康状态。
 - 提供有界 L1 单请求执行面：F10 renderer 构建不可变 revision，宿主执行 endpoint allowlist、DNS/IP 固定、逐跳 redirect 重验、secret 位置约束、有界响应读取和按 domain/provider/caller/host 分区连接池；旧 revision 按 lease drain，撤销后的副作用调用进入对账。协议见 [L1 executor v1](docs/protocols/plugin-runtime/l1-executor-v1.md)，样例见 [generic-rest-tool](plugins/l1/generic-rest-tool/README.md)。
-- 记忆域提供 caller 内手工记忆的同步写入、不可变 revision、按已验证 actor 收窄的全文检索、同步 tombstone 与异步 forget/export 任务，数据落在启用 FORCED RLS 的 PostgreSQL；协议见 [docs/protocols/memory/README.md](docs/protocols/memory/README.md)。
+- 记忆域提供 caller 内手工记忆的同步写入、不可变 revision、按已验证 actor 收窄的全文检索、同步 tombstone 与异步 forget/export 任务，数据落在启用 FORCED RLS 的 PostgreSQL；协议见 [docs/protocols/memory/README.md](docs/protocols/memory/README.md)。记忆域生产入口尚未接线（由集成任务承接），缺少服务装配时记忆端点返回 503 `space_unavailable`。
 - 同一 React 应用可作为独立 WebUI 或 Portal remote 构建，并展示权限、RFC 9457 错误、完整冻结任务状态（含 `cancel_requested`）、任务对账和只写 secret 的公共组件；BFF session 的 caller scope 必须唯一，Portal 可分发样式全部限制在 `.app-shell` 前缀内，不修改宿主文档。
 
 ## 环境要求

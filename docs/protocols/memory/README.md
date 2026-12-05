@@ -25,6 +25,8 @@
 | Provenance | item 到 episode、document 或 external 的引用；episode 来源必须与 item 同 space | ProvenanceView |
 | ConsolidationTask | forget 与 export 两类异步任务，`queued/running/succeeded/failed`，带 lease/fencing 与 external_cleanup 合规状态 | TaskView（公共 Task 契约） |
 
+item 的读取与检索受 actor 可见性约束；revision 历史与导出产物是 caller 级管理数据，仅 `memory:admin` 可读。
+
 ## 入口与资产
 
 - [manual-memory-v1.md](manual-memory-v1.md)：认证与 scope 收窄、15 个端点、幂等、revision/provenance、任务状态机、事件、时间语义、RLS、脱敏、FTS、文档影响与 UNCOVERED。

@@ -21,12 +21,23 @@ def _aware(value: datetime) -> datetime:
 
 
 def _nonblank(value: str) -> str:
+    """自由文本的共同入口校验：非空白且不含 NUL（PostgreSQL 文本不接受 \x00）。"""
+
+    if not value.strip() or "\x00" in value:
+        raise ValueError("must not be blank or contain NUL")
+    return value
+
+
+def _query_text(value: str) -> str:
     if not value.strip():
-        raise ValueError("must not be blank")
+        raise ValueError("query must not be blank")
+    if "\x00" in value:
+        raise ValueError("query must not contain NUL")
     return value
 
 
 AwareDateTime = Annotated[datetime, AfterValidator(_aware)]
+QueryText = Annotated[str, Field(min_length=1, max_length=1024), AfterValidator(_query_text)]
 SpaceId = Annotated[str, Field(pattern=IDENTIFIER_PATTERN, max_length=256)]
 NonBlankText = Annotated[str, Field(min_length=1), AfterValidator(_nonblank)]
 Reason = Annotated[NonBlankText, Field(max_length=512)]
@@ -140,7 +151,7 @@ class SearchIn(_Model):
     as_of: AwareDateTime | None
     valid_only: bool
     top_k: int = Field(ge=1, le=100)
-    query: Annotated[str, Field(min_length=1, max_length=1024)] | None
+    query: QueryText | None
     kind: ItemKind | None
     user: UserFilterIn | None
     agent: AgentFilterIn | None
@@ -150,8 +161,6 @@ class SearchIn(_Model):
     def _consistent(self) -> SearchIn:
         if self.valid_only != (self.as_of is not None):
             raise ValueError("as_of must be set exactly when valid_only is true")
-        if self.query is not None and not self.query.strip():
-            raise ValueError("query must not be blank")
         return self
 
 

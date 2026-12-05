@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
+from datetime import timedelta
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
+from joserfc import jws
 from memory.manual.runtime import MemoryPostgres, caller_transaction
 from memory.manual.support import (
     CALLER_A,
+    MEMORY_SCOPE,
     NOW,
     ActorSpec,
     LoopRunner,
+    MemoryFactSource,
     MemoryStack,
     StaticClock,
     actor_principal,
@@ -27,7 +33,8 @@ from memory.manual.support import (
 )
 from sqlalchemy import text
 
-from ars.domains.memory.api.auth import MemoryPrincipal
+from ars.contracts.schema import validate_contract
+from ars.domains.memory.api.auth import KernelActorVerifier, MemoryPrincipal
 from ars.domains.memory.application.episodes import EpisodeAppend
 from ars.domains.memory.application.item_commands import (
     ItemCreate,
@@ -50,18 +57,22 @@ from ars.domains.memory.domain.errors import (
     IdempotencyConflict,
     ItemNotFound,
     MemoryError,
+    PermissionDenied,
     RevisionConflict,
     SpaceAlreadyExists,
     SpaceNotActive,
     TaskNotFound,
 )
 from ars.domains.memory.infrastructure import PostgresMemoryUnitOfWork
+from ars.kernel.identity import CallerActorVerifier, FactState, SessionFact
 
 pytestmark = pytest.mark.asyncio
 pytest_plugins = ["memory.manual.support"]
 
 SPACE = "space-1"
 ITEMS = 3
+EXPORTED_ITEMS = 2
+REVISIONS_PER_ITEM = 2
 CONTENT = "actor 绑定记忆"
 
 
@@ -712,3 +723,330 @@ def test_forget_between_export_claim_and_finish_is_409_over_http(
             assert response.json()["code"] == "export_not_ready"
     finally:
         runner.close()
+
+
+async def _exportable_space_with_two_actors(stack: MemoryStack) -> tuple[Any, UUID]:
+    admin = await caller_only_principal()
+    await _space(admin, stack)
+    for index, epoch in enumerate(("7", "8")):
+        actor = await actor_principal(make_identity(ActorSpec(session_epoch=epoch)))
+        created = await stack.services.items.create(
+            actor, _item(content=f"actor-{epoch} 正文"), idempotency_key=f"item-{index}"
+        )
+        await stack.services.items.patch(
+            actor,
+            UUID(str(created.body["item_id"])),
+            ItemPatch(expected_revision=1, reason="history", content=f"actor-{epoch} 修订"),
+            idempotency_key=f"patch-{index}",
+        )
+    accepted = await stack.services.consolidation.export(
+        admin, space_id=SPACE, max_items=10, idempotency_key="export-1"
+    )
+    done = await stack.services.consolidation.run_once(
+        CALLER_A, accepted.task.task_id, owner="worker"
+    )
+    assert done is not None and done.status is TaskStatus.SUCCEEDED
+    return admin, accepted.task.task_id
+
+
+async def test_p2_1_export_artifact_requires_admin_scope(stack: MemoryStack) -> None:
+    admin, task_id = await _exportable_space_with_two_actors(stack)
+    caller_only = await caller_only_principal(scopes=frozenset({MEMORY_SCOPE}))
+    with pytest.raises(PermissionDenied):
+        await stack.services.consolidation.export_artifact(caller_only, task_id)
+    metadata = await stack.services.consolidation.task(caller_only, task_id)
+    assert metadata is not None and metadata["status"] == "succeeded"
+    document = await stack.services.consolidation.export_artifact(admin, task_id)
+    assert document["item_count"] == EXPORTED_ITEMS
+    entries = cast(list[dict[str, Any]], document["items"])
+    assert sorted(entry["item"]["content"] for entry in entries) == ["actor-7 修订", "actor-8 修订"]
+    assert all(len(entry["revisions"]) == REVISIONS_PER_ITEM for entry in entries)
+
+
+def test_p2_1_export_download_requires_admin_over_http(memory_postgres: MemoryPostgres) -> None:
+    harness = build_api_harness(memory_postgres)
+    runner = LoopRunner()
+    admin_headers = api_headers()
+    caller_headers = api_headers(scopes=(MEMORY_SCOPE,))
+    try:
+        with harness.client:
+            assert (
+                harness.client.post(
+                    "/api/v1/callers/caller-a/memory-spaces",
+                    headers={**admin_headers, "Idempotency-Key": "space-1"},
+                    json={"space_id": SPACE, "retention_days": None},
+                ).status_code
+                == HTTPStatus.CREATED
+            )
+            identity = make_identity()
+            harness.app.state.memory_services.actor_verifier = KernelActorVerifier(
+                CallerActorVerifier(_DynamicSessions.wrap(identity))
+            )
+            for index, epoch in enumerate(("7", "8")):
+                actor = api_headers(assertion=_assertion_with_epoch(identity, epoch))
+                created = harness.client.post(
+                    "/api/v1/callers/caller-a/memory-items",
+                    headers={**actor, "Idempotency-Key": f"item-{index}"},
+                    json={
+                        "space_id": SPACE,
+                        "kind": "semantic",
+                        "content": f"actor-{epoch} 正文",
+                        "valid_from": "2026-12-05T12:00:00Z",
+                        "valid_until": None,
+                        "importance": 1,
+                        "provenance": [],
+                    },
+                )
+                assert created.status_code == HTTPStatus.CREATED, created.text
+                assert (
+                    harness.client.patch(
+                        f"/api/v1/callers/caller-a/memory-items/{created.json()['item_id']}",
+                        headers={**actor, "Idempotency-Key": f"patch-{index}"},
+                        json={
+                            "expected_revision": 1,
+                            "reason": "history",
+                            "content": f"actor-{epoch} 修订",
+                        },
+                    ).status_code
+                    == HTTPStatus.OK
+                )
+            accepted = harness.client.post(
+                f"/api/v1/callers/caller-a/memory-spaces/{SPACE}:export",
+                headers={**admin_headers, "Idempotency-Key": "export-1"},
+                json={"max_items": 10},
+            )
+            assert accepted.status_code == HTTPStatus.ACCEPTED, accepted.text
+            task_id = accepted.json()["task_id"]
+            runner.run(harness.services.consolidation.run_once(CALLER_A, UUID(task_id), owner="w"))
+            download = f"/api/v1/callers/caller-a/memory/tasks/{task_id}/export"
+            denied = harness.client.get(download, headers=caller_headers)
+            assert denied.status_code == HTTPStatus.FORBIDDEN, denied.text
+            assert denied.headers["content-type"].startswith("application/problem+json")
+            problem = denied.json()
+            validate_contract(problem, _public_schema("problem-details.schema.json"))
+            assert problem["code"] == "permission_denied"
+            assert problem["retryable"] is False
+            metadata = harness.client.get(
+                f"/api/v1/callers/caller-a/memory/tasks/{task_id}", headers=caller_headers
+            )
+            assert metadata.status_code == HTTPStatus.OK
+            assert metadata.json()["status"] == "succeeded"
+            downloaded = harness.client.get(download, headers=admin_headers)
+            assert downloaded.status_code == HTTPStatus.OK
+            assert downloaded.json()["item_count"] == EXPORTED_ITEMS
+            assert all(
+                len(entry["revisions"]) == REVISIONS_PER_ITEM
+                for entry in downloaded.json()["items"]
+            )
+    finally:
+        runner.close()
+
+
+def _public_schema(name: str) -> dict[str, Any]:
+    path = Path(__file__).resolve().parents[3] / "contracts" / "common" / name
+    return cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
+
+
+def await_counts(postgres: Any) -> tuple[int, int]:
+    async def count() -> tuple[int, int]:
+        async with postgres.admin_engine.connect() as connection:
+            items = await connection.scalar(text("SELECT count(*) FROM memory.memory_items"))
+            episodes = await connection.scalar(text("SELECT count(*) FROM memory.memory_episodes"))
+        return int(items or 0), int(episodes or 0)
+
+    runner = LoopRunner()
+    try:
+        return runner.run(count())
+    finally:
+        runner.close()
+
+
+NUL_CASES = [
+    (
+        "episode_content",
+        "post",
+        "/memory-spaces/space-1/episodes",
+        "content",
+        {
+            "actor": {"kind": "user", "ref": "u"},
+            "occurred_at": "2026-11-25T12:00:00Z",
+            "source_ref": "chat://1",
+            "sensitivity": "normal",
+            "content": "x\0y",
+        },
+    ),
+    (
+        "episode_source_ref",
+        "post",
+        "/memory-spaces/space-1/episodes",
+        "source_ref",
+        {
+            "actor": {"kind": "user", "ref": "u"},
+            "occurred_at": "2026-11-25T12:00:00Z",
+            "source_ref": "chat://1\0",
+            "sensitivity": "normal",
+            "content": "ok",
+        },
+    ),
+    (
+        "actor_ref",
+        "post",
+        "/memory-spaces/space-1/episodes",
+        "actor.ref",
+        {
+            "actor": {"kind": "user", "ref": "u\0"},
+            "occurred_at": "2026-11-25T12:00:00Z",
+            "source_ref": "chat://1",
+            "sensitivity": "normal",
+            "content": "ok",
+        },
+    ),
+    (
+        "item_content",
+        "post",
+        "/memory-items",
+        "content",
+        {
+            "space_id": "space-1",
+            "kind": "semantic",
+            "content": "x\0y",
+            "valid_from": "2026-12-05T12:00:00Z",
+            "valid_until": None,
+            "importance": 1,
+            "provenance": [],
+        },
+    ),
+    (
+        "item_source_ref",
+        "post",
+        "/memory-items",
+        "provenance[0].source_ref",
+        {
+            "space_id": "space-1",
+            "kind": "semantic",
+            "content": "ok",
+            "valid_from": "2026-12-05T12:00:00Z",
+            "valid_until": None,
+            "importance": 1,
+            "provenance": [
+                {"source_kind": "document", "source_ref": "doc://1\0", "episode_id": None}
+            ],
+        },
+    ),
+    (
+        "patch_reason",
+        "patch",
+        "/memory-items/{item_id}",
+        "reason",
+        {"expected_revision": 1, "reason": "bad\0reason", "content": "ok"},
+    ),
+    ("delete_reason", "delete", "/memory-items/{item_id}", "reason", {"reason": "bad\0reason"}),
+    (
+        "search_query",
+        "post",
+        "/memory-search:query",
+        "query",
+        {
+            "space_id": "space-1",
+            "as_of": None,
+            "valid_only": False,
+            "top_k": 10,
+            "query": "needle\0",
+            "kind": None,
+            "user": None,
+            "agent": None,
+            "session": None,
+        },
+    ),
+]
+
+
+@pytest.mark.parametrize("case", NUL_CASES, ids=[case[0] for case in NUL_CASES])
+def test_p3_1_nul_input_is_422_problem_without_partial_write(
+    memory_postgres: MemoryPostgres, case: tuple[str, str, str, str, dict[str, Any]]
+) -> None:
+    name, method, path, field, body = case
+    assert field
+    harness = build_api_harness(memory_postgres)
+    runner = LoopRunner()
+    try:
+        with harness.client:
+            admin = api_headers()
+            assert (
+                harness.client.post(
+                    "/api/v1/callers/caller-a/memory-spaces",
+                    headers={**admin, "Idempotency-Key": "space-1"},
+                    json={"space_id": SPACE, "retention_days": None},
+                ).status_code
+                == HTTPStatus.CREATED
+            )
+            created = harness.client.post(
+                "/api/v1/callers/caller-a/memory-items",
+                headers={**admin, "Idempotency-Key": "item-1"},
+                json={
+                    "space_id": SPACE,
+                    "kind": "semantic",
+                    "content": "seed",
+                    "valid_from": "2026-12-05T12:00:00Z",
+                    "valid_until": None,
+                    "importance": 1,
+                    "provenance": [],
+                },
+            )
+            assert created.status_code == HTTPStatus.CREATED
+            item_id = created.json()["item_id"]
+            before = await_counts(memory_postgres)
+            response = harness.client.request(
+                method.upper(),
+                f"/api/v1/callers/caller-a{path.replace('{item_id}', item_id)}",
+                headers={**admin, "Idempotency-Key": "nul-key"},
+                json=body,
+            )
+            assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY, (name, response.text)
+            assert response.headers["content-type"].startswith("application/problem+json")
+            problem = response.json()
+            validate_contract(problem, _public_schema("problem-details.schema.json"))
+            assert problem["code"] == "invalid_request"
+            assert "\0" not in json.dumps(problem)
+            after = await_counts(memory_postgres)
+            assert after == before, name
+    finally:
+        runner.close()
+
+
+def _assertion_with_epoch(identity: Any, epoch: str) -> str:
+    """用同一签名键签发另一个 session epoch 的 assertion（事实源按请求的 session 返回事实）。"""
+
+    claims = dict(identity.claims)
+    session = dict(claims["session"])
+    session["epoch"] = epoch
+    claims["session"] = session
+    claims["jti"] = f"jti-{uuid4().hex}"
+    return jws.serialize_compact(
+        {"alg": "EdDSA", "kid": "key-1", "typ": "JWT"},
+        json.dumps(claims, separators=(",", ":"), sort_keys=True),
+        identity.key,
+        algorithms={"EdDSA"},
+    )
+
+
+class _DynamicSessions(MemoryFactSource):
+    @classmethod
+    def wrap(cls, identity: Any) -> Any:
+        base = identity.fact_source
+        return cls(
+            signing_key=base.signing_key, session=base.session, issuer_scope=base.issuer_scope
+        )
+
+    async def get_session(self, caller: Any, session: Any) -> Any:
+        self.calls.append(f"session:{session.id}:{session.epoch}")
+        return SessionFact(
+            tenant_id=caller.tenant_id,
+            caller_id=caller.caller_id,
+            client_id=caller.client_id,
+            session=session,
+            state=FactState.ACTIVE,
+            revision=1,
+            not_before=NOW - timedelta(hours=1),
+            not_after=NOW + timedelta(hours=1),
+        )

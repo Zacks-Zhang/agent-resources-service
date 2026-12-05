@@ -268,9 +268,12 @@ class ConsolidationService:
         return task_view(task) if task is not None else None
 
     async def export_artifact(self, principal: MemoryPrincipal, task_id: UUID) -> dict[str, object]:
-        """ExportDocument（§8）；任务未成功、空间已遗忘或无产物均 ExportNotReady。"""
+        """ExportDocument（§8）：产物含全部 revision 历史，与 revisions 审计同属 memory:admin。
 
-        require_scopes(principal, MEMORY_SCOPE)
+        任务未成功、空间已遗忘或无产物均 ExportNotReady。
+        """
+
+        require_scopes(principal, MEMORY_SCOPE, MEMORY_ADMIN_SCOPE)
         async with self._uow(principal.caller) as tx:
             task = await tx.tasks.get(principal.caller, task_id)
             if task is None:

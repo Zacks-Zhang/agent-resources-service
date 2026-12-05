@@ -372,6 +372,7 @@ async def read_task(task_id: TaskParam, principal: Principal, services: Services
     "/callers/{caller_id}/memory/tasks/{task_id}/export",
     response_model=ExportDocumentOut,
     operation_id="read_export",
+    responses={403: {"description": "export download requires memory:admin"}},
 )
-async def read_export(task_id: TaskParam, principal: Principal, services: Services) -> JSONResponse:
+async def read_export(task_id: TaskParam, principal: Admin, services: Services) -> JSONResponse:
     return _view(await services.consolidation.export_artifact(principal, task_id))

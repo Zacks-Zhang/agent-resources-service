@@ -33,3 +33,13 @@ MCP 能力视图管理/诊断 API 使用 `X-ARS-Caller-Scope` 对称令牌认证
 持有该对称密钥的任何进程都可以签发任意 tenant/caller/scope（包括 `mcp:platform-admin`），因此密钥等同于调用方身份与全局签名 key 撤销权限的根凭证。密钥泄露意味着攻击者可冒充任意 caller、读取其 RLS 可见数据并撤销全局 capability-view 签名 key。令牌没有 `iss`/`aud`/`jti`/`iat`/`nbf`，也不能在 `exp` 前撤销。
 
 该令牌只做 caller 级认证与 RLS 作用域设置，不替代请求级 ACL/ABAC、actor 授权或 Foundation 身份；`mcp:platform-admin` 仅用于全局签名 key 的撤销与事件重放，租户管理员不能撤销全局 key。生产签发、轮换、撤销与密钥管理（KMS/HSM、每环境独立密钥、轮换与泄露处置）属于 Foundation/G02，当前为 UNCOVERED；在接入生产身份前不得把该密钥交给外部客户端或跨服务共享。
+
+## Memory API 的信任边界
+
+记忆域 API（`/api/v1/callers/{caller_id}/memory-*` 与 `/memory/*`）复用与 MCP 控制面相同的 `X-ARS-Caller-Scope` 令牌、验签密钥 `ARS_CALLER_SCOPE_HMAC_KEY` 与 CallerScope/RLS 作用域设置，因此上一节的密钥保管与令牌局限同样适用：持有该密钥即可签发带 `memory:admin` 的令牌，`memory:admin` 的读取范围以密钥保管为前提。可选的 `X-ARS-Actor-Assertion` 经 identity 内核验签后提供 user/agent/session 维度；没有 assertion 的请求按 `CALLER_ONLY` 处理，只能读写 caller 级条目。
+
+`memory:caller` 可以读写自己 actor 可见范围内的 item、检索与读取任务元数据。`memory:admin` 是 caller 级管理能力：可以读取该 caller 内全部 item 的 revision 历史（含 competing 与已遗忘条目的历史）、创建 forget/export 任务并下载导出产物、接受或拒绝 competing revision；这些数据不受 actor 维度的可见性限制。导出产物包含空间内全部未遗忘条目的正文与全部 revision。
+
+记忆正文、导出产物与幂等响应副本都按敏感数据处理：它们不进入事件、日志与错误正文，forget 在同一事务删除该空间的幂等响应副本；revision 历史与导出产物只在 `memory:admin` 下可读。默认不提供 payload tracing。
+
+记忆域的生产入口尚未接线：服务容器没有装配记忆服务时，所有记忆端点返回 503 `space_unavailable`（fail closed），不会退化为无认证或无 RLS 的访问。生产认证挂载、持久 worker 与部署拓扑属于 UNCOVERED。

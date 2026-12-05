@@ -18,7 +18,7 @@
 
 - 令牌缺失、无效或过期 → 401 `authentication_required`；验签密钥未配置等令牌服务不可用 → 503 `caller_scope_unavailable`（`retryable=true`，fail closed）。
 - 路径 `caller_id` 必须等于令牌 `caller_id`，否则 404 `caller_scope_mismatch`；该检查在任何数据查找之前完成，不泄漏资源存在性。
-- 所有端点需要 `memory:caller`；创建空间、forget、export、读取 revision 与 resolve 另需 `memory:admin`。缺少任一所需 scope → 403 `permission_denied`，错误不指明缺少哪一项。
+- 所有端点需要 `memory:caller`；创建空间、forget、export、下载导出产物、读取 revision 与 resolve 另需 `memory:admin`。缺少任一所需 scope → 403 `permission_denied`，错误不指明缺少哪一项。
 - 令牌原文只进入单向摘要 `credential_generation_digest = sha256("memory-credential/v1" || canonical_bytes({"token": <原文>}))`，不进入日志、视图、事件或任务。
 
 ### 2.2 Actor assertion 与 CALLER_ONLY
@@ -38,11 +38,12 @@
 - 收窄后的可见性已下推到 SQL：actor 某维度为空 → item 该维度必须为空；actor 有该维度且未带过滤 → item 该维度为空或相等；带过滤 → 必须相等。因此未带过滤时，caller 级 item 对该 caller 的所有 actor 可见。
 - 按 id 的 `GET`、`PATCH`、`DELETE` 复用同一可见性规则：actor 缺少的维度，item 必须为空，否则与不存在一样返回 404 `item_not_found`。例如 `CALLER_ONLY` 主体不能按 id 读取带 user/agent/session 维度的 item，user 维度的 actor 也不能按 id 访问其他 user 的 item。
 - admin 的 revisions 审计与 resolve 是 caller 级管理语义，不受 actor 维度限制：只要持有 `memory:admin`，就能读取该 caller 内任何 item 的 revision 并解决其 competing revision。
+- actor 可见性只约束 item 的读取与检索；revision 历史与导出产物是 caller 级管理数据，仅 `memory:admin` 可读。`CALLER_ONLY` 只能看 caller 级条目这一表述只对 item 读取与检索成立。
 - Episode 没有 user/agent/session 维度，只属于 caller 与 space；其 `actor.kind/actor_ref` 是请求声明的事件参与者元数据，不派生 scope，也不参与授权。
 
 ### 2.4 建模决定及其局限
 
-caller-scope 令牌的认证主体建模为 caller 自身：`authenticated_client_id = caller_id`。令牌只声明 tenant、caller 与 scope，不携带 OAuth client、API key 或 SDK 实例等更细身份，因此本切片不提供更细的 client 身份。后果是同一 caller 下的所有 client 共享同一主体、同一幂等键空间 `(tenant_id, caller_id, operation, key)` 与同一 `owner_digest`，无法按 client 隔离或归因。Foundation 凭证与真实 client 身份的接入见 UNCOVERED。
+caller-scope 令牌的认证主体建模为 caller 自身：`authenticated_client_id = caller_id`。令牌只声明 tenant、caller 与 scope，不携带 OAuth client、API key 或 SDK 实例等更细身份，因此本切片不提供更细的 client 身份。后果是同一 caller 下的所有 client 共享同一主体；同一 actor 下共享同一 `owner_digest` 与同一幂等键空间 `(tenant_id, caller_id, operation, principal_digest, idempotency_key)`（`principal_digest` 由已验证 actor 派生，见第 3.3 节），无法按 client 隔离或归因。Foundation 凭证与真实 client 身份的接入见 UNCOVERED。
 
 ## 3. Public API
 
@@ -64,7 +65,7 @@ caller-scope 令牌的认证主体建模为 caller 自身：`authenticated_clien
 | POST | `/callers/{caller_id}/memory-spaces/{space_id}:forget` | `forget_space` | admin | 必填 | 202 TaskView + Location | 同步 tombstone 全部未 forgotten 的 item，空间置 forgotten，任务 queued |
 | POST | `/callers/{caller_id}/memory-spaces/{space_id}:export` | `export_space` | admin | 必填 | 202 TaskView + Location | 空间非 active → 409 `space_not_active` |
 | GET | `/callers/{caller_id}/memory/tasks/{task_id}` | `read_task` | caller | – | 200 TaskView | 跨 caller → 404 `task_not_found` |
-| GET | `/callers/{caller_id}/memory/tasks/{task_id}/export` | `read_export` | caller | – | 200 ExportDocument | 非 export、未 succeeded 或无 artifact → 409 `export_not_ready` |
+| GET | `/callers/{caller_id}/memory/tasks/{task_id}/export` | `read_export` | admin | – | 200 ExportDocument | 仅 `memory:admin`；仅 `memory:caller` → 403 `permission_denied`；非 export、未 succeeded 或无 artifact → 409 `export_not_ready` |
 
 ### 3.1 请求模型
 
@@ -81,7 +82,7 @@ caller-scope 令牌的认证主体建模为 caller 自身：`authenticated_clien
 | SearchIn | `space_id`、`as_of`（可为 null）、`valid_only`、`top_k(1..100)`、`query`（可为 null，否则 1..1024）、`kind`、`user`、`agent`、`session`（后四项可为 null），全部键必填 |
 | ForgetIn / ExportIn | `reason(1..512)` / `max_items(1..1000)` |
 
-`valid_only=true` 必须带 `as_of`，`valid_only=false` 时 `as_of` 必须为 null；`query` 非空；`valid_until` 必须晚于 `valid_from`；user/agent/session 过滤对象的字段各不超过 255 字符。违反以上规则 → 422 `invalid_request`。
+`valid_only=true` 必须带 `as_of`，`valid_only=false` 时 `as_of` 必须为 null；`query` 非空；`valid_until` 必须晚于 `valid_from`；user/agent/session 过滤对象的字段各不超过 255 字符。所有自由文本字段拒绝 NUL 字符（`\x00`）。违反以上规则 → 422 `invalid_request`。
 
 ### 3.2 响应视图
 
@@ -210,7 +211,7 @@ queued --claim--> running --finish--> succeeded | failed
 - 创建：空间必须 active；任务 `external_cleanup=not_required`，记录 `max_items`；202。
 - 执行：读取空间内全部未 forgotten 的 item（active 与 invalidated，不含 forgotten）的当前视图、provenance 与全部 revision，按 item_id 排序。item 数超过 `max_items` 或 `canonical_bytes(document)` 超过 1 048 576 字节 → `failed`，`error_code=export_limit_exceeded`，不写 artifact；否则写 artifact 并 `succeeded`，`result_ref=/api/v1/callers/{caller_id}/memory/tasks/{task_id}/export`。
 - 1 MiB 上限在完整构建文档之后才检查；单个 item 的 revision 数没有上限，所以该上限约束产物大小，不约束导出过程的内存峰值。
-- 下载：任务不存在或属于其他 caller → 404 `task_not_found`；任务不是 export、未 succeeded 或 succeeded 但没有 artifact → 409 `export_not_ready`。artifact 与任务一样按 caller RLS 隔离。
+- 下载：需要 `memory:admin`，与创建 export、读取 revisions 审计是同一权限边界；仅 `memory:caller` 的主体凭 task_id 下载 → 403 `permission_denied`。任务不存在或属于其他 caller → 404 `task_not_found`；任务不是 export、未 succeeded 或 succeeded 但没有 artifact → 409 `export_not_ready`。artifact 与任务一样按 caller RLS 隔离。
 
 ### 6.5 TaskView 与 Location
 
@@ -218,7 +219,7 @@ queued --claim--> running --finish--> succeeded | failed
 - TaskView 必须通过 `contracts/common/task.schema.json`：`task_id、tenant_id、caller_id、domain="memory"、operation（即 kind）、status、request_hash、task_owner_identity_digest、authz_context_hash、attempt、created_at、updated_at、deadline_at` 必填；`started_at/finished_at` 在相应阶段出现；`lease{lease_owner, lease_epoch, fencing_epoch, acquired_at, lease_expires_at, heartbeat_at}` 仅 running 时出现；`result_ref` 仅 succeeded；`error` 仅 failed，为 ProblemDetails（`code=error_code`、`retryable=false`，`export_limit_exceeded` 的 status 为 422，其余为 500）。
 - `extensions["com.omniagent.ars/memory"] = {space_id, kind, external_cleanup, compliance, max_items}`。
 - `request_hash`：forget 为 `digest({space_id, reason})`，export 为 `digest({space_id, max_items})`。
-- 读取任务与下载 export 只需 `memory:caller`；跨 caller 的任务在 RLS 下不可见，返回 404。
+- 读取任务元数据只需 `memory:caller`（TaskView 不含正文）；下载 export 需要 `memory:admin`。跨 caller 的任务在 RLS 下不可见，返回 404。
 
 ## 7. 事件
 

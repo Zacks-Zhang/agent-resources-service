@@ -761,3 +761,27 @@ def test_invalid_top_level_body_is_422_problem_matching_contracts(
         problem = response.json()
         assert problem["code"] == "invalid_request"
         _assert_details_match_contracts(problem)
+
+
+def test_openapi_declares_review_hardening() -> None:
+    spec = yaml.safe_load((CONTRACTS / "openapi" / "memory.yaml").read_text(encoding="utf-8"))
+    paths = spec["paths"]
+    for path, method in (
+        ("/api/v1/callers/{caller_id}/memory-items", "post"),
+        ("/api/v1/callers/{caller_id}/memory-items/{item_id}", "delete"),
+        ("/api/v1/callers/{caller_id}/memory-spaces/{space_id}:forget", "post"),
+    ):
+        assert "409" in paths[path][method]["responses"], (path, method)
+    conflict = spec["components"]["responses"]["Conflict"]["description"]
+    assert "idempotency_key_conflict" in conflict
+    download = paths["/api/v1/callers/{caller_id}/memory/tasks/{task_id}/export"]["get"]
+    assert "403" in download["responses"]
+    assert "memory:admin" in download["description"]
+    search = spec["components"]["schemas"]["SearchIn"]["properties"]
+    for name in ("user", "agent", "session"):
+        assert "403 scope_violation" in search[name]["description"], name
+    assert "NUL" in search["query"]["description"]
+    episode = spec["components"]["schemas"]["EpisodeAppendIn"]["properties"]
+    assert "NUL" in episode["source_ref"]["description"]
+    assert "NUL" in episode["content"]["description"]
+    assert "NUL" in episode["actor"]["properties"]["ref"]["description"]

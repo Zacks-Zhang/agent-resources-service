@@ -106,6 +106,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/InvalidRequest' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /api/v1/callers/{caller_id}/memory-items/{item_id}:
@@ -163,6 +164,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/InvalidRequest' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /api/v1/callers/{caller_id}/memory-items/{item_id}/revisions:
@@ -252,6 +254,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/InvalidRequest' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /api/v1/callers/{caller_id}/memory-spaces/{space_id}:export:
@@ -302,7 +305,10 @@ paths:
     get:
       tags: [memory]
       operationId: read_export
-      summary: 下载导出产物（仅 succeeded 任务；跨 caller 不可读）
+      summary: 下载导出产物（需要 memory:admin；仅 succeeded 任务；跨 caller 不可读）
+      description: |
+        产物包含空间内全部 actor 的 item 正文、provenance 与全部 revision（历史仅审计角色可见），
+        因此下载需要 memory:admin；仅 memory:caller 的令牌返回 403 permission_denied。
       parameters:
         - $ref: '#/components/parameters/CallerId'
         - $ref: '#/components/parameters/TaskId'
@@ -483,11 +489,23 @@ components:
           additionalProperties: false
           properties:
             kind: { $ref: '#/components/schemas/ActorKind' }
-            ref: { type: string, minLength: 1, maxLength: 255 }
+            ref:
+              type: string
+              minLength: 1
+              maxLength: 255
+              description: 不得含 NUL（U+0000）字符。
         occurred_at: { $ref: '#/components/schemas/DateTime' }
-        source_ref: { type: string, minLength: 1, maxLength: 1024 }
+        source_ref:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          description: 不得含 NUL（U+0000）字符。
         sensitivity: { $ref: '#/components/schemas/Sensitivity' }
-        content: { type: string, minLength: 1, maxLength: 16384 }
+        content:
+          type: string
+          minLength: 1
+          maxLength: 16384
+          description: 不得含 NUL（U+0000）字符。
     Item:
       type: object
       required:
@@ -591,11 +609,21 @@ components:
         as_of: { type: [string, 'null'], format: date-time }
         valid_only: { type: boolean }
         top_k: { type: integer, minimum: 1, maximum: 100 }
-        query: { type: [string, 'null'], minLength: 1, maxLength: 1024 }
+        query:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 1024
+          description: 不得含 NUL（U+0000）字符；非空且非纯空白。
         kind: { type: [string, 'null'], enum: [semantic, episodic, preference, procedural, null] }
-        user: { type: [object, 'null'] }
-        agent: { type: [object, 'null'] }
-        session: { type: [object, 'null'] }
+        user:
+          type: [object, 'null']
+          description: 只能与已验证 ActorContext 的 user 维度完全相等，否则 403 scope_violation。
+        agent:
+          type: [object, 'null']
+          description: 只能与已验证 ActorContext 的 agent 维度完全相等，否则 403 scope_violation。
+        session:
+          type: [object, 'null']
+          description: 只能与已验证 ActorContext 的 session（含 epoch）维度完全相等，否则 403 scope_violation。
     SearchItem:
       type: object
       required:
@@ -813,7 +841,10 @@ components:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
     Conflict:
-      description: revision 冲突、幂等冲突、空间非活跃或导出未就绪
+      description: |
+        409：revision_conflict（PATCH/resolve）、idempotency_key_conflict（同键异体重放，
+        含 create_item/delete_item/forget_space）、space_already_exists、space_not_active、
+        export_not_ready。响应为 application/problem+json。
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
