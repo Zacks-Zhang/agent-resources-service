@@ -1,0 +1,706 @@
+"""北向 Memory API：真实 FastAPI + 真实服务 + 真实 PostgreSQL + 真实 Ed25519 assertion。"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from datetime import timedelta
+from http import HTTPStatus
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import pytest
+import yaml
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from memory.manual.support import (
+    CALLER_A,
+    HMAC_KEY,
+    IDP,
+    NOW,
+    ActorSpec,
+    ApiHarness,
+    FakeExternalCleanupPort,
+    LoopRunner,
+    MemoryPostgres,
+    api_headers,
+    api_token,
+    build_api_harness,
+    make_identity,
+)
+
+from ars.contracts.schema import validate_contract
+from ars.domains.mcp.api.auth import SCOPE_HEADER, CallerScopeAuthenticator
+from ars.domains.memory.api import router
+from ars.domains.memory.api.auth import (
+    MEMORY_SCOPE,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+CONTRACTS = ROOT / "contracts"
+BASE = "/api/v1/callers/caller-a"
+OTHER_BASE = "/api/v1/callers/caller-b"
+REVISION_2 = 2
+EXPORTED_ITEMS = 2
+SPACE = "space-1"
+ABSENT = "00000000-0000-0000-0000-000000000000"
+PROBLEM_KEYS = {"type", "title", "status", "detail", "code", "request_id", "retryable"}
+UNRELATED_SCOPE = ("mcp:caller",)
+
+
+def _load(name: str) -> dict[str, Any]:
+    return json.loads((CONTRACTS / name).read_text(encoding="utf-8"))
+
+
+def _problem(response: Any) -> dict[str, Any]:
+    body = response.json()
+    validate_contract(body, _load("common/problem-details.schema.json"))
+    assert response.headers["content-type"].startswith("application/problem+json")
+    assert set(body) >= PROBLEM_KEYS
+    return body
+
+
+def _task(response: Any) -> dict[str, Any]:
+    body = response.json()
+    validate_contract(body, _load("common/task.schema.json"))
+    assert body["domain"] == "memory"
+    return body
+
+
+@pytest.fixture
+def runner(clean_memory: None) -> Iterator[LoopRunner]:
+    loop_runner = LoopRunner()
+    try:
+        yield loop_runner
+    finally:
+        loop_runner.close()
+
+
+@pytest.fixture
+def api(
+    clean_memory: None, memory_postgres: MemoryPostgres, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[ApiHarness]:
+    monkeypatch.setenv("ARS_CALLER_SCOPE_HMAC_KEY", HMAC_KEY.decode())
+    harness = build_api_harness(memory_postgres)
+    with harness.client:
+        yield harness
+
+
+def _create_space(client: TestClient, *, space_id: str = SPACE, key: str = "space-1") -> Any:
+    return client.post(
+        f"{BASE}/memory-spaces",
+        headers=api_headers(idempotency_key=key),
+        json={"space_id": space_id, "retention_days": None},
+    )
+
+
+def _append_episode(client: TestClient, *, key: str = "episode-1") -> dict[str, Any]:
+    response = client.post(
+        f"{BASE}/memory-spaces/{SPACE}/episodes",
+        headers=api_headers(idempotency_key=key),
+        json={
+            "actor": {"kind": "user", "ref": "user-1"},
+            "occurred_at": "2026-11-25T12:00:00Z",
+            "source_ref": "chat://room/1#m1",
+            "sensitivity": "normal",
+            "content": "用户偏好每周一早上汇总待办。",
+        },
+    )
+    assert response.status_code == HTTPStatus.CREATED, response.text
+    return response.json()
+
+
+def _create_item(
+    client: TestClient,
+    *,
+    key: str = "item-1",
+    content: str = "偏好中文回复",
+    episode_id: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> Any:
+    provenance = (
+        [{"source_kind": "episode", "source_ref": "chat://room/1#m1", "episode_id": episode_id}]
+        if episode_id
+        else []
+    )
+    return client.post(
+        f"{BASE}/memory-items",
+        headers=headers or api_headers(idempotency_key=key),
+        json={
+            "space_id": SPACE,
+            "kind": "semantic",
+            "content": content,
+            "valid_from": "2026-12-05T12:00:00Z",
+            "valid_until": None,
+            "importance": 10,
+            "provenance": provenance,
+        },
+    )
+
+
+def _search(client: TestClient, body: dict[str, Any], headers: dict[str, str] | None = None) -> Any:
+    query = {
+        "space_id": SPACE,
+        "as_of": None,
+        "valid_only": False,
+        "top_k": 10,
+        "query": None,
+        "kind": None,
+        "user": None,
+        "agent": None,
+        "session": None,
+        **body,
+    }
+    return client.post(f"{BASE}/memory-search:query", headers=headers or api_headers(), json=query)
+
+
+def test_missing_or_invalid_token_is_401_problem(api: ApiHarness) -> None:
+    missing = api.client.get(f"{BASE}/memory-spaces/{SPACE}")
+    assert missing.status_code == HTTPStatus.UNAUTHORIZED
+    assert _problem(missing)["code"] == "authentication_required"
+    tampered = api.client.get(
+        f"{BASE}/memory-spaces/{SPACE}",
+        headers={SCOPE_HEADER: api_headers()[SCOPE_HEADER][:-4] + "AAAA"},
+    )
+    assert tampered.status_code == HTTPStatus.UNAUTHORIZED
+    assert _problem(tampered)["code"] == "authentication_required"
+    expired = api.client.get(
+        f"{BASE}/memory-spaces/{SPACE}",
+        headers={
+            SCOPE_HEADER: api_token(scopes=(MEMORY_SCOPE,), expires_at=NOW - timedelta(seconds=1))
+        },
+    )
+    assert expired.status_code == HTTPStatus.UNAUTHORIZED
+
+
+def test_token_without_memory_scope_is_403(api: ApiHarness) -> None:
+    response = api.client.get(
+        f"{BASE}/memory-spaces/{SPACE}", headers=api_headers(scopes=UNRELATED_SCOPE)
+    )
+    assert response.status_code == HTTPStatus.FORBIDDEN
+    assert _problem(response)["code"] == "permission_denied"
+
+
+def test_admin_scope_is_required_for_management_endpoints(api: ApiHarness) -> None:
+    caller = api_headers(scopes=(MEMORY_SCOPE,))
+    for response in (
+        api.client.post(
+            f"{BASE}/memory-spaces",
+            headers={**caller, "Idempotency-Key": "k"},
+            json={"space_id": SPACE, "retention_days": None},
+        ),
+        api.client.post(
+            f"{BASE}/memory-spaces/{SPACE}:forget",
+            headers={**caller, "Idempotency-Key": "k"},
+            json={"reason": "cleanup"},
+        ),
+        api.client.post(
+            f"{BASE}/memory-spaces/{SPACE}:export",
+            headers={**caller, "Idempotency-Key": "k"},
+            json={"max_items": 10},
+        ),
+        api.client.get(f"{BASE}/memory-items/{ABSENT}/revisions", headers=caller),
+        api.client.post(
+            f"{BASE}/memory-items/{ABSENT}/revisions/1:resolve",
+            headers={**caller, "Idempotency-Key": "k"},
+            json={"resolution": "accepted", "expected_current_revision": 1, "reason": "x"},
+        ),
+    ):
+        assert response.status_code == HTTPStatus.FORBIDDEN, response.text
+        assert _problem(response)["code"] == "permission_denied"
+
+
+def test_caller_path_mismatch_is_404(api: ApiHarness) -> None:
+    response = api.client.get(
+        "/api/v1/callers/caller-b/memory-spaces/space-1", headers=api_headers()
+    )
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert _problem(response)["code"] == "caller_scope_mismatch"
+
+
+def test_cross_caller_reads_are_indistinguishable_from_absent(api: ApiHarness) -> None:
+    assert _create_space(api.client).status_code == HTTPStatus.CREATED
+    episode = _append_episode(api.client)
+    item = _create_item(api.client, episode_id=episode["episode_id"])
+    assert item.status_code == HTTPStatus.CREATED
+    accepted = api.client.post(
+        f"{BASE}/memory-spaces/{SPACE}:export",
+        headers=api_headers(idempotency_key="export-1"),
+        json={"max_items": 10},
+    )
+    task_id = accepted.json()["task_id"]
+    other = api_headers(caller_id="caller-b")
+    for present, absent in (
+        (f"{OTHER_BASE}/memory-spaces/{SPACE}", f"{OTHER_BASE}/memory-spaces/absent"),
+        (
+            f"{OTHER_BASE}/memory-spaces/{SPACE}/episodes/{episode['episode_id']}",
+            f"{OTHER_BASE}/memory-spaces/{SPACE}/episodes/{ABSENT}",
+        ),
+        (
+            f"{OTHER_BASE}/memory-items/{item.json()['item_id']}",
+            f"{OTHER_BASE}/memory-items/{ABSENT}",
+        ),
+        (
+            f"/api/v1/callers/caller-b/memory/tasks/{task_id}",
+            f"/api/v1/callers/caller-b/memory/tasks/{ABSENT}",
+        ),
+        (
+            f"/api/v1/callers/caller-b/memory/tasks/{task_id}/export",
+            f"/api/v1/callers/caller-b/memory/tasks/{ABSENT}/export",
+        ),
+    ):
+        present_response = api.client.get(present, headers=other)
+        absent_response = api.client.get(absent, headers=other)
+        assert present_response.status_code == absent_response.status_code, present
+        present_body, absent_body = _problem(present_response), _problem(absent_response)
+        assert present_body["code"] == absent_body["code"]
+        assert present_body["status"] >= HTTPStatus.NOT_FOUND
+        assert present_body["code"] in {
+            "space_not_found",
+            "episode_not_found",
+            "item_not_found",
+            "task_not_found",
+        }
+
+
+def test_idempotency_key_is_required(api: ApiHarness) -> None:
+    bodies = {
+        "post": (
+            f"{BASE}/memory-spaces",
+            {"space_id": SPACE, "retention_days": None},
+        ),
+        "episode": (
+            f"{BASE}/memory-spaces/{SPACE}/episodes",
+            {
+                "actor": {"kind": "user", "ref": "user-1"},
+                "occurred_at": "2026-11-25T12:00:00Z",
+                "source_ref": "chat://room/1#m1",
+                "sensitivity": "normal",
+                "content": "正文",
+            },
+        ),
+        "item": (
+            f"{BASE}/memory-items",
+            {
+                "space_id": SPACE,
+                "kind": "semantic",
+                "content": "正文",
+                "valid_from": "2026-12-05T12:00:00Z",
+                "valid_until": None,
+                "importance": 1,
+                "provenance": [],
+            },
+        ),
+        "forget": (f"{BASE}/memory-spaces/{SPACE}:forget", {"reason": "cleanup"}),
+        "export": (f"{BASE}/memory-spaces/{SPACE}:export", {"max_items": 10}),
+    }
+    for path, body in bodies.values():
+        response = api.client.post(path, headers=api_headers(), json=body)
+        assert response.status_code == HTTPStatus.BAD_REQUEST, path
+        assert _problem(response)["code"] == "idempotency_key_required"
+    for method, path, body in (
+        (
+            "patch",
+            f"{BASE}/memory-items/{ABSENT}",
+            {"expected_revision": 1, "reason": "r", "content": "c"},
+        ),
+        ("delete", f"{BASE}/memory-items/{ABSENT}", {"reason": "r"}),
+        (
+            "post",
+            f"{BASE}/memory-items/{ABSENT}/revisions/1:resolve",
+            {"resolution": "accepted", "expected_current_revision": 1, "reason": "r"},
+        ),
+    ):
+        response = api.client.request(method.upper(), path, headers=api_headers(), json=body)
+        assert response.status_code == HTTPStatus.BAD_REQUEST, path
+        assert _problem(response)["code"] == "idempotency_key_required"
+
+
+def test_idempotent_replay_and_conflict_over_http(api: ApiHarness) -> None:
+    first = _create_space(api.client)
+    assert first.status_code == HTTPStatus.CREATED
+    replay = _create_space(api.client)
+    assert replay.status_code == HTTPStatus.CREATED
+    assert replay.json() == first.json()
+    conflict = api.client.post(
+        f"{BASE}/memory-spaces",
+        headers=api_headers(idempotency_key="space-1"),
+        json={"space_id": SPACE, "retention_days": 30},
+    )
+    assert conflict.status_code == HTTPStatus.CONFLICT
+    body = _problem(conflict)
+    assert body["code"] == "idempotency_key_conflict"
+    duplicate = api.client.post(
+        f"{BASE}/memory-spaces",
+        headers=api_headers(idempotency_key="space-2"),
+        json={"space_id": SPACE, "retention_days": None},
+    )
+    assert duplicate.status_code == HTTPStatus.CONFLICT
+    assert _problem(duplicate)["code"] == "space_already_exists"
+
+
+def test_item_lifecycle_over_http(api: ApiHarness) -> None:
+    assert _create_space(api.client).status_code == HTTPStatus.CREATED
+    episode = _append_episode(api.client)
+    created = _create_item(api.client, episode_id=episode["episode_id"])
+    assert created.status_code == HTTPStatus.CREATED, created.text
+    item = created.json()
+    assert set(item) == {
+        "item_id",
+        "space_id",
+        "kind",
+        "content",
+        "scope",
+        "valid_from",
+        "valid_until",
+        "importance",
+        "status",
+        "revision",
+        "observed_at",
+        "created_at",
+        "updated_at",
+        "tombstoned_at",
+        "provenance",
+    }
+    assert item["scope"] == {"user": None, "agent": None, "session": None}
+    assert item["provenance"][0]["episode_id"] == episode["episode_id"]
+    item_path = f"{BASE}/memory-items/{item['item_id']}"
+    fetched = api.client.get(item_path, headers=api_headers())
+    assert fetched.status_code == HTTPStatus.OK
+    assert fetched.json() == item
+    patched = api.client.patch(
+        item_path,
+        headers=api_headers(idempotency_key="patch-1"),
+        json={"expected_revision": 1, "reason": "manual", "content": "偏好英文回复"},
+    )
+    assert patched.status_code == HTTPStatus.OK, patched.text
+    assert patched.json()["revision"] == REVISION_2
+    stale = api.client.patch(
+        item_path,
+        headers=api_headers(idempotency_key="patch-2"),
+        json={"expected_revision": 1, "reason": "late", "content": "迟到修改"},
+    )
+    assert stale.status_code == HTTPStatus.CONFLICT
+    body = _problem(stale)
+    assert body["code"] == "revision_conflict"
+    assert body["status"] == HTTPStatus.CONFLICT
+    revisions = api.client.get(f"{item_path}/revisions", headers=api_headers())
+    assert revisions.status_code == HTTPStatus.OK
+    assert [revision["state"] for revision in revisions.json()["revisions"]] == [
+        "superseded",
+        "current",
+        "competing",
+    ]
+    resolved = api.client.post(
+        f"{item_path}/revisions/3:resolve",
+        headers=api_headers(idempotency_key="resolve-1"),
+        json={"resolution": "rejected", "expected_current_revision": 2, "reason": "reject"},
+    )
+    assert resolved.status_code == HTTPStatus.OK
+    assert resolved.json()["content"] == "偏好英文回复"
+    deleted = api.client.request(
+        "DELETE",
+        item_path,
+        headers=api_headers(idempotency_key="delete-1"),
+        json={"reason": "gone"},
+    )
+    assert deleted.status_code == HTTPStatus.OK
+    assert deleted.json()["status"] == "forgotten"
+    again = api.client.request(
+        "DELETE",
+        item_path,
+        headers=api_headers(idempotency_key="delete-2"),
+        json={"reason": "again"},
+    )
+    assert again.status_code == HTTPStatus.OK
+    assert again.json() == deleted.json()
+    gone = api.client.get(item_path, headers=api_headers())
+    assert gone.status_code == HTTPStatus.NOT_FOUND
+    assert _problem(gone)["code"] == "item_not_found"
+
+
+def test_validation_errors_are_422_without_input(api: ApiHarness) -> None:
+    naive = api.client.post(
+        f"{BASE}/memory-spaces/{SPACE}/episodes",
+        headers=api_headers(idempotency_key="e"),
+        json={
+            "actor": {"kind": "user", "ref": "user-1"},
+            "occurred_at": "2026-11-25T12:00:00",
+            "source_ref": "chat://room/1#m1",
+            "sensitivity": "normal",
+            "content": "secret-sentinel-body",
+        },
+    )
+    assert naive.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    body = _problem(naive)
+    assert body["code"] == "invalid_request"
+    assert body["details"]
+    assert "secret-sentinel-body" not in json.dumps(body)
+    extra = api.client.post(
+        f"{BASE}/memory-spaces",
+        headers=api_headers(idempotency_key="k"),
+        json={"space_id": SPACE, "retention_days": None, "scope": {"user": {}}},
+    )
+    assert extra.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    no_change = api.client.patch(
+        f"{BASE}/memory-items/{ABSENT}",
+        headers=api_headers(idempotency_key="k"),
+        json={"expected_revision": 1, "reason": "nothing"},
+    )
+    assert no_change.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    inconsistent = _search(api.client, {"valid_only": True, "as_of": None})
+    assert inconsistent.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+
+
+def test_search_with_real_actor_assertion_narrows_scope(api: ApiHarness) -> None:
+    assertion = api.identity.assertion
+    actor_headers = api_headers(assertion=assertion)
+    assert (
+        api.client.post(
+            f"{BASE}/memory-spaces",
+            headers={**actor_headers, "Idempotency-Key": "space-1"},
+            json={"space_id": SPACE, "retention_days": None},
+        ).status_code
+        == HTTPStatus.CREATED
+    )
+    actor_item = _create_item(
+        api.client,
+        content="needle actor memory",
+        headers={**actor_headers, "Idempotency-Key": "item-1"},
+    )
+    assert actor_item.status_code == HTTPStatus.CREATED, actor_item.text
+    caller_only = _create_item(api.client, key="item-2", content="needle caller memory")
+    assert caller_only.status_code == HTTPStatus.CREATED, caller_only.text
+    request_id = "req-actor-1"
+    narrowed = _search(
+        api.client,
+        {"query": "needle", "user": {"issuer": IDP, "subject": "user-a"}},
+        headers={**actor_headers, "X-Request-Id": request_id},
+    )
+    assert narrowed.status_code == HTTPStatus.OK, narrowed.text
+    assert [item["content"] for item in narrowed.json()["items"]] == ["needle actor memory"]
+    widened = _search(
+        api.client,
+        {"query": "needle", "user": {"issuer": IDP, "subject": "user-b"}},
+        headers=actor_headers,
+    )
+    assert widened.status_code == HTTPStatus.FORBIDDEN
+    assert _problem(widened)["code"] == "scope_violation"
+    unauthenticated_actor = _search(api.client, {"query": "needle"})
+    assert [item["content"] for item in unauthenticated_actor.json()["items"]] == [
+        "needle caller memory"
+    ]
+    other_session = api_headers(assertion=make_identity(ActorSpec(session_epoch="8")).assertion)
+    rejected = _search(api.client, {"query": "needle"}, headers=other_session)
+    assert rejected.status_code == HTTPStatus.UNAUTHORIZED
+    assert _problem(rejected)["code"] == "authentication_required"
+
+
+def test_forget_and_export_task_flow_over_http(api: ApiHarness, runner: LoopRunner) -> None:
+    assert _create_space(api.client).status_code == HTTPStatus.CREATED
+    assert _create_item(api.client).status_code == HTTPStatus.CREATED
+    forgotten = api.client.post(
+        f"{BASE}/memory-spaces/{SPACE}:forget",
+        headers=api_headers(idempotency_key="forget-1"),
+        json={"reason": "cleanup"},
+    )
+    assert forgotten.status_code == HTTPStatus.ACCEPTED, forgotten.text
+    task = _task(forgotten)
+    assert (
+        forgotten.headers["location"] == f"/api/v1/callers/caller-a/memory/tasks/{task['task_id']}"
+    )
+    assert task["status"] == "queued"
+    assert (
+        task["extensions"]["com.omniagent.ars/memory"]["external_cleanup"]
+        == "pending_reconciliation"
+    )
+    assert task["extensions"]["com.omniagent.ars/memory"]["compliance"] == "compliant"
+    forgotten_space = api.client.get(f"{BASE}/memory-spaces/{SPACE}", headers=api_headers())
+    assert forgotten_space.json()["status"] == "forgotten"
+    assert _search(api.client, {}).json()["items"] == []
+    runner.run(
+        api.services.consolidation.run_once(CALLER_A, UUID(task["task_id"]), owner="api-test")
+    )
+    done = _task(
+        api.client.get(
+            f"/api/v1/callers/caller-a/memory/tasks/{task['task_id']}", headers=api_headers()
+        )
+    )
+    assert done["status"] == "succeeded"
+    assert done["result_ref"] == f"ars://memory/forget/{task['task_id']}"
+    assert done["extensions"]["com.omniagent.ars/memory"]["external_cleanup"] == "not_required"
+    export = api.client.post(
+        f"{BASE}/memory-spaces/{SPACE}:export",
+        headers=api_headers(idempotency_key="export-1"),
+        json={"max_items": 10},
+    )
+    assert export.status_code == HTTPStatus.CONFLICT
+    assert _problem(export)["code"] == "space_not_active"
+
+
+def test_export_download_and_limits_over_http(api: ApiHarness, runner: LoopRunner) -> None:
+    assert _create_space(api.client).status_code == HTTPStatus.CREATED
+    episode = _append_episode(api.client)
+    assert (
+        _create_item(api.client, episode_id=episode["episode_id"]).status_code == HTTPStatus.CREATED
+    )
+    assert _create_item(api.client, key="item-2").status_code == HTTPStatus.CREATED
+    export_path = f"{BASE}/memory-spaces/{SPACE}:export"
+    accepted = api.client.post(
+        export_path, headers=api_headers(idempotency_key="export-1"), json={"max_items": 10}
+    )
+    assert accepted.status_code == HTTPStatus.ACCEPTED
+    task = _task(accepted)
+    download = f"/api/v1/callers/caller-a/memory/tasks/{task['task_id']}/export"
+    not_ready = api.client.get(download, headers=api_headers())
+    assert not_ready.status_code == HTTPStatus.CONFLICT
+    assert _problem(not_ready)["code"] == "export_not_ready"
+    runner.run(
+        api.services.consolidation.run_once(CALLER_A, UUID(task["task_id"]), owner="api-test")
+    )
+    document = api.client.get(download, headers=api_headers())
+    assert document.status_code == HTTPStatus.OK, document.text
+    assert document.json()["item_count"] == EXPORTED_ITEMS
+    with_provenance = [entry for entry in document.json()["items"] if entry["item"]["provenance"]]
+    assert len(with_provenance) == 1
+    assert with_provenance[0]["item"]["provenance"][0]["source_kind"] == "episode"
+    limited = api.client.post(
+        export_path, headers=api_headers(idempotency_key="export-2"), json={"max_items": 1}
+    )
+    limited_task = _task(limited)
+    runner.run(
+        api.services.consolidation.run_once(
+            CALLER_A, UUID(limited_task["task_id"]), owner="api-test"
+        )
+    )
+    failed = _task(
+        api.client.get(
+            f"/api/v1/callers/caller-a/memory/tasks/{limited_task['task_id']}",
+            headers=api_headers(),
+        )
+    )
+    assert failed["status"] == "failed"
+    assert failed["error"]["code"] == "export_limit_exceeded"
+    assert "result_ref" not in failed
+    assert (
+        api.client.get(
+            f"/api/v1/callers/caller-a/memory/tasks/{limited_task['task_id']}/export",
+            headers=api_headers(),
+        ).status_code
+        == HTTPStatus.CONFLICT
+    )
+
+
+def test_failed_task_error_does_not_leak_exception_text(
+    clean_memory: None, memory_postgres: MemoryPostgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARS_CALLER_SCOPE_HMAC_KEY", HMAC_KEY.decode())
+    external = FakeExternalCleanupPort(outcomes=[RuntimeError("secret-provider-token")])
+    harness = build_api_harness(memory_postgres, external=external)
+    with harness.client:
+        assert _create_space(harness.client).status_code == HTTPStatus.CREATED
+        accepted = harness.client.post(
+            f"{BASE}/memory-spaces/{SPACE}:forget",
+            headers=api_headers(idempotency_key="forget-1"),
+            json={"reason": "cleanup"},
+        )
+        task_id = accepted.json()["task_id"]
+        loop_runner = LoopRunner()
+        try:
+            loop_runner.run(
+                harness.services.consolidation.run_once(CALLER_A, UUID(task_id), owner="x")
+            )
+        finally:
+            loop_runner.close()
+        failed = _task(
+            harness.client.get(
+                f"/api/v1/callers/caller-a/memory/tasks/{task_id}", headers=api_headers()
+            )
+        )
+        assert failed["status"] == "failed"
+        assert failed["error"]["code"] == "forget_failed"
+        assert "secret-provider-token" not in json.dumps(failed)
+
+
+def test_actor_assertion_failures_fail_closed(
+    clean_memory: None, memory_postgres: MemoryPostgres
+) -> None:
+    identity = make_identity()
+    unknown = make_identity(ActorSpec()).assertion
+    configured = build_api_harness(memory_postgres, identity=identity)
+    with configured.client:
+        rejected = configured.client.get(
+            f"{BASE}/memory-spaces/{SPACE}", headers=api_headers(assertion=unknown)
+        )
+        assert rejected.status_code == HTTPStatus.UNAUTHORIZED
+        assert _problem(rejected)["code"] == "authentication_required"
+        fact_failure = make_identity()
+        fact_failure.fact_source.failure = RuntimeError("fact source down")
+        failing = build_api_harness(memory_postgres, identity=fact_failure)
+    with failing.client:
+        unavailable_facts = failing.client.get(
+            f"{BASE}/memory-spaces/{SPACE}", headers=api_headers(assertion=fact_failure.assertion)
+        )
+        assert unavailable_facts.status_code == HTTPStatus.UNAUTHORIZED
+        assert _problem(unavailable_facts)["code"] == "authentication_required"
+    without_verifier = build_api_harness(memory_postgres, with_verifier=False)
+    without_verifier.services.actor_verifier = None
+    with without_verifier.client:
+        no_verifier = without_verifier.client.get(
+            f"{BASE}/memory-spaces/{SPACE}", headers=api_headers(assertion=identity.assertion)
+        )
+        assert no_verifier.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+        assert _problem(no_verifier)["code"] == "actor_verification_unavailable"
+        caller_only = without_verifier.client.get(
+            f"{BASE}/memory-spaces/{SPACE}", headers=api_headers()
+        )
+        assert caller_only.status_code == HTTPStatus.NOT_FOUND
+        assert _problem(caller_only)["code"] == "space_not_found"
+
+
+def test_missing_services_is_503(memory_postgres: MemoryPostgres) -> None:
+    app = FastAPI()
+    app.include_router(router)
+    app.state.memory_caller_scope_authenticator = CallerScopeAuthenticator(
+        key=HMAC_KEY, clock=lambda: NOW
+    )
+    response = TestClient(app).get(f"{BASE}/memory-spaces/{SPACE}", headers=api_headers())
+    assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+    assert _problem(response)["code"] == "space_unavailable"
+
+
+def test_openapi_contract_matches_router() -> None:
+    spec = yaml.safe_load((CONTRACTS / "openapi" / "memory.yaml").read_text(encoding="utf-8"))
+    app = FastAPI()
+    app.include_router(router)
+    generated = app.openapi()
+    spec_operations = {
+        (path, method): operation["operationId"]
+        for path, item in spec["paths"].items()
+        for method, operation in item.items()
+    }
+    router_operations = {
+        (path, method): operation["operationId"]
+        for path, item in generated["paths"].items()
+        for method, operation in item.items()
+    }
+    assert spec_operations == router_operations
+    assert spec["openapi"] == "3.1.0"
+    assert spec["components"]["securitySchemes"]["callerScope"]["name"] == SCOPE_HEADER
+    assert {"CallerId", "SpaceId", "ItemId", "TaskId"} <= set(spec["components"]["parameters"])
+    problem = spec["components"]["schemas"]["Problem"]
+    assert set(problem["required"]) >= PROBLEM_KEYS
+    for name in ("Space", "Episode", "Item", "Revision", "SearchPage", "Task", "ExportDocument"):
+        assert name in spec["components"]["schemas"]
+
+
+def test_request_id_is_echoed_or_replaced(api: ApiHarness) -> None:
+    echoed = api.client.get(
+        f"{BASE}/memory-spaces/{SPACE}", headers=api_headers(request_id="req-123")
+    )
+    assert _problem(echoed)["request_id"] == "req-123"
+    replaced = api.client.get(
+        f"{BASE}/memory-spaces/{SPACE}", headers=api_headers(request_id="bad id")
+    )
+    assert _problem(replaced)["request_id"] != "bad id"

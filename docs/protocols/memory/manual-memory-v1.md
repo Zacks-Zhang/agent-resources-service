@@ -1,0 +1,288 @@
+# ARS 手工记忆 API v1
+
+本文说明 D05 切片交付的 `ARS Memory API v1`：caller 内手工写入的记忆纵切，包括 scope 收窄、不可变 revision、同步 tombstone、异步 forget/export 任务与同事务 outbox。权威设计见 [agent-resources-service-design.md](../../agent-resources-service-design.md) 第 3.4、4.2–4.4、5.5、7.3、7.4 节；机器可读接口见 [contracts/openapi/memory.yaml](../../../contracts/openapi/memory.yaml)，任务元数据见 [Task 公共契约 v1](../tasks/v1.md)，Problem Details 与幂等公共规则见 [REST 公共契约 v1](../rest/v1.md)。本文只描述实现边界，实际是否通过以当次测试与 CI 证据为准。
+
+## 1. 结论与边界
+
+- 手工写入不依赖 LLM：episode 追加、item 创建、PATCH、DELETE、forget、export 都是确定性命令；自动抽取、consolidate 与向量/图派生不在本切片，`builtin-memory` 的 `consolidate` 显式拒绝，capabilities 声明 `supports_extraction=false`。
+- 所有读写以 `(tenant_id, caller_id)` 的 CallerScope 为边界；user/agent/session 维度只来自已验证的 ActorContext，请求字段只能收窄，不能扩展。
+- 每次状态变化都写不可变 MemoryRevision，并与 memory 域 outbox 事件在同一 PostgreSQL 事务提交；事务回滚则 revision、事件与幂等记录一起消失。revision 编号取该 item 的最大编号加一，可能跳号；item 创建、PATCH、删除、resolve 与 forget 还在同一事务提升空间的内容版本 `revision`，使旧的检索缓存项不可达。
+- forget 的 tombstone 同步生效并让检索缓存立即失效；外部清理异步执行，通过 `external_cleanup` 与 `compliance` 暴露。导出受 `max_items` 与 1 MiB 上限约束。
+- 与知识库的边界：记忆是可遗忘的主体状态，知识库是文档与索引；item 的 provenance 可以引用文档，但两者不共用表，memory search 不是 knowledge query。
+
+## 2. 认证、授权与 scope
+
+### 2.1 caller-scope 令牌
+
+所有端点要求 `X-ARS-Caller-Scope`，格式为 `v1.<b64url(payload)>.<b64url(hmac_sha256)>`，payload 含 `tenant_id`、`caller_id`、`scopes`、`exp`。验签复用 MCP 域的 `CallerScopeAuthenticator` 与同一把 `ARS_CALLER_SCOPE_HMAC_KEY`（只读 import；该跨域依赖应在后续抽取到共享模块）。
+
+- 令牌缺失、无效或过期 → 401 `authentication_required`；验签密钥未配置等令牌服务不可用 → 503 `caller_scope_unavailable`（`retryable=true`，fail closed）。
+- 路径 `caller_id` 必须等于令牌 `caller_id`，否则 404 `caller_scope_mismatch`；该检查在任何数据查找之前完成，不泄漏资源存在性。
+- 所有端点需要 `memory:caller`；创建空间、forget、export、读取 revision 与 resolve 另需 `memory:admin`。缺少任一所需 scope → 403 `permission_denied`，错误不指明缺少哪一项。
+- 令牌原文只进入单向摘要 `credential_generation_digest = sha256("memory-credential/v1" || canonical_bytes({"token": <原文>}))`，不进入日志、视图、事件或任务。
+
+### 2.2 Actor assertion 与 CALLER_ONLY
+
+可选 `X-ARS-Actor-Assertion`（compact JWS，Ed25519）由 `ActorVerifier` 端口验证；默认实现 `KernelActorVerifier` 包装 F06 的 `CallerActorVerifier`，固定 audience `ars://resource/memory`、workspace `memory`。默认容器注入 `KernelActorVerifier(CallerActorVerifier(SessionIdentityFacts(factory)))`，事实查询按次开启数据库会话。
+
+- 无 assertion → `CALLER_ONLY`：ActorContext 的 end_user、agent、session 全部为空，不触碰身份事实源；容器没有配置 verifier 时同样正常处理。
+- 带 assertion 但容器未配置 verifier → 503 `actor_verification_unavailable`。
+- F06 的 `IdentityVerificationError`（签名、audience、有效期、撤销、事实源失败等）→ 401 `authentication_required`，不向前端泄漏原因；事实源不可用时带 assertion 的请求 fail closed。
+- `authz_context_hash = actor.authorization_context_digest`，含凭证代际，随令牌轮换变化，只用于请求级缓存键与审计；`task_owner_identity_digest` 按公共 identity 契约对 workspace=`memory`、domain=`memory`、provider `builtin-memory@1.0.0` 派生，作为任务的长期 owner 摘要，令牌轮换不改变它。
+
+### 2.3 scope 收窄规则
+
+- item 的 `scope` 由 `MemoryScopeRef.from_actor(actor)` 派生：end_user → user、agent → agent、session → session，每个维度成组出现。`ItemCreateIn`、`ItemPatchIn` 没有 scope 字段（`extra="forbid"`），PATCH 不改变 scope。
+- `CALLER_ONLY` 只能写 caller 级 item（三个维度全空），检索时不能带任何 user/agent/session 过滤。
+- 检索过滤 `user/agent/session` 每项为 null 或与已验证 actor 的对应维度逐字段相等；指向其他维度（包括 actor 自身没有的维度）→ 403 `scope_violation`。过滤只能收窄，绝不能扩展。
+- 收窄后的可见性已下推到 SQL：actor 某维度为空 → item 该维度必须为空；actor 有该维度且未带过滤 → item 该维度为空或相等；带过滤 → 必须相等。因此未带过滤时，caller 级 item 对该 caller 的所有 actor 可见。
+- 按 id 的 `GET`、`PATCH`、`DELETE` 复用同一可见性规则：actor 缺少的维度，item 必须为空，否则与不存在一样返回 404 `item_not_found`。例如 `CALLER_ONLY` 主体不能按 id 读取带 user/agent/session 维度的 item，user 维度的 actor 也不能按 id 访问其他 user 的 item。
+- admin 的 revisions 审计与 resolve 是 caller 级管理语义，不受 actor 维度限制：只要持有 `memory:admin`，就能读取该 caller 内任何 item 的 revision 并解决其 competing revision。
+- Episode 没有 user/agent/session 维度，只属于 caller 与 space；其 `actor.kind/actor_ref` 是请求声明的事件参与者元数据，不派生 scope，也不参与授权。
+
+### 2.4 建模决定及其局限
+
+caller-scope 令牌的认证主体建模为 caller 自身：`authenticated_client_id = caller_id`。令牌只声明 tenant、caller 与 scope，不携带 OAuth client、API key 或 SDK 实例等更细身份，因此本切片不提供更细的 client 身份。后果是同一 caller 下的所有 client 共享同一主体、同一幂等键空间 `(tenant_id, caller_id, operation, key)` 与同一 `owner_digest`，无法按 client 隔离或归因。Foundation 凭证与真实 client 身份的接入见 UNCOVERED。
+
+## 3. Public API
+
+路由前缀 `/api/v1`，tag `memory`，operationId 为 snake_case。"admin" 表示 `memory:caller` + `memory:admin`，"caller" 表示 `memory:caller`。路径标识符匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$`；item/episode/task 为 UUID，revision 为 ≥1 的整数。
+
+| 方法 | 路径 | operationId | scope | Idempotency-Key | 成功 | 关键语义 |
+| --- | --- | --- | --- | --- | --- | --- |
+| POST | `/callers/{caller_id}/memory-spaces` | `create_space` | admin | 必填 | 201 SpaceView | 创建空间，`revision=1`；已存在 → 409 `space_already_exists` |
+| GET | `/callers/{caller_id}/memory-spaces/{space_id}` | `read_space` | caller | – | 200 SpaceView | forgotten 空间仍返回 200（`status=forgotten`）；不存在 → 404 `space_not_found` |
+| POST | `/callers/{caller_id}/memory-spaces/{space_id}/episodes` | `append_episode` | caller | 必填 | 201 EpisodeView | 锁空间；非 active → 409 `space_not_active`；`observed_at` 取服务端时钟 |
+| GET | `/callers/{caller_id}/memory-spaces/{space_id}/episodes/{episode_id}` | `read_episode` | caller | – | 200 EpisodeView | episode 必须属于路径中的 space 且空间 active，否则 404 `episode_not_found` |
+| POST | `/callers/{caller_id}/memory-items` | `create_item` | caller | 必填 | 201 ItemView | scope 来自已验证 actor；revision 1 为 `create/current/accepted`；提升 space revision |
+| GET | `/callers/{caller_id}/memory-items/{item_id}` | `read_item` | caller | – | 200 ItemView | 不在 actor 可见范围、forgotten/tombstoned 或空间 forgotten → 404 `item_not_found` |
+| PATCH | `/callers/{caller_id}/memory-items/{item_id}` | `patch_item` | caller | 必填 | 200 ItemView | 仅限 actor 可见且 active 的 item；`expected_revision` 等于当前 revision → 新 current；否则写 competing revision 并返回 409 `revision_conflict`（同键重放同一 409） |
+| DELETE | `/callers/{caller_id}/memory-items/{item_id}` | `delete_item` | caller | 必填 | 200 ItemView | 仅限 actor 可见的 item；body `{reason}`；同步 tombstone；已 forgotten → 返回当前视图且不新增 revision/事件 |
+| GET | `/callers/{caller_id}/memory-items/{item_id}/revisions` | `read_revisions` | admin | – | 200 `{item_id, revisions}` | 含 competing 与 rejected；forgotten item 与 forgotten 空间内的 item 仍可审计读取 |
+| POST | `/callers/{caller_id}/memory-items/{item_id}/revisions/{revision}:resolve` | `resolve_revision` | admin | 必填 | 200 ItemView | caller 级管理语义；目标必须是 pending 的 competing revision，forgotten item → 404 `item_not_found`；accepted 要求 `expected_current_revision` 等于当前 revision |
+| POST | `/callers/{caller_id}/memory-search:query` | `search_memory` | caller | – | 200 SearchPageView | 无副作用，不要求 Idempotency-Key；forgotten 空间返回空页 |
+| POST | `/callers/{caller_id}/memory-spaces/{space_id}:forget` | `forget_space` | admin | 必填 | 202 TaskView + Location | 同步 tombstone 全部未 forgotten 的 item，空间置 forgotten，任务 queued |
+| POST | `/callers/{caller_id}/memory-spaces/{space_id}:export` | `export_space` | admin | 必填 | 202 TaskView + Location | 空间非 active → 409 `space_not_active` |
+| GET | `/callers/{caller_id}/memory/tasks/{task_id}` | `read_task` | caller | – | 200 TaskView | 跨 caller → 404 `task_not_found` |
+| GET | `/callers/{caller_id}/memory/tasks/{task_id}/export` | `read_export` | caller | – | 200 ExportDocument | 非 export、未 succeeded 或无 artifact → 409 `export_not_ready` |
+
+### 3.1 请求模型
+
+所有模型 `extra="forbid"`；键默认必填，可空字段必须显式传 `null`（ItemPatchIn 的可变字段除外）；datetime 必须带时区，naive 值 → 422。
+
+| 模型 | 字段与约束 |
+| --- | --- |
+| SpaceCreateIn | `space_id`；`retention_days` 为 null 或 1..36500 |
+| EpisodeAppendIn | `actor{kind, ref(1..255)}`、`occurred_at`、`source_ref(1..1024)`、`sensitivity`、`content(1..16384)` |
+| ItemCreateIn | `space_id`、`kind`、`content(1..16384)`、`valid_from`、`valid_until`（可为 null）、`importance(0..100)`、`provenance[≤16]{source_kind, source_ref(1..1024), episode_id}`；`episode_id` 必须且只能在 `source_kind=episode` 时出现 |
+| ItemPatchIn | `expected_revision≥1`、`reason(1..512)` 必填；`content`、`valid_from`、`valid_until`、`importance` 可选但至少提供一个，`content`/`valid_from`/`importance` 不能为 null，`valid_until` 显式 null 表示清空 |
+| ItemDeleteIn | `reason(1..512)` |
+| ResolveIn | `resolution`（accepted/rejected）、`expected_current_revision≥1`、`reason(1..512)` |
+| SearchIn | `space_id`、`as_of`（可为 null）、`valid_only`、`top_k(1..100)`、`query`（可为 null，否则 1..1024）、`kind`、`user`、`agent`、`session`（后四项可为 null），全部键必填 |
+| ForgetIn / ExportIn | `reason(1..512)` / `max_items(1..1000)` |
+
+`valid_only=true` 必须带 `as_of`，`valid_only=false` 时 `as_of` 必须为 null；`query` 非空；`valid_until` 必须晚于 `valid_from`；user/agent/session 过滤对象的字段各不超过 255 字符。违反以上规则 → 422 `invalid_request`。
+
+### 3.2 响应视图
+
+时间为 RFC3339 UTC（保留微秒），UUID 为字符串。
+
+- SpaceView：`{space_id, status, retention_days, revision, created_at, updated_at}`。
+- EpisodeView：`{episode_id, space_id, actor{kind, ref}, occurred_at, observed_at, source_ref, sensitivity, content, content_digest}`。
+- ScopeView：`{user{issuer, subject}|null, agent{issuer, id}|null, session{issuer, id, epoch}|null}`。
+- ItemView：`{item_id, space_id, kind, content, scope, valid_from, valid_until, importance, status, revision, observed_at, created_at, updated_at, tombstoned_at, provenance[...]}`；ProvenanceView 为 `{provenance_id, source_kind, source_ref, episode_id}`。
+- RevisionView：`{revision, parent_revision, change_type, state, resolution, content, valid_from, valid_until, importance, item_status, reason, actor_ref, created_at}`。
+- SearchItemView：ItemView 去掉 `provenance`、`tombstoned_at`、`created_at`；SearchPageView 为 `{space_id, space_revision, items}`。
+- TaskView：见第 6.5 节，必须通过 `contracts/common/task.schema.json`。
+- ExportDocument：`{schema_version: "1.0.0", space_id, generated_at, item_count, items: [{item: ItemView, revisions: [RevisionView]}]}`。
+
+### 3.3 Idempotency-Key
+
+- 带 Idempotency-Key 的端点缺失该 header → 400 `idempotency_key_required`；不匹配 `^[A-Za-z0-9._:-]{1,255}$` → 422 `invalid_request`。
+- 键空间为 `(tenant_id, caller_id, operation, principal_digest, idempotency_key)`，operation 取 `space.create`、`episode.append`、`item.create`、`item.patch`、`item.delete`、`item.resolve`、`space.forget`、`space.export`。`principal_digest` 是由已验证 ActorContext 派生的 `task_owner_identity_digest`（与任务的长期 owner 摘要相同）：令牌刷新不改变它，end_user、agent、session 或 delegation 变化即改变它。因此同一 caller 下不同 actor 使用相同的键字符串属于不同的键空间，既不重放也不返回 409。
+- 与设计 4.1 的 OpenAI-compatible profile 不同：该入口的键空间含 `credential_id` 与 `authz_context_hash`（含短期凭证代际），保留 24 小时；原生 REST 按 [REST 公共契约 v1](../rest/v1.md) 的 "caller + principal + operation + key" 实现，principal 取稳定主体摘要。理由是设计第 3.4 节把 `authz_context_hash` 定义为含凭证代际的请求级摘要，适合缓存与 admission，不适合作为跨令牌轮换的长期键；原生 REST 用稳定摘要划分键空间，合法的令牌轮换不会让重试失去重放，actor 变化仍然隔离。
+- `request_hash = digest({"operation", "request"})`，request 只包含实际提供的字段：PATCH 省略字段与显式 `null` 得到不同哈希。
+- 同键同请求 → 原状态码与原响应体（包括原 202 与原 TaskView），不重复写入，不产生新事件；同键不同请求 → 409 `idempotency_key_conflict`。
+- 执行前对完整键取事务级 advisory lock，同键并发被串行化：同键同体的并发请求只执行一次，另一方在锁释放后读到已提交记录并重放；同键异体则后者收到 409。
+- 幂等记录、业务写入与 outbox 在同一事务提交；事务回滚则没有幂等记录。只有成功结果与 `revision_conflict` 的 409 会被记录；其他 4xx 在事务内抛出并回滚，不进入幂等记录。
+- `revision_conflict` 的 409 与 competing revision、事件在同一事务提交；同键重放返回同一个 409（code、status 与 extensions 相同，`request_id` 属于本次请求），不新增 competing revision。调用方应基于返回的 `current_revision` 重新发起。
+- forget 的同步事务会删除该空间内命令产生的幂等响应记录（它们是含正文的派生副本），因此 forget 之后同键重放不会读回已遗忘内容，而是按重复 forget 处理：返回该空间最新的 forget 任务（202），不产生新事件；用不同键再次 forget 也是同样结果。除此之外本切片不清理 `memory.memory_idempotency`，没有 TTL 或保留期策略。
+
+### 3.4 错误
+
+非流式错误为 RFC 9457 `application/problem+json`，形状由 `contracts/common/problem-details.schema.json` 冻结：`{type: "urn:ars:problem:<code>", title, status, detail, code, request_id, retryable, retry_after_ms?, details?, extensions?}`。`request_id` 取合法的 `X-Request-Id`（匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$`），否则生成随机 UUID；`retry_after_ms` 只随 `retryable=true` 出现；`details` 只随 422 字段错误出现，最多 32 项，只含 `field/code/message`；领域错误附带的 revision 信息放在 `extensions["com.omniagent.ars/memory"]`。Pydantic 校验失败的 `input` 与 `ctx` 一律丢弃。
+
+| code | status | retryable | 触发 |
+| --- | --- | --- | --- |
+| `authentication_required` | 401 | – | 令牌缺失/无效/过期，或 actor assertion 验证失败 |
+| `permission_denied` | 403 | – | 缺少 `memory:caller` 或 `memory:admin` |
+| `scope_violation` | 403 | – | 检索过滤试图扩展已验证 actor 的 scope |
+| `caller_scope_mismatch` | 404 | – | 路径 caller 与令牌 caller 不一致 |
+| `space_not_found` / `episode_not_found` / `item_not_found` / `revision_not_found` / `task_not_found` | 404 | – | 资源不存在、跨 caller 或已被隐藏 |
+| `idempotency_key_required` | 400 | – | 必填端点缺少 Idempotency-Key |
+| `invalid_request` | 422 | – | 请求模型、路径或参数校验失败 |
+| `idempotency_key_conflict` | 409 | – | 同键不同请求 |
+| `space_already_exists` | 409 | – | 创建已存在的空间 |
+| `revision_conflict` | 409 | – | PATCH 的 `expected_revision` 不等于当前 revision，或 resolve 的 `expected_current_revision` 不等于当前 revision；`extensions["com.omniagent.ars/memory"]` 含 `current_revision`，PATCH 冲突另含 `competing_revision` |
+| `space_not_active` | 409 | – | 对 forgotten 空间追加 episode、创建 item 或 export |
+| `export_not_ready` | 409 | – | 任务不是 export、未 succeeded 或没有 artifact |
+| `stale_lease` | 409 | – | 后台写回时 lease 已不属于当前 worker；不在正常 HTTP 路径出现 |
+| `space_unavailable` | 503 | 是 | 服务容器未装配，或锁内空间状态出现不一致 |
+| `actor_verification_unavailable` | 503 | – | 请求带 assertion 但容器未配置 verifier |
+| `caller_scope_unavailable` | 503 | 是 | caller-scope 令牌服务不可用 |
+
+错误 `detail` 与 `details` 不得包含记忆正文、令牌或 assertion；其他异常不被路由捕获。
+
+## 4. Revision 与 provenance
+
+- revision 行只能插入；`state/resolution` 只在 supersede 与 resolve 时更新，内容字段不可变。revision 1 为 `create/current/accepted`，`reason="created"`。
+- 编号规则：每次写入都取该 item 的 `MAX(revision)+1`。competing revision 会占用编号但不改变 item，所以合法 PATCH、forget、resolve 之后的编号可能跳号；`item.revision` 始终指向当前 current revision 的编号。
+- 锁序统一为 space → item：PATCH、DELETE、resolve、forget 与 export 都先以 `FOR UPDATE` 锁定 space 行，再锁定 item 行，避免与检索的 `FOR SHARE` 或其他写入形成交叉锁序；任务事件写入前同样持有 space 聚合行锁。同键并发与同名 space 的并发创建由 advisory lock 串行化。
+- PATCH 且 `expected_revision == item.revision`：旧 current → superseded；写新 current（`update`；若把 `valid_until` 设到当前时刻及之前则为 `invalidate`，item `status=invalidated`）；item 行按 `expected_revision` CAS 更新，并在同一事务提升 space revision。
+- PATCH 且不匹配：item 行不变；写 competing revision（`conflict/competing/pending`，`parent_revision=expected_revision`，内容为"当前内容应用本次变更"的候选）与 `memory.item.conflicted` 事件，并把 409 problem 视图写入幂等记录；三者同事务提交后返回 409 `revision_conflict`。
+- invalidated item 不能再 PATCH（404 `item_not_found`），也不能作为 accepted resolve 的对象；它仍可被 DELETE 进入 forgotten，也被空间 forget 与 export 覆盖。
+- DELETE：旧 current → superseded；写 `forget/current/accepted`、`item_status=forgotten`；item `status=forgotten`、`tombstoned_at=now`，编号取 `MAX+1`；同一事务提升 space revision。
+- resolve：forgotten item → 404 `item_not_found`。目标必须是 `competing` 且 `resolution=pending` 的 revision，已 accepted/rejected 的 competing 再次 resolve → 404 `revision_not_found`。accepted 要求 item active 且 `expected_current_revision == item.revision`：旧 current → superseded，competing 的 `resolution=accepted`（state 仍为 competing），以其内容、时效、importance 与 item_status 生成新的 current revision（`resolve`，parent 为旧 current，编号取 `MAX+1`），item 行更新并提升 space revision。rejected 只把 competing 的 `resolution` 置为 rejected，item 不变。两者都写 `memory.item.revision_resolved`。`expected_current_revision` 不匹配时与 PATCH 冲突一样，把 409 写入幂等记录后返回 `revision_conflict`（extensions 只含 `current_revision`）。
+- `actor_ref` 记录为 `<actor source>:<actor subject>`，CALLER_ONLY 时退回 caller_id，最长 255。
+- provenance：`source_kind ∈ {episode, document, external}`，最多 16 条；episode 来源必须带 `episode_id`，其他两类必须为 null。创建 item 时 episode 来源必须在同一 caller 下存在且与 item 同 space，否则 404 `episode_not_found`；数据库外键 `(tenant_id, caller_id, space_id, episode_id)` 再次保证同 space。`document` 与 `external` 的 `source_ref` 只是引用字符串，本切片不解析，也不校验知识库文档是否存在。
+
+## 5. 检索
+
+### 5.1 时间语义
+
+- `occurred_at` 是 episode 事件发生的业务时间，由客户端声明；`observed_at` 是服务端记录时间。两者分别返回，防止用写入时间冒充事实发生时间。item 的 `observed_at` 为创建时间。
+- item 的 `valid_from/valid_until` 是业务有效期 `[valid_from, valid_until)`；`valid_until` 为 null 表示无上限。
+- `valid_only=true` 必须带 `as_of`，只返回 `valid_from <= as_of` 且 `valid_until` 为 null 或 `valid_until > as_of` 的 item；`valid_only=false` 时 `as_of` 必须为 null，不做有效期过滤。
+- 无论是否 `valid_only`，只返回 `status=active` 且未 tombstone 的 item。把 `valid_until` 设到当前时刻及之前的 PATCH 会立即把 item 置为 invalidated。
+
+### 5.2 全文检索
+
+- `memory_items.content_tsv` 是 `to_tsvector('simple', content)` 的 STORED 生成列，带 GIN 索引；查询使用 `plainto_tsquery('simple', :query)`。
+- caller 可见性、scope 收窄、kind、有效期、tombstone 过滤与 `LIMIT top_k` 全部在同一条 SQL 中下推，不会先取 top_k 再在内存过滤。有 query 时按 `ts_rank DESC, importance DESC, updated_at DESC, item_id` 排序；无 query 时按 `importance DESC, updated_at DESC, item_id`。
+- `simple` 是 PostgreSQL 内建配置：不做词干还原，没有停用词，也没有 CJK 分词。连续 CJK 文本不会被切分为词，中文检索只能命中与存储 token 一致的文本，召回率有限。CJK 分词、pgvector、语义检索与 rerank 不在本切片。
+
+### 5.3 缓存与 tombstone 失效
+
+- 搜索缓存是进程内有界 LRU（默认 1024 项），没有 TTL 与单飞；正确性不依赖缓存。
+- 缓存键为 `digest({authz_context_hash, scope: {tenant_id, caller_id, space_id, ref, user, agent, session}, space_revision, query: {space_id, as_of, valid_only, top_k, query, kind}})`，同时包含凭证代际、完整 scope（含过滤）、空间版本与全部查询参数，任一不同即不命中。
+- `space_revision` 是空间的内容版本围栏：item 创建、PATCH、DELETE、resolve 与 forget 都在各自的写事务内以 `FOR UPDATE` 锁定空间行并把 `revision+1`；episode 追加不改变它，因为 episode 不参与检索。检索事务以 `SELECT revision ... FOR SHARE` 读取该版本，与写入互斥：写入先提交则检索读到新版本，检索先持有 SHARE 锁则写入等待其结束后再提交。
+- 因此任何写入或 forget 提交后，旧缓存项因键中的 `space_revision` 不再可达；跨进程也无需失效广播：进程 2 写入或 forget 后，进程 1 保留的旧键条目无法再被命中，回源得到新状态。forget 提交后还会调用 `cache.invalidate_space(caller, space_id)` 提前回收本进程内存。
+- forgotten 空间的检索直接返回 `{space_id, space_revision, items: []}`，既不读也不写缓存。
+- tombstone 的同步语义：DELETE 与 forget 在命令事务内写 item `status=forgotten`、`tombstoned_at` 与 forget revision 并提交。提交后 `GET item` 返回 404，检索不再返回该 item，revision 审计读取仍可用。
+
+## 6. forget 与 export 任务
+
+### 6.1 状态机与 lease
+
+```
+queued --claim--> running --finish--> succeeded | failed
+```
+
+- memory 只使用公共 Task 契约中的 `queued`、`running`、`succeeded`、`failed` 四个状态；没有 cancel、input_required 或 outcome_unknown。
+- 创建：forget/export 命令事务内插入 `status=queued`、`attempt=0`、lease 字段为空、`deadline_at = now + 1h` 的任务，并写 `memory.task.updated`；202 的响应体是 TaskView，`Location: /api/v1/callers/{caller_id}/memory/tasks/{task_id}`。
+- 认领在独立事务中执行：`UPDATE ... WHERE status='queued' OR (status='running' AND lease_expires_at <= now)`，`attempt+1`、`lease_epoch+1`、`fencing_epoch+1`、`lease_expires_at = now + lease_seconds`（默认 60 秒）。认领失败不执行任务；lease 过期的 running 任务可被接管。`deadline_at` 只记录，不作为认领条件。
+- 执行阶段不持有任务行锁；外部 provider 或导出读取抛出的任何异常都转为 `failed`，`error_code` 为 `<kind>_failed`，不记录异常文本。
+- 写回按 `(task_id, lease_owner, lease_epoch, fencing_epoch)` 条件更新 status、external_cleanup、result_ref、error_code、finished_at 并清空 lease；影响行数不为 1 时抛 `StaleLease`，旧 owner 不能覆盖新 owner 的结果。导出 artifact 与 succeeded 状态在同一事务写入。
+- 命令提交后在同一进程以 `asyncio.create_task` 执行 `run_once`；后台异常只记录异常类型名。本切片没有持久 worker、重试队列或周期调度器。
+
+### 6.2 external_cleanup 与 compliance
+
+| external_cleanup | 含义 |
+| --- | --- |
+| `pending_reconciliation` | forget 任务已创建，外部清理尚未执行 |
+| `not_required` | 无需外部清理（export 任务，或没有外部 provider） |
+| `confirmed` | 外部 provider 已确认删除 |
+| `unconfirmed` | 外部 provider 无法确认删除 |
+
+- `compliance = non_compliant` 当且仅当 `kind=forget` 且 `external_cleanup=unconfirmed`，否则为 `compliant`；该字段位于 TaskView 的 `extensions["com.omniagent.ars/memory"]`。
+- 持续对账由 `ConsolidationService.run_pending(scope, space_id, owner)` 表达：列出该空间 `kind=forget` 且 `external_cleanup ∈ {pending_reconciliation, unconfirmed}` 的任务，重新调用 `ExternalCleanupPort.forget`，用 `set_external_cleanup` 写回结果并写 `memory.task.updated{reconciled_by}`。本切片只提供该入口，不自动周期调用。
+- 默认 `NoExternalMemoryProvider` 直接返回 `not_required`；真实外部 provider 的删除确认见 UNCOVERED。
+
+### 6.3 forget
+
+- 同步部分（命令事务）：锁空间。已 forgotten → 返回该空间最新的 forget 任务（202），不写新 revision 或事件；否则对全部未 forgotten 的 item（active 与 invalidated）写 tombstone 与 forget revision（reason 为请求 reason，事件 `reason_code=space_forget` 并带 task_id），空间 `status=forgotten`、`forgotten_at=now`、`revision+1`，插入任务，写 `memory.space.forgotten{task_id, tombstoned_items}` 与 `memory.task.updated`。同一事务删除该空间内命令产生的幂等响应记录，避免重放读回已遗忘内容。
+- 提交后：`cache.invalidate_space`，并调度后台任务。
+- 异步部分：`external.forget(space_id, item_ids=())` 返回 outcome；成功 → `succeeded`，`external_cleanup=outcome`，`result_ref=ars://memory/forget/{task_id}`；异常 → `failed`，`error_code=forget_failed`。
+- 幂等：forget 提交前同键同体重放原 202、同键异体 409；提交后该空间的幂等记录已随事务删除，同键重放与不同键重复 forget 一样返回最新 forget 任务（202），不产生新事件。
+
+### 6.4 export
+
+- 创建：空间必须 active；任务 `external_cleanup=not_required`，记录 `max_items`；202。
+- 执行：读取空间内全部未 forgotten 的 item（active 与 invalidated，不含 forgotten）的当前视图、provenance 与全部 revision，按 item_id 排序。item 数超过 `max_items` 或 `canonical_bytes(document)` 超过 1 048 576 字节 → `failed`，`error_code=export_limit_exceeded`，不写 artifact；否则写 artifact 并 `succeeded`，`result_ref=/api/v1/callers/{caller_id}/memory/tasks/{task_id}/export`。
+- 1 MiB 上限在完整构建文档之后才检查；单个 item 的 revision 数没有上限，所以该上限约束产物大小，不约束导出过程的内存峰值。
+- 下载：任务不存在或属于其他 caller → 404 `task_not_found`；任务不是 export、未 succeeded 或 succeeded 但没有 artifact → 409 `export_not_ready`。artifact 与任务一样按 caller RLS 隔离。
+
+### 6.5 TaskView 与 Location
+
+- Location 为 `/api/v1/callers/{caller_id}/memory/tasks/{task_id}`，与 Task 公共契约的 `/api/v1/callers/{caller_id}/{domain}/tasks/{task_id}` 一致。
+- TaskView 必须通过 `contracts/common/task.schema.json`：`task_id、tenant_id、caller_id、domain="memory"、operation（即 kind）、status、request_hash、task_owner_identity_digest、authz_context_hash、attempt、created_at、updated_at、deadline_at` 必填；`started_at/finished_at` 在相应阶段出现；`lease{lease_owner, lease_epoch, fencing_epoch, acquired_at, lease_expires_at, heartbeat_at}` 仅 running 时出现；`result_ref` 仅 succeeded；`error` 仅 failed，为 ProblemDetails（`code=error_code`、`retryable=false`，`export_limit_exceeded` 的 status 为 422，其余为 500）。
+- `extensions["com.omniagent.ars/memory"] = {space_id, kind, external_cleanup, compliance, max_items}`。
+- `request_hash`：forget 为 `digest({space_id, reason})`，export 为 `digest({space_id, max_items})`。
+- 读取任务与下载 export 只需 `memory:caller`；跨 caller 的任务在 RLS 下不可见，返回 404。
+
+## 7. 事件
+
+- 事件与状态变化在同一 PostgreSQL 事务写入 `memory.memory_events`，回滚即无事件。列与连续性遵循 kernel.events 的 domain_events 语义：`domain="memory"`，`aggregate_seq` 在 `(domain, tenant_id, caller_id, aggregate_id)` 内从 1 连续分配（`COALESCE(MAX)+1`）。除 `memory.space.created`（空间行尚不存在，由主键约束保证唯一）外，追加前调用方已持有聚合行锁（空间 `FOR UPDATE` 或 item `FOR UPDATE`；任务事件写入前持有 space 聚合行锁），并发追加按锁顺序连续编号。
+- `published_at` 为 NULL：本切片不把 memory 事件中继到全局 domain_events 或消息系统，也没有订阅或 replay API。
+- payload 只含 id、revision、状态、计数与 sensitivity。构造器拒绝含 `content`、`content_digest`、`token`、`assertion`、`reason` 键的 payload；自由文本 reason 只保存在 revision 行。
+
+| 事件类型 | aggregate_id | payload 字段 |
+| --- | --- | --- |
+| `memory.space.created` | space_id | space_id、status、revision、retention_days |
+| `memory.episode.appended` | space_id | episode_id、space_id、sensitivity |
+| `memory.item.created` | item_id | item_id、space_id、revision、status、kind、change_type、provenance_count |
+| `memory.item.updated` | item_id | 同上，另加 previous_revision |
+| `memory.item.conflicted` | item_id | 同上（revision 为未变的当前 revision），另加 competing_revision |
+| `memory.item.revision_resolved` | item_id | 同上，另加 resolved_revision、resolution |
+| `memory.item.forgotten` | item_id | 同上（revision 为 forget revision），另加 reason_code，空间遗忘时带 task_id |
+| `memory.space.forgotten` | space_id | space_id、revision、task_id、tombstoned_items |
+| `memory.task.updated` | space_id | task_id、space_id、kind、status、external_cleanup，对账时另加 reconciled_by |
+
+## 8. RLS 边界
+
+- `migrations/memory/0001_manual_memory.expand.sql` 在 schema `memory` 创建 9 张表，全部 `ENABLE` + `FORCE ROW LEVEL SECURITY`，策略 `caller_scope` 的 USING 与 WITH CHECK 均为 `memory.caller_scope_matches(tenant_id, caller_id)`，该函数读取事务级 `app.tenant_id` 与 `app.caller_id`。
+- 应用以 `memory_app` 连接（`NOSUPERUSER NOBYPASSRLS`），每个事务开始时用参数化 `set_config(..., true)` 设置两个身份；未设置时任何查询返回 0 行。仓储不 commit 或 rollback，事务边界由工作单元统一控制。
+- 所有主键、唯一键与外键都带 `(tenant_id, caller_id)`，UUID 不是授权依据；所有仓储方法都接收 CallerScope。
+- 跨 caller 不可区分：caller B 在自己的路径下访问 caller A 的 space、episode、item 或 task 时，RLS 使其与不存在的资源返回完全相同的 404 code。路径 caller 与令牌不一致则在任何查找之前以 404 `caller_scope_mismatch` 拒绝。
+- forgotten 空间隐藏：episode 与 item 的读取 SQL 关联空间并要求 `status='active'`，因此 forgotten 空间内的 episode → `episode_not_found`、item → `item_not_found`、检索 → 空页；admin 的 revisions 审计直接读取该 caller 的 revision 日志，不以 item 行可见为前提，所以仍可读。`GET space` 返回 200 `status=forgotten`，该空间的 forget 任务仍可读取。
+- RLS 是认证之后的第二道防线，不替代认证；`memory_events` 与 `memory_idempotency` 同样受 RLS 约束。
+
+## 9. 日志与脱敏
+
+- 正文、`content_digest`、令牌、assertion 与自由文本 reason 不进入事件。错误的 `detail` 只来自稳定消息或脱敏后的校验消息，`details` 只含 `loc` 与 `msg`，并限制长度。
+- 后台任务失败只记录 `task_id` 与异常类型名。本切片没有访问日志中间件；宿主若添加请求日志，不得记录请求体、header 或 assertion。
+- 没有 payload tracing：敏感记忆的 payload tracing 需要单独授权、短期 TTL 与加密存储，本切片未提供。
+
+## 10. 本地验证
+
+```bash
+uv run pytest tests/memory --no-cov -q
+uv run pytest tests/memory/manual/test_multinode_tombstone.py --no-cov -q
+```
+
+测试基座通过 `deploy/compose/compose.yml` 启动 PostgreSQL 16，创建 `memory_migrator` 与 `memory_app` 角色，用 `python -m migrations._runner --domain memory --phase expand` 应用 `migrations/memory`，并以 `memory_app` 连接使 RLS 生效；多进程测试用两个独立进程访问同一 PostgreSQL。以上命令是验收入口，实际结果以当次输出为准。
+
+## 11. 文档影响分析
+
+- README：已改。"当前能力"新增记忆域条目；本地开发节说明记忆域测试自动创建角色并应用迁移。
+- CHANGELOG：已改。Unreleased 的"新增"增加手工记忆纵切条目。
+- CONTRIBUTING：未改。现有分支、测试、文档同步与 PR 门禁已覆盖本切片。
+- SECURITY：未改。漏洞报告渠道与披露策略不变；记忆域的 RLS 与日志脱敏边界以本文为准。
+- 安装配置：未改。没有新依赖或启动参数；caller-scope 令牌验签复用 MCP 域的 `ARS_CALLER_SCOPE_HMAC_KEY`。`src/ars/api/__init__.py` 只挂载路由，容器通过 `build_services(MemoryServiceDependencies)` 注入 Postgres 会话工厂、时钟与可选端口，并默认装配 `KernelActorVerifier`。
+- API：已改。新增 15 个 `/api/v1` 端点与 `contracts/openapi/memory.yaml`；REST、Task 与 Problem Details 公共契约未改。
+- CLI：未改。没有新增 CLI，迁移仍通过通用 runner 执行。
+- examples：未改。本切片不新增示例目录、SDK 或 curl 样例。
+- migration：新增 `migrations/memory/0001_manual_memory.expand.sql`，只有 expand 阶段；`migrations/README.md` 的通用规则未改。
+- 设计文档：未改，不在本切片写边界。第 5.5 节已描述同一边界；`:consolidate`、自动抽取与向量检索未实现等差异以本文为准。
+
+## 12. UNCOVERED
+
+- Foundation 凭证与真实 client 身份：只验证网关签发的 HMAC caller-scope 令牌，`authenticated_client_id = caller_id`；OAuth、API key、client 级隔离与归因未覆盖。
+- payload tracing：未提供敏感记忆 payload tracing 的授权、TTL 与加密存储路径。
+- 向量/图派生清理：forget 只清理 memory schema 内的 item 并调用 `ExternalCleanupPort`；pgvector、派生图与知识库引用的清理未实现。
+- 真实外部 provider：默认 `NoExternalMemoryProvider` 返回 `not_required`；Mem0、Graphiti 等 provider 的删除确认与对账未验证。
+- 任务 crash 后 lease 过期回收在多进程下的实测：认领 SQL 允许接管过期 lease，但只在单进程后台任务中验证；多进程接管与旧 owner 迟到写回的 `StaleLease` 路径没有多进程测试。
+- CJK 分词：FTS 使用 `simple` 配置，没有 CJK 分词、词干或停用词处理。
+- 审计角色映射：设计 3.4 的 auditor 等角色与 `memory:admin` 的映射、ABAC 与 Foundation PEP 未实现。
+- 生产部署：持久 worker、周期对账调度、幂等记录清理、`retention_days` 自动过期、事件中继与 replay、MCP facade、多主机部署与人工 QA。
+- 导出内存峰值：export 在完整构建文档后才检查 1 MiB 上限，单个 item 的 revision 数无上限，导出占用的内存不受该上限约束。
