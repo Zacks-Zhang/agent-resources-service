@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import cast
 from uuid import UUID
 
 from ars.contracts.canonicalization import canonical_bytes
 from ars.domains.memory.application.unit_of_work import MemorySession, MemoryUnitOfWork
 from ars.domains.memory.application.views import ExportEntry, export_document
-from ars.domains.memory.domain.enums import ExternalCleanup, TaskKind, TaskStatus
+from ars.domains.memory.domain.enums import (
+    ExternalCleanup,
+    SpaceStatus,
+    TaskKind,
+    TaskStatus,
+)
 from ars.domains.memory.domain.events import memory_event
+from ars.domains.memory.domain.models import MemorySpace
 from ars.domains.memory.domain.ports import Clock, ExternalCleanupPort
 from ars.domains.memory.domain.scope import CallerScope
 from ars.domains.memory.domain.tasks import ExportArtifact, MemoryTask
@@ -47,10 +54,11 @@ def task_event(
     return memory_event(scope, task.space_id, "memory.task.updated", payload, occurred_at=now)
 
 
-async def _lock_task_space(tx: MemorySession, scope: CallerScope, space_id: str) -> None:
+async def _lock_task_space(tx: MemorySession, scope: CallerScope, space_id: str) -> MemorySpace:
     """task.updated 以 space 为聚合：追加事件前持聚合行锁，避免并发 MAX+1 分配冲突。"""
 
-    await tx.spaces.get_for_update(scope, space_id)
+    # 任务行受外键保护，其 space 必然存在。
+    return cast(MemorySpace, await tx.spaces.get_for_update(scope, space_id))
 
 
 def _limit_exceeded() -> _Outcome:
@@ -58,6 +66,22 @@ def _limit_exceeded() -> _Outcome:
         status=TaskStatus.FAILED,
         external_cleanup=ExternalCleanup.NOT_REQUIRED,
         error_code="export_limit_exceeded",
+    )
+
+
+def _finished(task: MemoryTask, outcome: _Outcome, now: datetime) -> MemoryTask:
+    return replace(
+        task,
+        status=outcome.status,
+        external_cleanup=outcome.external_cleanup,
+        result_ref=outcome.result_ref,
+        error_code=outcome.error_code,
+        finished_at=now,
+        updated_at=now,
+        lease_owner=None,
+        acquired_at=None,
+        lease_expires_at=None,
+        heartbeat_at=None,
     )
 
 
@@ -144,21 +168,17 @@ class TaskRunner:
         """按 (owner, lease_epoch, fencing_epoch) 条件写回；租约失配抛 StaleLease。"""
 
         now = self._clock.now()
-        finished = replace(
-            task,
-            status=outcome.status,
-            external_cleanup=outcome.external_cleanup,
-            result_ref=outcome.result_ref,
-            error_code=outcome.error_code,
-            finished_at=now,
-            updated_at=now,
-            lease_owner=None,
-            acquired_at=None,
-            lease_expires_at=None,
-            heartbeat_at=None,
-        )
+        finished = _finished(task, outcome, now)
         async with self._uow(scope) as tx:
-            await _lock_task_space(tx, scope, task.space_id)
+            space = await _lock_task_space(tx, scope, task.space_id)
+            if outcome.artifact is not None and space.status is not SpaceStatus.ACTIVE:
+                # 读取 items 与写入产物之间空间可能已被遗忘：持锁复核后不得落地含正文的产物。
+                outcome = _Outcome(
+                    status=TaskStatus.FAILED,
+                    external_cleanup=outcome.external_cleanup,
+                    error_code="space_not_active",
+                )
+                finished = _finished(task, outcome, now)
             if outcome.artifact is not None:
                 await tx.exports.insert(outcome.artifact)
             await tx.tasks.finish(scope, finished, owner=owner)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from typing import Any, cast
 from uuid import UUID
@@ -13,9 +14,9 @@ from memory.manual.support import (
     CALLER_A,
     NOW,
     ActorSpec,
-    ItemSeed,
     LoopRunner,
     MemoryStack,
+    StaticClock,
     actor_principal,
     api_headers,
     build_api_harness,
@@ -23,8 +24,6 @@ from memory.manual.support import (
     db,
     make_identity,
     read_events,
-    seed_items,
-    with_scope_ref,
 )
 from sqlalchemy import text
 
@@ -36,6 +35,7 @@ from ars.domains.memory.application.item_commands import (
     ProvenanceSpec,
     RevisionResolve,
 )
+from ars.domains.memory.application.task_execution import TaskRunner
 from ars.domains.memory.application.unit_of_work import AcceptedTask, CommandResult
 from ars.domains.memory.domain import (
     ActorKind,
@@ -55,6 +55,7 @@ from ars.domains.memory.domain.errors import (
     SpaceNotActive,
     TaskNotFound,
 )
+from ars.domains.memory.infrastructure import PostgresMemoryUnitOfWork
 
 pytestmark = pytest.mark.asyncio
 pytest_plugins = ["memory.manual.support"]
@@ -399,6 +400,15 @@ async def test_f9_resolve_rejected_on_forgotten_item_is_not_found(stack: MemoryS
     assert history[-1]["change_type"] == "forget"
 
 
+async def _space_item_count(stack: MemoryStack, space_id: str) -> int:
+    async with db(stack).admin_engine.connect() as connection:
+        value = await connection.scalar(
+            text("SELECT count(*) FROM memory.memory_items WHERE space_id = :space_id"),
+            {"space_id": space_id},
+        )
+    return int(value or 0)
+
+
 async def test_provenance_episode_in_other_space_is_rejected_for_actor(
     stack: MemoryStack,
 ) -> None:
@@ -407,6 +417,7 @@ async def test_provenance_episode_in_other_space_is_rejected_for_actor(
     await stack.services.spaces.create(
         owner, space_id="space-2", retention_days=None, idempotency_key="space-2"
     )
+    items_before = await _space_item_count(stack, "space-2")
     with pytest.raises(MemoryError):
         await stack.services.items.create(
             owner,
@@ -427,12 +438,7 @@ async def test_provenance_episode_in_other_space_is_rejected_for_actor(
             ),
             idempotency_key="item-2",
         )
-    assert await seed_items(
-        db(stack),
-        CALLER_A,
-        [ItemSeed(SPACE, "x", 1)],
-        scope_columns=with_scope_ref(make_identity()),
-    )
+    assert await _space_item_count(stack, "space-2") == items_before
 
 
 async def test_f9_actor_cannot_resolve_own_forgotten_item(stack: MemoryStack) -> None:
@@ -579,3 +585,130 @@ def test_forgotten_space_export_download_is_409_over_http(
         assert hidden.status_code == HTTPStatus.CONFLICT
         assert hidden.headers["content-type"].startswith("application/problem+json")
         assert hidden.json()["code"] == "export_not_ready"
+
+
+class _ForgettingExportRunner(TaskRunner):
+    """在产物已生成、写回之前的窗口遗忘空间，确定性复现 claim 与 forget 的交错。"""
+
+    def __init__(
+        self,
+        *,
+        forget: Callable[[], Awaitable[Any]],
+        clock: Any,
+        external: Any,
+        factory: Any,
+    ) -> None:
+        super().__init__(uow=PostgresMemoryUnitOfWork(factory), clock=clock, external=external)
+        self._forget = forget
+
+    async def _export_outcome(self, scope: Any, task: Any) -> Any:
+        await self._forget()
+        return await super()._export_outcome(scope, task)
+
+
+async def _space_artifact_count(stack: MemoryStack) -> int:
+    async with db(stack).admin_engine.connect() as connection:
+        value = await connection.scalar(
+            text("SELECT count(*) FROM memory.memory_export_artifacts WHERE space_id = :s"),
+            {"s": SPACE},
+        )
+    return int(value or 0)
+
+
+async def test_forget_between_export_claim_and_finish_fails_without_artifact(
+    stack: MemoryStack,
+) -> None:
+    principal = await caller_only_principal()
+    await _space(principal, stack)
+    await stack.services.items.create(principal, _item(), idempotency_key="item-1")
+    accepted = await stack.services.consolidation.export(
+        principal, space_id=SPACE, max_items=10, idempotency_key="export-1"
+    )
+
+    async def forget() -> Any:
+        return await stack.services.consolidation.forget(
+            principal, space_id=SPACE, reason="interleaved", idempotency_key="forget-x"
+        )
+
+    runner = _ForgettingExportRunner(
+        forget=forget, clock=stack.clock, external=stack.external, factory=db(stack).app_factory
+    )
+    done = await runner.run_once(CALLER_A, accepted.task.task_id, owner="worker")
+    assert done is not None
+    assert done.status is TaskStatus.FAILED
+    assert done.error_code == "space_not_active"
+    assert await _space_artifact_count(stack) == 0
+    with pytest.raises(ExportNotReady):
+        await stack.services.consolidation.export_artifact(principal, accepted.task.task_id)
+    task = await stack.services.consolidation.task(principal, accepted.task.task_id)
+    assert task is not None
+    assert task["status"] == "failed"
+    error = cast(dict[str, Any], task["error"])
+    assert error["code"] == "space_not_active"
+
+
+def test_forget_between_export_claim_and_finish_is_409_over_http(
+    memory_postgres: MemoryPostgres,
+) -> None:
+    harness = build_api_harness(memory_postgres)
+    admin = api_headers()
+    runner = LoopRunner()
+    try:
+        with harness.client:
+            assert (
+                harness.client.post(
+                    "/api/v1/callers/caller-a/memory-spaces",
+                    headers={**admin, "Idempotency-Key": "space-1"},
+                    json={"space_id": SPACE, "retention_days": None},
+                ).status_code
+                == HTTPStatus.CREATED
+            )
+            assert (
+                harness.client.post(
+                    "/api/v1/callers/caller-a/memory-items",
+                    headers={**admin, "Idempotency-Key": "item-1"},
+                    json={
+                        "space_id": SPACE,
+                        "kind": "semantic",
+                        "content": "交错导出",
+                        "valid_from": "2026-12-05T12:00:00Z",
+                        "valid_until": None,
+                        "importance": 1,
+                        "provenance": [],
+                    },
+                ).status_code
+                == HTTPStatus.CREATED
+            )
+            accepted = harness.client.post(
+                f"/api/v1/callers/caller-a/memory-spaces/{SPACE}:export",
+                headers={**admin, "Idempotency-Key": "export-1"},
+                json={"max_items": 10},
+            )
+            assert accepted.status_code == HTTPStatus.ACCEPTED
+            task_id = UUID(accepted.json()["task_id"])
+
+            async def interleave() -> Any:
+                principal = await caller_only_principal()
+
+                async def forget() -> Any:
+                    return await harness.services.consolidation.forget(
+                        principal, space_id=SPACE, reason="interleaved", idempotency_key="forget-x"
+                    )
+
+                forgetting = _ForgettingExportRunner(
+                    forget=forget,
+                    clock=StaticClock(),
+                    external=harness.external,
+                    factory=memory_postgres.app_factory,
+                )
+                return await forgetting.run_once(CALLER_A, task_id, owner="worker")
+
+            done = runner.run(interleave())
+            assert done is not None and done.error_code == "space_not_active"
+            download = f"/api/v1/callers/caller-a/memory/tasks/{task_id}/export"
+            response = harness.client.get(download, headers=admin)
+            assert response.status_code == HTTPStatus.CONFLICT
+            assert response.headers["content-type"].startswith("application/problem+json")
+            assert response.json()["code"] == "export_not_ready"
+    finally:
+        runner.close()
