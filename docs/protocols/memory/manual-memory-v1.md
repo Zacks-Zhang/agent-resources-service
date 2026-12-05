@@ -268,7 +268,7 @@ uv run pytest tests/memory/manual/test_multinode_tombstone.py --no-cov -q
 - CHANGELOG：已改。Unreleased 的"新增"增加手工记忆纵切条目。
 - CONTRIBUTING：未改。现有分支、测试、文档同步与 PR 门禁已覆盖本切片。
 - SECURITY：未改。漏洞报告渠道与披露策略不变；记忆域的 RLS 与日志脱敏边界以本文为准。
-- 安装配置：未改。没有新依赖或启动参数；caller-scope 令牌验签复用 MCP 域的 `ARS_CALLER_SCOPE_HMAC_KEY`。`src/ars/api/__init__.py` 只挂载路由，容器通过 `build_services(MemoryServiceDependencies)` 注入 Postgres 会话工厂、时钟与可选端口，并默认装配 `KernelActorVerifier`。
+- 安装配置：未改。没有新依赖或启动参数；caller-scope 令牌验签复用 MCP 域的 `ARS_CALLER_SCOPE_HMAC_KEY`。`src/ars/api/__init__.py` 只挂载路由，容器通过 `build_services(MemoryServiceDependencies)` 注入 Postgres 会话工厂、时钟与可选端口，并默认装配 `KernelActorVerifier`。D05 的写边界不含应用工厂 `src/ars/main.py`，因此本切片没有在 `create_app` 中调用 `build_services` 并写入 `app.state.memory_services`；在宿主完成该装配之前，所有记忆端点在真实服务中返回 503 `space_unavailable`（fail closed），只有测试装配会注入服务。该装配需要经理批准对应用工厂的最小改动（见 PR #17 描述与 UNCOVERED）。
 - API：已改。新增 15 个 `/api/v1` 端点与 `contracts/openapi/memory.yaml`；REST、Task 与 Problem Details 公共契约未改。
 - CLI：未改。没有新增 CLI，迁移仍通过通用 runner 执行。
 - examples：未改。本切片不新增示例目录、SDK 或 curl 样例。
@@ -286,3 +286,4 @@ uv run pytest tests/memory/manual/test_multinode_tombstone.py --no-cov -q
 - 审计角色映射：设计 3.4 的 auditor 等角色与 `memory:admin` 的映射、ABAC 与 Foundation PEP 未实现。
 - 生产部署：持久 worker、周期对账调度、幂等记录清理、`retention_days` 自动过期、事件中继与 replay、MCP facade、多主机部署与人工 QA。
 - 导出内存峰值：export 在完整构建文档后才检查 1 MiB 上限，单个 item 的 revision 数无上限，导出占用的内存不受该上限约束。
+- 应用工厂装配：D05 写边界不含 `src/ars/main.py`，真实服务尚未把 `build_services(MemoryServiceDependencies(...))` 写入 `app.state.memory_services`；装配前所有记忆端点返回 503 `space_unavailable`。需要的最小改动是在 `create_app` 中按部署配置构造会话工厂、调用 `build_services` 并设置 `app.state.memory_services`（caller-scope authenticator 由依赖项按 `ARS_CALLER_SCOPE_HMAC_KEY` 自动构造）。
