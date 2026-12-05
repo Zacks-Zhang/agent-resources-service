@@ -17,6 +17,7 @@ from knowledge.text.support import NOW
 from knowledge.text.test_upload import _put
 from sqlalchemy import text
 
+from ars.domains.knowledge.application import uploads as upload_module
 from ars.domains.knowledge.application.kb_commands import KnowledgeBaseCreate, RetrievalSettings
 from ars.domains.knowledge.application.uploads import UploadSessionCreate
 from ars.domains.knowledge.domain import IndexConfig, RetrievalMode
@@ -184,3 +185,31 @@ async def test_complete_upload_requires_an_active_knowledge_base(stack: Knowledg
         )
     with pytest.raises(KnowledgeBaseNotActive):
         await _complete(stack, principal, session_id, key="complete-inactive")
+
+
+async def test_complete_upload_idempotency_edge_paths(
+    stack: KnowledgeStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    principal = await caller_only_principal()
+    kb_id = await _kb(stack, principal)
+    first = (await _session(stack, principal, kb_id, key="upload-race-1")).body
+    second = (await _session(stack, principal, kb_id, key="upload-race-2")).body
+    first_id, second_id = (
+        UUID(str(first["upload_session_id"])),
+        UUID(str(second["upload_session_id"])),
+    )
+    for view in (first, second):
+        assert _put(view["upload"]["url"], DECLARED, "text/plain").status_code == HTTPStatus.OK
+    completed = await _complete(stack, principal, first_id, key="complete-race")
+    assert completed.status_code == HTTPStatus.CREATED
+    # 同键不同请求（另一个会话）在无锁预检阶段即冲突，不会读取对象存储。
+    with pytest.raises(IdempotencyConflict):
+        await _complete(stack, principal, second_id, key="complete-race")
+    # 预检之后、加锁之前被并发提交：加锁复核必须重放原响应，而不是再次执行命令。
+    monkeypatch.setattr(upload_module, "peek_idempotency", _no_peek)
+    late = await _complete(stack, principal, first_id, key="complete-race")
+    assert late.replayed is True and late.body == completed.body
+
+
+async def _no_peek(tx: Any, scope: Any, command: Any) -> None:
+    del tx, scope, command

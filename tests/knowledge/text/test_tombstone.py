@@ -233,6 +233,11 @@ def _kb_cleanup_status(api: ApiHarness, kb_id: str) -> str:
 async def test_deleting_knowledge_base_tombstones_every_document(api: ApiHarness) -> None:
     first = await _published(api, key="doc-1")
     second = await _published(api, kb_id=first["kb_id"], key="doc-2")
+    # 先单独删除一个文档（产生文档级清理任务），再删除知识库：两个任务都成功时知识库只收敛一次。
+    assert (
+        delete_document(api.client, first["document"]["document_id"]).status_code == HTTPStatus.OK
+    )
+    document_task_id = await _cleanup_task_id(api, first["document"]["document_id"])
     deleted = api.client.delete(
         f"{base()}/knowledge-bases/{first['kb_id']}",
         headers=api_headers(idempotency_key="delete-kb"),
@@ -247,10 +252,11 @@ async def test_deleting_knowledge_base_tombstones_every_document(api: ApiHarness
     rows = await query_rows(
         api.postgres,
         "SELECT task_id, cardinality(document_ids) FROM knowledge.knowledge_tasks "
-        "WHERE kind = 'cleanup'",
+        "WHERE kind = 'cleanup' ORDER BY created_at, task_id",
     )
-    assert len(rows) == 1 and rows[0][1] == DOCUMENT_COUNT
-    task_id = UUID(str(rows[0][0]))
+    # 一个文档级清理任务（1 个文档）与一个知识库级清理任务（全部文档）。
+    assert sorted(cardinality for (_, cardinality) in rows) == [1, DOCUMENT_COUNT]
+    task_id = next(UUID(str(task)) for task, cardinality in rows if cardinality == DOCUMENT_COUNT)
     # 清理失败：知识库聚合与文档一起进入 reconcile_required，并在重试成功后收敛为 confirmed。
     failing = KnowledgeWorker(
         uow=PostgresKnowledgeUnitOfWork(api.postgres.app_factory),
@@ -278,6 +284,16 @@ async def test_deleting_knowledge_base_tombstones_every_document(api: ApiHarness
             "confirmed",
         )
     assert _kb_cleanup_status(api, first["kb_id"]) == "confirmed"
+    # 知识库已收敛后再执行文档级清理任务：不重复改写知识库，也不重复发收敛事件。
+    late = await run_worker(api, document_task_id, owner="cleanup-document-late")
+    assert late is not None and late.status.value == "succeeded"
+    assert _kb_cleanup_status(api, first["kb_id"]) == "confirmed"
+    kb_events = [
+        e["event_type"]
+        for e in await read_events(api.postgres)
+        if e["aggregate_id"] == f"kb:{first['kb_id']}"
+    ]
+    assert kb_events.count("knowledge.kb.cleanup_confirmed") == 1
     assert await query_rows(api.postgres, "SELECT count(*) FROM knowledge.chunks") == [(0,)]
     response = query(api.client, [first["kb_id"]], NEEDLE)
     expect_problem(response, HTTPStatus.NOT_FOUND, "knowledge_base_not_found")
