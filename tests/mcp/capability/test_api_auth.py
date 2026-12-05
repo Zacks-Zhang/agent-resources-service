@@ -256,6 +256,8 @@ def test_environment_key_is_used_when_configured(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("ARS_CALLER_SCOPE_HMAC_KEY", KEY.decode())
     app = FastAPI()
     app.include_router(router)
-    response = TestClient(app).get(HEAD_PATH, headers={SCOPE_HEADER: token()})
+    # 环境变量回退路径使用真实时钟，令牌时效必须与该时钟同源。
+    expires_at = datetime.now(UTC) + timedelta(hours=1)
+    response = TestClient(app).get(HEAD_PATH, headers={SCOPE_HEADER: token(expires_at=expires_at)})
     assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
     assert response.json()["error"]["code"] == "control_plane_unavailable"
