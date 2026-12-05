@@ -25,6 +25,7 @@ from ars.domains.knowledge.domain.errors import (
     IdempotencyConflict,
     KnowledgeBaseNotActive,
     ObjectTooLarge,
+    ObjectUnavailable,
     UploadMismatch,
     UploadSessionNotFound,
     UploadSessionNotOpen,
@@ -131,6 +132,15 @@ async def test_complete_upload_paths(stack: KnowledgeStack) -> None:
     assert completed.body["source_kind"] == "upload"
     replay = await _complete(stack, principal, session_id, key="complete-1")
     assert replay.replayed is True and replay.body == completed.body
+    # 已成功的完成请求重放不得依赖对象存储：即使存储不可达也必须返回原 201，而不是 503。
+    unreachable = type(stack.services.uploads)(
+        uow=stack.services.uploads._uow,
+        clock=stack.clock,
+        objects=FailingStore(get_error=ObjectUnavailable("down")),
+        url_ttl_seconds=EXPIRES_IN,
+    )
+    replay_offline = await unreachable.complete(principal, session_id, idempotency_key="complete-1")
+    assert replay_offline.replayed is True and replay_offline.body == completed.body
     stack.clock.advance(EXPIRED)
     with pytest.raises(UploadSessionNotOpen):
         await _complete(stack, principal, session_id, key="complete-2")

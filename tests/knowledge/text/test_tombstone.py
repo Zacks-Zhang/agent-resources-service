@@ -30,6 +30,7 @@ from knowledge.text.worker_steps import run_worker
 from ars.domains.knowledge.application.ingestion import KnowledgeWorker
 from ars.domains.knowledge.domain import ObjectUnavailable
 from ars.domains.knowledge.domain.ports import ObjectStore, StoredObject
+from ars.domains.knowledge.domain.tasks import MAX_BASIS_POINTS
 from ars.domains.knowledge.infrastructure import PostgresKnowledgeUnitOfWork
 
 pytestmark = pytest.mark.asyncio
@@ -222,6 +223,13 @@ async def test_cleanup_failure_requires_reconcile_until_retry(api: ApiHarness) -
     await _assert_invisible(api, seeded)
 
 
+def _kb_cleanup_status(api: ApiHarness, kb_id: str) -> str:
+    response = api.client.get(f"{base()}/knowledge-bases/{kb_id}", headers=api_headers())
+    assert response.status_code == HTTPStatus.OK, response.text
+    status: str = response.json()["cleanup_status"]
+    return status
+
+
 async def test_deleting_knowledge_base_tombstones_every_document(api: ApiHarness) -> None:
     first = await _published(api, key="doc-1")
     second = await _published(api, kb_id=first["kb_id"], key="doc-2")
@@ -243,13 +251,33 @@ async def test_deleting_knowledge_base_tombstones_every_document(api: ApiHarness
     )
     assert len(rows) == 1 and rows[0][1] == DOCUMENT_COUNT
     task_id = UUID(str(rows[0][0]))
-    result = await run_worker(api, task_id, owner="cleanup-kb")
+    # 清理失败：知识库聚合与文档一起进入 reconcile_required，并在重试成功后收敛为 confirmed。
+    failing = KnowledgeWorker(
+        uow=PostgresKnowledgeUnitOfWork(api.postgres.app_factory),
+        clock=api.clock,
+        objects=FailingDeleteStore(object_store(api.postgres)),
+    )
+    failed = await failing.run_once(CALLER_A, task_id, owner="cleanup-kb-failing")
+    assert failed is not None and failed.status.value == "failed"
+    assert _kb_cleanup_status(api, first["kb_id"]) == "reconcile_required"
+    assert "knowledge.kb.cleanup_reconcile_required" in [
+        e["event_type"] for e in await read_events(api.postgres)
+    ]
+    retried = api.client.post(
+        f"{base()}/knowledge/tasks/{task_id}:retry",
+        headers=api_headers(idempotency_key="retry-cleanup-kb"),
+    )
+    retry = accepted_task(retried)
+    result = await run_worker(api, retry["task_id"], owner="cleanup-kb")
     assert result is not None and result.status.value == "succeeded"
+    # 清理任务只有 index/publish 两个阶段：成功时进度必须是 10000，而不是 5000。
+    assert result.basis_points == MAX_BASIS_POINTS
     for seeded in (first, second):
         assert (await _document_state(api, seeded["document"]["document_id"]))[:2] == (
             "deleted",
             "confirmed",
         )
+    assert _kb_cleanup_status(api, first["kb_id"]) == "confirmed"
     assert await query_rows(api.postgres, "SELECT count(*) FROM knowledge.chunks") == [(0,)]
     response = query(api.client, [first["kb_id"]], NEEDLE)
     expect_problem(response, HTTPStatus.NOT_FOUND, "knowledge_base_not_found")

@@ -23,12 +23,6 @@ from .scope import CallerScope
 INGEST_STAGES = (StageName.PARSE, StageName.CHUNK, StageName.INDEX, StageName.PUBLISH)
 CLEANUP_STAGES = (StageName.INDEX, StageName.PUBLISH)
 MAX_BASIS_POINTS = 10_000
-STAGE_WEIGHT = {
-    StageName.PARSE: 2500,
-    StageName.CHUNK: 2500,
-    StageName.INDEX: 2500,
-    StageName.PUBLISH: 2500,
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,9 +147,9 @@ class KnowledgeTask:
         stages = tuple(
             stage if existing.name is stage.name else existing for existing in self.stages
         )
-        done = sum(
-            STAGE_WEIGHT[item.name] for item in stages if item.status is StageStatus.SUCCEEDED
-        )
+        succeeded = sum(1 for item in stages if item.status is StageStatus.SUCCEEDED)
+        # 每个任务按自身阶段数均分进度：摄入四阶段各 2500，清理两阶段各 5000，成功即 10000。
+        done = MAX_BASIS_POINTS * succeeded // len(stages)
         return replace_stages(self, stages=stages, basis_points=done)
 
     def progress_mapping(self) -> dict[str, object]:

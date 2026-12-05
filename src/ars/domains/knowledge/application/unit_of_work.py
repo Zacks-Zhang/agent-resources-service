@@ -158,6 +158,29 @@ def ensure_idempotency_key(idempotency_key: str | None) -> str:
     return idempotency_key
 
 
+async def peek_idempotency(
+    tx: KnowledgeSession, scope: CallerScope, command: IdempotentCommand
+) -> CommandResult | None:
+    """无锁预检幂等记录：让已完成命令的重放不必再次触碰对象存储等外部资源。
+
+    预检只是优化，不是正确性来源：执行路径仍必须经 open_idempotency 的加锁读取。
+    """
+
+    key = ensure_idempotency_key(command.idempotency_key)
+    request_hash = digest({"operation": command.operation, "request": command.request})
+    stored = await tx.idempotency.get(
+        scope,
+        operation=command.operation,
+        idempotency_key=key,
+        principal_digest=command.principal_digest,
+    )
+    if stored is None:
+        return None
+    if stored.request_hash != request_hash:
+        raise IdempotencyConflict()
+    return CommandResult(status_code=stored.status_code, body=stored.body, replayed=True)
+
+
 async def open_idempotency(
     tx: KnowledgeSession, scope: CallerScope, command: IdempotentCommand
 ) -> CommandResult | IdempotencySlot:

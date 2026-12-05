@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from ars.domains.knowledge.application.cleanup import CleanupRunner
+from ars.domains.knowledge.application.cleanup import CleanupRunner, FailureHook
 from ars.domains.knowledge.application.tasks import task_event
 from ars.domains.knowledge.application.unit_of_work import KnowledgeSession, KnowledgeUnitOfWork
 from ars.domains.knowledge.application.worker_support import (
@@ -255,7 +255,13 @@ class KnowledgeWorker:
         return True
 
     async def _fail(
-        self, scope: CallerScope, claimed: KnowledgeTask, owner: str, failure: Failure
+        self,
+        scope: CallerScope,
+        claimed: KnowledgeTask,
+        owner: str,
+        failure: Failure,
+        *,
+        hook: FailureHook | None = None,
     ) -> KnowledgeTask:
         """任何阶段失败：对应 stage failed、failed_documents 与 task.failed 事件同事务落库。"""
 
@@ -278,6 +284,8 @@ class KnowledgeWorker:
             )
             await tx.tasks.save(scope, failed, owner=owner)
             await tx.events.append(task_event(scope, failed, now))
+            if hook is not None:
+                await hook(tx)
         return failed
 
     @staticmethod

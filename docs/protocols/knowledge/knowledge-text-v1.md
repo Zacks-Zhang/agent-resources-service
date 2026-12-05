@@ -140,6 +140,7 @@
 - 预签名 URL 为 SigV4 path-style PUT，`X-Amz-Expires=600`，`SignedHeaders=host`，只对该 key 与 PUT 方法有效。会话 `expires_at = now + 15 分钟`；会话 completed/cancelled 或过期后不能再次 complete。
 - `complete_upload` 在事务外读取对象：大小必须等于声明、SHA-256 必须等于声明 digest、`Content-Type` 必须等于声明 mime，任一不符 → 422 `upload_mismatch`（`extensions` 指出 size/digest/mime 哪一项不符）。随后在事务内 `FOR UPDATE` 锁定会话并要求仍为 open 且未过期，再标记 completed、创建文档与 version 1。
 - 跨 caller 的会话在 RLS 下不可见，与不存在同样返回 404 `upload_session_not_found`。
+- 幂等重放：`complete_upload` 先无锁预检幂等记录，已成功的完成请求重放时不再读取对象存储，直接返回原 201；执行路径仍在事务内加锁复核幂等记录。
 - 文本创建的原文同样写入对象存储；事务失败时尽力删除已写入的对象。
 
 ## 5. 摄入任务与 fencing
@@ -155,13 +156,14 @@ stages: parse -> chunk -> index -> publish   (basis points 2500 / 5000 / 7500 / 
 - 认领在独立事务执行：`UPDATE ... WHERE status='queued' OR (status='running' AND lease_expires_at <= now)`，`attempt+1`、`lease_epoch+1`、`fencing_epoch+1`、lease 60 秒。lease 过期的 running 任务可被接管。
 - `run_once(scope, task_id, owner)`：claim → 事务外读取原文并以 IndexRevision 配置解析切分（UTF-8 严格解码失败 → failed `document_encoding_unsupported`；对象读取失败 → failed `object_unavailable`）→ 事务内 `FOR UPDATE` 锁任务行并校验 owner/lease_epoch/fencing_epoch，写入 parse/chunk 阶段与 `version.parse_status=parsed`，index 阶段以 `INSERT ... ON CONFLICT (version_id, index_revision, chunk_digest) DO NOTHING` 只补未完成 chunk → 事务内 `FOR UPDATE` 锁知识库行，再次校验任务 lease/fencing 后发布指针 → 任务 succeeded，事件 `knowledge.task.succeeded` 与 `knowledge.kb.index_published`。
 - 任何阶段失败：任务 failed（`error_code`、对应 stage failed、`failed_documents=[{document_id, error_code}]`），事件 `knowledge.task.failed`；parse 阶段失败时 `version.parse_status=failed`。
+- 阶段进度按任务自身阶段数均分：摄入四阶段各 2500，清理两阶段各 5000，任务成功即 10000 basis points。
 - 旧 worker fencing：所有进度、终态与指针写入都以 `(lease_owner, lease_epoch, fencing_epoch)` 为条件，影响行数不为 1 即抛 `stale_lease` 且零写入；lease 过期后被新 worker 接管时 `fencing_epoch` 已递增，旧 worker 不能发布指针或覆盖终态。
 - 发布规则：仅当 `kb.target_index_revision == task.index_revision` 时把 `published_index_revision` 切到该 revision、`kb.revision+1`、该 IndexRevision → published、原 published → superseded；target 已前进时任务仍成功但跳过指针（`result_ref` 标记 `published=false`）。
 
 ### 5.2 清理任务
 
 - 文档 DELETE 与知识库 DELETE 在命令事务内写 tombstone（`status=deleted`、`tombstoned_at`、`cleanup_status=pending`）、删除相关幂等副本、创建 cleanup 任务（`document_ids` 覆盖全部受影响文档）并写事件；提交后新查询立即排除。知识库没有任何文档时无对象可清理，`cleanup_status` 直接为 `confirmed` 且不创建任务。
-- cleanup 的 `run_once`：对每个文档，事务内删除其全部 chunk，事务外删除对象（`not_found` 视为成功）。成功 → `cleanup_status=confirmed` 与事件 `knowledge.document.cleanup_confirmed`；异常 → `cleanup_status=reconcile_required`、任务 failed `object_cleanup_failed`、事件 `knowledge.document.cleanup_reconcile_required`。retry 只接受 failed 任务并创建同 kind、同 document_ids 的新任务；同键重放返回同一新任务，`Location` 指向该新任务而不是被重试的旧任务。
+- cleanup 的 `run_once`：对每个文档，事务内删除其全部 chunk，事务外删除对象（`not_found` 视为成功）。成功 → `cleanup_status=confirmed` 与事件 `knowledge.document.cleanup_confirmed`；异常 → `cleanup_status=reconcile_required`、任务 failed `object_cleanup_failed`、事件 `knowledge.document.cleanup_reconcile_required`。retry 只接受 failed 任务并创建同 kind、同 document_ids 的新任务；同键重放返回同一新任务，`Location` 指向该新任务而不是被重试的旧任务。知识库聚合的 `cleanup_status` 随覆盖它的清理任务收敛：任务成功 → `confirmed`，失败 → `reconcile_required`（事件 `knowledge.kb.cleanup_confirmed` / `knowledge.kb.cleanup_reconcile_required`）。
 - 后台 404 不会恢复可见性：tombstone 只能由 retry 的清理任务推进 `cleanup_status`，不改变 `status`。
 
 ## 6. 检索
@@ -201,6 +203,7 @@ stages: parse -> chunk -> index -> publish   (basis points 2500 / 5000 / 7500 / 
 | `knowledge.document.created` / `version_created` | `document:{document_id}` | document_id、kb_id、version、source_kind |
 | `knowledge.document.deleted` | `document:{document_id}` | document_id、kb_id、revision、task_id |
 | `knowledge.document.cleanup_confirmed` / `cleanup_reconcile_required` | `document:{document_id}` | document_id、task_id |
+| `knowledge.kb.cleanup_confirmed` / `cleanup_reconcile_required` | `kb:{kb_id}` | kb_id、revision；知识库的 cleanup_status 随其清理任务收敛 |
 | `knowledge.task.queued` / `running` / `succeeded` / `failed` | `task:{task_id}` | task_id、kb_id、kind、status、attempt，failed 另加 error_code |
 
 ## 8. RLS 边界

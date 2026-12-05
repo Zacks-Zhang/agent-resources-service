@@ -17,6 +17,7 @@ from ars.domains.knowledge.application.unit_of_work import (
     CommandResult,
     KnowledgeUnitOfWork,
     open_idempotency,
+    peek_idempotency,
 )
 from ars.domains.knowledge.application.views import document_view, upload_session_view
 from ars.domains.knowledge.domain.enums import (
@@ -163,7 +164,17 @@ class UploadService:
 
         require_scopes(principal, KNOWLEDGE_SCOPE)
         scope = principal.caller
+        idempotent = idempotent_command(
+            principal,
+            operation="complete_upload",
+            idempotency_key=idempotency_key,
+            request={"upload_session_id": str(session_id)},
+        )
         async with self._uow(scope) as tx:
+            # 先预检幂等记录：已成功的完成请求重放时不再依赖对象存储的可达性与对象内容。
+            replayed = await peek_idempotency(tx, scope, idempotent)
+            if replayed is not None:
+                return replayed
             session = await tx.uploads.get(scope, session_id)
         if session is None:
             raise UploadSessionNotFound()
@@ -177,12 +188,6 @@ class UploadService:
         mismatches = _mismatches(stored.data, stored.content_type, session)
         if mismatches:
             raise UploadMismatch(details={"fields": mismatches})
-        idempotent = idempotent_command(
-            principal,
-            operation="complete_upload",
-            idempotency_key=idempotency_key,
-            request={"upload_session_id": str(session_id)},
-        )
         async with self._uow(scope) as tx:
             opened = await open_idempotency(tx, scope, idempotent)
             if isinstance(opened, CommandResult):
