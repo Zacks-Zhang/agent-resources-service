@@ -17,6 +17,25 @@ runner 镜像必须满足：
 
 本地复现 CI 的命令：`uv sync --locked && uv run ruff check . && uv run ruff format --check . && uv run ty check && uv run lint-imports && uv run python scripts/check_module_size.py src --max-lines 400 && uv run pytest && uv build`。
 
+### 1.1 注册 Actions runner（管理员一次性操作）
+
+当前仓库没有注册任何 runner，所有 job 会停留在 queued/waiting。注册步骤：
+
+1. 获取注册令牌：网页 `Settings → Actions → Runners → Create new Runner`（<https://git.midgar.top:10443/omni-agent/agent-resources-service/settings/actions/runners>），或 API `POST /api/v1/repos/omni-agent/agent-resources-service/actions/runners/registration-token`（需仓库管理权限）。令牌只放入 0600 文件，不写入脚本、日志或工单。
+2. 在 runner 主机安装 act_runner（二进制或 Docker，二进制见 <https://gitea.com/gitea/act_runner/releases>；Docker 镜像 `gitea/act_runner`）。主机需要 Docker CLI 与 compose 插件（记忆域测试用 `docker compose` 启动临时 PostgreSQL），并能访问 github.com 下载 action 与 Python 发行版（无法访问时由实例管理员配置 `[actions] DEFAULT_ACTIONS_URL`）。
+3. 注册并声明本仓库需要的标签。首次接入推荐 `host` 模式，便于直接使用主机的 Docker：
+
+   ```bash
+   act_runner register --no-interactive \
+     --instance https://git.midgar.top:10443 \
+     --token "$(cat /path/to/runner-registration.token)" \
+     --labels ubuntu-latest:host,ubuntu-24.04:host
+   ```
+
+   `ubuntu-latest` 供 `.gitea/workflows` 使用；`ubuntu-24.04` 供迁移前创建、尚未合并最新 `main` 的分支自带的 `.github/workflows/ci.yml` 使用（见第 7 节）。
+4. 启动 runner：`act_runner daemon`（Docker 方式见 act_runner 文档）。在 `Settings → Actions → Runners` 确认状态为在线且标签包含上述两项。
+5. 在 PR 的 Actions 页面重跑排队中的运行，核对 `CI / check (pull_request)` 变为 success。
+
 ## 2. 触发与门禁分类
 
 | 工作流 | 文件 | 触发 | 门禁属性 | 超时 |
