@@ -109,7 +109,7 @@ uv run mutmut results
 
 ## 贡献
 
-贡献流程、分支约定和验证要求见 [CONTRIBUTING.md](CONTRIBUTING.md)，用户可见变化记录见 [CHANGELOG.md](CHANGELOG.md)。
+贡献流程、分支约定和验证要求见 [CONTRIBUTING.md](CONTRIBUTING.md)，用户可见变化记录见 [CHANGELOG.md](CHANGELOG.md)。Pull Request 在自托管 Gitea 上提交并走 分支 → PR → CI 必需检查 → AI Review 建议信号 → 非作者复核 → squash merge，runner、Secrets 与分支保护见 [Gitea Actions 运维说明](docs/operations/gitea-actions.md)；GitHub 仓库 <https://github.com/Zacks-Zhang/agent-resources-service> 为过渡期只读的历史镜像。
 
 ## 安全
 

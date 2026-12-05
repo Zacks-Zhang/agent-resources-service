@@ -4,6 +4,7 @@
 
 ### 变更
 
+- 代码托管与 CI 迁移到自托管 Gitea：在 Gitea 上建立与 GitHub 等价的 PR 流程（必需检查 CI → AI Review 建议信号 → 非作者复核 → squash merge），新增 `.gitea/` 工作流、PR/Issue 模板与运维文档；GitHub 仓库在过渡期只读，作为历史与审计来源。
 - MCP 能力视图控制面返工：读取路径按加载行重算 snapshot/AliasMap/overlay digest 并校验 overlay 完整性，任何不匹配 fail closed；发布事务在 head 锁内重算 digest、验签、复核 AliasMap 唯一键与 migration，并要求签名 key 仍为 ACTIVE；发布在同一事务写入 `mcp.capability_view_events` outbox（kernel.events 语义、连续 aggregate_seq）；刷新 expected base 只比较 snapshot revision，仅 overlay 前进不再返回 409；迁移记录只在 locator 改变或绑定替换时按 mapping 身份配对，新增能力不记录，多能力 binding 逐条记录，审批证据未提供时留空。
 - 运行环境统一为 Python 3.12，应用包迁移为 `ars`，启动入口改为 `ars.main:app`。
 - 增加分支覆盖率、Ruff 复杂度与函数规模、模块大小、类型、依赖方向、Gherkin 和夜间变异测试门禁。
