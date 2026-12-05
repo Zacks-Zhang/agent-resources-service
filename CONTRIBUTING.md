@@ -31,6 +31,8 @@ npm run dev
 
 真实 Web 会话必须经 Foundation OIDC SSO 与同源 ARS BFF 建立；本地 Vite 不提供可冒充生产的身份或权限。
 
+CI 固定使用 uv `0.9.8`（见 `.gitea/workflows`），升级 uv 时在同一 PR 修改 `ci.yml` 与 `quality-nightly.yml` 中的 `version:` 并重新执行 `uv sync --locked`。
+
 提交前按变更范围执行并如实记录验证结果：
 
 ```bash

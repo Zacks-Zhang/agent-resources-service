@@ -8,33 +8,73 @@
 
 仓库 Settings → Actions 必须处于开启状态。三个工作流统一声明 `runs-on: ubuntu-latest`，该标签不是 Gitea 内置值，必须由注册到本仓库（或所属用户/组织）的 runner 显式提供，否则 job 会一直等待。
 
-runner 镜像必须满足：
+runner 镜像必须满足（构建方法见第 1.2 节）：
 
-- Linux/glibc 环境（建议 Ubuntu 24.04 等价镜像）。CI 第一步会校验 `os.pidfd_open` 与 `os.memfd_create`，musl/Alpine 或非 Linux 环境直接失败。
+- Linux/glibc 环境（建议 Ubuntu 24.04 等价镜像）。CI 的 fd API 校验步骤会检查 `os.pidfd_open` 与 `os.memfd_create`，musl/Alpine 或非 Linux 环境直接失败。
+- 预装 CPython 3.12.12（tool cache 或 `/opt/python-seed`）。`actions/setup-python@v5` 在 tool cache 未命中时按 OS 清单下载，自托管镜像的 OS 版本通常不在清单内（首轮在 Ubuntu 26.04 镜像上失败）；预检步骤会先播种、仍缺失时给出明确错误。
 - Docker CLI、compose 插件以及可访问的守护进程。`tests/memory/manual/runtime.py` 通过 `docker compose` 启动临时 PostgreSQL。
-- 可访问 `github.com`。`actions/checkout`、`actions/setup-python`、`astral-sh/setup-uv` 由 runner 从默认下载源 github.com 获取；`actions/setup-python` 另需从 github.com 的 python-versions 发布页下载 CPython 3.12.12。若 runner 位于受限网络，需在 runner 配置中改为可达的镜像源，或预置 Python。
+- 可访问 `github.com`。`actions/checkout`、`actions/setup-python`、`astral-sh/setup-uv` 以及 AI Review 的 `the-pr-agent/pr-agent` 由 runner 从默认下载源 github.com 获取；若 runner 位于受限网络，需由实例管理员设置 `[actions] DEFAULT_ACTIONS_URL` 指向可达镜像。
+- uv 固定为 `0.9.8`：精确版本不再调用 GitHub API（匿名调用会触发限流），但发布包仍需从 `github.com/astral-sh/uv/releases` 下载。Python 来自镜像预装，`setup-python` 在 tool cache 命中时不联网。
 - 可访问所配置的模型服务端点（AI Review 使用）。
 
 本地复现 CI 的命令：`uv sync --locked && uv run ruff check . && uv run ruff format --check . && uv run ty check && uv run lint-imports && uv run python scripts/check_module_size.py src --max-lines 400 && uv run pytest && uv build`。
 
 ### 1.1 注册 Actions runner（管理员一次性操作）
 
-当前仓库没有注册任何 runner，所有 job 会停留在 queued/waiting。注册步骤：
+当前部署为 docker 模式：runner 宿主运行 act_runner，job 在任务镜像中执行，标签决定使用哪个镜像。步骤：
 
-1. 获取注册令牌：网页 `Settings → Actions → Runners → Create new Runner`（<https://git.midgar.top:10443/omni-agent/agent-resources-service/settings/actions/runners>），或 API `POST /api/v1/repos/omni-agent/agent-resources-service/actions/runners/registration-token`（需仓库管理权限）。令牌只放入 0600 文件，不写入脚本、日志或工单。
-2. 在 runner 主机安装 act_runner（二进制或 Docker，二进制见 <https://gitea.com/gitea/act_runner/releases>；Docker 镜像 `gitea/act_runner`）。主机需要 Docker CLI 与 compose 插件（记忆域测试用 `docker compose` 启动临时 PostgreSQL），并能访问 github.com 下载 action 与 Python 发行版（无法访问时由实例管理员配置 `[actions] DEFAULT_ACTIONS_URL`）。
-3. 注册并声明本仓库需要的标签。首次接入推荐 `host` 模式，便于直接使用主机的 Docker：
+1. 获取注册令牌：网页 `Settings → Actions → Runners → Create new Runner`（<https://git.midgar.top:10443/omni-agent/agent-resources-service/settings/actions/runners>），或 API `POST /api/v1/repos/omni-agent/agent-resources-service/actions/runners/registration-token`（已实测返回 200；GET 为 404）。令牌只放入 0600 文件，不写入脚本、日志或工单。
+2. 安装 act_runner（二进制或 Docker，见 <https://gitea.com/gitea/act_runner/releases>）。
+3. 注册时用 `docker://` 标签把两个标签映射到第 1.2 节构建的镜像：
 
    ```bash
    act_runner register --no-interactive \
      --instance https://git.midgar.top:10443 \
      --token "$(cat /path/to/runner-registration.token)" \
-     --labels ubuntu-latest:host,ubuntu-24.04:host
+     --labels ubuntu-latest:docker://local/gitea-runner-ubuntu:latest,ubuntu-24.04:docker://local/gitea-runner-ubuntu:latest
    ```
 
-   `ubuntu-latest` 供 `.gitea/workflows` 使用；`ubuntu-24.04` 供迁移前创建、尚未合并最新 `main` 的分支自带的 `.github/workflows/ci.yml` 使用（见第 7 节）。
+   `ubuntu-latest` 供 `.gitea/workflows` 使用；`ubuntu-24.04` 供迁移前创建、尚未合并最新 `main` 的分支自带的 `.github/workflows/ci.yml` 使用（见第 7 节）。Gitea 的 runner API 只能切换 `disabled`，不能修改标签；需要改标签时删除旧 runner 后重新注册。
+
 4. 启动 runner：`act_runner daemon`（Docker 方式见 act_runner 文档）。在 `Settings → Actions → Runners` 确认状态为在线且标签包含上述两项。
-5. 在 PR 的 Actions 页面重跑排队中的运行，核对 `CI / check (pull_request)` 变为 success。
+5. 在 PR 的 Actions 页面重跑排队中的运行，核对 `CI / check (pull_request)` 变为 success。runner 并发为 1 时排队属正常，不要反复重跑。
+
+### 1.2 runner 镜像要求与最小 Dockerfile（由用户构建）
+
+首轮运行暴露两个与镜像相关的问题：`actions/setup-python@v5` 在 tool cache 未命中时按 OS 清单下载，清单没有 Ubuntu 26.04；`astral-sh/setup-uv@v5` 默认解析 latest，会调用 GitHub API 并受匿名限流。工作流的处理：
+
+- 在 `setup-python` 之前预检 `${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python/3.12.12/x64`（目录存在、同级有 `x64.complete` 标记、含 `bin/python3`）。缺失时先尝试从镜像内的 `/opt/python-seed/Python/3.12.12/x64` 复制到 tool cache（docker 模式下 act 会把命名卷 `act-toolcache` 挂到 `/opt/hostedtoolcache`，可能遮盖镜像内容，播种可避免依赖卷的复制行为）；仍缺失则 job 以明确的 `::error::` 失败并指向本节。命中时 `setup-python` 只把它加入 PATH，不访问网络。GitHub 托管 runner（`GITHUB_SERVER_URL=https://github.com`）跳过该预检。
+- `setup-uv` 固定 `version: "0.9.8"`（与生成当前 `uv.lock` 的 uv 版本一致），精确版本不再调用 GitHub API；v5 没有镜像源参数，uv 发布包仍从 `github.com/astral-sh/uv/releases` 下载（属于 release 下载，不计入 API 限流）。v5 的 `github-token` 默认是 `github.token`，会把 Gitea 的 job token 发往 github.com，因此显式设置为空。
+
+镜像要求：Ubuntu 24.04 等价的 glibc 环境；Node.js 20（`actions/checkout@v4`、`actions/setup-python@v5`、`astral-sh/setup-uv@v5` 以 node20 运行）；在 `/opt/python-seed` 预装 CPython 3.12.12；`git`、`curl`、Docker CLI 与 compose 插件；环境变量 `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`。最小 Dockerfile 片段（在 runner 主机构建为 `local/gitea-runner-ubuntu:latest` 并重启 runner）：
+
+```dockerfile
+FROM ubuntu:24.04
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl git docker.io docker-compose-v2 \
+ && rm -rf /var/lib/apt/lists/*
+ENV RUNNER_TOOL_CACHE=/opt/hostedtoolcache
+ARG NODE_VERSION=20.20.2
+RUN set -eux; \
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" -o /tmp/node.tar.gz; \
+    tar -xzf /tmp/node.tar.gz -C /usr/local --strip-components=1; \
+    node --version
+ARG PYTHON_VERSION=3.12.12
+ARG PYTHON_ASSET_TAG=3.12.12-18393146713
+RUN set -eux; \
+    work="$(mktemp -d)"; \
+    curl -fsSL "https://github.com/actions/python-versions/releases/download/${PYTHON_ASSET_TAG}/python-${PYTHON_VERSION}-linux-24.04-x64.tar.gz" -o "$work/python.tar.gz"; \
+    mkdir -p "$work/src"; \
+    tar -xzf "$work/python.tar.gz" -C "$work/src"; \
+    cd "$work/src"; \
+    AGENT_TOOLSDIRECTORY=/opt/python-seed LD_LIBRARY_PATH="$work/src/lib" bash ./setup.sh; \
+    test -f "/opt/python-seed/Python/${PYTHON_VERSION}/x64.complete"; \
+    /opt/python-seed/Python/${PYTHON_VERSION}/x64/bin/python3 -c 'import bz2, ctypes, lzma, os, platform, sqlite3, ssl; assert platform.python_version() == "3.12.12"; assert callable(getattr(os, "pidfd_open", None)); assert callable(getattr(os, "memfd_create", None))'
+```
+
+说明：压缩包自带的 `setup.sh` 与 `actions/setup-python` 的安装逻辑相同（写入指定目录、创建 `python`/`python312` 符号链接与 `x64.complete` 标记，并升级 pip，因此构建镜像时需访问 github.com、nodejs.org 与 PyPI）。`PYTHON_ASSET_TAG` 是 python-versions 的实际发布标签（含构建号），升级补丁版本时在 versions-manifest.json 中查出新标签一并更新。
+
+升级 uv 时，在同一 PR 中修改 `.gitea/workflows/ci.yml` 与 `quality-nightly.yml` 的 `version:` 并重新验证 `uv sync --locked`；升级 Python 补丁版本时同步修改预检路径、`python-version` 与镜像。
 
 ## 2. 触发与门禁分类
 
@@ -50,7 +90,7 @@ CI 执行 Ruff 静态检查与格式检查、`ty` 类型检查、import-linter�
 
 ## 3. Secrets 与 Variables
 
-CI 与 Quality Nightly 不使用任何仓库 Secret 或 Variable。AI Review 使用下列配置，位置均为仓库 Settings → Actions 下的 Secrets / Variables 页面（owner 级同名配置可作为回退）。
+CI 与 Quality Nightly 不使用任何仓库 Secret 或 Variable。AI Review 使用下列配置，位置均为仓库 Settings → Actions → Secrets / Variables。Secrets 必须创建在本仓库（仓库级）：首轮运行时仓库级 Secrets 为空，AI Review 日志显示 `HAS_OPENAI_API_KEY: false` 并跳过；在其他位置设置不会注入本仓库的运行。设置后可用 `GET /api/v1/repos/omni-agent/agent-resources-service/actions/secrets` 核对名称出现在仓库级列表（API 只返回名称）。
 
 ### 3.1 Secrets
 
@@ -105,7 +145,9 @@ CI 与 Quality Nightly 不使用任何仓库 Secret 或 Variable。AI Review 使
 | 事件 | push 到 `main`；pull_request | 相同 | Gitea pull_request 默认 types 为 opened/reopened/synchronized |
 | permissions | `contents: read` | 相同（声明保留） | Gitea 不做 GitHub 式细粒度强制，job token 实际权限以目标版本为准 |
 | runs-on | `ubuntu-24.04` | `ubuntu-latest` | 由 runner 标签决定实际镜像，需满足第 1 节前提 |
-| 步骤 | checkout / setup-python / setup-uv / fd API 校验 / sync / ruff / ty / lint-imports / 模块大小 / pytest / build | 逐行相同 | — |
+| 步骤 | checkout / setup-python / setup-uv / fd API 校验 / sync / ruff / ty / lint-imports / 模块大小 / pytest / build | checkout 后新增 tool cache 预检；其余相同 | 自托管镜像的 OS 不在 setup-python 清单内，预检缺失即明确失败 |
+| Python 获取 | setup-python 3.12.12（托管 runner 可下载） | setup-python 3.12.12（tool cache 命中，不联网） | 镜像要求见第 1.2 节 |
+| uv | setup-uv@v5 默认解析 latest，github-token 默认 github.token | setup-uv@v5 固定 0.9.8，github-token 置空 | 避免 GitHub API 匿名限流；避免把 Gitea job token 发往 github.com；升级 uv 时同步修改 |
 | 超时 | job 30 分钟，pytest 20 分钟 | 相同 | — |
 | 并发 | `${{ github.workflow }}-${{ pr.number \|\| ref }}`，cancel-in-progress | 相同 | 旧版 Gitea 可能忽略 concurrency |
 | Secrets / Variables | 无 | 无 | — |
@@ -117,7 +159,7 @@ CI 与 Quality Nightly 不使用任何仓库 Secret 或 Variable。AI Review 使
 | 事件 | schedule `0 18 * * *`；workflow_dispatch | 相同 | GitHub cron 按 UTC 解释（即北京时间次日 02:00）；Gitea 按**服务器本地时区**解释，实际触发时刻取决于 Gitea 服务器时区 |
 | permissions | `contents: read` | 相同（声明保留） | 同上 |
 | runs-on | `ubuntu-24.04` | `ubuntu-latest` | — |
-| 步骤 | checkout / setup-python / setup-uv / fd API 校验 / sync / mutmut run / mutmut results | 逐行相同 | — |
+| 步骤 | checkout / setup-python / setup-uv / fd API 校验 / sync / mutmut run / mutmut results | checkout 后新增 tool cache 预检；setup-uv 固定 0.9.8 且 github-token 置空；其余相同 | 同 6.1 |
 | 超时 | job 60 分钟 | 相同 | — |
 | 并发 | `${{ github.workflow }}-${{ github.ref }}`，cancel-in-progress | 相同 | — |
 | Secrets / Variables | 无 | 无 | — |
@@ -159,7 +201,9 @@ Gitea 按 `.gitea/workflows`、`.github/workflows` 的顺序只读取第一个�
 |---|---|
 | PR 打开后没有任何 Actions 运行 | 仓库 Settings → Actions 是否开启；runner 是否在线（Settings → Actions → Runners）；runner 标签是否包含 `ubuntu-latest`；事件类型是否被目标版本支持 |
 | job 长时间处于 waiting / queued | 没有带 `ubuntu-latest` 标签的在线 runner；或 runner 不接受该仓库 |
-| checkout / setup-python / setup-uv 步骤失败 | runner 无法访问 github.com 下载 action 或 Python 发行版；检查 runner 网络或配置镜像源 |
+| checkout / setup-python / setup-uv 步骤失败 | runner 无法访问 github.com 下载 action 或 uv 发布包；检查 runner 网络与 `DEFAULT_ACTIONS_URL` 镜像源。setup-uv 报 API rate limit 时确认工作流仍固定 version 0.9.8 |
+| `Verify runner image provides CPython 3.12.12` 失败 | runner 镜像既没有 tool cache 条目也没有 `/opt/python-seed` 种子；按第 1.2 节重建镜像，并把 `ubuntu-latest` 标签映射到新镜像 |
+| AI Review job 成功但没有评论 | 这是缺少 Secret 时的预期行为：日志出现 `HAS_OPENAI_API_KEY: false`；在仓库 Settings → Actions → Secrets 创建 `OPENAI_API_KEY` 后重跑 |
 | `Verify fixed Linux Python fd APIs` 失败 | runner 镜像不是 Linux/glibc 或 Python 版本不对 |
 | pytest 中 PostgreSQL 相关测试失败 | runner 无 Docker CLI / compose 插件 / 守护进程访问权限 |
 | AI Review 被跳过并出现 `OPENAI_API_KEY is not configured` notice | 仓库 Secrets 未设置 `OPENAI_API_KEY`；这是预期行为，不是失败 |
@@ -174,3 +218,4 @@ Gitea 按 `.gitea/workflows`、`.github/workflows` 的顺序只读取第一个�
 - 版本 28.4.0 对 `pull_request_target`、`concurrency`、`permissions` 细粒度的实际支持情况；`pull_request_target` 若可用，可评估收紧 AI Review 事件。
 - fork PR 在目标版本上的 Secret 注入行为实测。
 - 迁移 PR 与 D03 PR 的 CI、AI Review 运行 ID、head SHA 与结论。
+- 首轮运行已定位的根因及修复待复验：setup-python 在 Ubuntu 26.04 镜像失败（改为 tool cache 预检 + 镜像要求）；setup-uv 的 GitHub API 匿名限流（固定 0.9.8，github-token 置空）；AI Review 因缺少仓库级 `OPENAI_API_KEY` 被跳过（Secrets 由用户设置）。
