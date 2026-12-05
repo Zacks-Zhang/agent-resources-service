@@ -1,0 +1,1263 @@
+openapi: 3.1.0
+info:
+  title: ARS Knowledge API v1
+  version: 1.0.0
+  description: |
+    知识库（knowledge）的北向管理 API v1：知识库、文档/不可变版本、上传会话、摄入任务、
+    chunk 与 PostgreSQL 全文检索。摄入是异步任务（parse → chunk → index → publish），发布
+    index pointer 时以 lease/fencing 校验；删除先写 tombstone 使新查询立即排除，再由后台
+    清理任务删除派生索引与对象。所有端点按 (tenant_id, caller_id) 的 CallerScope/RLS 读取，
+    跨 caller 访问与资源不存在返回相同的不可区分结果；ACL 过滤只能收窄已验证的
+    ActorContext，并在返回前二次校验。
+servers:
+  - url: /
+security:
+  - callerScope: []
+paths:
+  /api/v1/callers/{caller_id}/knowledge-capabilities:
+    get:
+      tags: [knowledge]
+      operationId: read_capabilities
+      summary: 读取 builtin-knowledge provider 的冻结能力声明
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+      responses:
+        '200': { $ref: '#/components/responses/Capabilities' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-bases:
+    post:
+      tags: [knowledge]
+      operationId: create_knowledge_base
+      summary: 创建知识库并同时创建 index revision 1（status building；需要 knowledge:admin）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KnowledgeBaseCreateIn' }
+      responses:
+        '201': { $ref: '#/components/responses/KnowledgeBaseCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [knowledge]
+      operationId: list_knowledge_bases
+      summary: 按 id 升序分页列出 active 知识库（HMAC keyset cursor）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200': { $ref: '#/components/responses/KnowledgeBaseList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-bases/{kb_id}:
+    get:
+      tags: [knowledge]
+      operationId: read_knowledge_base
+      summary: 读取知识库（deleted 仍返回 200）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/KbId'
+      responses:
+        '200': { $ref: '#/components/responses/KnowledgeBase' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    patch:
+      tags: [knowledge]
+      operationId: patch_knowledge_base
+      summary: 修订名称或检索配置（需要 knowledge:admin；expected_revision 过期 → 409）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/KbId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KnowledgeBasePatchIn' }
+      responses:
+        '200': { $ref: '#/components/responses/KnowledgeBase' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [knowledge]
+      operationId: delete_knowledge_base
+      summary: 同事务 tombstone 全部文档并排队清理任务（需要 knowledge:admin；重复删除返回当前视图）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/KbId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200': { $ref: '#/components/responses/KnowledgeBase' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-bases/{kb_id}/capabilities:
+    get:
+      tags: [knowledge]
+      operationId: read_knowledge_base_capabilities
+      summary: 读取能力声明并附带知识库绑定
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/KbId'
+      responses:
+        '200': { $ref: '#/components/responses/Capabilities' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-bases/{kb_id}/index-revisions:
+    post:
+      tags: [knowledge]
+      operationId: create_index_revision
+      summary: 新建 index revision 并设为 target（配置摘要与最新相同 → 409 index_revision_conflict）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/KbId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IndexRevisionCreateIn' }
+      responses:
+        '201': { $ref: '#/components/responses/IndexRevisionCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [knowledge]
+      operationId: list_index_revisions
+      summary: 按 index_revision 升序列出全部 index revision
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/KbId'
+      responses:
+        '200': { $ref: '#/components/responses/IndexRevisionList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-bases/{kb_id}/documents:text:
+    post:
+      tags: [knowledge]
+      operationId: create_document_from_text
+      summary: 按文本创建文档（版本 1，原文由服务端写入对象存储）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/KbId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DocumentTextCreateIn' }
+      responses:
+        '201': { $ref: '#/components/responses/DocumentCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-bases/{kb_id}/upload-sessions:
+    post:
+      tags: [knowledge]
+      operationId: create_upload_session
+      summary: 创建上传会话并返回短期单用途预签名 PUT URL（对象 key 由服务端生成）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/KbId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UploadSessionCreateIn' }
+      responses:
+        '201': { $ref: '#/components/responses/UploadSession' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-upload-sessions/{session_id}:complete:
+    post:
+      tags: [knowledge]
+      operationId: complete_upload
+      summary: 完成上传（校验大小、digest、mime 与会话状态后创建文档）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201': { $ref: '#/components/responses/DocumentCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-bases/{kb_id}/documents:
+    get:
+      tags: [knowledge]
+      operationId: list_documents
+      summary: 按 id 升序分页列出 active 文档（不含 deleted）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/KbId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200': { $ref: '#/components/responses/DocumentList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-documents/{document_id}:
+    get:
+      tags: [knowledge]
+      operationId: read_document
+      summary: 读取文档（deleted 或不可见一律 404）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '200': { $ref: '#/components/responses/Document' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [knowledge]
+      operationId: delete_document
+      summary: 同事务 tombstone 并排队清理任务（需要 knowledge:admin；重复删除返回当前视图）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/DocumentId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200': { $ref: '#/components/responses/Document' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-documents/{document_id}/versions:
+    get:
+      tags: [knowledge]
+      operationId: list_document_versions
+      summary: 列出不可变版本（不暴露 object_key）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '200': { $ref: '#/components/responses/DocumentVersionList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-documents/{document_id}/versions/{version}:download:
+    get:
+      tags: [knowledge]
+      operationId: download_document_version
+      summary: 下载版本原始字节（Content-Type = mime）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/DocumentId'
+        - $ref: '#/components/parameters/Version'
+      responses:
+        '200':
+          description: 原始字节
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-documents/{document_id}:ingest:
+    post:
+      tags: [knowledge]
+      operationId: ingest_document
+      summary: 对当前版本创建摄入任务（目标为 KB 当前 target index revision）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/DocumentId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202': { $ref: '#/components/responses/TaskAccepted' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-documents/{document_id}:reindex:
+    post:
+      tags: [knowledge]
+      operationId: reindex_document
+      summary: 以 KB 当前 target index revision 重新摄入
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/DocumentId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202': { $ref: '#/components/responses/TaskAccepted' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-documents/{document_id}/chunks:
+    get:
+      tags: [knowledge]
+      operationId: list_chunks
+      summary: 列出 chunk（index_revision 缺省为 KB published；无 published → 409 index_not_ready）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/DocumentId'
+        - $ref: '#/components/parameters/IndexRevision'
+      responses:
+        '200': { $ref: '#/components/responses/ChunkList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-chunks/{chunk_id}:
+    get:
+      tags: [knowledge]
+      operationId: read_chunk
+      summary: 读取 chunk 与引用 URI（文档 deleted 或不可见 → 404）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/ChunkId'
+      responses:
+        '200': { $ref: '#/components/responses/Chunk' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    patch:
+      tags: [knowledge]
+      operationId: update_chunk
+      summary: 手工修改 chunk；builtin-knowledge 不支持，固定返回 422 capability_unsupported
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/ChunkId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge/tasks/{task_id}:
+    get:
+      tags: [knowledge]
+      operationId: read_task
+      summary: 读取任务状态、阶段进度与失败文档
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200': { $ref: '#/components/responses/Task' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge/tasks/{task_id}:retry:
+    post:
+      tags: [knowledge]
+      operationId: retry_task
+      summary: 重试 failed 任务（新建同 kind、同文档、同 index revision 的任务；否则 409）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202': { $ref: '#/components/responses/TaskAccepted' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/knowledge-retrieval:query:
+    post:
+      tags: [knowledge]
+      operationId: query_knowledge
+      summary: 跨知识库全文检索（每个 KB 单独 SQL 下推 ACL；分组保留原始 score；二次校验）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RetrievalQueryIn' }
+      responses:
+        '200': { $ref: '#/components/responses/Retrieval' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+components:
+  securitySchemes:
+    callerScope:
+      type: apiKey
+      in: header
+      name: X-ARS-Caller-Scope
+      description: |
+        v1.<b64url(payload)>.<b64url(hmac_sha256)>；payload 为
+        {"tenant_id","caller_id","scopes":[...],"exp"}。所有端点需要 knowledge:caller，
+        知识库创建/修订/删除与文档删除另需 knowledge:admin。
+        可选 X-ARS-Actor-Assertion（compact JWS，Ed25519，audience ars://resource/knowledge）
+        提供已验证 actor，文档 ACL 与检索过滤只能从中派生；路径 caller_id 必须等于令牌 caller_id。
+  parameters:
+    CallerId:
+      name: caller_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Identifier' }
+    KbId:
+      name: kb_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    DocumentId:
+      name: document_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ChunkId:
+      name: chunk_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    TaskId:
+      name: task_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    SessionId:
+      name: session_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Version:
+      name: version
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, pattern: '^[A-Za-z0-9._:-]{1,255}$' }
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      schema: { type: [string, 'null'], maxLength: 16384 }
+    IndexRevision:
+      name: index_revision
+      in: query
+      required: false
+      schema: { type: [integer, 'null'], minimum: 1 }
+  schemas:
+    Identifier:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
+    Digest:
+      type: string
+      pattern: '^sha256:[0-9a-f]{64}$'
+    DateTime:
+      type: string
+      format: date-time
+      description: RFC3339，必须带时区；服务端统一输出 UTC。
+    Uuid:
+      type: string
+      format: uuid
+    ProviderBinding:
+      type: object
+      required: [provider_id, provider_revision]
+      additionalProperties: false
+      properties:
+        provider_id: { $ref: '#/components/schemas/Identifier' }
+        provider_revision: { type: string, pattern: '^[1-9][0-9]*\.[0-9]+\.[0-9]+$' }
+    RetrievalSettings:
+      type: object
+      required: [retrieval_mode, default_top_k]
+      additionalProperties: false
+      properties:
+        retrieval_mode: { type: string, enum: [fulltext] }
+        default_top_k: { type: integer, minimum: 1, maximum: 100 }
+    KnowledgeBaseStatus:
+      type: string
+      enum: [active, deleted]
+    CleanupStatus:
+      type: string
+      enum: [not_required, pending, confirmed, reconcile_required]
+    KnowledgeBase:
+      type: object
+      required:
+        [kb_id, name, provider_binding, retrieval, target_index_revision, published_index_revision,
+         status, revision, cleanup_status, created_at, updated_at, tombstoned_at]
+      additionalProperties: false
+      properties:
+        kb_id: { $ref: '#/components/schemas/Uuid' }
+        name: { type: string, minLength: 1, maxLength: 255 }
+        provider_binding: { $ref: '#/components/schemas/ProviderBinding' }
+        retrieval: { $ref: '#/components/schemas/RetrievalSettings' }
+        target_index_revision: { type: integer, minimum: 1 }
+        published_index_revision: { type: [integer, 'null'], minimum: 1 }
+        status: { $ref: '#/components/schemas/KnowledgeBaseStatus' }
+        revision: { type: integer, minimum: 1 }
+        cleanup_status: { $ref: '#/components/schemas/CleanupStatus' }
+        created_at: { $ref: '#/components/schemas/DateTime' }
+        updated_at: { $ref: '#/components/schemas/DateTime' }
+        tombstoned_at: { type: [string, 'null'], format: date-time }
+    KnowledgeBaseList:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/KnowledgeBase' }
+        next_cursor: { type: [string, 'null'] }
+    ChunkingIn:
+      type: object
+      required: [max_chars, overlap_chars]
+      additionalProperties: false
+      properties:
+        max_chars: { type: integer, minimum: 64, maximum: 8192 }
+        overlap_chars:
+          type: integer
+          minimum: 0
+          maximum: 4095
+          description: 必须小于 max_chars 的一半。
+    IndexConfigIn:
+      type: object
+      required: [parser, parser_version, chunking, embedding_model, filter_version]
+      additionalProperties: false
+      description: 完整可重建的索引配置；D03 只接受内建解析器、embedding_model 显式 null 与 acl-v1。
+      properties:
+        parser: { type: string, enum: [builtin-text-markdown] }
+        parser_version: { type: string, enum: ['1.0.0'] }
+        chunking: { $ref: '#/components/schemas/ChunkingIn' }
+        embedding_model: { type: 'null' }
+        filter_version: { type: string, enum: [acl-v1] }
+    KnowledgeBaseCreateIn:
+      type: object
+      required: [name, retrieval, index_config]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 255 }
+        retrieval: { $ref: '#/components/schemas/RetrievalSettings' }
+        index_config: { $ref: '#/components/schemas/IndexConfigIn' }
+    KnowledgeBasePatchIn:
+      type: object
+      required: [expected_revision, name, retrieval]
+      additionalProperties: false
+      description: name 与 retrieval 至少一项非 null；显式 null 表示不修改。
+      properties:
+        expected_revision: { type: integer, minimum: 1 }
+        name: { type: [string, 'null'], minLength: 1, maxLength: 255 }
+        retrieval:
+          anyOf:
+            - $ref: '#/components/schemas/RetrievalSettings'
+            - type: 'null'
+    IndexRevisionCreateIn:
+      type: object
+      required: [index_config]
+      additionalProperties: false
+      properties:
+        index_config: { $ref: '#/components/schemas/IndexConfigIn' }
+    IndexConfig:
+      type: object
+      required: [parser, parser_version, chunking, embedding_model, filter_version]
+      additionalProperties: false
+      properties:
+        parser: { type: string }
+        parser_version: { type: string }
+        chunking:
+          type: object
+          required: [max_chars, overlap_chars]
+          additionalProperties: false
+          properties:
+            max_chars: { type: integer }
+            overlap_chars: { type: integer }
+        embedding_model: { type: 'null' }
+        filter_version: { type: string }
+    IndexRevision:
+      type: object
+      required: [kb_id, index_revision, config, config_digest, status, created_at, published_at]
+      additionalProperties: false
+      properties:
+        kb_id: { $ref: '#/components/schemas/Uuid' }
+        index_revision: { type: integer, minimum: 1 }
+        config: { $ref: '#/components/schemas/IndexConfig' }
+        config_digest: { $ref: '#/components/schemas/Digest' }
+        status: { type: string, enum: [building, published, superseded] }
+        created_at: { $ref: '#/components/schemas/DateTime' }
+        published_at: { type: [string, 'null'], format: date-time }
+    IndexRevisionList:
+      type: object
+      required: [kb_id, index_revisions]
+      additionalProperties: false
+      properties:
+        kb_id: { $ref: '#/components/schemas/Uuid' }
+        index_revisions:
+          type: array
+          items: { $ref: '#/components/schemas/IndexRevision' }
+    Document:
+      type: object
+      required:
+        [document_id, kb_id, title, source_kind, current_version, status, revision, cleanup_status,
+         created_at, updated_at, tombstoned_at]
+      additionalProperties: false
+      properties:
+        document_id: { $ref: '#/components/schemas/Uuid' }
+        kb_id: { $ref: '#/components/schemas/Uuid' }
+        title: { type: string, minLength: 1, maxLength: 1024 }
+        source_kind: { type: string, enum: [text, upload] }
+        current_version: { type: [integer, 'null'], minimum: 1 }
+        status: { type: string, enum: [active, deleted] }
+        revision: { type: integer, minimum: 1 }
+        cleanup_status: { $ref: '#/components/schemas/CleanupStatus' }
+        created_at: { $ref: '#/components/schemas/DateTime' }
+        updated_at: { $ref: '#/components/schemas/DateTime' }
+        tombstoned_at: { type: [string, 'null'], format: date-time }
+    DocumentList:
+      type: object
+      required: [kb_id, items, next_cursor]
+      additionalProperties: false
+      properties:
+        kb_id: { $ref: '#/components/schemas/Uuid' }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Document' }
+        next_cursor: { type: [string, 'null'] }
+    DocumentTextCreateIn:
+      type: object
+      required: [title, mime_type, content]
+      additionalProperties: false
+      properties:
+        title: { type: string, minLength: 1, maxLength: 1024 }
+        mime_type: { type: string, enum: [text/plain, text/markdown] }
+        content:
+          type: string
+          minLength: 1
+          maxLength: 1048576
+          description: 不得含 NUL（U+0000）字符。
+    UploadSessionCreateIn:
+      type: object
+      required: [title, mime_type, byte_size, digest]
+      additionalProperties: false
+      properties:
+        title: { type: string, minLength: 1, maxLength: 1024 }
+        mime_type:
+          type: string
+          description: 非 text/plain 或 text/markdown → 422 capability_unsupported。
+        byte_size:
+          type: integer
+          minimum: 1
+          description: 超过 provider 的 max_upload_bytes → 413 upload_too_large。
+        digest: { $ref: '#/components/schemas/Digest' }
+    UploadSession:
+      type: object
+      required: [upload_session_id, kb_id, document_id, upload, declared, status]
+      additionalProperties: false
+      properties:
+        upload_session_id: { $ref: '#/components/schemas/Uuid' }
+        kb_id: { $ref: '#/components/schemas/Uuid' }
+        document_id: { $ref: '#/components/schemas/Uuid' }
+        upload:
+          type: object
+          required: [method, url, expires_at, headers]
+          additionalProperties: false
+          properties:
+            method: { type: string, enum: [PUT] }
+            url: { type: string, format: uri }
+            expires_at: { $ref: '#/components/schemas/DateTime' }
+            headers:
+              type: object
+              required: [Content-Type]
+              additionalProperties: false
+              properties:
+                Content-Type: { type: string }
+        declared:
+          type: object
+          required: [byte_size, digest, mime_type]
+          additionalProperties: false
+          properties:
+            byte_size: { type: integer, minimum: 1 }
+            digest: { $ref: '#/components/schemas/Digest' }
+            mime_type: { type: string }
+        status: { type: string, enum: [open, completed, cancelled] }
+    AclDimension:
+      type: object
+      additionalProperties: false
+      required: [issuer]
+      properties:
+        issuer: { type: string }
+        subject: { type: string }
+        id: { type: string }
+        epoch: { type: string }
+    DocumentVersion:
+      type: object
+      required:
+        [version_id, document_id, version, content_digest, mime_type, byte_size, acl, parse_status,
+         created_at]
+      additionalProperties: false
+      properties:
+        version_id: { $ref: '#/components/schemas/Uuid' }
+        document_id: { $ref: '#/components/schemas/Uuid' }
+        version: { type: integer, minimum: 1 }
+        content_digest: { $ref: '#/components/schemas/Digest' }
+        mime_type: { type: string, enum: [text/plain, text/markdown] }
+        byte_size: { type: integer, minimum: 1 }
+        acl:
+          type: object
+          required: [user, agent, session]
+          additionalProperties: false
+          properties:
+            user:
+              anyOf:
+                - type: 'null'
+                - type: object
+                  required: [issuer, subject]
+                  additionalProperties: false
+                  properties:
+                    issuer: { type: string }
+                    subject: { type: string }
+            agent:
+              anyOf:
+                - type: 'null'
+                - type: object
+                  required: [issuer, id]
+                  additionalProperties: false
+                  properties:
+                    issuer: { type: string }
+                    id: { type: string }
+            session:
+              anyOf:
+                - type: 'null'
+                - type: object
+                  required: [issuer, id, epoch]
+                  additionalProperties: false
+                  properties:
+                    issuer: { type: string }
+                    id: { type: string }
+                    epoch: { type: string }
+        parse_status: { type: string, enum: [pending, parsed, failed] }
+        created_at: { $ref: '#/components/schemas/DateTime' }
+    DocumentVersionList:
+      type: object
+      required: [document_id, versions]
+      additionalProperties: false
+      properties:
+        document_id: { $ref: '#/components/schemas/Uuid' }
+        versions:
+          type: array
+          items: { $ref: '#/components/schemas/DocumentVersion' }
+    Chunk:
+      type: object
+      required:
+        [chunk_id, document_id, version_id, index_revision, ordinal, content, structure_path,
+         start_offset, end_offset, token_count, chunk_digest, citation_uri]
+      additionalProperties: false
+      properties:
+        chunk_id: { $ref: '#/components/schemas/Uuid' }
+        document_id: { $ref: '#/components/schemas/Uuid' }
+        version_id: { $ref: '#/components/schemas/Uuid' }
+        index_revision: { type: integer, minimum: 1 }
+        ordinal: { type: integer, minimum: 0 }
+        content: { type: string }
+        structure_path:
+          type: string
+          description: Markdown 为 "H1:标题/H2:小节"，纯文本为空串。
+        start_offset: { type: integer, minimum: 0 }
+        end_offset: { type: integer, minimum: 1 }
+        token_count: { type: integer, minimum: 0 }
+        chunk_digest: { $ref: '#/components/schemas/Digest' }
+        citation_uri:
+          type: string
+          description: urn:ars:knowledge:chunk:{kb_id}:{document_id}:{version}:{chunk_id}:{index_revision}
+    ChunkList:
+      type: object
+      required: [document_id, index_revision, chunks]
+      additionalProperties: false
+      properties:
+        document_id: { $ref: '#/components/schemas/Uuid' }
+        index_revision: { type: integer, minimum: 1 }
+        chunks:
+          type: array
+          items: { $ref: '#/components/schemas/Chunk' }
+    TaskStatus:
+      type: string
+      enum: [queued, running, succeeded, failed]
+    Stage:
+      type: object
+      required: [name, status, processed, total, error_code]
+      additionalProperties: false
+      properties:
+        name: { type: string, enum: [parse, chunk, index, publish] }
+        status: { type: string, enum: [pending, running, succeeded, failed] }
+        processed: { type: integer, minimum: 0 }
+        total: { type: [integer, 'null'], minimum: 1 }
+        error_code: { type: [string, 'null'] }
+    FailedDocument:
+      type: object
+      required: [document_id, error_code]
+      additionalProperties: false
+      properties:
+        document_id: { $ref: '#/components/schemas/Uuid' }
+        error_code: { type: string }
+    Task:
+      type: object
+      required:
+        [task_id, tenant_id, caller_id, domain, operation, status, request_hash,
+         task_owner_identity_digest, authz_context_hash, attempt, created_at, updated_at,
+         deadline_at, progress, extensions]
+      additionalProperties: false
+      description: 必须通过 contracts/common/task.schema.json 校验；domain 固定为 knowledge。
+      properties:
+        task_id: { $ref: '#/components/schemas/Uuid' }
+        tenant_id: { $ref: '#/components/schemas/Identifier' }
+        caller_id: { $ref: '#/components/schemas/Identifier' }
+        domain: { type: string, enum: [knowledge] }
+        operation: { type: string, enum: [ingest, cleanup] }
+        status: { $ref: '#/components/schemas/TaskStatus' }
+        request_hash: { $ref: '#/components/schemas/Digest' }
+        task_owner_identity_digest: { $ref: '#/components/schemas/Digest' }
+        authz_context_hash: { $ref: '#/components/schemas/Digest' }
+        attempt: { type: integer, minimum: 0 }
+        created_at: { $ref: '#/components/schemas/DateTime' }
+        updated_at: { $ref: '#/components/schemas/DateTime' }
+        deadline_at: { $ref: '#/components/schemas/DateTime' }
+        started_at: { type: [string, 'null'], format: date-time }
+        finished_at: { type: [string, 'null'], format: date-time }
+        lease:
+          type: [object, 'null']
+          required:
+            [lease_owner, lease_epoch, fencing_epoch, acquired_at, lease_expires_at, heartbeat_at]
+          additionalProperties: false
+          properties:
+            lease_owner: { $ref: '#/components/schemas/Identifier' }
+            lease_epoch: { type: integer, minimum: 1 }
+            fencing_epoch: { type: integer, minimum: 1 }
+            acquired_at: { $ref: '#/components/schemas/DateTime' }
+            lease_expires_at: { $ref: '#/components/schemas/DateTime' }
+            heartbeat_at: { $ref: '#/components/schemas/DateTime' }
+        progress:
+          type: object
+          required: [percent_basis_points]
+          additionalProperties: false
+          properties:
+            percent_basis_points: { type: integer, minimum: 0, maximum: 10000 }
+        result_ref: { type: [string, 'null'] }
+        error: { $ref: '#/components/schemas/Problem' }
+        extensions:
+          type: object
+          required: [com.omniagent.ars/knowledge]
+          additionalProperties: false
+          properties:
+            com.omniagent.ars/knowledge:
+              type: object
+              required: [kb_id, kind, document_ids, index_revision, stages, failed_documents]
+              additionalProperties: false
+              properties:
+                kb_id: { $ref: '#/components/schemas/Uuid' }
+                kind: { type: string, enum: [ingest, cleanup] }
+                document_ids:
+                  type: array
+                  minItems: 1
+                  items: { $ref: '#/components/schemas/Uuid' }
+                index_revision: { type: [integer, 'null'], minimum: 1 }
+                stages:
+                  type: array
+                  items: { $ref: '#/components/schemas/Stage' }
+                failed_documents:
+                  type: array
+                  items: { $ref: '#/components/schemas/FailedDocument' }
+    CapabilitiesView:
+      type: object
+      required:
+        [protocol_version, provider_id, provider_revision, retrieval_modes, supported_mime_types,
+         manual_chunk_management, rerank, vector_search, max_top_k, max_upload_bytes,
+         max_document_chars, chunking, kb]
+      additionalProperties: false
+      properties:
+        protocol_version: { const: '1.0.0' }
+        provider_id: { const: builtin-knowledge }
+        provider_revision: { const: '1.0.0' }
+        retrieval_modes:
+          type: array
+          items: { type: string, enum: [fulltext] }
+        supported_mime_types:
+          type: array
+          items: { type: string, enum: [text/plain, text/markdown] }
+        manual_chunk_management: { const: false }
+        rerank: { const: false }
+        vector_search: { const: false }
+        max_top_k: { type: integer, minimum: 1, maximum: 100 }
+        max_upload_bytes: { type: integer, minimum: 1 }
+        max_document_chars: { type: integer, minimum: 1 }
+        chunking:
+          type: object
+          required: [min_max_chars, max_max_chars]
+          additionalProperties: false
+          properties:
+            min_max_chars: { type: integer, minimum: 64 }
+            max_max_chars: { type: integer, minimum: 64, maximum: 8192 }
+        kb:
+          anyOf:
+            - type: 'null'
+            - type: object
+              required: [kb_id, target_index_revision, published_index_revision]
+              additionalProperties: false
+              properties:
+                kb_id: { $ref: '#/components/schemas/Uuid' }
+                target_index_revision: { type: integer, minimum: 1 }
+                published_index_revision: { type: [integer, 'null'], minimum: 1 }
+    FilterDimension:
+      type: object
+      description: 只能与已验证 ActorContext 的对应维度完全相等，否则 403 scope_violation。
+      required: [issuer]
+      additionalProperties: false
+      properties:
+        issuer: { type: string, minLength: 1, maxLength: 255 }
+        subject: { type: string, minLength: 1, maxLength: 255 }
+        id: { type: string, minLength: 1, maxLength: 255 }
+        epoch: { type: string, minLength: 1, maxLength: 255 }
+    Filter:
+      type: object
+      required: [user, agent, session]
+      additionalProperties: false
+      description: 三个维度键都必填；不需要的过滤显式传 null。
+      properties:
+        user:
+          anyOf:
+            - type: 'null'
+            - type: object
+              required: [issuer, subject]
+              additionalProperties: false
+              properties:
+                issuer: { type: string, minLength: 1, maxLength: 255 }
+                subject: { type: string, minLength: 1, maxLength: 255 }
+        agent:
+          anyOf:
+            - type: 'null'
+            - type: object
+              required: [issuer, id]
+              additionalProperties: false
+              properties:
+                issuer: { type: string, minLength: 1, maxLength: 255 }
+                id: { type: string, minLength: 1, maxLength: 255 }
+        session:
+          anyOf:
+            - type: 'null'
+            - type: object
+              required: [issuer, id, epoch]
+              additionalProperties: false
+              properties:
+                issuer: { type: string, minLength: 1, maxLength: 255 }
+                id: { type: string, minLength: 1, maxLength: 255 }
+                epoch: { type: string, minLength: 1, maxLength: 255 }
+    RetrievalQueryIn:
+      type: object
+      required:
+        [kb_ids, query, filter, top_k, retrieval_mode, score_threshold, index_revision, rerank]
+      additionalProperties: false
+      properties:
+        kb_ids:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items: { $ref: '#/components/schemas/Uuid' }
+        query:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          description: 非空白且不含 NUL；正文不写入检索记录（只存摘要与长度）。
+        filter: { $ref: '#/components/schemas/Filter' }
+        top_k: { type: integer, minimum: 1, maximum: 100 }
+        retrieval_mode:
+          type: string
+          description: 仅 fulltext；其他值 → 422 capability_unsupported。
+        score_threshold: { type: number, minimum: 0, maximum: 1 }
+        index_revision:
+          type: [integer, 'null']
+          minimum: 1
+          description: null 表示各 KB 的 published index revision；非 null 必须等于 published。
+        rerank:
+          type: boolean
+          description: true → 422 capability_unsupported（builtin-knowledge 不支持 rerank）。
+    Hit:
+      type: object
+      required:
+        [chunk_id, document_id, version_id, version, ordinal, text, score, structure_path,
+         start_offset, end_offset, token_count, citation_uri, document]
+      additionalProperties: false
+      properties:
+        chunk_id: { $ref: '#/components/schemas/Uuid' }
+        document_id: { $ref: '#/components/schemas/Uuid' }
+        version_id: { $ref: '#/components/schemas/Uuid' }
+        version: { type: integer, minimum: 1 }
+        ordinal: { type: integer, minimum: 0 }
+        text: { type: string }
+        score: { type: number, minimum: 0, maximum: 1 }
+        structure_path: { type: string }
+        start_offset: { type: integer, minimum: 0 }
+        end_offset: { type: integer, minimum: 1 }
+        token_count: { type: integer, minimum: 0 }
+        citation_uri: { type: string }
+        document:
+          type: object
+          required: [title, version_digest]
+          additionalProperties: false
+          properties:
+            title: { type: string }
+            version_digest: { $ref: '#/components/schemas/Digest' }
+    Retrieval:
+      type: object
+      required: [retrieval_record_id, retrieval_mode, score_kind, groups, provider_diagnostics]
+      additionalProperties: false
+      properties:
+        retrieval_record_id: { $ref: '#/components/schemas/Uuid' }
+        retrieval_mode: { type: string, enum: [fulltext] }
+        score_kind: { type: string, enum: [ts_rank_cd] }
+        groups:
+          type: array
+          description: 每个 KB 一组；score 只在同一 provider/配置内可比，不跨组比较。
+          items:
+            type: object
+            required: [kb_id, index_revision, hits]
+            additionalProperties: false
+            properties:
+              kb_id: { $ref: '#/components/schemas/Uuid' }
+              index_revision: { type: integer, minimum: 1 }
+              hits:
+                type: array
+                items: { $ref: '#/components/schemas/Hit' }
+        provider_diagnostics:
+          type: object
+          required: [provider_id, plan, statement_timeout_ms, second_check]
+          additionalProperties: false
+          properties:
+            provider_id: { type: string, enum: [builtin-knowledge] }
+            plan: { type: string, enum: [fts_pushdown] }
+            statement_timeout_ms: { type: integer, minimum: 1 }
+            second_check:
+              type: string
+              description: passed 或 dropped:N（返回前二次校验丢弃的命中数）。
+    Problem:
+      type: object
+      description: RFC 9457 problem details（contracts/common/problem-details.schema.json）
+      required: [type, title, status, detail, code, request_id, retryable]
+      additionalProperties: false
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer, minimum: 100, maximum: 599 }
+        detail: { type: string }
+        code: { type: string }
+        request_id: { type: string }
+        retryable: { type: boolean }
+        retry_after_ms: { type: integer, minimum: 0 }
+        details:
+          type: array
+          items:
+            type: object
+            required: [code, message]
+            additionalProperties: false
+            properties:
+              field: { type: string }
+              code: { type: string }
+              message: { type: string }
+        extensions:
+          type: object
+          description: 反向域名扩展键 com.omniagent.ars/knowledge（current_revision、mismatch fields 等）
+          propertyNames:
+            pattern: '^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?:/[A-Za-z0-9][A-Za-z0-9._/-]*)?$'
+  responses:
+    Capabilities:
+      description: 能力声明
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CapabilitiesView' }
+    KnowledgeBaseCreated:
+      description: 知识库已创建
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/KnowledgeBase' }
+    KnowledgeBase:
+      description: 知识库
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/KnowledgeBase' }
+    KnowledgeBaseList:
+      description: 知识库分页
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/KnowledgeBaseList' }
+    IndexRevisionCreated:
+      description: index revision 已创建并设为 target
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/IndexRevision' }
+    IndexRevisionList:
+      description: 全部 index revision
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/IndexRevisionList' }
+    DocumentCreated:
+      description: 文档已创建
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Document' }
+    Document:
+      description: 文档
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Document' }
+    DocumentList:
+      description: 文档分页
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/DocumentList' }
+    DocumentVersionList:
+      description: 全部版本（按 version 升序）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/DocumentVersionList' }
+    UploadSession:
+      description: 上传会话
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/UploadSession' }
+    Chunk:
+      description: chunk
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Chunk' }
+    ChunkList:
+      description: chunk 列表
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ChunkList' }
+    Task:
+      description: 任务视图
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Task' }
+    TaskAccepted:
+      description: 任务已接受（Location 指向任务资源）
+      headers:
+        Location:
+          required: true
+          schema: { type: string }
+          description: /api/v1/callers/{caller_id}/knowledge/tasks/{task_id}
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Task' }
+    Retrieval:
+      description: 检索结果
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Retrieval' }
+    BadRequest:
+      description: 缺少 Idempotency-Key（idempotency_key_required）或非法 cursor（invalid_cursor）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: 缺失、无效或过期的 caller scope 令牌，或无效 actor assertion
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: 令牌缺少所需 scope，或过滤试图扩展 actor scope（scope_violation）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: 资源不存在或跨 caller 访问（不可区分）；路径 caller 与令牌不一致（caller_scope_mismatch）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: |
+        409：idempotency_key_conflict、index_revision_conflict、revision_conflict、
+        index_not_ready、knowledge_base_not_active、document_not_active、upload_session_not_open、
+        task_not_retryable。响应为 application/problem+json。
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    TooLarge:
+      description: 声明的上传大小超过 provider 上限（upload_too_large）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    InvalidRequest:
+      description: 请求体或查询参数无效（invalid_request），或 provider 不支持该能力（capability_unsupported / upload_mismatch）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unavailable:
+      description: 服务、caller scope 校验或 actor 校验不可用，或对象存储不可用（object_unavailable）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Timeout:
+      description: 检索超过有界超时（retrieval_timeout，可重试）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
