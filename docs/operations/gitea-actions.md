@@ -2,7 +2,7 @@
 
 本文说明自托管 Gitea（`omni-agent/agent-resources-service`）上 PR、CI、AI Review 与合并流程的运行前提、门禁分类、配置项与信任边界。流程为：分支 → PR → CI 必需检查 → AI Review 建议信号 → 非作者复核 → squash merge。
 
-目标 Gitea 实例版本为 28.4.0（2026-12-05 读取 `/api/v1/version`）；必需检查名以 Gitea 实际 commit status 上下文为准，本文预期值为 `CI / check`，若实测不同需回改本文与分支保护配置。
+目标 Gitea 实例版本为 28.4.0（2026-12-05 读取 `/api/v1/version`）；必需检查名是 Gitea 的 commit status 上下文，实测为 `CI / check (pull_request)`（Gitea 在 `<工作流名> / <job 名>` 后追加触发事件）；工作流或 job 改名时需同步更新分支保护配置。
 
 ## 1. 运行前提
 
@@ -61,7 +61,7 @@ CI 与 Quality Nightly 不使用任何仓库 Secret 或 Variable。AI Review 使
 
 - 必须通过 PR 合并，禁止直接 push。
 - 禁止 force push。
-- 必需检查为 CI 的 job 状态名，预期 `CI / check`（以 Gitea 实际 status 为准）。
+- 必需检查为 CI 的 job 状态名，实测 `CI / check (pull_request)`。
 - 允许 squash merge；本项目约定 PR 以 squash 方式合并，保持主线每次变更对应一个提交。
 - approvals 设为 0。仓库为单一维护者阶段：合并由维护者执行，AI Review 与自动检查不构成批准；agent 产出的变更在合并前须先通过独立非作者复核流程（如 R-HOSTMIG/WP429），复核结论为 PASS 后再合并。该流程是制度约束，平台不强制；不得为通过门禁伪造批准。
 
@@ -153,6 +153,5 @@ Gitea 按 `.gitea/workflows`、`.github/workflows` 的顺序只读取第一个�
 ## 9. 待 Phase 2 验证项
 
 - 版本 28.4.0 对 `pull_request_target`、`concurrency`、`permissions` 细粒度的实际支持情况；`pull_request_target` 若可用，可评估收紧 AI Review 事件。
-- 必需检查的实际 status 名称是否为 `CI / check`。
 - fork PR 在目标版本上的 Secret 注入行为实测。
 - 迁移 PR 与 D03 PR 的 CI、AI Review 运行 ID、head SHA 与结论。

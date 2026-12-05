@@ -19,5 +19,5 @@
 - [ ] PR 标题符合 Conventional Commits。
 - [ ] 变更聚焦，已自审完整 diff。
 - [ ] 必要的测试和文档已更新，验证结果已如实填写。
-- [ ] 已检查 Gitea Actions 的必需检查 `CI / check` 结果；若收到 AI Review，已人工判断并处理有效意见。
+- [ ] 已检查 Gitea Actions 的必需检查 `CI / check (pull_request)` 结果；若收到 AI Review，已人工判断并处理有效意见。
 - [ ] 不包含密钥、个人信息、未公开漏洞细节或无关文件。

@@ -8,7 +8,7 @@
 
 ## 代码托管与 CI 平台
 
-代码托管与 CI 以自托管 Gitea 为主平台：<https://git.midgar.top:10443/omni-agent/agent-resources-service>。PR 在 Gitea 上完成：从 `main` 创建分支 → 创建 Pull Request → 通过必需检查 `CI / check` → AI Review 给出建议信号 → 非作者复核 → squash merge。工作流、Secrets、Variables、runner 标签、分支保护与 GitHub 等价表见 [Gitea Actions 运维说明](docs/operations/gitea-actions.md)。
+代码托管与 CI 以自托管 Gitea 为主平台：<https://git.midgar.top:10443/omni-agent/agent-resources-service>。PR 在 Gitea 上完成：从 `main` 创建分支 → 创建 Pull Request → 通过必需检查 `CI / check (pull_request)` → AI Review 给出建议信号 → 非作者复核 → squash merge。工作流、Secrets、Variables、runner 标签、分支保护与 GitHub 等价表见 [Gitea Actions 运维说明](docs/operations/gitea-actions.md)。
 
 GitHub 仓库 <https://github.com/Zacks-Zhang/agent-resources-service> 在过渡期只读，作为历史与审计来源；新的 PR 不在 GitHub 发起。
 
@@ -75,7 +75,7 @@ npm run test:browser
 1. 按模板说明背景、主要变更、实际验证结果及影响与风险，并关联相关 Issue。
 2. PR 标题和 squash merge 后的最终提交标题必须遵循 Conventional Commits，例如 `feat: 添加资源查询接口`、`fix: 修正健康检查响应`。分支内的临时提交无需为匹配最终标题反复改写历史。
 3. 个人维护阶段由维护者自审后合并，不伪造他人批准；多人协作后，至少由一名非作者评审通过再合并。
-4. `main` 的分支保护约定为：必须通过 PR 合并、禁止 force push、必需检查为 `CI / check`（以 Gitea 实际 status 名称为准）、允许 squash merge；approvals 设为 `0`；单一维护者阶段由维护者合并，agent 产出的变更合并前须先通过独立非作者复核流程（如 R-HOSTMIG），AI Review 与自动检查不构成批准，不伪造批准。配置项与读回方式见 [Gitea Actions 运维说明](docs/operations/gitea-actions.md)。
+4. `main` 的分支保护约定为：必须通过 PR 合并、禁止 force push、必需检查为 `CI / check (pull_request)`（Gitea 在 job 名后追加触发事件，改名时同步更新分支保护）、允许 squash merge；approvals 设为 `0`；单一维护者阶段由维护者合并，agent 产出的变更合并前须先通过独立非作者复核流程（如 R-HOSTMIG），AI Review 与自动检查不构成批准，不伪造批准。配置项与读回方式见 [Gitea Actions 运维说明](docs/operations/gitea-actions.md)。
 5. 使用 squash merge 保持主分支历史清晰，合并后删除来源短分支，并更新或关闭关联 Issue。
 
 ## 自动 PR 审查
