@@ -250,7 +250,7 @@ queued --claim--> running --finish--> succeeded | failed
 
 ## 9. 日志与脱敏
 
-- 正文、`content_digest`、令牌、assertion 与自由文本 reason 不进入事件。错误的 `detail` 只来自稳定消息或脱敏后的校验消息，`details` 只含 `loc` 与 `msg`，并限制长度。
+- 正文、`content_digest`、令牌、assertion 与自由文本 reason 不进入事件。错误的 `detail` 只来自稳定消息或脱敏后的校验消息。422 的 `details` 每项只含 `code`（Pydantic 错误类型，不满足 `[A-Za-z][A-Za-z0-9_.-]{0,63}` 时为 `invalid`）与 `message`（去掉 `Value error, ` 前缀、截断到 1024 字符的校验消息）；去掉 `body` 前缀后的字段路径非空时另含 `field`（点号连接、最多 256 字符，顶层 body 错误时省略该键）。Pydantic 的 `input` 与 `ctx` 一律丢弃，`details` 最多 32 项；该形状与 `contracts/openapi/memory.yaml` 的 `Problem.details.items`（required `[code, message]`，additionalProperties false）一致。
 - 后台任务失败只记录 `task_id` 与异常类型名。本切片没有访问日志中间件；宿主若添加请求日志，不得记录请求体、header 或 assertion。
 - 没有 payload tracing：敏感记忆的 payload tracing 需要单独授权、短期 TTL 与加密存储，本切片未提供。
 
@@ -268,7 +268,7 @@ uv run pytest tests/memory/manual/test_multinode_tombstone.py --no-cov -q
 - README：已改。"当前能力"新增记忆域条目；本地开发节说明记忆域测试自动创建角色并应用迁移。
 - CHANGELOG：已改。Unreleased 的"新增"增加手工记忆纵切条目。
 - CONTRIBUTING：未改。现有分支、测试、文档同步与 PR 门禁已覆盖本切片。
-- SECURITY：未改。漏洞报告渠道与披露策略不变；记忆域的 RLS 与日志脱敏边界以本文为准。
+- SECURITY：已改。新增「Memory API 的信任边界」：记忆 API 复用与 MCP 控制面相同的 `X-ARS-Caller-Scope` 令牌与 `ARS_CALLER_SCOPE_HMAC_KEY`（持有该密钥即可签发 `memory:admin`），`memory:admin` 可读取全部 revision 历史、下载导出产物并执行 forget/export；正文、导出产物与幂等响应副本按敏感数据处理（不进入事件、日志或错误，forget 删除幂等副本）；生产入口未接线，缺少服务装配时记忆端点返回 503 `space_unavailable`（fail closed）。
 - 安装配置：未改。没有新依赖或启动参数；caller-scope 令牌验签复用 MCP 域的 `ARS_CALLER_SCOPE_HMAC_KEY`。`src/ars/api/__init__.py` 只挂载路由，容器通过 `build_services(MemoryServiceDependencies)` 注入 Postgres 会话工厂、时钟与可选端口，并默认装配 `KernelActorVerifier`。D05 的写边界不含应用工厂 `src/ars/main.py`，因此本切片没有在 `create_app` 中调用 `build_services` 并写入 `app.state.memory_services`；在宿主完成该装配之前，所有记忆端点在真实服务中返回 503 `space_unavailable`（fail closed），只有测试装配会注入服务。该装配需要经理批准对应用工厂的最小改动（见 PR #17 描述与 UNCOVERED）。
 - API：已改。新增 15 个 `/api/v1` 端点与 `contracts/openapi/memory.yaml`；REST、Task 与 Problem Details 公共契约未改。
 - CLI：未改。没有新增 CLI，迁移仍通过通用 runner 执行。
