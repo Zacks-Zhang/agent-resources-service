@@ -11,9 +11,9 @@
 runner 镜像必须满足（构建方法见第 1.2 节）：
 
 - Linux/glibc 环境（建议 Ubuntu 24.04 等价镜像）。CI 的 fd API 校验步骤会检查 `os.pidfd_open` 与 `os.memfd_create`，musl/Alpine 或非 Linux 环境直接失败。
-- 预装 CPython 3.12.12（tool cache 或 `/opt/python-seed`）。`actions/setup-python@v5` 在 tool cache 未命中时按 OS 清单下载，自托管镜像的 OS 版本通常不在清单内（首轮在 Ubuntu 26.04 镜像上失败）；预检步骤会先播种、仍缺失时给出明确错误。
+- CPython 3.12.12 的获取按三级回退：tool cache 命中 → 从镜像内 `/opt/python-seed` 播种 → 从固定 URL 下载经 sha256 校验的 24.04 x64 发行包并直接解压到 tool cache。`actions/setup-python@v5` 只负责把命中缓存的解释器加入 PATH。下载或校验失败时 job 以明确错误失败。镜像预装种子是离线替代方案，重建镜像属于可选优化。
 - Docker CLI、compose 插件以及可访问的守护进程。`tests/memory/manual/runtime.py` 通过 `docker compose` 启动临时 PostgreSQL。
-- 可访问 `github.com`。`actions/checkout`、`actions/setup-python`、`astral-sh/setup-uv` 以及 AI Review 的 `the-pr-agent/pr-agent` 由 runner 从默认下载源 github.com 获取；若 runner 位于受限网络，需由实例管理员设置 `[actions] DEFAULT_ACTIONS_URL` 指向可达镜像。
+- 可访问 `github.com`。`actions/checkout`、`actions/setup-python`、`astral-sh/setup-uv` 以及 AI Review 的 `the-pr-agent/pr-agent` 由 runner 从默认下载源 github.com 获取；CPython 3.12.12 的回退下载也来自 github.com release 资产（直接资产下载，不调用 GitHub API，不受匿名 API 限流）。若 runner 位于受限网络，需由实例管理员设置 `[actions] DEFAULT_ACTIONS_URL` 指向可达镜像，并在镜像中预装 `/opt/python-seed`。
 - uv 固定为 `0.9.8`：精确版本不再调用 GitHub API（匿名调用会触发限流），但发布包仍需从 `github.com/astral-sh/uv/releases` 下载。Python 来自镜像预装，`setup-python` 在 tool cache 命中时不联网。
 - 可访问所配置的模型服务端点（AI Review 使用）。
 
@@ -43,10 +43,10 @@ runner 镜像必须满足（构建方法见第 1.2 节）：
 
 首轮运行暴露两个与镜像相关的问题：`actions/setup-python@v5` 在 tool cache 未命中时按 OS 清单下载，清单没有 Ubuntu 26.04；`astral-sh/setup-uv@v5` 默认解析 latest，会调用 GitHub API 并受匿名限流。工作流的处理：
 
-- 在 `setup-python` 之前预检 `${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python/3.12.12/x64`（目录存在、同级有 `x64.complete` 标记、含 `bin/python3`）。缺失时先尝试从镜像内的 `/opt/python-seed/Python/3.12.12/x64` 复制到 tool cache（docker 模式下 act 会把命名卷 `act-toolcache` 挂到 `/opt/hostedtoolcache`，可能遮盖镜像内容，播种可避免依赖卷的复制行为）；仍缺失则 job 以明确的 `::error::` 失败并指向本节。命中时 `setup-python` 只把它加入 PATH，不访问网络。GitHub 托管 runner（`GITHUB_SERVER_URL=https://github.com`）跳过该预检。
+- 在 `setup-python` 之前执行 `Provide CPython 3.12.12 for setup-python`：tool cache 命中则直接使用；否则从镜像内 `/opt/python-seed/Python/3.12.12/x64` 播种（docker 模式下 act 会把命名卷 `act-toolcache` 挂到 `/opt/hostedtoolcache`，可能遮盖镜像内容，播种不依赖卷的复制行为）；仍缺失则用 curl 下载工作流常量 `PYTHON_SEED_URL`（actions/python-versions 发布资产 `python-3.12.12-linux-24.04-x64.tar.gz`，固定构建号 18393146713）并以 `PYTHON_SEED_SHA256` 校验，解压到 `Python/3.12.12/x64`，补齐 `bin/python312`、`bin/python`、根目录 `python` 符号链接并写入 `x64.complete`。下载或校验失败时以明确的 `::error::` 失败并指向本节。命中缓存后 `setup-python` 只把它加入 PATH，不访问网络。GitHub 托管 runner（`GITHUB_SERVER_URL=https://github.com`）跳过该步骤。
 - `setup-uv` 固定 `version: "0.9.8"`（与生成当前 `uv.lock` 的 uv 版本一致），精确版本不再调用 GitHub API；v5 没有镜像源参数，uv 发布包仍从 `github.com/astral-sh/uv/releases` 下载（属于 release 下载，不计入 API 限流）。v5 的 `github-token` 默认是 `github.token`，会把 Gitea 的 job token 发往 github.com，因此显式设置为空。
 
-镜像要求：Ubuntu 24.04 等价的 glibc 环境；Node.js 20（`actions/checkout@v4`、`actions/setup-python@v5`、`astral-sh/setup-uv@v5` 以 node20 运行）；在 `/opt/python-seed` 预装 CPython 3.12.12；`git`、`curl`、Docker CLI 与 compose 插件；环境变量 `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`。最小 Dockerfile 片段（在 runner 主机构建为 `local/gitea-runner-ubuntu:latest` 并重启 runner）：
+镜像要求：Linux/glibc 环境（当前 26.04 镜像也能通过工作流的下载回退运行 CI）；Node.js 20（`actions/checkout@v4`、`actions/setup-python@v5`、`astral-sh/setup-uv@v5` 以 node20 运行）；`git`、`curl`、Docker CLI 与 compose 插件；环境变量 `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`。可选优化：在 `/opt/python-seed` 预装 CPython 3.12.12，使 job 不再依赖 github.com 的下载（离线环境必需）。最小 Dockerfile 片段（由用户按需在 runner 主机构建为 `local/gitea-runner-ubuntu:latest` 并重启 runner）：
 
 ```dockerfile
 FROM ubuntu:24.04
@@ -74,7 +74,7 @@ RUN set -eux; \
 
 说明：压缩包自带的 `setup.sh` 与 `actions/setup-python` 的安装逻辑相同（写入指定目录、创建 `python`/`python312` 符号链接与 `x64.complete` 标记，并升级 pip，因此构建镜像时需访问 github.com、nodejs.org 与 PyPI）。`PYTHON_ASSET_TAG` 是 python-versions 的实际发布标签（含构建号），升级补丁版本时在 versions-manifest.json 中查出新标签一并更新。
 
-升级 uv 时，在同一 PR 中修改 `.gitea/workflows/ci.yml` 与 `quality-nightly.yml` 的 `version:` 并重新验证 `uv sync --locked`；升级 Python 补丁版本时同步修改预检路径、`python-version` 与镜像。
+升级 uv 时，在同一 PR 中修改 `.gitea/workflows/ci.yml` 与 `quality-nightly.yml` 的 `version:` 并重新验证 `uv sync --locked`；升级 Python 补丁版本时同步修改 `PYTHON_SEED_URL`、`PYTHON_SEED_SHA256`、tool cache 路径、`python-version` 与镜像种子。
 
 ## 2. 触发与门禁分类
 
@@ -145,8 +145,8 @@ CI 与 Quality Nightly 不使用任何仓库 Secret 或 Variable。AI Review 使
 | 事件 | push 到 `main`；pull_request | 相同 | Gitea pull_request 默认 types 为 opened/reopened/synchronized |
 | permissions | `contents: read` | 相同（声明保留） | Gitea 不做 GitHub 式细粒度强制，job token 实际权限以目标版本为准 |
 | runs-on | `ubuntu-24.04` | `ubuntu-latest` | 由 runner 标签决定实际镜像，需满足第 1 节前提 |
-| 步骤 | checkout / setup-python / setup-uv / fd API 校验 / sync / ruff / ty / lint-imports / 模块大小 / pytest / build | checkout 后新增 tool cache 预检；其余相同 | 自托管镜像的 OS 不在 setup-python 清单内，预检缺失即明确失败 |
-| Python 获取 | setup-python 3.12.12（托管 runner 可下载） | setup-python 3.12.12（tool cache 命中，不联网） | 镜像要求见第 1.2 节 |
+| 步骤 | checkout / setup-python / setup-uv / fd API 校验 / sync / ruff / ty / lint-imports / 模块大小 / pytest / build | checkout 后新增 `Provide CPython 3.12.12 for setup-python`（三级回退）；其余相同 | 自托管镜像的 OS 不在 setup-python 清单内 |
+| Python 获取 | setup-python 3.12.12（托管 runner 可下载） | 三级回退（tool cache → /opt/python-seed → 固定 URL + sha256 下载）后由 setup-python 3.12.12 加入 PATH | 自托管镜像的 OS 不在 setup-python 清单内；见第 1.2 节 |
 | uv | setup-uv@v5 默认解析 latest，github-token 默认 github.token | setup-uv@v5 固定 0.9.8，github-token 置空 | 避免 GitHub API 匿名限流；避免把 Gitea job token 发往 github.com；升级 uv 时同步修改 |
 | 超时 | job 30 分钟，pytest 20 分钟 | 相同 | — |
 | 并发 | `${{ github.workflow }}-${{ pr.number \|\| ref }}`，cancel-in-progress | 相同 | 旧版 Gitea 可能忽略 concurrency |
@@ -159,7 +159,7 @@ CI 与 Quality Nightly 不使用任何仓库 Secret 或 Variable。AI Review 使
 | 事件 | schedule `0 18 * * *`；workflow_dispatch | 相同 | GitHub cron 按 UTC 解释（即北京时间次日 02:00）；Gitea 按**服务器本地时区**解释，实际触发时刻取决于 Gitea 服务器时区 |
 | permissions | `contents: read` | 相同（声明保留） | 同上 |
 | runs-on | `ubuntu-24.04` | `ubuntu-latest` | — |
-| 步骤 | checkout / setup-python / setup-uv / fd API 校验 / sync / mutmut run / mutmut results | checkout 后新增 tool cache 预检；setup-uv 固定 0.9.8 且 github-token 置空；其余相同 | 同 6.1 |
+| 步骤 | checkout / setup-python / setup-uv / fd API 校验 / sync / mutmut run / mutmut results | checkout 后新增 `Provide CPython 3.12.12 for setup-python`（三级回退）；setup-uv 固定 0.9.8 且 github-token 置空；其余相同 | 同 6.1 |
 | 超时 | job 60 分钟 | 相同 | — |
 | 并发 | `${{ github.workflow }}-${{ github.ref }}`，cancel-in-progress | 相同 | — |
 | Secrets / Variables | 无 | 无 | — |
@@ -202,7 +202,7 @@ Gitea 按 `.gitea/workflows`、`.github/workflows` 的顺序只读取第一个�
 | PR 打开后没有任何 Actions 运行 | 仓库 Settings → Actions 是否开启；runner 是否在线（Settings → Actions → Runners）；runner 标签是否包含 `ubuntu-latest`；事件类型是否被目标版本支持 |
 | job 长时间处于 waiting / queued | 没有带 `ubuntu-latest` 标签的在线 runner；或 runner 不接受该仓库 |
 | checkout / setup-python / setup-uv 步骤失败 | runner 无法访问 github.com 下载 action 或 uv 发布包；检查 runner 网络与 `DEFAULT_ACTIONS_URL` 镜像源。setup-uv 报 API rate limit 时确认工作流仍固定 version 0.9.8 |
-| `Verify runner image provides CPython 3.12.12` 失败 | runner 镜像既没有 tool cache 条目也没有 `/opt/python-seed` 种子；按第 1.2 节重建镜像，并把 `ubuntu-latest` 标签映射到新镜像 |
+| `Provide CPython 3.12.12 for setup-python` 失败 | 日志区分两种原因：下载失败（runner 无法访问 github.com release 资产，需开通网络或在镜像预装 `/opt/python-seed`）；sha256 不匹配（资产被篡改或常量过期，核对 python-versions 发布页后更新 `PYTHON_SEED_SHA256`） |
 | AI Review job 成功但没有评论 | 这是缺少 Secret 时的预期行为：日志出现 `HAS_OPENAI_API_KEY: false`；在仓库 Settings → Actions → Secrets 创建 `OPENAI_API_KEY` 后重跑 |
 | `Verify fixed Linux Python fd APIs` 失败 | runner 镜像不是 Linux/glibc 或 Python 版本不对 |
 | pytest 中 PostgreSQL 相关测试失败 | runner 无 Docker CLI / compose 插件 / 守护进程访问权限 |
@@ -218,4 +218,4 @@ Gitea 按 `.gitea/workflows`、`.github/workflows` 的顺序只读取第一个�
 - 版本 28.4.0 对 `pull_request_target`、`concurrency`、`permissions` 细粒度的实际支持情况；`pull_request_target` 若可用，可评估收紧 AI Review 事件。
 - fork PR 在目标版本上的 Secret 注入行为实测。
 - 迁移 PR 与 D03 PR 的 CI、AI Review 运行 ID、head SHA 与结论。
-- 首轮运行已定位的根因及修复待复验：setup-python 在 Ubuntu 26.04 镜像失败（改为 tool cache 预检 + 镜像要求）；setup-uv 的 GitHub API 匿名限流（固定 0.9.8，github-token 置空）；AI Review 因缺少仓库级 `OPENAI_API_KEY` 被跳过（Secrets 由用户设置）。
+- 首轮运行已定位的根因及修复待复验：setup-python 在 Ubuntu 26.04 镜像失败（改为三级回退：tool cache / 种子 / 固定 URL 下载）；setup-uv 的 GitHub API 匿名限流（固定 0.9.8，github-token 置空）；AI Review 缺少 Secret 时跳过（组织级 Secrets 已由用户配置，仓库级仍是文档要求的位置）。

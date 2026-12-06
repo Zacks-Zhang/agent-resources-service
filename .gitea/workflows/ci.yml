@@ -20,8 +20,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify runner image provides CPython 3.12.12
+      - name: Provide CPython 3.12.12 for setup-python
         shell: bash
+        env:
+          PYTHON_SEED_URL: https://github.com/actions/python-versions/releases/download/3.12.12-18393146713/python-3.12.12-linux-24.04-x64.tar.gz
+          PYTHON_SEED_SHA256: fba5169cce4ca9a564fddde612e31928cb7c6e1d462b1040aabc4af8289cb101
         run: |
           set -euo pipefail
           tool_cache="${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python/3.12.12/x64"
@@ -32,21 +35,37 @@ jobs:
               exit 0
               ;;
           esac
+          ok() { [ -f "$marker" ] && [ -x "$tool_cache/bin/python3" ]; }
           seed="/opt/python-seed/Python/3.12.12/x64"
-          if { [ ! -f "$marker" ] || [ ! -x "$tool_cache/bin/python3" ]; } \
-             && [ -f "${seed}.complete" ] && [ -x "$seed/bin/python3" ]; then
+          if ! ok && [ -f "${seed}.complete" ] && [ -x "$seed/bin/python3" ]; then
             mkdir -p "$(dirname "$tool_cache")"
             cp -a "$seed" "$tool_cache"
             cp -a "${seed}.complete" "$marker"
             echo "Seeded CPython 3.12.12 into tool cache from $seed"
           fi
-          . /etc/os-release 2>/dev/null || true
-          if [ ! -f "$marker" ] || [ ! -x "$tool_cache/bin/python3" ]; then
-            echo "::error::runner image does not provide CPython 3.12.12 (expected $tool_cache with sibling marker $marker, or seed $seed). setup-python would fall back to its OS manifest, and ${PRETTY_NAME:-this OS} is not listed. Rebuild the runner image per docs/operations/gitea-actions.md section 1.2."
-            exit 1
+          if ! ok; then
+            . /etc/os-release 2>/dev/null || true
+            work="$(mktemp -d)"
+            echo "Tool cache and seed missing on ${PRETTY_NAME:-this OS}; downloading CPython 3.12.12 from $PYTHON_SEED_URL"
+            if ! curl -fsSL --retry 3 --connect-timeout 20 "$PYTHON_SEED_URL" -o "$work/python.tar.gz"; then
+              echo "::error::failed to download the CPython 3.12.12 archive from $PYTHON_SEED_URL. The runner needs access to github.com release assets, or an image with /opt/python-seed (docs/operations/gitea-actions.md section 1.2)."
+              exit 1
+            fi
+            if ! echo "$PYTHON_SEED_SHA256  $work/python.tar.gz" | sha256sum -c - > /dev/null; then
+              echo "::error::sha256 mismatch for the downloaded CPython 3.12.12 archive (expected $PYTHON_SEED_SHA256)."
+              exit 1
+            fi
+            mkdir -p "$tool_cache"
+            tar -xzf "$work/python.tar.gz" -C "$tool_cache" --exclude='./setup.sh' --exclude='./Python-*.tgz' --exclude='./build_output.txt' --exclude='./tools_structure.txt'
+            ln -sf python3.12 "$tool_cache/bin/python312"
+            [ -x "$tool_cache/bin/python" ] || ln -sf python3.12 "$tool_cache/bin/python"
+            ln -sf ./bin/python3.12 "$tool_cache/python"
+            touch "$marker"
+            echo "Installed CPython 3.12.12 into tool cache from the verified archive"
           fi
+          ok || { echo "::error::tool cache entry incomplete after install: $tool_cache"; exit 1; }
           "$tool_cache/bin/python3" -c 'import platform; assert platform.python_version() == "3.12.12", platform.python_version()'
-          echo "CPython 3.12.12 found in tool cache: $tool_cache"
+          echo "CPython 3.12.12 ready in tool cache: $tool_cache"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12.12"
