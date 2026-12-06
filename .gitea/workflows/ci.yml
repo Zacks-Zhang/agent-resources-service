@@ -91,6 +91,23 @@ jobs:
       - run: uv run ty check
       - run: uv run lint-imports
       - run: uv run python scripts/check_module_size.py src --max-lines 400
+      - name: Verify Docker and compose are available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "::error::docker CLI is not available in the job container. The test suite starts PostgreSQL with docker compose; see docs/operations/gitea-actions.md section 1.3."
+            exit 1
+          fi
+          if ! docker info >/dev/null 2>&1; then
+            echo "::error::docker daemon is not reachable from the job container (is the Docker socket mounted?). See docs/operations/gitea-actions.md section 1.3."
+            exit 1
+          fi
+          if ! docker compose version >/dev/null 2>&1; then
+            echo "::error::docker compose plugin is not available in the job container. See docs/operations/gitea-actions.md section 1.3."
+            exit 1
+          fi
+          docker compose version
       - run: uv run pytest
         timeout-minutes: 20
       - run: uv build

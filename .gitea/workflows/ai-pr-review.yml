@@ -45,7 +45,8 @@ jobs:
           fi
       - name: Run PR Agent
         if: steps.check_config.outputs.has_openai_api_key == 'true'
-        uses: the-pr-agent/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b # v0.50.0
+        # 等价于 the-pr-agent/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b（v0.50.0）的本地 Docker action，见 .gitea/actions/pr-agent/action.yml
+        uses: ./.gitea/actions/pr-agent
         env:
           OPENAI_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI__API_BASE: ${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}
