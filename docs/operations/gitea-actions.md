@@ -178,6 +178,7 @@ CI 与 Quality Nightly 不使用任何仓库 Secret 或 Variable。AI Review 使
 | Secrets | OPENAI_API_KEY；AI_REVIEW_BASE_URL；AI_REVIEW_MODEL；AI_REVIEW_MAX_INPUT_TOKENS；AI_REVIEW_PROMPT_TOKEN_BUDGET；GITHUB_TOKEN | 相同；另将 GITHUB_TOKEN 同时映射到 `GITEA__PERSONAL_ACCESS_TOKEN` | Secret 名称与含义不变 |
 | Variables | AI_REVIEW_TIMEOUT_MINUTES；AI_REVIEW_MODEL_TIMEOUT_SECONDS | 相同，新增 `AI_REVIEW_TRUSTED_LOGINS` | `AI_REVIEW_TRUSTED_LOGINS` 用于评论触发白名单（Gitea 无 author_association）。`AI_REVIEW_PROMPT_TOKEN_BUDGET` 两端均作为 Secret 存放，名称不变 |
 | provider 配置 | 无（GitHub provider 默认） | `CONFIG__GIT_PROVIDER=gitea`、`GITEA__URL=${{ github.server_url }}` | 同一固定版本 PR-Agent 内置 gitea provider，通过环境变量切换 |
+| PR-Agent 触发动作 | `pr_actions` = opened/reopened/synchronize/ready_for_review | 增加 `synchronized` | Gitea 的 `pull_request` 事件动作名是 `synchronized`（GitHub 为 `synchronize`）；缺少时 PR-Agent 日志显示 `Skipping action: synchronized` 并以 success 跳过（首轮真实运行发现） |
 
 ## 7. GitHub 过渡期只读
 
@@ -203,7 +204,7 @@ Gitea 按 `.gitea/workflows`、`.github/workflows` 的顺序只读取第一个�
 | job 长时间处于 waiting / queued | 没有带 `ubuntu-latest` 标签的在线 runner；或 runner 不接受该仓库 |
 | checkout / setup-python / setup-uv 步骤失败 | runner 无法访问 github.com 下载 action 或 uv 发布包；检查 runner 网络与 `DEFAULT_ACTIONS_URL` 镜像源。setup-uv 报 API rate limit 时确认工作流仍固定 version 0.9.8 |
 | `Provide CPython 3.12.12 for setup-python` 失败 | 日志区分两种原因：下载失败（runner 无法访问 github.com release 资产，需开通网络或在镜像预装 `/opt/python-seed`）；sha256 不匹配（资产被篡改或常量过期，核对 python-versions 发布页后更新 `PYTHON_SEED_SHA256`） |
-| AI Review job 成功但没有评论 | 这是缺少 Secret 时的预期行为：日志出现 `HAS_OPENAI_API_KEY: false`；在仓库 Settings → Actions → Secrets 创建 `OPENAI_API_KEY` 后重跑 |
+| AI Review job 成功但没有评论 | 日志出现 `HAS_OPENAI_API_KEY: false`：缺少 Secret，按设计跳过；日志出现 `Skipping action: synchronized`：`pr_actions` 缺少 Gitea 的动作名 `synchronized`；两者都不是评审失败 |
 | `Verify fixed Linux Python fd APIs` 失败 | runner 镜像不是 Linux/glibc 或 Python 版本不对 |
 | pytest 中 PostgreSQL 相关测试失败 | runner 无 Docker CLI / compose 插件 / 守护进程访问权限 |
 | AI Review 被跳过并出现 `OPENAI_API_KEY is not configured` notice | 仓库 Secrets 未设置 `OPENAI_API_KEY`；这是预期行为，不是失败 |

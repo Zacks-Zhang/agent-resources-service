@@ -59,7 +59,7 @@ jobs:
           config.max_model_tokens: ${{ secrets.AI_REVIEW_PROMPT_TOKEN_BUDGET || '100000' }}
           config.fallback_models: '[]'
           config.enable_auto_approval: 'false'
-          github_action_config.pr_actions: '["opened","reopened","synchronize","ready_for_review"]'
+          github_action_config.pr_actions: '["opened","reopened","synchronize","synchronized","ready_for_review"]'
           github_action_config.auto_review: 'true'
           github_action_config.auto_describe: 'false'
           github_action_config.auto_improve: 'false'
