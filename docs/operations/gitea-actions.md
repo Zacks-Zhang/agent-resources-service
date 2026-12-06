@@ -104,9 +104,9 @@ Gitea 通过 `[actions] DEFAULT_ACTIONS_URL`（默认 `github.com`）解析 `use
 | `astral-sh/setup-uv@v5` | github.com 下载 | 解析为 gitea.com/astral-sh/setup-uv，不存在 | 镜像位于 `actions/setup-uv`；改为 `actions/setup-uv@v5` 可走 gitea.com，但会失去 GitHub 等价性，当前未采用 |
 | uv 发布包 | github.com releases | 不受影响 | 不走 API；setup-uv v5 无镜像源参数 |
 | CPython 种子资产 | github.com releases | 不受影响 | 仅在 tool cache 与镜像种子都缺失时下载 |
-| `the-pr-agent/pr-agent` action | github.com（codeload）下载，实测多次超时 | 不在 gitea.com | 已改为仓库内本地 Docker action（见下） |
+| `the-pr-agent/pr-agent` action | github.com（codeload）下载，实测多次超时 | 不在 gitea.com | 已改为直接引用其运行时镜像 `docker://pragent/pr-agent:github_action`（见下） |
 
-- PR-Agent：固定版本 `the-pr-agent/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b` 的 `action.yaml` 只是以 `FROM pragent/pr-agent:github_action` 构建 Docker 镜像，因此工作流改用仓库内 `.gitea/actions/pr-agent/action.yml`（`using: docker`、`image: docker://pragent/pr-agent:github_action`、相同的 `artifact_path` 输入）。运行时镜像与原 action 相同，但不再从 codeload.github.com 下载 action 归档；只需能访问 Docker Hub。
+- PR-Agent：固定版本 `the-pr-agent/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b` 的 `action.yaml` 是 Docker action，其 Dockerfile 仅 `FROM pragent/pr-agent:github_action`，不覆盖 entrypoint，输入只有可选的 `artifact_path`/`artifact_instructions`。因此工作流直接使用 `uses: docker://pragent/pr-agent:github_action`（相同的 env 与两个空的 ARTIFACT_* 变量）：运行时镜像与原 action 相同，不再从 codeload.github.com 下载 action 归档，只需能访问 Docker Hub。不能改用仓库内本地 action（`./.gitea/actions/...`），因为 AI Review 工作流按设计不检出仓库，本地 action 文件在工作区不存在（已实测失败）。另一可行替代是把 pr-agent 仓库镜像到本 Gitea 实例并用绝对 URL 引用（`uses: https://git.midgar.top:10443/<owner>/pr-agent@e673a020…`），需要先在实例上创建镜像仓库。
 - 若实例管理员把 `DEFAULT_ACTIONS_URL` 改为 `gitea.com`，`actions/checkout` 与 `actions/setup-python` 的下载也离开 github.com；`astral-sh/setup-uv`、uv 发布包和（无种子时的）CPython 资产仍需 github.com release 下载。要完全离线，需在镜像预装 CPython 种子，并另行验证预装 uv 的做法；act_runner 是否持久化 action 缓存未经验证，不作为方案。
 
 ## 2. 触发与门禁分类
@@ -205,7 +205,7 @@ CI 与 Quality Nightly 不使用任何仓库 Secret 或 Variable。AI Review 使
 | 自动触发条件 | 非 Bot；PR 分支：`draft == false` 且 head.repo 同仓库；评论：author_association ∈ {OWNER, MEMBER, COLLABORATOR} | 非 Bot；PR 分支：`draft != true` 且 head.repo 同仓库；评论：评论者登录名 ∈ `AI_REVIEW_TRUSTED_LOGINS` | `!= true` 在 payload 缺字段时仍运行（GitHub 版 `draft == false` 在缺字段时跳过）；Gitea PR payload 的 `draft` 为 bool，实际行为一致。白名单替代不存在的 author_association |
 | permissions | contents: read；issues: write；pull-requests: write | 相同（声明保留） | — |
 | runs-on | `ubuntu-latest` | `ubuntu-latest` | — |
-| 步骤 | Check configuration；Run PR Agent | 相同；PR-Agent 改用仓库内本地 Docker action `.gitea/actions/pr-agent` | 原 action 固定到 `e673a02076ce09a4726c3d0c3cc85780e59ca52b`（v0.50.0），其 action.yaml 只构建 FROM pragent/pr-agent:github_action；本地 action 使用同一镜像，避免从 codeload.github.com 下载归档（实测多次超时） |
+| 步骤 | Check configuration；Run PR Agent | 相同；PR-Agent 改为直接引用 Docker 镜像 `docker://pragent/pr-agent:github_action` | 原 action 固定到 `e673a02076ce09a4726c3d0c3cc85780e59ca52b`（v0.50.0），其 action.yaml 只构建 FROM pragent/pr-agent:github_action；本地 action 使用同一镜像，避免从 codeload.github.com 下载归档（实测多次超时） |
 | 超时 | `fromJSON(vars.AI_REVIEW_TIMEOUT_MINUTES \|\| '60')` 分钟 | 相同 | — |
 | 并发 | `ai-pr-review-<repo>-<pr>`，cancel-in-progress | `ai-pr-review-gitea-<repo>-<pr>`，cancel-in-progress | 组名加 `-gitea` 后缀：迁移合并到 main 之前，Gitea 对 `pull_request_target` 事件读取默认分支上的 `.github/workflows/ai-pr-review.yml`，同名组会取消 Gitea 版运行；合并后 `.gitea/workflows` 优先生效，该差异不再产生影响 |
 | Secrets | OPENAI_API_KEY；AI_REVIEW_BASE_URL；AI_REVIEW_MODEL；AI_REVIEW_MAX_INPUT_TOKENS；AI_REVIEW_PROMPT_TOKEN_BUDGET；GITHUB_TOKEN | 相同；另将 GITHUB_TOKEN 同时映射到 `GITEA__PERSONAL_ACCESS_TOKEN` | Secret 名称与含义不变 |
@@ -252,5 +252,5 @@ Gitea 按 `.gitea/workflows`、`.github/workflows` 的顺序只读取第一个�
 - 版本 28.4.0 对 `pull_request_target`、`concurrency`、`permissions` 细粒度的实际支持情况；`pull_request_target` 若可用，可评估收紧 AI Review 事件。
 - fork PR 在目标版本上的 Secret 注入行为实测。
 - 迁移 PR 与 D03 PR 的 CI、AI Review 运行 ID、head SHA 与结论。
-- 首轮运行已定位的根因及修复：setup-python 在 Ubuntu 26.04 镜像失败（三级回退已在旧镜像上真实通过）；setup-uv 的 GitHub API 匿名限流（固定 0.9.8，github-token 置空）；PR-Agent 跳过 `synchronized`（已补动作名）；pr-agent action 下载超时（改为本地 Docker action，待真实运行验证）。
-- 仍待验证：任务容器具备 Docker/compose 与 host 网络后 pytest 全量通过；本地 PR-Agent action 在 Gitea 上完成一次真实评审。
+- 首轮运行已定位的根因及修复：setup-python 在 Ubuntu 26.04 镜像失败（三级回退已在旧镜像上真实通过）；setup-uv 的 GitHub API 匿名限流（固定 0.9.8，github-token 置空）；PR-Agent 跳过 `synchronized`（已补动作名）；pr-agent action 下载超时（改为直接引用其运行时镜像，待真实运行验证）。
+- 仍待验证：任务容器具备 Docker/compose 与 host 网络后 pytest 全量通过；直接引用镜像的 PR-Agent 在 Gitea 上完成一次真实评审。

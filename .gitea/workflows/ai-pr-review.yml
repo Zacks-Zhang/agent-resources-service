@@ -45,8 +45,8 @@ jobs:
           fi
       - name: Run PR Agent
         if: steps.check_config.outputs.has_openai_api_key == 'true'
-        # 等价于 the-pr-agent/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b（v0.50.0）的本地 Docker action，见 .gitea/actions/pr-agent/action.yml
-        uses: ./.gitea/actions/pr-agent
+        # 等价于 the-pr-agent/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b（v0.50.0）：其 action.yaml 只以 FROM pragent/pr-agent:github_action 构建镜像，不覆盖 entrypoint
+        uses: docker://pragent/pr-agent:github_action
         env:
           OPENAI_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI__API_BASE: ${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}
@@ -67,3 +67,5 @@ jobs:
           pr_reviewer.persistent_comment: 'true'
           pr_reviewer.require_tests_review: 'true'
           pr_reviewer.require_security_review: 'true'
+          ARTIFACT_PATH: ''
+          ARTIFACT_INSTRUCTIONS: ''
