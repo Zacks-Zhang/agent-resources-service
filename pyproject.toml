@@ -89,4 +89,5 @@ source_paths = ["src/ars"]
 pytest_add_cli_args_test_selection = ["tests/"]
 pytest_add_cli_args = ["--no-cov"]
 also_copy = ["features/", "scripts/", "contracts/", "plugins/"]
+do_not_mutate = ["src/ars/domains/mcp/protocol/generated/*"]
 on_dependency_change = "rerun"
