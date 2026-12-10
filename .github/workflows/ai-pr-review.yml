@@ -49,14 +49,20 @@ jobs:
           fi
       - name: Check issue comment author permission
         id: check_permission
-        if: github.event_name == 'issue_comment'
+        if: >-
+          github.event_name == 'issue_comment' &&
+          steps.check_config.outputs.has_openai_api_key == 'true'
         env:
           COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
         run: |
           encoded_author="$(jq -rn --arg value "$COMMENT_AUTHOR" '$value | @uri')"
-          permission="$(gh api "repos/$REPOSITORY/collaborators/$encoded_author/permission" --jq .permission)"
+          if ! permission="$(gh api "repos/$REPOSITORY/collaborators/$encoded_author/permission" --jq .permission 2>/dev/null)"; then
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Unable to verify the comment author's current permission; skipping AI Review."
+            exit 0
+          fi
           case "$permission" in
             admin|maintain|write)
               echo "allowed=true" >> "$GITHUB_OUTPUT"
