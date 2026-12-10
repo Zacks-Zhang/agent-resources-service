@@ -7,7 +7,6 @@ import os
 import sys
 import time
 from collections.abc import Sequence
-from pathlib import Path
 from typing import BinaryIO
 
 SCAN_GONE = 0
@@ -24,11 +23,9 @@ SCAN_STOP_SECONDS = 0.2
 SCAN_RESPONSE_RESERVE_SECONDS = 0.02
 NAMESPACE_SCAN_COMMAND = (
     sys.executable,
-    "-S",
     "-I",
-    "-c",
-    "import runpy,sys;p=sys.argv.pop(1);runpy.run_path(p,run_name='__main__')",
-    str(Path(__file__).resolve()),
+    "-m",
+    "ars.plugin_runtime.l1.renderer.namespace_scan",
 )
 
 

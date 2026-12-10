@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import io
 import os
 import runpy
@@ -17,6 +18,11 @@ from ars.plugin_runtime.l1.renderer import namespace_scan
 
 _TIMEOUT_UPPER_BOUND_SECONDS = 0.08
 _EXPECTED_RESTART_ATTEMPT = 2
+_MUTMUT_TRAMPOLINE_IMPORT = (
+    "from mutmut.mutation.trampoline import wrap_in_trampoline as _mutmut_mutated, MutantDict"
+)
+_INSTRUMENTED_MODULE_NAME = "ars_namespace_scan_instrumented"
+_SCANNER_PROTOCOL_RESPONSES = frozenset({b"gone\n", b"present\n", b"error\n"})
 
 
 class _Entries:
@@ -181,6 +187,98 @@ def _open_fd_count() -> int:
         if os.path.isdir(path):
             return len(os.listdir(path))
     raise AssertionError("platform exposes neither /proc/self/fd nor /dev/fd")
+
+
+def _instrumented_default_command(tmp_path: Path) -> tuple[str, ...]:
+    """Return the default scanner command of a mutmut-instrumented module."""
+    source_lines = (
+        Path(str(namespace_scan.__file__)).read_text(encoding="utf-8").splitlines(keepends=True)
+    )
+    assert source_lines[0].startswith("from __future__ import annotations")
+    instrumented_source = tmp_path / "namespace_scan_instrumented.py"
+    instrumented_source.write_text(
+        "".join([source_lines[0], f"{_MUTMUT_TRAMPOLINE_IMPORT}\n", *source_lines[1:]]),
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location(
+        _INSTRUMENTED_MODULE_NAME,
+        instrumented_source,
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    command = vars(module)["NAMESPACE_SCAN_COMMAND"]
+    assert isinstance(command, tuple)
+    return cast(tuple[str, ...], command)
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="real /proc pid namespace membership requires Linux",
+)
+@pytest.mark.asyncio
+async def test_default_scanner_child_survives_mutmut_instrumented_module(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial_fds = _open_fd_count()
+    monkeypatch.setattr(namespace_scan, "SCAN_RESPONSE_RESERVE_SECONDS", 0.5)
+    scanner = namespace_scan.NamespaceScanner(_instrumented_default_command(tmp_path))
+    assert await scanner.wait_gone(os.stat("/proc/self/ns/pid").st_ino, 1) is False
+    process = scanner._process
+    assert process is not None
+    pid = process.pid
+    await scanner.close()
+    assert process.returncode is not None
+    assert not _process_exists(pid)
+    assert _open_fd_count() == initial_fds
+
+
+@pytest.mark.asyncio
+async def test_default_scanner_child_answers_protocol_and_ignores_pythonpath(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command = _instrumented_default_command(tmp_path)
+    shadow_root = tmp_path / "shadow"
+    shadow_package = shadow_root / "ars" / "plugin_runtime" / "l1" / "renderer"
+    shadow_package.mkdir(parents=True)
+    for package in (
+        shadow_root / "ars",
+        shadow_root / "ars" / "plugin_runtime",
+        shadow_root / "ars" / "plugin_runtime" / "l1",
+        shadow_package,
+    ):
+        (package / "__init__.py").write_text("", encoding="utf-8")
+    marker = tmp_path / "shadow-imported"
+    (shadow_package / "namespace_scan.py").write_text(
+        "import pathlib, sys\n"
+        f"pathlib.Path({str(marker)!r}).write_text('shadow')\n"
+        "for _ in sys.stdin.buffer:\n"
+        "    sys.stdout.buffer.write(b'gone\\n')\n"
+        "    sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(shadow_root))
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        cwd="/",
+    )
+    assert process.stdin is not None
+    assert process.stdout is not None
+    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+        process.stdin.write(b"1 0 0.01\n")
+        await process.stdin.drain()
+    response = await process.stdout.readline()
+    process.stdin.close()
+    returncode = await process.wait()
+    assert response in _SCANNER_PROTOCOL_RESPONSES
+    assert returncode == 0
+    assert not marker.exists()
 
 
 @pytest.mark.asyncio
