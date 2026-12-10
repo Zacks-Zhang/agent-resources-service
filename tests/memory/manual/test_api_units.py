@@ -16,9 +16,11 @@ from memory.manual.runtime import MemoryPostgres
 from memory.manual.support import (
     HMAC_KEY,
     NOW,
+    SCOPE_HEADER,
     ApiHarness,
     actor_principal,
     api_headers,
+    api_token,
     build_api_harness,
     make_identity,
 )
@@ -282,10 +284,12 @@ def test_authenticator_falls_back_to_environment_and_caches_itself(
     app.include_router(router)
     app.state.memory_services = build_api_harness(memory_postgres).services
     with TestClient(app) as client:
-        first = client.get(f"{BASE}/memory-spaces/space-1", headers=api_headers())
+        # 环境变量回退路径使用真实时钟，令牌时效必须与 _clock 同源。
+        headers = {SCOPE_HEADER: api_token(expires_at=_clock() + timedelta(hours=1))}
+        first = client.get(f"{BASE}/memory-spaces/space-1", headers=headers)
         assert first.status_code == HTTPStatus.NOT_FOUND
         assert getattr(app.state, "memory_caller_scope_authenticator", None) is not None
-        second = client.get(f"{BASE}/memory-spaces/space-1", headers=api_headers())
+        second = client.get(f"{BASE}/memory-spaces/space-1", headers=headers)
         assert second.status_code == HTTPStatus.NOT_FOUND
 
 
