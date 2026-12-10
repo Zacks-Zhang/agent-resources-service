@@ -9,6 +9,7 @@
 - `GET /health`：返回服务健康状态。
 - 提供有界 L1 单请求执行面：F10 renderer 构建不可变 revision，宿主执行 endpoint allowlist、DNS/IP 固定、逐跳 redirect 重验、secret 位置约束、有界响应读取和按 domain/provider/caller/host 分区连接池；旧 revision 按 lease drain，撤销后的副作用调用进入对账。协议见 [L1 executor v1](docs/protocols/plugin-runtime/l1-executor-v1.md)，样例见 [generic-rest-tool](plugins/l1/generic-rest-tool/README.md)。
 - 记忆域提供 caller 内手工记忆的同步写入、不可变 revision、按已验证 actor 收窄的全文检索、同步 tombstone 与异步 forget/export 任务，数据落在启用 FORCED RLS 的 PostgreSQL；协议见 [docs/protocols/memory/README.md](docs/protocols/memory/README.md)。记忆域生产入口尚未接线（由集成任务承接），缺少服务装配时记忆端点返回 503 `space_unavailable`。
+- 知识库域提供 caller 内文本/Markdown 文档的按文本创建、预签名上传、确定性解析切分、分阶段摄入任务、PostgreSQL 全文检索（ACL 在 SQL 中下推并二次校验，返回引用 URI 与实际 index revision）与同步 tombstone 删除，数据落在启用 FORCED RLS 的 PostgreSQL 与 S3 兼容对象存储；协议见 [docs/protocols/knowledge/README.md](docs/protocols/knowledge/README.md)。知识域生产入口尚未接线（由集成任务承接），缺少服务装配时知识端点返回 503 `knowledge_unavailable`。
 - 同一 React 应用可作为独立 WebUI 或 Portal remote 构建，并展示权限、RFC 9457 错误、完整冻结任务状态（含 `cancel_requested`）、任务对账和只写 secret 的公共组件；BFF session 的 caller scope 必须唯一，Portal 可分发样式全部限制在 `.app-shell` 前缀内，不修改宿主文档。
 
 ## 环境要求
@@ -71,6 +72,8 @@ uv build
 测试包含分支覆盖率、健康检查 Gherkin 场景和依赖方向负向验证。覆盖率下限按本次实测基线设为 100%，不得在后续变更中通过下调门槛掩盖未覆盖代码。
 
 记忆域测试会自行启动 PostgreSQL、创建 `memory_migrator` 与 `memory_app` 角色，并通过 `uv run python -m migrations._runner --domain memory` 应用 `migrations/memory`，无需手工迁移。
+
+知识域测试同样自行启动 PostgreSQL 与 MinIO，创建 `knowledge_migrator` 与 `knowledge_app` 角色，并通过 `uv run python -m migrations._runner --domain knowledge` 应用 `migrations/knowledge`，用 MinIO 验证预签名上传与对象清理。
 
 Web 端质量门禁与双构建：
 

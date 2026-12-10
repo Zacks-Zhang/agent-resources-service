@@ -43,3 +43,11 @@ MCP 能力视图管理/诊断 API 使用 `X-ARS-Caller-Scope` 对称令牌认证
 记忆正文、导出产物与幂等响应副本都按敏感数据处理：它们不进入事件、日志与错误正文，forget 在同一事务删除该空间的幂等响应副本；revision 历史与导出产物只在 `memory:admin` 下可读。默认不提供 payload tracing。
 
 记忆域的生产入口尚未接线：服务容器没有装配记忆服务时，所有记忆端点返回 503 `space_unavailable`（fail closed），不会退化为无认证或无 RLS 的访问。生产认证挂载、持久 worker 与部署拓扑属于 UNCOVERED。
+
+## Knowledge API 的信任边界
+
+知识库域 API（`/api/v1/callers/{caller_id}/knowledge-*`）复用与 MCP 控制面相同的 `X-ARS-Caller-Scope` 令牌、验签密钥 `ARS_CALLER_SCOPE_HMAC_KEY` 与 CallerScope/RLS 作用域设置，因此前述密钥保管与令牌局限同样适用：持有该密钥即可签发带 `knowledge:admin` 的令牌。`knowledge:caller` 可以创建文档、发起摄入与检索；`knowledge:admin` 另可创建、修改、删除知识库，创建 IndexRevision 与删除文档。可选的 `X-ARS-Actor-Assertion` 经 identity 内核验签后提供 user/agent/session 维度；文档 ACL 只来自已验证 ActorContext，检索过滤只能收窄，不能扩展。
+
+上传使用短期（600 秒）单用途预签名 PUT URL，对象 key 由服务端生成，客户端不能指定；完成上传时在服务端校验对象大小、SHA-256 与 Content-Type 与声明一致。文档原文保存在对象存储，正文、标题、查询、对象 key 与预签名 URL 不进入事件、错误正文或日志；RetrievalRecord 只保存查询摘要、命中引用与诊断。删除先同步写 tombstone 使新查询立即排除，再异步清理派生索引与对象；清理失败进入对账，后台 404 不会恢复可见性。
+
+知识域的生产入口尚未接线：服务容器没有装配知识服务时，所有知识端点返回 503 `knowledge_unavailable`（fail closed）。生产认证挂载、持久 worker 与部署拓扑属于 UNCOVERED。
