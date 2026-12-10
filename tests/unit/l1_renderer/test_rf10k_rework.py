@@ -47,6 +47,8 @@ _ONE_MIB_INTEGER_ARRAY = [0] * 524_287
 _EVENT_LOOP_GAP_LIMIT_SECONDS = 0.08
 _MIN_HEARTBEAT_TICKS = 4
 _MAX_EXPECTED_PARTS = 130
+_DENSE_PROBE_TIMEOUT_SECONDS = 20
+_DENSE_PROBE_STATS_TIMEOUT_SECONDS = 120
 _WORKER_CRASH_CLASSIFICATION_LIMIT_SECONDS = 0.8
 _WORKER_EXEC_FAILURE_EXIT = 127
 
@@ -144,6 +146,12 @@ async def test_one_mib_dense_json_uses_bounded_parts_and_drains() -> None:
     assert limits == RendererLimits()
 
 
+def _dense_probe_timeout_seconds() -> int:
+    if os.environ.get("MUTANT_UNDER_TEST") == "stats":
+        return _DENSE_PROBE_STATS_TIMEOUT_SECONDS
+    return _DENSE_PROBE_TIMEOUT_SECONDS
+
+
 def test_subprocess_dense_json_keeps_event_loop_and_render_bounded() -> None:
     root = Path(__file__).parents[3]
     probe = root / "tests/integration/l1_renderer/rf10k_limits_probe.py"
@@ -156,7 +164,7 @@ def test_subprocess_dense_json_keeps_event_loop_and_render_bounded() -> None:
         env=environment,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=_dense_probe_timeout_seconds(),
         check=False,
     )
 
