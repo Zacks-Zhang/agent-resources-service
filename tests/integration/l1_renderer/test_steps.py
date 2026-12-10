@@ -1583,7 +1583,9 @@ def fixed_python_distribution_context(l1_state: dict[str, Any]) -> None:
     pyproject = (root / "pyproject.toml").read_text()
     workflow = (root / ".github/workflows/ci.yml").read_text()
     assert 'python-preference = "system"' in pyproject
-    assert workflow.index("actions/setup-python@v5") < workflow.index("astral-sh/setup-uv@v5")
+    assert workflow.index(
+        "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065"
+    ) < workflow.index("astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86")
     l1_state["rf10k_writer"] = _Rf10kWriter()
 
 

@@ -452,20 +452,22 @@ def test_repository_pins_the_fixed_python_distribution_path() -> None:
 
     assert 'python-preference = "system"' in pyproject
     assert "runs-on: ubuntu-24.04" in workflow
-    assert "actions/setup-python@v5" in workflow
-    setup_python = workflow.index("actions/setup-python@v5")
-    setup_uv = workflow.index("astral-sh/setup-uv@v5")
+    assert "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065" in workflow
+    setup_python = workflow.index("actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065")
+    setup_uv = workflow.index("astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86")
     assert setup_python < setup_uv
     uv_step = workflow[setup_uv : workflow.index("- run: uv sync --locked", setup_uv)]
     assert "python-version:" not in uv_step
     assert 'assert callable(getattr(os, "pidfd_open", None))' in workflow
     assert 'assert callable(getattr(os, "memfd_create", None))' in workflow
-    assert nightly.index("actions/setup-python@v5") < nightly.index("astral-sh/setup-uv@v5")
+    assert nightly.index(
+        "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065"
+    ) < nightly.index("astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86")
     assert (
         "python-version:"
         not in nightly[
-            nightly.index("astral-sh/setup-uv@v5") : nightly.index(
-                "Verify fixed Linux Python fd APIs"
-            )
+            nightly.index(
+                "astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86"
+            ) : nightly.index("Verify fixed Linux Python fd APIs")
         ]
     )
