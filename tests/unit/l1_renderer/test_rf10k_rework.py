@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from integration.l1_renderer import rf10k_limits_probe as probe_module
 from integration.l1_renderer.ci_adapter import github_actions_without_real_reaper
 
 from ars.plugin_runtime.l1.renderer import ipc as ipc_module
@@ -152,6 +153,33 @@ def _dense_probe_timeout_seconds() -> int:
     return _DENSE_PROBE_TIMEOUT_SECONDS
 
 
+def _heartbeat_gap_is_gated() -> bool:
+    return os.environ.get("MUTANT_UNDER_TEST") != "stats"
+
+
+@pytest.mark.parametrize(
+    ("mutant_under_test", "gated"),
+    [
+        (None, True),
+        ("", True),
+        ("fail", True),
+        ("ars.plugin_runtime.l1.renderer.request.x__write_parts__mutmut_3", True),
+        ("stats", False),
+    ],
+)
+def test_stats_only_heartbeat_gate_keeps_normal_and_mutation_modes_gated(
+    monkeypatch: pytest.MonkeyPatch,
+    mutant_under_test: str | None,
+    gated: bool,
+) -> None:
+    if mutant_under_test is None:
+        monkeypatch.delenv("MUTANT_UNDER_TEST", raising=False)
+    else:
+        monkeypatch.setenv("MUTANT_UNDER_TEST", mutant_under_test)
+    assert _heartbeat_gap_is_gated() is gated
+    assert probe_module.stats_collection_only() is not gated
+
+
 def test_subprocess_dense_json_keeps_event_loop_and_render_bounded() -> None:
     root = Path(__file__).parents[3]
     probe = root / "tests/integration/l1_renderer/rf10k_limits_probe.py"
@@ -171,7 +199,8 @@ def test_subprocess_dense_json_keeps_event_loop_and_render_bounded() -> None:
     assert completed.returncode == 0, completed.stderr
     measured = json.loads(completed.stdout)
     assert measured["result"] == "524287"
-    assert measured["max_heartbeat_gap_ms"] < _EVENT_LOOP_GAP_LIMIT_SECONDS * 1000
+    if _heartbeat_gap_is_gated():
+        assert measured["max_heartbeat_gap_ms"] < _EVENT_LOOP_GAP_LIMIT_SECONDS * 1000
     assert max(measured["parts_per_writer"]) <= _MAX_EXPECTED_PARTS
     assert measured["max_payload_bytes"] <= MAX_CHUNK_BYTES
 
