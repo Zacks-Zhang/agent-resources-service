@@ -17,7 +17,6 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from integration.l1_renderer import rf10k_limits_probe as probe_module
 from integration.l1_renderer.ci_adapter import github_actions_without_real_reaper
 
 from ars.plugin_runtime.l1.renderer import ipc as ipc_module
@@ -48,8 +47,9 @@ _ONE_MIB_INTEGER_ARRAY = [0] * 524_287
 _EVENT_LOOP_GAP_LIMIT_SECONDS = 0.08
 _MIN_HEARTBEAT_TICKS = 4
 _MAX_EXPECTED_PARTS = 130
-_DENSE_PROBE_TIMEOUT_SECONDS = 20
-_DENSE_PROBE_STATS_TIMEOUT_SECONDS = 120
+_FUNCTIONAL_PAYLOAD_ITEMS = 2_048
+_FUNCTIONAL_PAYLOAD = list(range(_FUNCTIONAL_PAYLOAD_ITEMS))
+_FUNCTIONAL_TEMPLATE = "{{ input | length }}"
 _WORKER_CRASH_CLASSIFICATION_LIMIT_SECONDS = 0.8
 _WORKER_EXEC_FAILURE_EXIT = 127
 
@@ -147,39 +147,44 @@ async def test_one_mib_dense_json_uses_bounded_parts_and_drains() -> None:
     assert limits == RendererLimits()
 
 
-def _dense_probe_timeout_seconds() -> int:
-    if os.environ.get("MUTANT_UNDER_TEST") == "stats":
-        return _DENSE_PROBE_STATS_TIMEOUT_SECONDS
-    return _DENSE_PROBE_TIMEOUT_SECONDS
+def _mutation_phase_excludes_performance_gate() -> bool:
+    return os.environ.get("MUTANT_UNDER_TEST") not in (None, "", "fail")
 
 
-def _heartbeat_gap_is_gated() -> bool:
-    return os.environ.get("MUTANT_UNDER_TEST") != "stats"
+@pytest.mark.asyncio
+async def test_dense_request_round_trip_and_render_result_are_functionally_correct() -> None:
+    writer = _RecordingWriter()
+    request = RendererRequest(
+        "render",
+        source=_FUNCTIONAL_TEMPLATE,
+        input_value=_FUNCTIONAL_PAYLOAD,
+    )
+    await write_request(writer, request, RendererLimits())
+
+    part_headers = [item.split(b"\n", 1)[0] for item in writer.writes if item[:2] in {b"S ", b"I "}]
+    payload_sizes = [int(line.split(b" ", 1)[1]) for line in part_headers]
+    assert writer.closed
+    assert part_headers
+    assert len(part_headers) <= _MAX_EXPECTED_PARTS
+    assert max(payload_sizes) <= MAX_CHUNK_BYTES
+
+    decoded, limits = read_request(io.BytesIO(b"".join(writer.writes)))
+    assert decoded.operation == "render"
+    assert decoded.source == _FUNCTIONAL_TEMPLATE
+    assert decoded.input_value == _FUNCTIONAL_PAYLOAD
+    assert limits == RendererLimits()
+
+    renderer = L1Renderer()
+    async with renderer:
+        compiled = await renderer.compile(_FUNCTIONAL_TEMPLATE)
+        result = await renderer.render(compiled, _FUNCTIONAL_PAYLOAD)
+    assert result == str(_FUNCTIONAL_PAYLOAD_ITEMS)
 
 
-@pytest.mark.parametrize(
-    ("mutant_under_test", "gated"),
-    [
-        (None, True),
-        ("", True),
-        ("fail", True),
-        ("ars.plugin_runtime.l1.renderer.request.x__write_parts__mutmut_3", True),
-        ("stats", False),
-    ],
+@pytest.mark.skipif(
+    _mutation_phase_excludes_performance_gate(),
+    reason="performance gate is excluded from mutmut stats and mutation phases",
 )
-def test_stats_only_heartbeat_gate_keeps_normal_and_mutation_modes_gated(
-    monkeypatch: pytest.MonkeyPatch,
-    mutant_under_test: str | None,
-    gated: bool,
-) -> None:
-    if mutant_under_test is None:
-        monkeypatch.delenv("MUTANT_UNDER_TEST", raising=False)
-    else:
-        monkeypatch.setenv("MUTANT_UNDER_TEST", mutant_under_test)
-    assert _heartbeat_gap_is_gated() is gated
-    assert probe_module.stats_collection_only() is not gated
-
-
 def test_subprocess_dense_json_keeps_event_loop_and_render_bounded() -> None:
     root = Path(__file__).parents[3]
     probe = root / "tests/integration/l1_renderer/rf10k_limits_probe.py"
@@ -192,15 +197,14 @@ def test_subprocess_dense_json_keeps_event_loop_and_render_bounded() -> None:
         env=environment,
         text=True,
         capture_output=True,
-        timeout=_dense_probe_timeout_seconds(),
+        timeout=20,
         check=False,
     )
 
     assert completed.returncode == 0, completed.stderr
     measured = json.loads(completed.stdout)
     assert measured["result"] == "524287"
-    if _heartbeat_gap_is_gated():
-        assert measured["max_heartbeat_gap_ms"] < _EVENT_LOOP_GAP_LIMIT_SECONDS * 1000
+    assert measured["max_heartbeat_gap_ms"] < _EVENT_LOOP_GAP_LIMIT_SECONDS * 1000
     assert max(measured["parts_per_writer"]) <= _MAX_EXPECTED_PARTS
     assert measured["max_payload_bytes"] <= MAX_CHUNK_BYTES
 

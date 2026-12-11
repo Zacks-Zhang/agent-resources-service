@@ -20,11 +20,6 @@ MAX_PARTS = 130
 MAX_PAYLOAD_BYTES = 8192
 
 
-def stats_collection_only() -> bool:
-    """Report whether mutmut stats collection is recording every trampoline hit."""
-    return os.environ.get("MUTANT_UNDER_TEST") == "stats"
-
-
 class CountingWriter:
     def __init__(self) -> None:
         self.bytes = 0
@@ -91,8 +86,7 @@ async def measure() -> dict[str, object]:
     max_gap_ms = round(max(gaps) * 1000, 3)
     assert max(writer.drains for writer in writers) <= MAX_PARTS
     assert max(writer.max_payload for writer in writers) <= MAX_PAYLOAD_BYTES
-    if not stats_collection_only():
-        assert max_gap_ms < MAX_HEARTBEAT_GAP_MS
+    assert max_gap_ms < MAX_HEARTBEAT_GAP_MS
 
     renderer = L1Renderer()
     render_started = loop.time()
