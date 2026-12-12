@@ -135,6 +135,8 @@ def verify_baseline_artifact(context: PlanContext) -> None:
 
 
 def print_clean_audit(clean_suite: dict[str, Any]) -> None:
+    if sys.__stdout__ is None:
+        raise ValidationError("无法写入 clean stage 审计标记")
     print(
         f"{CLEAN_AUDIT_PREFIX} "
         f"patch_hit={clean_suite['patch_hit']} "
@@ -144,6 +146,7 @@ def print_clean_audit(clean_suite: dict[str, Any]) -> None:
         f"started_at={clean_suite.get('started_at')} "
         f"finished_at={clean_suite.get('finished_at')} "
         f"noop_allowed={clean_suite.get('noop_allowed', False)}",
+        file=sys.__stdout__,
         flush=True,
     )
 
