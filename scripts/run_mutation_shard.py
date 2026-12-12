@@ -20,10 +20,9 @@ from mutation_shard_common import (
     load_plan,
     read_json,
     require_clean_suite,
-    run_clean_suite,
     write_json,
 )
-from mutmut.configuration import config
+from mutmut.configuration import ProcessIsolation, config
 from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.runners.harness import PytestRunner
 from mutmut.stats import status_by_exit_code
@@ -51,8 +50,11 @@ class ShardRun:
 
 
 def run_clean_probe(output_path: Path) -> int:
-    config()
-    setup_source_paths()
+    if config().process_isolation is not ProcessIsolation.FORK:
+        raise ValidationError("clean 护栏仅支持 mutmut fork process_isolation")
+    mutated_source = str(Path("mutants/src").absolute())
+    if mutated_source not in sys.path:
+        setup_source_paths()
     set_mutant_under_test("")
     counter = TestCounter()
     runner = PytestRunner()
@@ -65,6 +67,7 @@ def run_clean_probe(output_path: Path) -> int:
         "no:random-order",
         *config().pytest_add_cli_args_test_selection,
     ]
+    started_at = datetime.now(UTC).isoformat()
     started = time.monotonic()
     with change_cwd("mutants"):
         exit_code = int(runner.execute_pytest(pytest_args, plugins=[counter]))
@@ -73,6 +76,8 @@ def run_clean_probe(output_path: Path) -> int:
         {
             "exit_code": exit_code,
             "test_count": counter.count,
+            "started_at": started_at,
+            "finished_at": datetime.now(UTC).isoformat(),
             "duration_seconds": time.monotonic() - started,
             "error": None,
         },
@@ -164,11 +169,7 @@ def collect_result(run: ShardRun) -> dict[str, Any]:
         )
     baseline_count = context.baseline["clean_test_count"]
     clean_count = clean_suite.get("test_count")
-    clean_complete = (
-        clean_suite.get("process_exit_code") == 0
-        and clean_suite.get("exit_code") == 0
-        and clean_count == baseline_count
-    )
+    clean_complete = clean_suite.get("exit_code") == 0 and clean_count == baseline_count
     complete = (
         clean_complete
         and set(found) == set(names)
@@ -191,8 +192,11 @@ def collect_result(run: ShardRun) -> dict[str, Any]:
         "duration_seconds": time.monotonic() - run.started,
         "clean_test_baseline_count": baseline_count,
         "clean_test_actual_count": clean_count,
+        "clean_test_started_at": clean_suite.get("started_at"),
+        "clean_test_finished_at": clean_suite.get("finished_at"),
         "clean_test_duration_seconds": clean_suite.get("duration_seconds"),
         "clean_test_count_matches": clean_count == baseline_count,
+        "mutmut_clean_noop_allowed": clean_complete,
         "expected_mutant_count": len(names),
         "executed_mutant_count": sum(result["exit_code"] is not None for result in results),
         "extra_names": sorted(extra_names),
@@ -203,14 +207,9 @@ def collect_result(run: ShardRun) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--clean-probe-output")
-    parser.add_argument("--shard-index", type=int)
-    parser.add_argument("--max-children", type=int)
+    parser.add_argument("--shard-index", type=int, required=True)
+    parser.add_argument("--max-children", type=int, required=True)
     args = parser.parse_args()
-    if args.clean_probe_output:
-        return run_clean_probe(Path(args.clean_probe_output))
-    if args.shard_index is None or args.max_children is None:
-        parser.error("shard 模式需要 --shard-index 与 --max-children")
     try:
         context = load_plan(
             Path("mutants/mutation-plan/shards.json"),
@@ -225,12 +224,25 @@ def main() -> int:
     started = time.monotonic()
     clean_suite: dict[str, Any] = {}
     failure: BaseException | None = None
+    clean_verified = False
     try:
-        clean_suite = run_clean_suite(Path("mutation-results/clean-suite.json"))
+        run_clean_probe(Path("mutation-results/clean-suite.json"))
+        clean_suite = read_json(Path("mutation-results/clean-suite.json"))
         require_clean_suite(clean_suite, context.baseline["clean_test_count"])
+        clean_verified = True
     except ValidationError as error:
         failure = error
+    if failure is None and not clean_verified:
+        failure = ValidationError("clean suite 未经验证，禁止进入 mutation")
     if failure is None:
+        print(
+            "Verified full clean suite: "
+            f"exit_code={clean_suite['exit_code']} "
+            f"tests={clean_suite['test_count']} "
+            f"started_at={clean_suite['started_at']} "
+            f"finished_at={clean_suite['finished_at']}; "
+            "mutmut clean stage is now a verified no-op"
+        )
         failure = execute_mutants(names, args.max_children)
     result = collect_result(
         ShardRun(

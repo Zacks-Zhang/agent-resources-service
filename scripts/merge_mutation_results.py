@@ -44,6 +44,7 @@ def verify_result_metadata(result: dict[str, Any], context: PlanContext, index: 
         "clean_test_baseline_count": context.baseline["clean_test_count"],
         "clean_test_actual_count": context.baseline["clean_test_count"],
         "clean_test_count_matches": True,
+        "mutmut_clean_noop_allowed": True,
     }
     for key, value in expected.items():
         if result.get(key) != value:
@@ -53,6 +54,8 @@ def verify_result_metadata(result: dict[str, Any], context: PlanContext, index: 
     clean_seconds = result["clean_test_duration_seconds"]
     if not isinstance(clean_seconds, (int, float)) or clean_seconds < 0:
         raise ValidationError(f"shard {index} 缺少有效 clean suite 时长")
+    if not result["clean_test_started_at"] or not result["clean_test_finished_at"]:
+        raise ValidationError(f"shard {index} 缺少 clean suite 时间戳")
 
 
 def verify_result_entries(
@@ -105,7 +108,10 @@ def load_results(
                 "mutant_count": len(names),
                 "duration_seconds": result["duration_seconds"],
                 "clean_test_count": result["clean_test_actual_count"],
+                "clean_test_started_at": result["clean_test_started_at"],
+                "clean_test_finished_at": result["clean_test_finished_at"],
                 "clean_test_duration_seconds": result["clean_test_duration_seconds"],
+                "mutmut_clean_noop_allowed": result["mutmut_clean_noop_allowed"],
                 "counts": dict(sorted(counts.items())),
             }
         )

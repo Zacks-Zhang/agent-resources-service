@@ -4,7 +4,6 @@ import hashlib
 import json
 import shutil
 import subprocess
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,21 +52,8 @@ def git_rev(revision: str) -> str:
     return result.stdout.strip()
 
 
-def run_clean_suite(output_path: Path) -> dict[str, Any]:
-    script = Path(__file__).with_name("run_mutation_shard.py")
-    completed = subprocess.run(
-        [sys.executable, str(script), "--clean-probe-output", str(output_path.resolve())],
-        check=False,
-    )
-    if not output_path.is_file():
-        raise ValidationError(f"clean suite 未生成结果: {output_path}")
-    result = read_json(output_path)
-    result["process_exit_code"] = completed.returncode
-    return result
-
-
 def require_clean_suite(result: dict[str, Any], expected_count: int | None = None) -> None:
-    if result.get("process_exit_code") != 0 or result.get("exit_code") != 0:
+    if result.get("exit_code") != 0:
         raise ValidationError(f"完整 clean suite 失败: {result.get('error')}")
     actual_count = result.get("test_count")
     if not isinstance(actual_count, int) or actual_count < 1:

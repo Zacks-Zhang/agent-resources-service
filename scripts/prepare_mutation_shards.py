@@ -20,9 +20,9 @@ from mutation_shard_common import (
     parse_baseline_entries,
     plan_digest,
     prune_caches,
+    read_json,
     require_clean_suite,
     reset_results,
-    run_clean_suite,
     sample_entries,
     write_json,
 )
@@ -38,6 +38,7 @@ from mutmut.__main__ import (
     store_lines_covered_by_tests,
 )
 from mutmut.mutation.trampoline import set_mutant_under_test
+from run_mutation_shard import run_clean_probe
 
 
 def generate_baseline(max_children: int) -> tuple[Any, int, float, float]:
@@ -64,8 +65,14 @@ def build_baseline(
 ) -> dict[str, Any]:
     entries = parse_baseline_entries()
     reset_results()
-    clean_suite = run_clean_suite(Path("mutants/clean-suite.json"))
+    run_clean_probe(Path("mutants/clean-suite.json"))
+    clean_suite = read_json(Path("mutants/clean-suite.json"))
     require_clean_suite(clean_suite)
+    print(
+        "Recorded full clean baseline: "
+        f"exit_code={clean_suite['exit_code']} tests={clean_suite['test_count']} "
+        f"started_at={clean_suite['started_at']} finished_at={clean_suite['finished_at']}"
+    )
     prune_caches()
     baseline = {
         "format_version": FORMAT_VERSION,
