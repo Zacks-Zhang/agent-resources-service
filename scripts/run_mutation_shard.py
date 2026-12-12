@@ -17,9 +17,11 @@ from mutation_shard_common import (
     PlanContext,
     ValidationError,
     git_rev,
+    list_files,
     load_plan,
     read_json,
     require_clean_suite,
+    verify_baseline_file_manifest,
     write_json,
 )
 from mutmut.configuration import ProcessIsolation, config
@@ -85,6 +87,25 @@ def run_clean_probe(output_path: Path) -> int:
     return exit_code
 
 
+def verify_copied_assets() -> None:
+    missing: list[str] = []
+    for asset in config().also_copy:
+        source = Path(asset)
+        target = Path("mutants") / asset
+        if source.is_file():
+            if not target.is_file():
+                missing.append(str(asset))
+            continue
+        if not source.is_dir():
+            continue
+        target_files = set(list_files(target)) if target.is_dir() else set()
+        missing.extend(
+            str(asset / relative) for relative in sorted(set(list_files(source)) - target_files)
+        )
+    if missing:
+        raise ValidationError(f"baseline artifact 缺少 also_copy 资产: {missing[:10]}")
+
+
 def verify_baseline_artifact(context: PlanContext) -> None:
     baseline = context.baseline
     if git_rev("HEAD") != baseline["head_sha"]:
@@ -93,6 +114,8 @@ def verify_baseline_artifact(context: PlanContext) -> None:
         raise ValidationError("shard checkout 的 tree 与 baseline 不匹配")
     if not Path("mutants/mutmut-stats.json").is_file():
         raise ValidationError("baseline artifact 缺少 mutmut-stats.json")
+    verify_baseline_file_manifest(Path("mutants"))
+    verify_copied_assets()
     clean_suite = read_json(Path("mutants/clean-suite.json"))
     if clean_suite["exit_code"] != 0 or clean_suite["test_count"] != baseline["clean_test_count"]:
         raise ValidationError("baseline artifact 的 clean suite 记录不匹配")
@@ -187,6 +210,7 @@ def collect_result(run: ShardRun) -> dict[str, Any]:
         "tree_sha": context.baseline["tree_sha"],
         "baseline_digest": plan["baseline_digest"],
         "plan_digest": plan["plan_digest"],
+        "baseline_file_manifest_digest": context.baseline_manifest_digest,
         "started_at": run.started_at,
         "finished_at": datetime.now(UTC).isoformat(),
         "duration_seconds": time.monotonic() - run.started,

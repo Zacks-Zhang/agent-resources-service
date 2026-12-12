@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 FORMAT_VERSION = 1
+BASELINE_MANIFEST = "baseline-files.json"
+GENERATED_DIRECTORIES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 INCOMPLETE_STATUSES = {"not checked", "check was interrupted by user", "skipped"}
 
 
@@ -29,6 +31,7 @@ class PlanContext:
     plan: dict[str, Any]
     assignments: dict[int, list[str]]
     baseline_by_name: dict[str, str]
+    baseline_manifest_digest: str
 
 
 def read_json(path: Path) -> Any:
@@ -43,6 +46,56 @@ def write_json(path: Path, value: Any) -> None:
 def digest(value: Any) -> str:
     payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def list_files(root: Path) -> dict[str, int]:
+    files: dict[str, int] = {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        if any(part in GENERATED_DIRECTORIES for part in relative.parts):
+            continue
+        files[relative.as_posix()] = path.stat().st_size
+    return files
+
+
+def build_baseline_file_manifest(root: Path) -> dict[str, Any]:
+    file_sizes = {
+        path: size for path, size in list_files(root).items() if path != BASELINE_MANIFEST
+    }
+    files = [{"path": path, "bytes": size} for path, size in file_sizes.items()]
+    return {
+        "format_version": FORMAT_VERSION,
+        "file_count": len(files),
+        "total_bytes": sum(file_sizes.values()),
+        "manifest_digest": digest(files),
+        "files": files,
+    }
+
+
+def verify_baseline_file_manifest(root: Path) -> str:
+    manifest = read_json(root / BASELINE_MANIFEST)
+    files = manifest["files"]
+    if manifest["format_version"] != FORMAT_VERSION:
+        raise ValidationError("baseline 文件清单 format_version 不匹配")
+    if manifest["manifest_digest"] != digest(files):
+        raise ValidationError("baseline 文件清单 digest 不匹配")
+    expected = {entry["path"]: entry["bytes"] for entry in files}
+    if len(expected) != manifest["file_count"] or len(files) != manifest["file_count"]:
+        raise ValidationError("baseline 文件清单含重复路径或数量不一致")
+    if sum(expected.values()) != manifest["total_bytes"]:
+        raise ValidationError("baseline 文件清单总字节数不一致")
+    actual = {path: size for path, size in list_files(root).items() if path != BASELINE_MANIFEST}
+    missing = sorted(set(expected) - set(actual))
+    extra = sorted(set(actual) - set(expected))
+    resized = sorted(path for path in set(expected) & set(actual) if expected[path] != actual[path])
+    if missing or extra or resized:
+        raise ValidationError(
+            "baseline artifact 文件对账失败: "
+            f"missing={missing[:5]} extra={extra[:5]} resized={resized[:5]}"
+        )
+    return manifest["manifest_digest"]
 
 
 def git_rev(revision: str) -> str:
@@ -230,9 +283,11 @@ def load_plan(plan_path: Path, baseline_path: Path) -> PlanContext:
     if len(planned) != len(set(planned)):
         raise ValidationError("plan 含重复 mutant")
     _validate_scope(plan, set(baseline_by_name), set(planned))
+    manifest = read_json(plan_path.parent.parent / BASELINE_MANIFEST)
     return PlanContext(
         baseline=baseline,
         plan=plan,
         assignments=assignments,
         baseline_by_name=baseline_by_name,
+        baseline_manifest_digest=manifest["manifest_digest"],
     )

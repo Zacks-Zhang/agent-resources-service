@@ -15,6 +15,7 @@ from mutation_shard_common import (
     ValidationError,
     assign_shards,
     baseline_digest,
+    build_baseline_file_manifest,
     git_rev,
     load_plan,
     parse_baseline_entries,
@@ -24,6 +25,7 @@ from mutation_shard_common import (
     require_clean_suite,
     reset_results,
     sample_entries,
+    verify_baseline_file_manifest,
     write_json,
 )
 from mutmut.__main__ import (
@@ -145,6 +147,9 @@ def main() -> int:
         plan = build_plan(baseline, args.scope, args.shard_count, args.sample_size)
         write_json(Path("mutants/mutation-plan/baseline.json"), baseline)
         write_json(Path("mutants/mutation-plan/shards.json"), plan)
+        manifest = build_baseline_file_manifest(Path("mutants"))
+        write_json(Path("mutants/baseline-files.json"), manifest)
+        verify_baseline_file_manifest(Path("mutants"))
         load_plan(
             Path("mutants/mutation-plan/shards.json"),
             Path("mutants/mutation-plan/baseline.json"),
@@ -163,6 +168,8 @@ def main() -> int:
                 "shard_count": plan["shard_count"],
                 "baseline_digest": baseline["baseline_digest"],
                 "plan_digest": plan["plan_digest"],
+                "baseline_file_count": manifest["file_count"],
+                "baseline_file_manifest_digest": manifest["manifest_digest"],
             },
             sort_keys=True,
         )
