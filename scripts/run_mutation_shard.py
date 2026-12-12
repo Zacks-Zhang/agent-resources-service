@@ -29,7 +29,7 @@ from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.runners.harness import PytestRunner
 from mutmut.stats import status_by_exit_code
 from mutmut.utils.file_utils import change_cwd, setup_source_paths
-from mutmut.workers.isolation import ForkRunner, ForkServerRunner
+from mutmut.workers.isolation import ForkRunner
 
 
 class TestCounter:
@@ -133,22 +133,42 @@ def verify_baseline_artifact(context: PlanContext) -> None:
         raise ValidationError("baseline artifact 含非空旧结果")
 
 
-def verified_clean_tests(_: object, **__: object) -> int:
-    return 0
+def execute_mutants(
+    names: list[str],
+    max_children: int,
+    expected_clean_count: int,
+    clean_suite: dict[str, Any],
+) -> BaseException | None:
+    def verified_clean_stage(_: object, **__: object) -> int:
+        clean_suite.update({"patch_hit": True, "patched_method": "ForkRunner.run_clean_tests"})
+        output_path = Path("mutation-results/clean-suite.json")
+        run_clean_probe(output_path)
+        result = read_json(output_path)
+        clean_suite.update(result)
+        require_clean_suite(result, expected_clean_count)
+        clean_suite["noop_allowed"] = True
+        return 0
 
-
-def execute_mutants(names: list[str], max_children: int) -> BaseException | None:
     try:
-        with (
-            patch.object(ForkRunner, "run_clean_tests", verified_clean_tests),
-            patch.object(ForkServerRunner, "run_clean_tests", verified_clean_tests),
-        ):
+        with patch.object(ForkRunner, "run_clean_tests", verified_clean_stage):
             mutmut_main.cli.main(
                 args=["run", "--max-children", str(max_children), *names],
                 prog_name="mutmut",
             )
     except (Exception, SystemExit, KeyboardInterrupt) as error:
         return error
+    finally:
+        if clean_suite.get("patch_hit"):
+            print(
+                "Verified clean stage patch: "
+                f"patch_hit={clean_suite['patch_hit']} "
+                f"patched_method={clean_suite['patched_method']} "
+                f"exit_code={clean_suite.get('exit_code')} "
+                f"tests={clean_suite.get('test_count')} "
+                f"started_at={clean_suite.get('started_at')} "
+                f"finished_at={clean_suite.get('finished_at')} "
+                f"noop_allowed={clean_suite.get('noop_allowed', False)}"
+            )
     return None
 
 
@@ -192,7 +212,13 @@ def collect_result(run: ShardRun) -> dict[str, Any]:
         )
     baseline_count = context.baseline["clean_test_count"]
     clean_count = clean_suite.get("test_count")
-    clean_complete = clean_suite.get("exit_code") == 0 and clean_count == baseline_count
+    clean_complete = (
+        clean_suite.get("patch_hit") is True
+        and clean_suite.get("patched_method") == "ForkRunner.run_clean_tests"
+        and clean_suite.get("noop_allowed") is True
+        and clean_suite.get("exit_code") == 0
+        and clean_count == baseline_count
+    )
     complete = (
         clean_complete
         and set(found) == set(names)
@@ -220,6 +246,8 @@ def collect_result(run: ShardRun) -> dict[str, Any]:
         "clean_test_finished_at": clean_suite.get("finished_at"),
         "clean_test_duration_seconds": clean_suite.get("duration_seconds"),
         "clean_test_count_matches": clean_count == baseline_count,
+        "clean_stage_patch_hit": clean_suite.get("patch_hit") is True,
+        "clean_stage_patched_method": clean_suite.get("patched_method"),
         "mutmut_clean_noop_allowed": clean_complete,
         "expected_mutant_count": len(names),
         "executed_mutant_count": sum(result["exit_code"] is not None for result in results),
@@ -247,27 +275,12 @@ def main() -> int:
     started_at = datetime.now(UTC).isoformat()
     started = time.monotonic()
     clean_suite: dict[str, Any] = {}
-    failure: BaseException | None = None
-    clean_verified = False
-    try:
-        run_clean_probe(Path("mutation-results/clean-suite.json"))
-        clean_suite = read_json(Path("mutation-results/clean-suite.json"))
-        require_clean_suite(clean_suite, context.baseline["clean_test_count"])
-        clean_verified = True
-    except ValidationError as error:
-        failure = error
-    if failure is None and not clean_verified:
-        failure = ValidationError("clean suite 未经验证，禁止进入 mutation")
-    if failure is None:
-        print(
-            "Verified full clean suite: "
-            f"exit_code={clean_suite['exit_code']} "
-            f"tests={clean_suite['test_count']} "
-            f"started_at={clean_suite['started_at']} "
-            f"finished_at={clean_suite['finished_at']}; "
-            "mutmut clean stage is now a verified no-op"
-        )
-        failure = execute_mutants(names, args.max_children)
+    failure = execute_mutants(
+        names,
+        args.max_children,
+        context.baseline["clean_test_count"],
+        clean_suite,
+    )
     result = collect_result(
         ShardRun(
             context=context,

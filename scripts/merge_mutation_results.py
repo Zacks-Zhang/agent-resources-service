@@ -45,6 +45,8 @@ def verify_result_metadata(result: dict[str, Any], context: PlanContext, index: 
         "clean_test_baseline_count": context.baseline["clean_test_count"],
         "clean_test_actual_count": context.baseline["clean_test_count"],
         "clean_test_count_matches": True,
+        "clean_stage_patch_hit": True,
+        "clean_stage_patched_method": "ForkRunner.run_clean_tests",
         "mutmut_clean_noop_allowed": True,
     }
     for key, value in expected.items():
@@ -113,6 +115,8 @@ def load_results(
                 "clean_test_finished_at": result["clean_test_finished_at"],
                 "clean_test_duration_seconds": result["clean_test_duration_seconds"],
                 "mutmut_clean_noop_allowed": result["mutmut_clean_noop_allowed"],
+                "clean_stage_patch_hit": result["clean_stage_patch_hit"],
+                "clean_stage_patched_method": result["clean_stage_patched_method"],
                 "counts": dict(sorted(counts.items())),
             }
         )

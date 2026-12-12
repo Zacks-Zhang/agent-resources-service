@@ -54,7 +54,7 @@ npm run test:browser
 
 `uv run pytest` 同时运行分支覆盖率、Gherkin 场景和 import-linter 负向验证；`src` 的 statement 与 branch 覆盖率门槛均为 100%，实际数量随代码变化，PR 应记录本次真实结果而不是引用旧行数。依赖方向另由 `uv run lint-imports` 在正向配置上验证。
 
-夜间定时和手动 `full` 工作流先由 prepare job 生成全量 mutants、采集一次完整 stats、运行并记录完整 clean suite 的测试数，再上传 baseline 及其文件清单（路径与字节数）并按其中的精确 mutant 名称分片运行。定时任务固定使用 32 shards 与 `max-parallel: 8`；每个 shard 在 clean 前逐项对账 baseline 文件清单与 `also_copy` 资产，缺失、额外或大小不符即失败；随后再次运行完整 clean suite，实际测试数必须与 prepare 基线一致，避免测试子集改变顺序或共享状态，再只对分配到的 mutants 运行其精确关联测试。每个 shard 的紧凑 JSON 结果以 artifact 落盘，verdict job 严格核对片数、head/tree/baseline digest、baseline 文件清单 digest、每片命名集合、缺片、重复、额外结果和未完成状态后才生成完整 verdict。artifact 保留 1 天。手动 `smoke` 只抽样 32 个 mutants 验证分片与汇总机制，并因覆盖不全故意失败，不能作为 verdict。变异测试不阻塞 PR，但需如实记录并人工审查存活变异体。`mutmut` 会复制测试直接读取的仓库资产，并排除 MCP 自动生成代码的变异注入；生成一致性与 drift 测试仍完整执行。本地仍可使用 `uv run mutmut run` 与 `uv run mutmut results` 运行未分片的全量流程。
+夜间定时和手动 `full` 工作流先由 prepare job 生成全量 mutants、采集一次完整 stats、运行并记录完整 clean suite 的测试数，再上传 baseline 及其文件清单（路径与字节数）并按其中的精确 mutant 名称分片运行。定时任务固定使用 32 shards 与 `max-parallel: 8`；每个 shard 在 clean 前逐项对账 baseline 文件清单与 `also_copy` 资产，缺失、额外或大小不符即失败；随后在 mutmut clean stage 内运行完整 clean suite，实际测试数必须与 prepare 基线一致，并记录 patch 命中标记、被替换方法与时间戳，成功后才允许内置 clean 成为 no-op，避免测试子集改变顺序或共享状态，再只对分配到的 mutants 运行其精确关联测试。每个 shard 的紧凑 JSON 结果以 artifact 落盘，verdict job 严格核对片数、head/tree/baseline digest、baseline 文件清单 digest、clean patch 命中、每片命名集合、缺片、重复、额外结果和未完成状态后才生成完整 verdict。artifact 保留 1 天。手动 `smoke` 只抽样 32 个 mutants 验证分片与汇总机制，并因覆盖不全故意失败，不能作为 verdict。变异测试不阻塞 PR，但需如实记录并人工审查存活变异体。`mutmut` 会复制测试直接读取的仓库资产，并排除 MCP 自动生成代码的变异注入；生成一致性与 drift 测试仍完整执行。本地仍可使用 `uv run mutmut run` 与 `uv run mutmut results` 运行未分片的全量流程。
 
 ## 提交变更
 
