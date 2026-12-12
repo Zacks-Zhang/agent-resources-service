@@ -9,9 +9,17 @@ from pathlib import Path
 from typing import Any
 
 FORMAT_VERSION = 1
+RETRY_FORMAT_VERSION = 1
+MAX_PLATFORM_RETRIES = 4
 BASELINE_MANIFEST = "baseline-files.json"
 GENERATED_DIRECTORIES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 INCOMPLETE_STATUSES = {"not checked", "check was interrupted by user", "skipped"}
+PLATFORM_SHUTDOWN_SIGNAL = (
+    "The runner has received a shutdown signal. This can happen when the runner service is "
+    "stopped, or a manually started runner is canceled."
+)
+PLATFORM_CANCELLED_MESSAGE = "The operation was canceled."
+CLEAN_AUDIT_PREFIX = "Verified clean stage patch:"
 
 
 class ValidationError(RuntimeError):
@@ -159,6 +167,10 @@ def plan_digest(plan: dict[str, Any]) -> str:
             "shards": [(shard["index"], shard["names"]) for shard in plan["shards"]],
         }
     )
+
+
+def retry_plan_digest(plan: dict[str, Any]) -> str:
+    return digest({key: value for key, value in plan.items() if key != "retry_plan_digest"})
 
 
 def parse_baseline_entries() -> list[dict[str, Any]]:

@@ -12,11 +12,14 @@ from typing import Any
 from mutation_shard_common import (
     FORMAT_VERSION,
     INCOMPLETE_STATUSES,
+    MAX_PLATFORM_RETRIES,
+    RETRY_FORMAT_VERSION,
     PlanContext,
     ValidationError,
     load_plan,
     module_from_source,
     read_json,
+    retry_plan_digest,
     write_json,
 )
 from mutmut.stats import status_by_exit_code
@@ -28,6 +31,111 @@ class MergeData:
     summaries: list[dict[str, Any]]
     results: list[dict[str, Any]]
     counts: Counter[str]
+
+
+def verify_retry_metadata(
+    plan: dict[str, Any], context: PlanContext, run_id: int, run_attempt: int
+) -> None:
+    expected = {
+        "format_version": RETRY_FORMAT_VERSION,
+        "valid": True,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "head_sha": context.baseline["head_sha"],
+        "tree_sha": context.baseline["tree_sha"],
+        "baseline_digest": context.plan["baseline_digest"],
+        "plan_digest": context.plan["plan_digest"],
+        "baseline_file_manifest_digest": context.baseline_manifest_digest,
+        "clean_test_baseline_count": context.baseline["clean_test_count"],
+        "shard_count": context.plan["shard_count"],
+        "max_retries": MAX_PLATFORM_RETRIES,
+    }
+    for key, value in expected.items():
+        if plan.get(key) != value:
+            raise ValidationError(f"retry plan 的 {key} 不匹配")
+    if plan.get("retry_plan_digest") != retry_plan_digest(plan):
+        raise ValidationError("retry plan digest 不匹配")
+    if plan.get("errors") or plan.get("rejected_jobs"):
+        raise ValidationError("retry plan 含拒绝项或错误")
+
+
+def verified_retry_shards(plan: dict[str, Any], context: PlanContext) -> list[int]:
+    retry_shards = plan.get("retry_shards")
+    if not isinstance(retry_shards, list) or any(
+        not isinstance(index, int) or isinstance(index, bool) for index in retry_shards
+    ):
+        raise ValidationError("retry shard index 必须为整数")
+    if retry_shards != sorted(set(retry_shards)):
+        raise ValidationError("retry shard index 必须唯一且有序")
+    if len(retry_shards) > MAX_PLATFORM_RETRIES:
+        raise ValidationError("retry shard 数量超过上限")
+    if plan.get("candidate_retry_shards") != retry_shards:
+        raise ValidationError("retry plan 的候选与采用集合不一致")
+    if any(index not in context.assignments for index in retry_shards):
+        raise ValidationError("retry plan 含计划外 shard")
+    return retry_shards
+
+
+def verify_retry_records(records: Any, retry_shards: list[int], context: PlanContext) -> None:
+    if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
+        raise ValidationError("retry plan 的 job 记录无效")
+    if [record.get("index") for record in records] != retry_shards:
+        raise ValidationError("retry plan 的 job 记录与 shard 集合不一致")
+    for record in records:
+        verify_retry_record(record, context)
+
+
+def verify_retry_plan(
+    plan: dict[str, Any], context: PlanContext, run_id: int, run_attempt: int
+) -> list[int]:
+    if not isinstance(plan, dict):
+        raise ValidationError("retry plan 不是 JSON object")
+    verify_retry_metadata(plan, context, run_id, run_attempt)
+    retry_shards = verified_retry_shards(plan, context)
+    verify_retry_records(plan.get("jobs"), retry_shards, context)
+    return retry_shards
+
+
+def verify_retry_clean_audit(clean_audit: Any, context: PlanContext) -> None:
+    expected = {
+        "patch_hit": True,
+        "patched_method": "ForkRunner.run_clean_tests",
+        "exit_code": 0,
+        "test_count": context.baseline["clean_test_count"],
+        "noop_allowed": True,
+    }
+    if not isinstance(clean_audit, dict):
+        raise ValidationError("retry job 缺少 clean stage 审计")
+    for key, value in expected.items():
+        if clean_audit.get(key) != value:
+            raise ValidationError(f"retry job 的 clean stage {key} 不匹配")
+    if not clean_audit.get("started_at") or not clean_audit.get("finished_at"):
+        raise ValidationError("retry job 的 clean stage 缺少时间戳")
+
+
+def verify_retry_record(record: dict[str, Any], context: PlanContext) -> None:
+    expected = {
+        "run_step_conclusion": "cancelled",
+        "shutdown_signal": True,
+        "timeout": False,
+        "reason": "platform_shutdown",
+        "retryable": True,
+    }
+    if record.get("original_conclusion") not in {"failure", "cancelled"}:
+        raise ValidationError("retry job 的原始 conclusion 无效")
+    if record.get("upload_step_conclusion") not in {"skipped", "success", "cancelled"}:
+        raise ValidationError("retry job 的原始上传步骤含非平台错误")
+    for key, value in expected.items():
+        if record.get(key) != value:
+            raise ValidationError(f"retry job 的 {key} 不匹配")
+    if not isinstance(record.get("job_id"), int) or record["job_id"] < 1:
+        raise ValidationError("retry job 缺少有效 job_id")
+    duration = record.get("duration_seconds")
+    if not isinstance(duration, (int, float)) or not 0 <= duration < 60 * 60:
+        raise ValidationError("retry job 时长无效或达到 60 分钟上限")
+    if not record.get("started_at") or not record.get("completed_at"):
+        raise ValidationError("retry job 缺少时间戳")
+    verify_retry_clean_audit(record.get("clean_audit"), context)
 
 
 def verify_result_metadata(result: dict[str, Any], context: PlanContext, index: int) -> None:
@@ -83,19 +191,38 @@ def verify_result_entries(
 
 
 def load_results(
-    context: PlanContext, results_dir: Path
+    context: PlanContext,
+    original_results_dir: Path,
+    retry_results_dir: Path,
+    retry_shards: list[int],
+    retry_plan: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    expected_files = {f"shard-{index:02d}.json" for index in context.assignments}
-    actual_files = {path.name for path in results_dir.glob("shard-*.json")}
-    if actual_files != expected_files:
+    retry_set = set(retry_shards)
+    required_original = {
+        f"shard-{index:02d}.json" for index in context.assignments if index not in retry_set
+    }
+    allowed_original = {f"shard-{index:02d}.json" for index in context.assignments}
+    expected_retry = {f"shard-{index:02d}.json" for index in retry_shards}
+    actual_original = {path.name for path in original_results_dir.glob("shard-*.json")}
+    actual_retry = {path.name for path in retry_results_dir.glob("shard-*.json")}
+    if not required_original <= actual_original or not actual_original <= allowed_original:
         raise ValidationError(
-            f"shard artifact 集合不完整: missing={sorted(expected_files - actual_files)} "
-            f"extra={sorted(actual_files - expected_files)}"
+            "原始 shard artifact 集合不完整: "
+            f"missing={sorted(required_original - actual_original)} "
+            f"extra={sorted(actual_original - allowed_original)}"
+        )
+    if actual_retry != expected_retry:
+        raise ValidationError(
+            "retry shard artifact 集合不完整: "
+            f"missing={sorted(expected_retry - actual_retry)} "
+            f"extra={sorted(actual_retry - expected_retry)}"
         )
     all_results: list[dict[str, Any]] = []
     summaries: list[dict[str, Any]] = []
     seen: set[str] = set()
     for index, names in context.assignments.items():
+        result_source = "retry" if index in retry_set else "original"
+        results_dir = retry_results_dir if index in retry_set else original_results_dir
         result = read_json(results_dir / f"shard-{index:02d}.json")
         verify_result_metadata(result, context, index)
         entries = verify_result_entries(result, context, index, names)
@@ -108,6 +235,11 @@ def load_results(
         summaries.append(
             {
                 "index": index,
+                "result_source": result_source,
+                "original_job_id": next(
+                    (record["job_id"] for record in retry_plan["jobs"] if record["index"] == index),
+                    None,
+                ),
                 "mutant_count": len(names),
                 "duration_seconds": result["duration_seconds"],
                 "clean_test_count": result["clean_test_actual_count"],
@@ -176,6 +308,7 @@ def write_full_outputs(
     output_dir: Path,
     context: PlanContext,
     data: MergeData,
+    retry_plan: dict[str, Any],
 ) -> None:
     baseline = context.baseline
     plan = context.plan
@@ -188,6 +321,8 @@ def write_full_outputs(
         "baseline_digest": plan["baseline_digest"],
         "plan_digest": plan["plan_digest"],
         "baseline_file_manifest_digest": context.baseline_manifest_digest,
+        "retry_plan_digest": retry_plan["retry_plan_digest"],
+        "retry_shards": retry_plan["retry_shards"],
         "mutant_count": data.coverage["executed_mutant_count"],
         "counts": dict(sorted(data.counts.items())),
         "shard_count": plan["shard_count"],
@@ -204,7 +339,11 @@ def write_full_outputs(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--results-dir", required=True)
+    parser.add_argument("--original-results-dir", required=True)
+    parser.add_argument("--retry-results-dir", required=True)
+    parser.add_argument("--retry-plan", required=True)
+    parser.add_argument("--run-id", type=int, required=True)
+    parser.add_argument("--run-attempt", type=int, required=True)
     parser.add_argument("--output-dir", required=True)
     args = parser.parse_args()
     output_dir = Path(args.output_dir)
@@ -213,7 +352,15 @@ def main() -> int:
             Path("mutants/mutation-plan/shards.json"),
             Path("mutants/mutation-plan/baseline.json"),
         )
-        all_results, summaries = load_results(context, Path(args.results_dir))
+        retry_plan = read_json(Path(args.retry_plan))
+        retry_shards = verify_retry_plan(retry_plan, context, args.run_id, args.run_attempt)
+        all_results, summaries = load_results(
+            context,
+            Path(args.original_results_dir),
+            Path(args.retry_results_dir),
+            retry_shards,
+            retry_plan,
+        )
         coverage = build_coverage(context, {entry["name"] for entry in all_results})
         data = write_common_outputs(output_dir, coverage, summaries, all_results)
         if context.plan["scope"] == "smoke":
@@ -222,6 +369,8 @@ def main() -> int:
                 {
                     "coverage": coverage,
                     "counts": dict(sorted(data.counts.items())),
+                    "retry_plan_digest": retry_plan["retry_plan_digest"],
+                    "retry_shards": retry_shards,
                     "shards": summaries,
                 },
             )
@@ -230,7 +379,7 @@ def main() -> int:
                 f"仅执行 {coverage['executed_mutant_count']}/{coverage['baseline_mutant_count']} "
                 "个 mutants，禁止作为完整 verdict"
             )
-        write_full_outputs(output_dir, context, data)
+        write_full_outputs(output_dir, context, data, retry_plan)
     except ValidationError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         write_json(output_dir / "validation-error.json", {"error": str(error)})

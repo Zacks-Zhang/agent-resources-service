@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import mutmut.__main__ as mutmut_main
 from mutation_shard_common import (
+    CLEAN_AUDIT_PREFIX,
     FORMAT_VERSION,
     INCOMPLETE_STATUSES,
     PlanContext,
@@ -133,6 +134,20 @@ def verify_baseline_artifact(context: PlanContext) -> None:
         raise ValidationError("baseline artifact 含非空旧结果")
 
 
+def print_clean_audit(clean_suite: dict[str, Any]) -> None:
+    print(
+        f"{CLEAN_AUDIT_PREFIX} "
+        f"patch_hit={clean_suite['patch_hit']} "
+        f"patched_method={clean_suite['patched_method']} "
+        f"exit_code={clean_suite.get('exit_code')} "
+        f"tests={clean_suite.get('test_count')} "
+        f"started_at={clean_suite.get('started_at')} "
+        f"finished_at={clean_suite.get('finished_at')} "
+        f"noop_allowed={clean_suite.get('noop_allowed', False)}",
+        flush=True,
+    )
+
+
 def execute_mutants(
     names: list[str],
     max_children: int,
@@ -147,6 +162,7 @@ def execute_mutants(
         clean_suite.update(result)
         require_clean_suite(result, expected_clean_count)
         clean_suite["noop_allowed"] = True
+        print_clean_audit(clean_suite)
         return 0
 
     try:
@@ -157,18 +173,6 @@ def execute_mutants(
             )
     except (Exception, SystemExit, KeyboardInterrupt) as error:
         return error
-    finally:
-        if clean_suite.get("patch_hit"):
-            print(
-                "Verified clean stage patch: "
-                f"patch_hit={clean_suite['patch_hit']} "
-                f"patched_method={clean_suite['patched_method']} "
-                f"exit_code={clean_suite.get('exit_code')} "
-                f"tests={clean_suite.get('test_count')} "
-                f"started_at={clean_suite.get('started_at')} "
-                f"finished_at={clean_suite.get('finished_at')} "
-                f"noop_allowed={clean_suite.get('noop_allowed', False)}"
-            )
     return None
 
 
