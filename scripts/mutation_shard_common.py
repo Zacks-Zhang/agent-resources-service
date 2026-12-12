@@ -4,6 +4,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,31 @@ def git_rev(revision: str) -> str:
     return result.stdout.strip()
 
 
+def run_clean_suite(output_path: Path) -> dict[str, Any]:
+    script = Path(__file__).with_name("run_mutation_shard.py")
+    completed = subprocess.run(
+        [sys.executable, str(script), "--clean-probe-output", str(output_path.resolve())],
+        check=False,
+    )
+    if not output_path.is_file():
+        raise ValidationError(f"clean suite 未生成结果: {output_path}")
+    result = read_json(output_path)
+    result["process_exit_code"] = completed.returncode
+    return result
+
+
+def require_clean_suite(result: dict[str, Any], expected_count: int | None = None) -> None:
+    if result.get("process_exit_code") != 0 or result.get("exit_code") != 0:
+        raise ValidationError(f"完整 clean suite 失败: {result.get('error')}")
+    actual_count = result.get("test_count")
+    if not isinstance(actual_count, int) or actual_count < 1:
+        raise ValidationError("完整 clean suite 未记录有效测试数")
+    if expected_count is not None and actual_count != expected_count:
+        raise ValidationError(
+            f"clean suite 测试数不匹配: actual={actual_count} expected={expected_count}"
+        )
+
+
 def source_path_from_meta(meta_path: Path) -> str:
     relative = str(meta_path.relative_to("mutants"))
     return relative[: -len(".meta")]
@@ -78,6 +104,7 @@ def baseline_digest(baseline: dict[str, Any]) -> str:
             "head_sha": baseline["head_sha"],
             "tree_sha": baseline["tree_sha"],
             "mutmut_version": baseline["mutmut_version"],
+            "clean_test_count": baseline["clean_test_count"],
             "mutants": [(entry["name"], entry["source_path"]) for entry in baseline["entries"]],
         }
     )

@@ -4,10 +4,13 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
+import mutmut.__main__ as mutmut_main
 from mutation_shard_common import (
     FORMAT_VERSION,
     INCOMPLETE_STATUSES,
@@ -16,10 +19,65 @@ from mutation_shard_common import (
     git_rev,
     load_plan,
     read_json,
+    require_clean_suite,
+    run_clean_suite,
     write_json,
 )
-from mutmut.__main__ import cli
+from mutmut.configuration import config
+from mutmut.mutation.trampoline import set_mutant_under_test
+from mutmut.runners.harness import PytestRunner
 from mutmut.stats import status_by_exit_code
+from mutmut.utils.file_utils import change_cwd, setup_source_paths
+from mutmut.workers.isolation import ForkRunner, ForkServerRunner
+
+
+class TestCounter:
+    def __init__(self) -> None:
+        self.count = 0
+
+    def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
+        del nodeid, location
+        self.count += 1
+
+
+@dataclass(frozen=True)
+class ShardRun:
+    context: PlanContext
+    shard_index: int
+    names: list[str]
+    clean_suite: dict[str, Any]
+    started_at: str
+    started: float
+
+
+def run_clean_probe(output_path: Path) -> int:
+    config()
+    setup_source_paths()
+    set_mutant_under_test("")
+    counter = TestCounter()
+    runner = PytestRunner()
+    pytest_args = [
+        "-x",
+        "-q",
+        "-p",
+        "no:randomly",
+        "-p",
+        "no:random-order",
+        *config().pytest_add_cli_args_test_selection,
+    ]
+    started = time.monotonic()
+    with change_cwd("mutants"):
+        exit_code = int(runner.execute_pytest(pytest_args, plugins=[counter]))
+    write_json(
+        output_path,
+        {
+            "exit_code": exit_code,
+            "test_count": counter.count,
+            "duration_seconds": time.monotonic() - started,
+            "error": None,
+        },
+    )
+    return exit_code
 
 
 def verify_baseline_artifact(context: PlanContext) -> None:
@@ -30,6 +88,9 @@ def verify_baseline_artifact(context: PlanContext) -> None:
         raise ValidationError("shard checkout 的 tree 与 baseline 不匹配")
     if not Path("mutants/mutmut-stats.json").is_file():
         raise ValidationError("baseline artifact 缺少 mutmut-stats.json")
+    clean_suite = read_json(Path("mutants/clean-suite.json"))
+    if clean_suite["exit_code"] != 0 or clean_suite["test_count"] != baseline["clean_test_count"]:
+        raise ValidationError("baseline artifact 的 clean suite 记录不匹配")
     meta_names: set[str] = set()
     stale_names: list[str] = []
     for meta_path in Path("mutants").rglob("*.meta"):
@@ -44,9 +105,20 @@ def verify_baseline_artifact(context: PlanContext) -> None:
         raise ValidationError("baseline artifact 含非空旧结果")
 
 
+def verified_clean_tests(_: object, **__: object) -> int:
+    return 0
+
+
 def execute_mutants(names: list[str], max_children: int) -> BaseException | None:
     try:
-        cli.main(args=["run", "--max-children", str(max_children), *names], prog_name="mutmut")
+        with (
+            patch.object(ForkRunner, "run_clean_tests", verified_clean_tests),
+            patch.object(ForkServerRunner, "run_clean_tests", verified_clean_tests),
+        ):
+            mutmut_main.cli.main(
+                args=["run", "--max-children", str(max_children), *names],
+                prog_name="mutmut",
+            )
     except (Exception, SystemExit, KeyboardInterrupt) as error:
         return error
     return None
@@ -72,9 +144,10 @@ def read_assigned_results(
     return found, extra_names
 
 
-def collect_result(
-    context: PlanContext, shard_index: int, names: list[str], started_at: str, started: float
-) -> dict[str, Any]:
+def collect_result(run: ShardRun) -> dict[str, Any]:
+    context = run.context
+    names = run.names
+    clean_suite = run.clean_suite
     found, extra_names = read_assigned_results(context, names)
     results = []
     for name in names:
@@ -89,8 +162,16 @@ def collect_result(
                 "type_check_error": type_check_error,
             }
         )
+    baseline_count = context.baseline["clean_test_count"]
+    clean_count = clean_suite.get("test_count")
+    clean_complete = (
+        clean_suite.get("process_exit_code") == 0
+        and clean_suite.get("exit_code") == 0
+        and clean_count == baseline_count
+    )
     complete = (
-        set(found) == set(names)
+        clean_complete
+        and set(found) == set(names)
         and not extra_names
         and all(result["exit_code"] is not None for result in results)
         and all(result["status"] not in INCOMPLETE_STATUSES for result in results)
@@ -99,15 +180,19 @@ def collect_result(
     return {
         "format_version": FORMAT_VERSION,
         "scope": plan["scope"],
-        "shard_index": shard_index,
+        "shard_index": run.shard_index,
         "shard_count": plan["shard_count"],
         "head_sha": context.baseline["head_sha"],
         "tree_sha": context.baseline["tree_sha"],
         "baseline_digest": plan["baseline_digest"],
         "plan_digest": plan["plan_digest"],
-        "started_at": started_at,
+        "started_at": run.started_at,
         "finished_at": datetime.now(UTC).isoformat(),
-        "duration_seconds": time.monotonic() - started,
+        "duration_seconds": time.monotonic() - run.started,
+        "clean_test_baseline_count": baseline_count,
+        "clean_test_actual_count": clean_count,
+        "clean_test_duration_seconds": clean_suite.get("duration_seconds"),
+        "clean_test_count_matches": clean_count == baseline_count,
         "expected_mutant_count": len(names),
         "executed_mutant_count": sum(result["exit_code"] is not None for result in results),
         "extra_names": sorted(extra_names),
@@ -118,9 +203,14 @@ def collect_result(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--shard-index", type=int, required=True)
-    parser.add_argument("--max-children", type=int, required=True)
+    parser.add_argument("--clean-probe-output")
+    parser.add_argument("--shard-index", type=int)
+    parser.add_argument("--max-children", type=int)
     args = parser.parse_args()
+    if args.clean_probe_output:
+        return run_clean_probe(Path(args.clean_probe_output))
+    if args.shard_index is None or args.max_children is None:
+        parser.error("shard 模式需要 --shard-index 与 --max-children")
     try:
         context = load_plan(
             Path("mutants/mutation-plan/shards.json"),
@@ -133,9 +223,29 @@ def main() -> int:
         return 1
     started_at = datetime.now(UTC).isoformat()
     started = time.monotonic()
-    failure = execute_mutants(names, args.max_children)
-    result = collect_result(context, args.shard_index, names, started_at, started)
+    clean_suite: dict[str, Any] = {}
+    failure: BaseException | None = None
+    try:
+        clean_suite = run_clean_suite(Path("mutation-results/clean-suite.json"))
+        require_clean_suite(clean_suite, context.baseline["clean_test_count"])
+    except ValidationError as error:
+        failure = error
+    if failure is None:
+        failure = execute_mutants(names, args.max_children)
+    result = collect_result(
+        ShardRun(
+            context=context,
+            shard_index=args.shard_index,
+            names=names,
+            clean_suite=clean_suite,
+            started_at=started_at,
+            started=started,
+        )
+    )
     write_json(Path("mutation-results", f"shard-{args.shard_index:02d}.json"), result)
+    if isinstance(failure, ValidationError):
+        print(f"ERROR: {failure}", file=sys.stderr)
+        return 1
     if failure is not None:
         raise failure
     if not result["complete"]:

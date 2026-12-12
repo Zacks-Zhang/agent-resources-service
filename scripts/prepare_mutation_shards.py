@@ -20,7 +20,9 @@ from mutation_shard_common import (
     parse_baseline_entries,
     plan_digest,
     prune_caches,
+    require_clean_suite,
     reset_results,
+    run_clean_suite,
     sample_entries,
     write_json,
 )
@@ -62,6 +64,8 @@ def build_baseline(
 ) -> dict[str, Any]:
     entries = parse_baseline_entries()
     reset_results()
+    clean_suite = run_clean_suite(Path("mutants/clean-suite.json"))
+    require_clean_suite(clean_suite)
     prune_caches()
     baseline = {
         "format_version": FORMAT_VERSION,
@@ -77,6 +81,8 @@ def build_baseline(
             "seconds": generation_seconds,
         },
         "stats_seconds": stats_seconds,
+        "clean_test_count": clean_suite["test_count"],
+        "clean_test_seconds": clean_suite["duration_seconds"],
         "entries": entries,
     }
     baseline["baseline_digest"] = baseline_digest(baseline)

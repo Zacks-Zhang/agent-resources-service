@@ -41,12 +41,18 @@ def verify_result_metadata(result: dict[str, Any], context: PlanContext, index: 
         "tree_sha": context.baseline["tree_sha"],
         "baseline_digest": plan["baseline_digest"],
         "plan_digest": plan["plan_digest"],
+        "clean_test_baseline_count": context.baseline["clean_test_count"],
+        "clean_test_actual_count": context.baseline["clean_test_count"],
+        "clean_test_count_matches": True,
     }
     for key, value in expected.items():
         if result.get(key) != value:
             raise ValidationError(f"shard {index} 的 {key} 不匹配")
     if result["extra_names"] or not result["complete"]:
         raise ValidationError(f"shard {index} 含额外结果或未完成")
+    clean_seconds = result["clean_test_duration_seconds"]
+    if not isinstance(clean_seconds, (int, float)) or clean_seconds < 0:
+        raise ValidationError(f"shard {index} 缺少有效 clean suite 时长")
 
 
 def verify_result_entries(
@@ -98,6 +104,8 @@ def load_results(
                 "index": index,
                 "mutant_count": len(names),
                 "duration_seconds": result["duration_seconds"],
+                "clean_test_count": result["clean_test_actual_count"],
+                "clean_test_duration_seconds": result["clean_test_duration_seconds"],
                 "counts": dict(sorted(counts.items())),
             }
         )
