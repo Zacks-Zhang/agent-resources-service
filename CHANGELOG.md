@@ -4,7 +4,7 @@
 
 ### 变更
 
-- Quality Nightly mutation 改为一次生成全量 baseline 与 stats、按精确 mutant 名称运行 32 个分片并上传紧凑结果 artifact，再由严格覆盖对账汇总完整 verdict；缺片、重复、额外、未完成或覆盖不全均显式失败。手动 smoke 仅验证机制并因覆盖不全故意失败，定时与手动 full 的触发语义保持不变。
+- Quality Nightly mutation 改为一次生成全量 baseline 与 stats、按精确 mutant 名称运行 48 个分片并上传紧凑结果 artifact，再由严格覆盖对账汇总完整 verdict；缺片、重复、额外、未完成或覆盖不全均显式失败。手动 smoke 仅验证机制并因覆盖不全故意失败，定时与手动 full 的触发语义保持不变。
 - 恢复 GitHub 为唯一当前交付平台：启用 `main` 分支保护（必须经 Pull Request、禁止 force push 与删除、管理员不可绕过、要求 GitHub Actions `check` 通过且分支保持最新），AI PR Review 保持非阻塞；固定 CI 与 nightly 的 Action commit 和 PR-Agent `v0.50.0` 镜像 digest，为评论触发增加实时写权限校验，并仅对指定 AI Review workflow 放行 `pull_request_target` 与 `issue_comment`；修复 nightly `mutmut` 缺少测试直接读取资产及 MCP 自动生成代码被注入 trampoline 的问题。Gitea 历史保留且开放 Pull Request 已关闭，不再用于交付。
 - MCP 能力视图控制面返工：读取路径按加载行重算 snapshot/AliasMap/overlay digest 并校验 overlay 完整性，任何不匹配 fail closed；发布事务在 head 锁内重算 digest、验签、复核 AliasMap 唯一键与 migration，并要求签名 key 仍为 ACTIVE；发布在同一事务写入 `mcp.capability_view_events` outbox（kernel.events 语义、连续 aggregate_seq）；刷新 expected base 只比较 snapshot revision，仅 overlay 前进不再返回 409；迁移记录只在 locator 改变或绑定替换时按 mapping 身份配对，新增能力不记录，多能力 binding 逐条记录，审批证据未提供时留空。
 - 运行环境统一为 Python 3.12，应用包迁移为 `ars`，启动入口改为 `ars.main:app`。

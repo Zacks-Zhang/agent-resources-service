@@ -64,7 +64,7 @@ jobs:
           else
             uv run python scripts/prepare_mutation_shards.py \
               --scope full \
-              --shard-count 32 \
+              --shard-count 48 \
               --max-children 4 \
               --github-output "$GITHUB_OUTPUT"
           fi
