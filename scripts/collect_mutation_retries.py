@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass
+from datetime import datetime
+from http.client import HTTPSConnection
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode, urlparse
+from urllib.request import Request, urlopen
+
+from mutation_shard_common import (
+    CLEAN_AUDIT_PREFIX,
+    MAX_PLATFORM_RETRIES,
+    PLATFORM_CANCELLED_MESSAGE,
+    PLATFORM_SHUTDOWN_SIGNAL,
+    RETRY_FORMAT_VERSION,
+    PlanContext,
+    ValidationError,
+    load_plan,
+    read_json,
+    retry_plan_digest,
+    write_json,
+)
+
+MUTATION_JOB_PATTERN = re.compile(r"^mutation \((\d+)\)$")
+RUN_STEP = "Run mutation shard"
+UPLOAD_STEP = "Upload shard result"
+JOB_TIMEOUT_SECONDS = 60 * 60
+MAX_LOG_BYTES = 128 * 1024 * 1024
+API_PAGE_SIZE = 100
+HTTP_OK = 200
+HTTP_REDIRECTS = {301, 302, 303, 307, 308}
+TIMEOUT_MARKERS = ("exceeded the maximum execution time", "1h0m0s")
+SCRIPT_ERROR_MARKERS = ("ERROR:", "ValidationError", "完整 clean suite 失败", "未完整执行")
+RESOURCE_TRACKER_IGNORED = "Exception ignored in: <function ResourceTracker.__del__"
+RESOURCE_TRACKER_ERROR = "ChildProcessError: [Errno 10] No child processes"
+ALLOWED_GITHUB_ERRORS = {PLATFORM_SHUTDOWN_SIGNAL, PLATFORM_CANCELLED_MESSAGE}
+ALLOWED_UPLOAD_CONCLUSIONS = {"skipped", "success", "cancelled"}
+
+
+@dataclass(frozen=True)
+class RunIdentity:
+    repository: str
+    run_id: int
+    run_attempt: int
+
+
+@dataclass(frozen=True)
+class FailureEvidence:
+    logs: dict[int, str]
+    annotations: dict[int, list[dict[str, Any]]]
+
+
+class GitHubApi:
+    def __init__(self, repository: str, token: str) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+            raise ValidationError(f"非法 GitHub repository: {repository}")
+        if not token:
+            raise ValidationError("缺少 GITHUB_TOKEN")
+        self.repository = repository
+        self.token = token
+
+    def _request(self, path: str) -> tuple[int, dict[str, str], bytes]:
+        connection = HTTPSConnection("api.github.com", timeout=60)
+        try:
+            connection.request(
+                "GET",
+                path,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {self.token}",
+                    "User-Agent": "ars-quality-nightly-retry-collector",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+            )
+            response = connection.getresponse()
+            payload = response.read(MAX_LOG_BYTES + 1)
+            headers = {key.lower(): value for key, value in response.getheaders()}
+            return response.status, headers, payload
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _decode(payload: bytes) -> str:
+        if len(payload) > MAX_LOG_BYTES:
+            raise ValidationError("GitHub 响应超过 128 MiB 上限")
+        return payload.decode(errors="replace")
+
+    def request_json(self, path: str, query: dict[str, Any]) -> Any:
+        status, _, payload = self._request(f"{path}?{urlencode(query)}")
+        if status != HTTP_OK:
+            raise ValidationError(f"GitHub API 返回 HTTP {status}: {path}")
+        return json.loads(self._decode(payload))
+
+    def request_log(self, job_id: int) -> str:
+        path = f"/repos/{self.repository}/actions/jobs/{job_id}/logs"
+        status, headers, payload = self._request(path)
+        if status == HTTP_OK:
+            return self._decode(payload)
+        if status not in HTTP_REDIRECTS:
+            raise ValidationError(f"job {job_id} 的日志请求返回 HTTP {status}")
+        location = headers.get("location")
+        if not location or urlparse(location).scheme != "https":
+            raise ValidationError(f"job {job_id} 的日志重定向无效")
+        request = Request(location, headers={"User-Agent": "ars-quality-nightly"})
+        with urlopen(request, timeout=60) as response:
+            return self._decode(response.read(MAX_LOG_BYTES + 1))
+
+    def fetch_jobs(self, run_id: int) -> list[dict[str, Any]]:
+        jobs: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            payload = self.request_json(
+                f"/repos/{self.repository}/actions/runs/{run_id}/jobs",
+                {"filter": "latest", "per_page": API_PAGE_SIZE, "page": page},
+            )
+            page_jobs = payload["jobs"]
+            jobs.extend(page_jobs)
+            if len(page_jobs) < API_PAGE_SIZE:
+                return jobs
+            page += 1
+
+    def fetch_annotations(self, job_id: int) -> list[dict[str, Any]]:
+        annotations: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            page_items = self.request_json(
+                f"/repos/{self.repository}/check-runs/{job_id}/annotations",
+                {"per_page": API_PAGE_SIZE, "page": page},
+            )
+            annotations.extend(page_items)
+            if len(page_items) < API_PAGE_SIZE:
+                return annotations
+            page += 1
+
+
+def parse_timestamp(value: Any) -> datetime:
+    if not isinstance(value, str):
+        raise ValidationError("job 缺少有效时间戳")
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def duration_seconds(job: dict[str, Any]) -> float:
+    completed = parse_timestamp(job.get("completed_at"))
+    started = parse_timestamp(job.get("started_at"))
+    duration = (completed - started).total_seconds()
+    if duration < 0:
+        raise ValidationError(f"job {job.get('id')} 的时长为负数")
+    return duration
+
+
+def mutation_index(job: dict[str, Any]) -> int:
+    match = MUTATION_JOB_PATTERN.fullmatch(job.get("name", ""))
+    if match is None:
+        raise ValidationError(f"非法 mutation job 名称: {job.get('name')}")
+    return int(match.group(1))
+
+
+def find_step(job: dict[str, Any], name: str) -> dict[str, Any] | None:
+    matches = [step for step in job.get("steps", []) if step.get("name") == name]
+    if len(matches) > 1:
+        raise ValidationError(f"job {job.get('id')} 含重复步骤: {name}")
+    return matches[0] if matches else None
+
+
+def github_error_messages(log: str) -> list[str]:
+    return [line.split("##[error]", 1)[1] for line in log.splitlines() if "##[error]" in line]
+
+
+def parse_clean_audit(log: str) -> dict[str, Any] | None:
+    audits: list[dict[str, Any]] = []
+    for line in log.splitlines():
+        position = line.find(CLEAN_AUDIT_PREFIX)
+        if position < 0:
+            continue
+        payload = line[position + len(CLEAN_AUDIT_PREFIX) :].split()
+        try:
+            fields = dict(item.split("=", 1) for item in payload)
+            audits.append(
+                {
+                    "patch_hit": fields["patch_hit"] == "True",
+                    "patched_method": fields["patched_method"],
+                    "exit_code": int(fields["exit_code"]),
+                    "test_count": int(fields["tests"]),
+                    "started_at": fields["started_at"],
+                    "finished_at": fields["finished_at"],
+                    "noop_allowed": fields["noop_allowed"] == "True",
+                }
+            )
+        except (KeyError, ValueError) as error:
+            raise ValidationError("clean stage 审计标记格式无效") from error
+    if len(audits) > 1:
+        raise ValidationError("clean stage 审计标记重复")
+    return audits[0] if audits else None
+
+
+def has_unexpected_traceback(log: str) -> bool:
+    lines = log.splitlines()
+    for position, line in enumerate(lines):
+        if "Traceback (most recent call last):" not in line:
+            continue
+        previous = lines[position - 1] if position else ""
+        following = "\n".join(lines[position : position + 12])
+        if RESOURCE_TRACKER_IGNORED in previous and RESOURCE_TRACKER_ERROR in following:
+            continue
+        return True
+    return False
+
+
+def validate_job_identity(job: dict[str, Any], context: PlanContext, run_attempt: int) -> list[str]:
+    checks = {
+        "job 未完成": job.get("status") != "completed",
+        "job run_attempt 不匹配": job.get("run_attempt") != run_attempt,
+        "job head_sha 不匹配": job.get("head_sha") != context.baseline["head_sha"],
+    }
+    return [reason for reason, failed in checks.items() if failed]
+
+
+def validate_success(job: dict[str, Any]) -> list[str]:
+    run_step = find_step(job, RUN_STEP)
+    upload_step = find_step(job, UPLOAD_STEP)
+    checks = {
+        "job conclusion 不是 success": job.get("conclusion") != "success",
+        "Run mutation shard 未成功": not run_step or run_step.get("conclusion") != "success",
+        "Upload shard result 未成功": not upload_step or upload_step.get("conclusion") != "success",
+        "job 达到 60 分钟上限": duration_seconds(job) >= JOB_TIMEOUT_SECONDS,
+    }
+    return [reason for reason, failed in checks.items() if failed]
+
+
+def platform_step_reasons(job: dict[str, Any]) -> list[str]:
+    run_step = find_step(job, RUN_STEP)
+    upload_step = find_step(job, UPLOAD_STEP)
+    reasons: list[str] = []
+    if not run_step or run_step.get("conclusion") != "cancelled":
+        reasons.append("Run mutation shard 不是平台取消")
+    if not upload_step or upload_step.get("conclusion") not in ALLOWED_UPLOAD_CONCLUSIONS:
+        reasons.append("Upload shard result 含非平台错误")
+    if run_step:
+        earlier = [
+            step for step in job.get("steps", []) if step.get("number", 0) < run_step["number"]
+        ]
+        if any(step.get("conclusion") != "success" for step in earlier):
+            reasons.append("mutation 前置步骤未全部成功")
+    return reasons
+
+
+def timeout_detected(elapsed: float, annotations: list[dict[str, Any]]) -> bool:
+    messages = [
+        annotation.get("message", "")
+        for annotation in annotations
+        if annotation.get("annotation_level") == "failure"
+    ]
+    return elapsed >= JOB_TIMEOUT_SECONDS or any(
+        marker in message for message in messages for marker in TIMEOUT_MARKERS
+    )
+
+
+def clean_audit_reasons(clean_audit: dict[str, Any], context: PlanContext) -> list[str]:
+    expected = {
+        "patch_hit": True,
+        "patched_method": "ForkRunner.run_clean_tests",
+        "exit_code": 0,
+        "test_count": context.baseline["clean_test_count"],
+        "noop_allowed": True,
+    }
+    reasons = [
+        f"clean stage 审计不匹配: {key}"
+        for key, value in expected.items()
+        if clean_audit.get(key) != value
+    ]
+    if not clean_audit.get("started_at") or not clean_audit.get("finished_at"):
+        reasons.append("clean stage 审计缺少时间戳")
+    return reasons
+
+
+def platform_log_evidence(
+    log: str, context: PlanContext
+) -> tuple[dict[str, Any] | None, list[str]]:
+    errors = github_error_messages(log)
+    reasons: list[str] = []
+    if PLATFORM_SHUTDOWN_SIGNAL not in log:
+        reasons.append("日志缺少精确 runner shutdown signal")
+    if PLATFORM_CANCELLED_MESSAGE not in errors:
+        reasons.append("日志缺少 operation canceled")
+    unexpected = [message for message in errors if message not in ALLOWED_GITHUB_ERRORS]
+    if unexpected:
+        reasons.append(f"日志含其它 GitHub error: {unexpected[:3]}")
+    if any(marker in line for line in log.splitlines() for marker in SCRIPT_ERROR_MARKERS):
+        reasons.append("日志含脚本、clean、patch 或 result 错误")
+    if has_unexpected_traceback(log):
+        reasons.append("日志含非 ResourceTracker 的代码 traceback")
+    try:
+        clean_audit = parse_clean_audit(log)
+    except ValidationError as error:
+        return None, reasons + [str(error)]
+    if clean_audit is None:
+        return None, reasons + ["日志缺少 patched clean stage 审计标记"]
+    return clean_audit, reasons + clean_audit_reasons(clean_audit, context)
+
+
+def classify_platform_shutdown(
+    job: dict[str, Any], log: str, annotations: list[dict[str, Any]], context: PlanContext
+) -> tuple[dict[str, Any], list[str]]:
+    run_step = find_step(job, RUN_STEP)
+    upload_step = find_step(job, UPLOAD_STEP)
+    elapsed = duration_seconds(job)
+    timeout = timeout_detected(elapsed, annotations)
+    clean_audit, log_reasons = platform_log_evidence(log, context)
+    reasons = platform_step_reasons(job) + log_reasons
+    if job.get("conclusion") not in {"failure", "cancelled"}:
+        reasons.append("job conclusion 不是 failure/cancelled")
+    if timeout:
+        reasons.append("job 触发 60 分钟 timeout")
+    record = {
+        "index": mutation_index(job),
+        "job_id": job["id"],
+        "original_conclusion": job.get("conclusion"),
+        "started_at": job.get("started_at"),
+        "completed_at": job.get("completed_at"),
+        "duration_seconds": elapsed,
+        "run_step_conclusion": run_step.get("conclusion") if run_step else None,
+        "upload_step_conclusion": upload_step.get("conclusion") if upload_step else None,
+        "shutdown_signal": PLATFORM_SHUTDOWN_SIGNAL in log,
+        "timeout": timeout,
+        "clean_audit": clean_audit,
+        "reason": "platform_shutdown",
+        "retryable": not reasons,
+    }
+    return record, reasons
+
+
+def index_mutation_jobs(
+    jobs: list[dict[str, Any]], context: PlanContext
+) -> tuple[dict[int, dict[str, Any]], list[str]]:
+    jobs_by_index: dict[int, dict[str, Any]] = {}
+    errors: list[str] = []
+    for job in jobs:
+        if MUTATION_JOB_PATTERN.fullmatch(job.get("name", "")) is None:
+            continue
+        index = mutation_index(job)
+        if index not in context.assignments:
+            errors.append(f"存在计划外 mutation job: {job.get('name')}")
+        elif index in jobs_by_index:
+            errors.append(f"mutation job 重复: {index}")
+        else:
+            jobs_by_index[index] = job
+    missing = sorted(set(context.assignments) - set(jobs_by_index))
+    if missing:
+        errors.append(f"mutation job 缺失: {missing}")
+    return jobs_by_index, errors
+
+
+def classify_job(
+    job: dict[str, Any], evidence: FailureEvidence, context: PlanContext, run_attempt: int
+) -> tuple[dict[str, Any] | None, list[str]]:
+    identity_reasons = validate_job_identity(job, context, run_attempt)
+    conclusion = job.get("conclusion")
+    if conclusion == "success":
+        return None, identity_reasons + validate_success(job)
+    if conclusion not in {"failure", "cancelled"}:
+        return None, identity_reasons + [f"未知 job conclusion: {conclusion}"]
+    job_id = job.get("id")
+    if (
+        not isinstance(job_id, int)
+        or job_id not in evidence.logs
+        or job_id not in evidence.annotations
+    ):
+        return None, identity_reasons + ["失败 job 缺少日志或 annotations"]
+    record, reasons = classify_platform_shutdown(
+        job, evidence.logs[job_id], evidence.annotations[job_id], context
+    )
+    return record, identity_reasons + reasons
+
+
+def build_retry_plan(
+    context: PlanContext, jobs: list[dict[str, Any]], evidence: FailureEvidence, run: RunIdentity
+) -> dict[str, Any]:
+    jobs_by_index, errors = index_mutation_jobs(jobs, context)
+    rejected: list[dict[str, Any]] = []
+    retry_jobs: list[dict[str, Any]] = []
+    for index in sorted(jobs_by_index):
+        job = jobs_by_index[index]
+        record, reasons = classify_job(job, evidence, context, run.run_attempt)
+        if reasons:
+            rejected.append({"index": index, "job_id": job.get("id"), "reasons": reasons})
+        elif record is not None:
+            retry_jobs.append(record)
+    candidate_retry_shards = [record["index"] for record in retry_jobs]
+    if len(candidate_retry_shards) > MAX_PLATFORM_RETRIES:
+        errors.append(
+            f"平台中止 shard 数量 {len(candidate_retry_shards)} 超过上限 {MAX_PLATFORM_RETRIES}"
+        )
+    valid = not errors and not rejected
+    plan = {
+        "format_version": RETRY_FORMAT_VERSION,
+        "valid": valid,
+        "repository": run.repository,
+        "run_id": run.run_id,
+        "run_attempt": run.run_attempt,
+        "head_sha": context.baseline["head_sha"],
+        "tree_sha": context.baseline["tree_sha"],
+        "baseline_digest": context.plan["baseline_digest"],
+        "plan_digest": context.plan["plan_digest"],
+        "baseline_file_manifest_digest": context.baseline_manifest_digest,
+        "clean_test_baseline_count": context.baseline["clean_test_count"],
+        "shard_count": context.plan["shard_count"],
+        "max_retries": MAX_PLATFORM_RETRIES,
+        "candidate_retry_shards": candidate_retry_shards,
+        "retry_shards": candidate_retry_shards if valid else [],
+        "jobs": retry_jobs,
+        "rejected_jobs": rejected,
+        "errors": errors,
+    }
+    plan["retry_plan_digest"] = retry_plan_digest(plan)
+    return plan
+
+
+def load_fixture(path: Path) -> tuple[list[dict[str, Any]], FailureEvidence]:
+    fixture = read_json(path)
+    evidence = FailureEvidence(
+        logs={int(job_id): log for job_id, log in fixture.get("logs", {}).items()},
+        annotations={
+            int(job_id): items for job_id, items in fixture.get("annotations", {}).items()
+        },
+    )
+    return fixture["jobs"], evidence
+
+
+def fetch_evidence(api: GitHubApi, jobs: list[dict[str, Any]]) -> FailureEvidence:
+    logs: dict[int, str] = {}
+    annotations: dict[int, list[dict[str, Any]]] = {}
+    for job in jobs:
+        match = MUTATION_JOB_PATTERN.fullmatch(job.get("name", ""))
+        if match and job.get("conclusion") in {"failure", "cancelled"}:
+            logs[job["id"]] = api.request_log(job["id"])
+            annotations[job["id"]] = api.fetch_annotations(job["id"])
+    return FailureEvidence(logs=logs, annotations=annotations)
+
+
+def write_github_output(path: str, plan: dict[str, Any]) -> None:
+    retry_shards = plan["retry_shards"]
+    with Path(path).open("a") as output:
+        output.write(f"has_retries={str(bool(retry_shards)).lower()}\n")
+        output.write(f"retry_shards={json.dumps(retry_shards)}\n")
+
+
+def write_collection_error(output: Path, error: Exception) -> None:
+    write_json(
+        output,
+        {"format_version": RETRY_FORMAT_VERSION, "valid": False, "errors": [str(error)]},
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repository", required=True)
+    parser.add_argument("--run-id", type=int, required=True)
+    parser.add_argument("--run-attempt", type=int, required=True)
+    parser.add_argument("--fixture")
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--github-output")
+    args = parser.parse_args()
+    output = Path(args.output)
+    run = RunIdentity(args.repository, args.run_id, args.run_attempt)
+    try:
+        context = load_plan(
+            Path("mutants/mutation-plan/shards.json"),
+            Path("mutants/mutation-plan/baseline.json"),
+        )
+        if args.fixture:
+            jobs, evidence = load_fixture(Path(args.fixture))
+        else:
+            api = GitHubApi(run.repository, os.environ.get("GITHUB_TOKEN", ""))
+            jobs = api.fetch_jobs(run.run_id)
+            evidence = fetch_evidence(api, jobs)
+        plan = build_retry_plan(context, jobs, evidence, run)
+    except Exception as error:
+        write_collection_error(output, error)
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    write_json(output, plan)
+    if not plan["valid"]:
+        print(f"ERROR: retry plan 无效: {plan['errors']} {plan['rejected_jobs']}", file=sys.stderr)
+        return 1
+    if args.github_output:
+        write_github_output(args.github_output, plan)
+    print(
+        json.dumps(
+            {
+                "valid": True,
+                "retry_shards": plan["retry_shards"],
+                "retry_plan_digest": plan["retry_plan_digest"],
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

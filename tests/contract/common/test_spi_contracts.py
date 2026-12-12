@@ -242,10 +242,11 @@ def test_plugin_descriptor_and_provider_revision_contracts():
     ],
 )
 def test_provider_revision_rejects_unsafe_or_incomplete_combinations(value):
-    if value.get("dpop_nonce_policy") is None:
-        del value["dpop_nonce_policy"]
+    payload = deepcopy(value)
+    if payload.get("dpop_nonce_policy") is None:
+        del payload["dpop_nonce_policy"]
     with pytest.raises(ContractValidationError):
-        validate_contract(value, contract("ProviderRevision"))
+        validate_contract(payload, contract("ProviderRevision"))
 
 
 def test_provider_revision_allows_explicit_none_and_host_adapter_modes():

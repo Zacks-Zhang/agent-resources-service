@@ -35,7 +35,7 @@ jobs:
           )
         )
       )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: ${{ fromJSON(vars.AI_REVIEW_TIMEOUT_MINUTES || '60') }}
     steps:
       - name: Check AI Review configuration
@@ -47,15 +47,43 @@ jobs:
           if [ "$HAS_OPENAI_API_KEY" != "true" ]; then
             echo "::notice::OPENAI_API_KEY is not configured; skipping AI Review."
           fi
+      - name: Check issue comment author permission
+        id: check_permission
+        if: >-
+          github.event_name == 'issue_comment' &&
+          steps.check_config.outputs.has_openai_api_key == 'true'
+        env:
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          encoded_author="$(jq -rn --arg value "$COMMENT_AUTHOR" '$value | @uri')"
+          if ! permission="$(gh api "repos/$REPOSITORY/collaborators/$encoded_author/permission" --jq .permission 2>/dev/null)"; then
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Unable to verify the comment author's current permission; skipping AI Review."
+            exit 0
+          fi
+          case "$permission" in
+            admin|maintain|write)
+              echo "allowed=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "allowed=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::Comment author no longer has write permission; skipping AI Review."
+              ;;
+          esac
       - name: Run PR Agent
-        if: steps.check_config.outputs.has_openai_api_key == 'true'
-        uses: the-pr-agent/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b # v0.50.0
+        if: >-
+          steps.check_config.outputs.has_openai_api_key == 'true' &&
+          (github.event_name != 'issue_comment' || steps.check_permission.outputs.allowed == 'true')
+        uses: docker://pragent/pr-agent@sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe # v0.50.0
         env:
           OPENAI_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI__API_BASE: ${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
           config.model: ${{ secrets.AI_REVIEW_MODEL || 'gpt-6-astra' }}
           config.ai_timeout: ${{ vars.AI_REVIEW_MODEL_TIMEOUT_SECONDS || '1800' }}
+          config.retry_same_model_on_timeout: 'false'
           config.custom_model_max_tokens: ${{ secrets.AI_REVIEW_MAX_INPUT_TOKENS || '1000000' }}
           config.max_model_tokens: ${{ secrets.AI_REVIEW_PROMPT_TOKEN_BUDGET || '100000' }}
           config.fallback_models: '[]'
