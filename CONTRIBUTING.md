@@ -54,7 +54,7 @@ npm run test:browser
 
 `uv run pytest` 同时运行分支覆盖率、Gherkin 场景和 import-linter 负向验证；`src` 的 statement 与 branch 覆盖率门槛均为 100%，实际数量随代码变化，PR 应记录本次真实结果而不是引用旧行数。依赖方向另由 `uv run lint-imports` 在正向配置上验证。
 
-夜间定时和手动工作流运行 `uv run mutmut run` 与 `uv run mutmut results`。变异测试不阻塞 PR，但需如实记录并人工审查存活变异体。`mutmut` 会复制测试直接读取的仓库资产，并排除 MCP 自动生成代码的变异注入；生成一致性与 drift 测试仍完整执行。
+夜间定时和手动 `full` 工作流先由 prepare job 生成全量 mutants、采集一次完整 stats 并上传 baseline，再按 baseline 中的精确 mutant 名称分片运行。定时任务固定使用 32 shards 与 `max-parallel: 8`；每个 shard 的紧凑 JSON 结果以 artifact 落盘，verdict job 严格核对片数、head/tree/baseline digest、每片命名集合、缺片、重复、额外结果和未完成状态后才生成完整 verdict。artifact 保留 1 天。手动 `smoke` 只抽样 32 个 mutants 验证分片与汇总机制，并因覆盖不全故意失败，不能作为 verdict。变异测试不阻塞 PR，但需如实记录并人工审查存活变异体。`mutmut` 会复制测试直接读取的仓库资产，并排除 MCP 自动生成代码的变异注入；生成一致性与 drift 测试仍完整执行。本地仍可使用 `uv run mutmut run` 与 `uv run mutmut results` 运行未分片的全量流程。
 
 ## 提交变更
 
@@ -76,7 +76,7 @@ npm run test:browser
 
 ## 自动 PR 审查
 
-- CI 与 Quality Nightly 的 `actions/checkout`、`actions/setup-python`、`astral-sh/setup-uv` 固定到从官方仓库解析出的 immutable commit SHA；版本标签只作注释。
+- CI 与 Quality Nightly 的 `actions/checkout`、`actions/setup-python`、`astral-sh/setup-uv`、`actions/upload-artifact`、`actions/download-artifact` 固定到从官方仓库解析出的 immutable commit SHA；版本标签只作注释。
 - 现有 CI 对 PR 执行 Ruff 静态检查、格式检查、`ty` 类型检查、import-linter、模块大小检查、测试与构建；AI Review 不重复替代这些检查。
 - AI Review 使用 PR-Agent `v0.50.0`，运行镜像固定为 `pragent/pr-agent@sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe`；不再使用滚动 `github_action` 标签。自动触发只执行 `/review` 并更新持久评论，不自动生成描述、修改建议或批准合并。
 - 同一仓库的非草稿 PR 在打开、更新和转为就绪时自动审查；可在任意 PR（包括 fork）评论 `/review`、`/describe`、`/improve`、`/ask "问题"` 手动触发，但评论者必须实时具有 `admin`、`maintain` 或 `write` collaborator 权限，权限查询失败时 fail closed 并跳过。fork PR 不自动审查。
