@@ -15,6 +15,9 @@ from mutation_shard_common import (
     CLEAN_AUDIT_PREFIX,
     FORMAT_VERSION,
     INCOMPLETE_STATUSES,
+    MAX_SUBSHARDS,
+    MIN_SUBSHARDS,
+    RETRY_FORMAT_VERSION,
     PlanContext,
     ValidationError,
     git_rev,
@@ -22,6 +25,8 @@ from mutation_shard_common import (
     load_plan,
     read_json,
     require_clean_suite,
+    retry_plan_digest,
+    subshard_result_name,
     verify_baseline_file_manifest,
     write_json,
 )
@@ -50,6 +55,66 @@ class ShardRun:
     clean_suite: dict[str, Any]
     started_at: str
     started: float
+    subshard_index: int | None = None
+    subshard_count: int | None = None
+
+
+def verify_split_plan(plan: dict[str, Any], context: PlanContext) -> None:
+    expected = {
+        "format_version": RETRY_FORMAT_VERSION,
+        "valid": True,
+        "head_sha": context.baseline["head_sha"],
+        "tree_sha": context.baseline["tree_sha"],
+        "baseline_digest": context.plan["baseline_digest"],
+        "plan_digest": context.plan["plan_digest"],
+        "baseline_file_manifest_digest": context.baseline_manifest_digest,
+        "clean_test_baseline_count": context.baseline["clean_test_count"],
+        "shard_count": context.plan["shard_count"],
+        "max_subshards": MAX_SUBSHARDS,
+    }
+    for key, value in expected.items():
+        if plan.get(key) != value:
+            raise ValidationError(f"split plan 的 {key} 不匹配")
+    if plan.get("retry_plan_digest") != retry_plan_digest(plan):
+        raise ValidationError("split plan digest 不匹配")
+    if plan.get("errors") or plan.get("rejected_jobs"):
+        raise ValidationError("split plan 含拒绝项或错误")
+
+
+def split_entries(plan: dict[str, Any], shard_index: int) -> tuple[list[dict[str, Any]], int]:
+    split_shards = plan.get("split_shards")
+    if not isinstance(split_shards, list) or shard_index not in split_shards:
+        raise ValidationError(f"shard {shard_index} 不在 split plan 的拆分集合中")
+    entries = [split for split in plan.get("splits", []) if split.get("shard_index") == shard_index]
+    counts = {entry.get("subshard_count") for entry in entries}
+    if len(counts) != 1:
+        raise ValidationError(f"shard {shard_index} 的子分片数量不一致")
+    subshard_count = counts.pop()
+    if not isinstance(subshard_count, int) or not MIN_SUBSHARDS <= subshard_count <= MAX_SUBSHARDS:
+        raise ValidationError(f"shard {shard_index} 的子分片数量无效")
+    if len(entries) != subshard_count or [entry.get("subshard_index") for entry in entries] != list(
+        range(subshard_count)
+    ):
+        raise ValidationError(f"shard {shard_index} 的子分片集合不完整")
+    return entries, subshard_count
+
+
+def load_subshard_names(
+    context: PlanContext, split_plan_path: Path, shard_index: int, subshard_index: int
+) -> tuple[list[str], int]:
+    plan = read_json(split_plan_path)
+    verify_split_plan(plan, context)
+    entries, subshard_count = split_entries(plan, shard_index)
+    if not 0 <= subshard_index < subshard_count:
+        raise ValidationError(f"子分片 index 超出范围: {subshard_index}")
+    names = [name for entry in entries for name in entry["names"]]
+    assigned = context.assignments[shard_index]
+    if len(names) != len(set(names)) or set(names) != set(assigned):
+        raise ValidationError(f"shard {shard_index} 的子分片命名并集与计划不一致")
+    entry = entries[subshard_index]
+    if entry.get("mutant_count") != len(entry["names"]):
+        raise ValidationError(f"shard {shard_index} 子分片 {subshard_index} 的数量不一致")
+    return list(entry["names"]), subshard_count
 
 
 def run_clean_probe(output_path: Path) -> int:
@@ -239,6 +304,8 @@ def collect_result(run: ShardRun) -> dict[str, Any]:
         "scope": plan["scope"],
         "shard_index": run.shard_index,
         "shard_count": plan["shard_count"],
+        "subshard_index": run.subshard_index,
+        "subshard_count": run.subshard_count,
         "head_sha": context.baseline["head_sha"],
         "tree_sha": context.baseline["tree_sha"],
         "baseline_digest": plan["baseline_digest"],
@@ -268,14 +335,28 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--shard-index", type=int, required=True)
     parser.add_argument("--max-children", type=int, required=True)
+    parser.add_argument("--subshard-index", type=int)
+    parser.add_argument("--split-plan")
     args = parser.parse_args()
+    if (args.subshard_index is None) != (args.split_plan is None):
+        print("ERROR: --subshard-index 与 --split-plan 必须同时提供", file=sys.stderr)
+        return 1
+    label = f"shard {args.shard_index}"
+    if args.subshard_index is not None:
+        label = f"{label} 子分片 {args.subshard_index}"
     try:
         context = load_plan(
             Path("mutants/mutation-plan/shards.json"),
             Path("mutants/mutation-plan/baseline.json"),
         )
         verify_baseline_artifact(context)
-        names = context.assignments[args.shard_index]
+        subshard_count: int | None = None
+        if args.subshard_index is None:
+            names = context.assignments[args.shard_index]
+        else:
+            names, subshard_count = load_subshard_names(
+                context, Path(args.split_plan), args.shard_index, args.subshard_index
+            )
     except ValidationError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
@@ -296,16 +377,23 @@ def main() -> int:
             clean_suite=clean_suite,
             started_at=started_at,
             started=started,
+            subshard_index=args.subshard_index,
+            subshard_count=subshard_count,
         )
     )
-    write_json(Path("mutation-results", f"shard-{args.shard_index:02d}.json"), result)
+    result_name = (
+        f"shard-{args.shard_index:02d}.json"
+        if args.subshard_index is None
+        else subshard_result_name(args.shard_index, args.subshard_index)
+    )
+    write_json(Path("mutation-results", result_name), result)
     if isinstance(failure, ValidationError):
         print(f"ERROR: {failure}", file=sys.stderr)
         return 1
     if failure is not None:
         raise failure
     if not result["complete"]:
-        print(f"ERROR: shard {args.shard_index} 未完整执行", file=sys.stderr)
+        print(f"ERROR: {label} 未完整执行", file=sys.stderr)
         return 1
     return 0
 

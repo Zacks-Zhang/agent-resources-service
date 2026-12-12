@@ -16,27 +16,32 @@ from urllib.request import Request, urlopen
 
 from mutation_shard_common import (
     CLEAN_AUDIT_PREFIX,
+    JOB_TIMEOUT_SECONDS,
+    JOB_TIMEOUT_TOKEN,
     MAX_PLATFORM_RETRIES,
+    MAX_SUBSHARDS,
+    MAX_TIMEOUT_SPLIT_SHARDS,
+    MIN_SUBSHARDS,
     PLATFORM_CANCELLED_MESSAGE,
     PLATFORM_SHUTDOWN_SIGNAL,
     RETRY_FORMAT_VERSION,
+    TIMEOUT_ANNOTATION_PATTERN,
     PlanContext,
     ValidationError,
     load_plan,
     read_json,
     retry_plan_digest,
+    split_shard_assignment,
     write_json,
 )
 
 MUTATION_JOB_PATTERN = re.compile(r"^mutation \((\d+)\)$")
 RUN_STEP = "Run mutation shard"
 UPLOAD_STEP = "Upload shard result"
-JOB_TIMEOUT_SECONDS = 60 * 60
 MAX_LOG_BYTES = 128 * 1024 * 1024
 API_PAGE_SIZE = 100
 HTTP_OK = 200
 HTTP_REDIRECTS = {301, 302, 303, 307, 308}
-TIMEOUT_MARKERS = ("exceeded the maximum execution time", "1h0m0s")
 SCRIPT_ERROR_MARKERS = ("ERROR:", "ValidationError", "完整 clean suite 失败", "未完整执行")
 RESOURCE_TRACKER_IGNORED = "Exception ignored in: <function ResourceTracker.__del__"
 RESOURCE_TRACKER_ERROR = "ChildProcessError: [Errno 10] No child processes"
@@ -229,17 +234,18 @@ def validate_success(job: dict[str, Any]) -> list[str]:
         "job conclusion 不是 success": job.get("conclusion") != "success",
         "Run mutation shard 未成功": not run_step or run_step.get("conclusion") != "success",
         "Upload shard result 未成功": not upload_step or upload_step.get("conclusion") != "success",
-        "job 达到 60 分钟上限": duration_seconds(job) >= JOB_TIMEOUT_SECONDS,
+        f"job 达到 {JOB_TIMEOUT_SECONDS // 60} 分钟上限": duration_seconds(job)
+        >= JOB_TIMEOUT_SECONDS,
     }
     return [reason for reason, failed in checks.items() if failed]
 
 
-def platform_step_reasons(job: dict[str, Any]) -> list[str]:
+def run_step_reasons(job: dict[str, Any]) -> list[str]:
     run_step = find_step(job, RUN_STEP)
     upload_step = find_step(job, UPLOAD_STEP)
     reasons: list[str] = []
     if not run_step or run_step.get("conclusion") != "cancelled":
-        reasons.append("Run mutation shard 不是平台取消")
+        reasons.append("Run mutation shard 不是取消")
     if not upload_step or upload_step.get("conclusion") not in ALLOWED_UPLOAD_CONCLUSIONS:
         reasons.append("Upload shard result 含非平台错误")
     if run_step:
@@ -251,15 +257,25 @@ def platform_step_reasons(job: dict[str, Any]) -> list[str]:
     return reasons
 
 
-def timeout_detected(elapsed: float, annotations: list[dict[str, Any]]) -> bool:
-    messages = [
-        annotation.get("message", "")
+def timeout_annotation_tokens(annotations: list[dict[str, Any]]) -> set[str]:
+    return {
+        match.group(1)
         for annotation in annotations
         if annotation.get("annotation_level") == "failure"
-    ]
-    return elapsed >= JOB_TIMEOUT_SECONDS or any(
-        marker in message for message in messages for marker in TIMEOUT_MARKERS
-    )
+        for match in [TIMEOUT_ANNOTATION_PATTERN.search(annotation.get("message", ""))]
+        if match
+    }
+
+
+def timeout_reasons(tokens: set[str], elapsed: float) -> list[str]:
+    reasons: list[str] = []
+    if not tokens:
+        reasons.append("annotations 缺少 job timeout 标记")
+    elif tokens != {JOB_TIMEOUT_TOKEN}:
+        reasons.append(f"timeout 标记时长与 {JOB_TIMEOUT_TOKEN} 不匹配: {sorted(tokens)}")
+    if elapsed < JOB_TIMEOUT_SECONDS:
+        reasons.append(f"job 时长 {elapsed:.0f}s 未达到 {JOB_TIMEOUT_SECONDS}s 上限")
+    return reasons
 
 
 def clean_audit_reasons(clean_audit: dict[str, Any], context: PlanContext) -> list[str]:
@@ -280,15 +296,9 @@ def clean_audit_reasons(clean_audit: dict[str, Any], context: PlanContext) -> li
     return reasons
 
 
-def platform_log_evidence(
-    log: str, context: PlanContext
-) -> tuple[dict[str, Any] | None, list[str]]:
+def common_log_reasons(log: str, context: PlanContext) -> tuple[dict[str, Any] | None, list[str]]:
     errors = github_error_messages(log)
     reasons: list[str] = []
-    if PLATFORM_SHUTDOWN_SIGNAL not in log:
-        reasons.append("日志缺少精确 runner shutdown signal")
-    if PLATFORM_CANCELLED_MESSAGE not in errors:
-        reasons.append("日志缺少 operation canceled")
     unexpected = [message for message in errors if message not in ALLOWED_GITHUB_ERRORS]
     if unexpected:
         reasons.append(f"日志含其它 GitHub error: {unexpected[:3]}")
@@ -305,19 +315,30 @@ def platform_log_evidence(
     return clean_audit, reasons + clean_audit_reasons(clean_audit, context)
 
 
-def classify_platform_shutdown(
+def classify_failure(
     job: dict[str, Any], log: str, annotations: list[dict[str, Any]], context: PlanContext
 ) -> tuple[dict[str, Any], list[str]]:
     run_step = find_step(job, RUN_STEP)
     upload_step = find_step(job, UPLOAD_STEP)
     elapsed = duration_seconds(job)
-    timeout = timeout_detected(elapsed, annotations)
-    clean_audit, log_reasons = platform_log_evidence(log, context)
-    reasons = platform_step_reasons(job) + log_reasons
+    errors = github_error_messages(log)
+    shutdown_signal = PLATFORM_SHUTDOWN_SIGNAL in log
+    tokens = timeout_annotation_tokens(annotations)
+    clean_audit, log_reasons = common_log_reasons(log, context)
+    reasons = run_step_reasons(job) + log_reasons
     if job.get("conclusion") not in {"failure", "cancelled"}:
         reasons.append("job conclusion 不是 failure/cancelled")
-    if timeout:
-        reasons.append("job 触发 60 分钟 timeout")
+    if tokens or elapsed >= JOB_TIMEOUT_SECONDS:
+        reason = "job_timeout"
+        reasons.extend(timeout_reasons(tokens, elapsed))
+        if shutdown_signal:
+            reasons.append("timeout job 同时含 runner shutdown signal，无法分类")
+    else:
+        reason = "platform_shutdown"
+        if not shutdown_signal:
+            reasons.append("日志缺少精确 runner shutdown signal")
+        if PLATFORM_CANCELLED_MESSAGE not in errors:
+            reasons.append("日志缺少 operation canceled")
     record = {
         "index": mutation_index(job),
         "job_id": job["id"],
@@ -327,11 +348,12 @@ def classify_platform_shutdown(
         "duration_seconds": elapsed,
         "run_step_conclusion": run_step.get("conclusion") if run_step else None,
         "upload_step_conclusion": upload_step.get("conclusion") if upload_step else None,
-        "shutdown_signal": PLATFORM_SHUTDOWN_SIGNAL in log,
-        "timeout": timeout,
+        "shutdown_signal": shutdown_signal,
+        "timeout": reason == "job_timeout",
         "clean_audit": clean_audit,
-        "reason": "platform_shutdown",
-        "retryable": not reasons,
+        "reason": reason,
+        "retryable": not reasons and reason == "platform_shutdown",
+        "splittable": not reasons and reason == "job_timeout",
     }
     return record, reasons
 
@@ -373,7 +395,7 @@ def classify_job(
         or job_id not in evidence.annotations
     ):
         return None, identity_reasons + ["失败 job 缺少日志或 annotations"]
-    record, reasons = classify_platform_shutdown(
+    record, reasons = classify_failure(
         job, evidence.logs[job_id], evidence.annotations[job_id], context
     )
     return record, identity_reasons + reasons
@@ -385,19 +407,43 @@ def build_retry_plan(
     jobs_by_index, errors = index_mutation_jobs(jobs, context)
     rejected: list[dict[str, Any]] = []
     retry_jobs: list[dict[str, Any]] = []
+    split_jobs: list[dict[str, Any]] = []
     for index in sorted(jobs_by_index):
         job = jobs_by_index[index]
         record, reasons = classify_job(job, evidence, context, run.run_attempt)
         if reasons:
             rejected.append({"index": index, "job_id": job.get("id"), "reasons": reasons})
         elif record is not None:
-            retry_jobs.append(record)
+            if record["reason"] == "job_timeout":
+                split_jobs.append(record)
+            else:
+                retry_jobs.append(record)
     candidate_retry_shards = [record["index"] for record in retry_jobs]
+    candidate_split_shards = [record["index"] for record in split_jobs]
     if len(candidate_retry_shards) > MAX_PLATFORM_RETRIES:
         errors.append(
             f"平台中止 shard 数量 {len(candidate_retry_shards)} 超过上限 {MAX_PLATFORM_RETRIES}"
         )
+    if len(candidate_split_shards) > MAX_TIMEOUT_SPLIT_SHARDS:
+        errors.append(
+            f"超时 shard 数量 {len(candidate_split_shards)} 超过上限 {MAX_TIMEOUT_SPLIT_SHARDS}"
+        )
     valid = not errors and not rejected
+    splits: list[dict[str, Any]] = []
+    if valid:
+        for record in split_jobs:
+            assignments = split_shard_assignment(context, record["index"], MAX_SUBSHARDS)
+            for assignment in assignments:
+                splits.append(
+                    {
+                        "shard_index": record["index"],
+                        "subshard_index": assignment.index,
+                        "subshard_count": len(assignments),
+                        "mutant_count": len(assignment.names),
+                        "estimated_seconds": assignment.estimated_seconds,
+                        "names": assignment.names,
+                    }
+                )
     plan = {
         "format_version": RETRY_FORMAT_VERSION,
         "valid": valid,
@@ -412,9 +458,17 @@ def build_retry_plan(
         "clean_test_baseline_count": context.baseline["clean_test_count"],
         "shard_count": context.plan["shard_count"],
         "max_retries": MAX_PLATFORM_RETRIES,
+        "max_split_shards": MAX_TIMEOUT_SPLIT_SHARDS,
+        "min_subshards": MIN_SUBSHARDS,
+        "max_subshards": MAX_SUBSHARDS,
+        "subshards_per_split_shard": MAX_SUBSHARDS,
         "candidate_retry_shards": candidate_retry_shards,
         "retry_shards": candidate_retry_shards if valid else [],
         "jobs": retry_jobs,
+        "candidate_split_shards": candidate_split_shards,
+        "split_shards": candidate_split_shards if valid else [],
+        "split_jobs": split_jobs,
+        "splits": splits,
         "rejected_jobs": rejected,
         "errors": errors,
     }
@@ -446,9 +500,12 @@ def fetch_evidence(api: GitHubApi, jobs: list[dict[str, Any]]) -> FailureEvidenc
 
 def write_github_output(path: str, plan: dict[str, Any]) -> None:
     retry_shards = plan["retry_shards"]
+    split_ids = [f"{split['shard_index']}-{split['subshard_index']}" for split in plan["splits"]]
     with Path(path).open("a") as output:
         output.write(f"has_retries={str(bool(retry_shards)).lower()}\n")
         output.write(f"retry_shards={json.dumps(retry_shards)}\n")
+        output.write(f"has_splits={str(bool(split_ids)).lower()}\n")
+        output.write(f"split_ids={json.dumps(split_ids)}\n")
 
 
 def write_collection_error(output: Path, error: Exception) -> None:
@@ -496,6 +553,10 @@ def main() -> int:
             {
                 "valid": True,
                 "retry_shards": plan["retry_shards"],
+                "split_shards": plan["split_shards"],
+                "split_ids": [
+                    f"{split['shard_index']}-{split['subshard_index']}" for split in plan["splits"]
+                ],
                 "retry_plan_digest": plan["retry_plan_digest"],
             },
             sort_keys=True,

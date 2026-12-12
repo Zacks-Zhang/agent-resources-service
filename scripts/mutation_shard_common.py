@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -9,8 +10,15 @@ from pathlib import Path
 from typing import Any
 
 FORMAT_VERSION = 1
-RETRY_FORMAT_VERSION = 1
+RETRY_FORMAT_VERSION = 2
 MAX_PLATFORM_RETRIES = 4
+MAX_TIMEOUT_SPLIT_SHARDS = 2
+MIN_SUBSHARDS = 2
+MAX_SUBSHARDS = 4
+MUTATION_JOB_TIMEOUT_MINUTES = 90
+JOB_TIMEOUT_SECONDS = MUTATION_JOB_TIMEOUT_MINUTES * 60
+JOB_TIMEOUT_TOKEN = f"{MUTATION_JOB_TIMEOUT_MINUTES // 60}h{MUTATION_JOB_TIMEOUT_MINUTES % 60}m0s"
+TIMEOUT_ANNOTATION_PATTERN = re.compile(r"The job has exceeded the maximum execution time of (\S+)")
 BASELINE_MANIFEST = "baseline-files.json"
 GENERATED_DIRECTORIES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 INCOMPLETE_STATUSES = {"not checked", "check was interrupted by user", "skipped"}
@@ -244,6 +252,26 @@ def assign_shards(entries: list[dict[str, Any]], shard_count: int) -> list[Shard
     for shard in shards:
         shard.names.sort()
     return shards
+
+
+def split_shard_assignment(
+    context: PlanContext, shard_index: int, subshard_count: int
+) -> list[ShardAssignment]:
+    if not MIN_SUBSHARDS <= subshard_count <= MAX_SUBSHARDS:
+        raise ValidationError(
+            f"子分片数量必须在 {MIN_SUBSHARDS}..{MAX_SUBSHARDS} 之间: {subshard_count}"
+        )
+    names = context.assignments[shard_index]
+    if len(names) < subshard_count:
+        raise ValidationError(
+            f"shard {shard_index} 的 mutant 数量 {len(names)} 少于子分片数量 {subshard_count}"
+        )
+    entries_by_name = {entry["name"]: entry for entry in context.baseline["entries"]}
+    return assign_shards([entries_by_name[name] for name in names], subshard_count)
+
+
+def subshard_result_name(shard_index: int, subshard_index: int) -> str:
+    return f"shard-{shard_index:02d}-sub-{subshard_index:02d}.json"
 
 
 def _validate_plan_metadata(baseline: dict[str, Any], plan: dict[str, Any]) -> None:

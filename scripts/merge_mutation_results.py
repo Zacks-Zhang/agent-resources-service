@@ -12,7 +12,11 @@ from typing import Any
 from mutation_shard_common import (
     FORMAT_VERSION,
     INCOMPLETE_STATUSES,
+    JOB_TIMEOUT_SECONDS,
     MAX_PLATFORM_RETRIES,
+    MAX_SUBSHARDS,
+    MAX_TIMEOUT_SPLIT_SHARDS,
+    MIN_SUBSHARDS,
     RETRY_FORMAT_VERSION,
     PlanContext,
     ValidationError,
@@ -20,6 +24,7 @@ from mutation_shard_common import (
     module_from_source,
     read_json,
     retry_plan_digest,
+    subshard_result_name,
     write_json,
 )
 from mutmut.stats import status_by_exit_code
@@ -49,6 +54,10 @@ def verify_retry_metadata(
         "clean_test_baseline_count": context.baseline["clean_test_count"],
         "shard_count": context.plan["shard_count"],
         "max_retries": MAX_PLATFORM_RETRIES,
+        "max_split_shards": MAX_TIMEOUT_SPLIT_SHARDS,
+        "min_subshards": MIN_SUBSHARDS,
+        "max_subshards": MAX_SUBSHARDS,
+        "subshards_per_split_shard": MAX_SUBSHARDS,
     }
     for key, value in expected.items():
         if plan.get(key) != value:
@@ -87,13 +96,100 @@ def verify_retry_records(records: Any, retry_shards: list[int], context: PlanCon
 
 def verify_retry_plan(
     plan: dict[str, Any], context: PlanContext, run_id: int, run_attempt: int
-) -> list[int]:
+) -> tuple[list[int], list[int], dict[int, list[dict[str, Any]]]]:
     if not isinstance(plan, dict):
         raise ValidationError("retry plan 不是 JSON object")
     verify_retry_metadata(plan, context, run_id, run_attempt)
     retry_shards = verified_retry_shards(plan, context)
     verify_retry_records(plan.get("jobs"), retry_shards, context)
-    return retry_shards
+    split_shards = verified_split_shards(plan, context)
+    verify_split_records(plan.get("split_jobs"), split_shards, context)
+    splits_by_shard = verified_splits(plan, context, split_shards)
+    return retry_shards, split_shards, splits_by_shard
+
+
+def verified_split_shards(plan: dict[str, Any], context: PlanContext) -> list[int]:
+    split_shards = plan.get("split_shards")
+    if not isinstance(split_shards, list) or any(
+        not isinstance(index, int) or isinstance(index, bool) for index in split_shards
+    ):
+        raise ValidationError("split shard index 必须为整数")
+    if split_shards != sorted(set(split_shards)):
+        raise ValidationError("split shard index 必须唯一且有序")
+    if len(split_shards) > MAX_TIMEOUT_SPLIT_SHARDS:
+        raise ValidationError("split shard 数量超过上限")
+    if plan.get("candidate_split_shards") != split_shards:
+        raise ValidationError("split plan 的候选与采用集合不一致")
+    if any(index not in context.assignments for index in split_shards):
+        raise ValidationError("split plan 含计划外 shard")
+    if set(split_shards) & set(plan.get("retry_shards") or []):
+        raise ValidationError("同一 shard 不能同时重试与拆分")
+    return split_shards
+
+
+def verify_split_records(records: Any, split_shards: list[int], context: PlanContext) -> None:
+    if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
+        raise ValidationError("split plan 的 job 记录无效")
+    if [record.get("index") for record in records] != split_shards:
+        raise ValidationError("split plan 的 job 记录与 shard 集合不一致")
+    for record in records:
+        verify_split_record(record, context)
+
+
+def verify_split_record(record: dict[str, Any], context: PlanContext) -> None:
+    expected = {
+        "run_step_conclusion": "cancelled",
+        "shutdown_signal": False,
+        "timeout": True,
+        "reason": "job_timeout",
+        "splittable": True,
+    }
+    if record.get("original_conclusion") not in {"failure", "cancelled"}:
+        raise ValidationError("split job 的原始 conclusion 无效")
+    if record.get("upload_step_conclusion") not in {"skipped", "success", "cancelled"}:
+        raise ValidationError("split job 的原始上传步骤含非平台错误")
+    for key, value in expected.items():
+        if record.get(key) != value:
+            raise ValidationError(f"split job 的 {key} 不匹配")
+    if not isinstance(record.get("job_id"), int) or record["job_id"] < 1:
+        raise ValidationError("split job 缺少有效 job_id")
+    duration = record.get("duration_seconds")
+    if not isinstance(duration, (int, float)) or duration < JOB_TIMEOUT_SECONDS:
+        raise ValidationError("split job 时长未达到 timeout 上限")
+    if not record.get("started_at") or not record.get("completed_at"):
+        raise ValidationError("split job 缺少时间戳")
+    verify_retry_clean_audit(record.get("clean_audit"), context)
+
+
+def verified_splits(
+    plan: dict[str, Any], context: PlanContext, split_shards: list[int]
+) -> dict[int, list[dict[str, Any]]]:
+    splits = plan.get("splits")
+    if not isinstance(splits, list):
+        raise ValidationError("split plan 的 splits 无效")
+    by_shard: dict[int, list[dict[str, Any]]] = {index: [] for index in split_shards}
+    for entry in splits:
+        if not isinstance(entry, dict) or entry.get("shard_index") not in by_shard:
+            raise ValidationError("split plan 含计划外子分片")
+        by_shard[entry["shard_index"]].append(entry)
+    count = plan["subshards_per_split_shard"]
+    for index, entries in by_shard.items():
+        if len(entries) != count or [entry.get("subshard_index") for entry in entries] != list(
+            range(count)
+        ):
+            raise ValidationError(f"shard {index} 的子分片集合不完整")
+        names = [name for entry in entries for name in entry.get("names", [])]
+        assigned = context.assignments[index]
+        if len(names) != len(set(names)) or set(names) != set(assigned):
+            raise ValidationError(f"shard {index} 的子分片命名并集与计划不一致")
+        for entry in entries:
+            if entry.get("subshard_count") != count or entry.get("mutant_count") != len(
+                entry.get("names", [])
+            ):
+                raise ValidationError(f"shard {index} 的子分片元数据不一致")
+    if sum(len(entries) for entries in by_shard.values()) != len(splits):
+        raise ValidationError("split plan 含未被采用的子分片")
+    return by_shard
 
 
 def verify_retry_clean_audit(clean_audit: Any, context: PlanContext) -> None:
@@ -131,8 +227,8 @@ def verify_retry_record(record: dict[str, Any], context: PlanContext) -> None:
     if not isinstance(record.get("job_id"), int) or record["job_id"] < 1:
         raise ValidationError("retry job 缺少有效 job_id")
     duration = record.get("duration_seconds")
-    if not isinstance(duration, (int, float)) or not 0 <= duration < 60 * 60:
-        raise ValidationError("retry job 时长无效或达到 60 分钟上限")
+    if not isinstance(duration, (int, float)) or not 0 <= duration < JOB_TIMEOUT_SECONDS:
+        raise ValidationError(f"retry job 时长无效或达到 {JOB_TIMEOUT_SECONDS // 60} 分钟上限")
     if not record.get("started_at") or not record.get("completed_at"):
         raise ValidationError("retry job 缺少时间戳")
     verify_retry_clean_audit(record.get("clean_audit"), context)
@@ -190,21 +286,36 @@ def verify_result_entries(
     return entries
 
 
-def load_results(
-    context: PlanContext,
-    original_results_dir: Path,
-    retry_results_dir: Path,
-    retry_shards: list[int],
-    retry_plan: dict[str, Any],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    retry_set = set(retry_shards)
+@dataclass(frozen=True)
+class MergeInputs:
+    context: PlanContext
+    original_results_dir: Path
+    retry_results_dir: Path
+    split_results_dir: Path
+    retry_shards: list[int]
+    split_shards: list[int]
+    splits_by_shard: dict[int, list[dict[str, Any]]]
+    retry_plan: dict[str, Any]
+
+
+def verify_artifact_sets(inputs: MergeInputs) -> None:
+    retry_set = set(inputs.retry_shards)
+    split_set = set(inputs.split_shards)
     required_original = {
-        f"shard-{index:02d}.json" for index in context.assignments if index not in retry_set
+        f"shard-{index:02d}.json"
+        for index in inputs.context.assignments
+        if index not in retry_set and index not in split_set
     }
-    allowed_original = {f"shard-{index:02d}.json" for index in context.assignments}
-    expected_retry = {f"shard-{index:02d}.json" for index in retry_shards}
-    actual_original = {path.name for path in original_results_dir.glob("shard-*.json")}
-    actual_retry = {path.name for path in retry_results_dir.glob("shard-*.json")}
+    allowed_original = {f"shard-{index:02d}.json" for index in inputs.context.assignments}
+    expected_retry = {f"shard-{index:02d}.json" for index in inputs.retry_shards}
+    expected_split = {
+        subshard_result_name(entry["shard_index"], entry["subshard_index"])
+        for entries in inputs.splits_by_shard.values()
+        for entry in entries
+    }
+    actual_original = {path.name for path in inputs.original_results_dir.glob("shard-*.json")}
+    actual_retry = {path.name for path in inputs.retry_results_dir.glob("shard-*.json")}
+    actual_split = {path.name for path in inputs.split_results_dir.glob("shard-*.json")}
     if not required_original <= actual_original or not actual_original <= allowed_original:
         raise ValidationError(
             "原始 shard artifact 集合不完整: "
@@ -217,40 +328,139 @@ def load_results(
             f"missing={sorted(expected_retry - actual_retry)} "
             f"extra={sorted(actual_retry - expected_retry)}"
         )
+    if actual_split != expected_split:
+        raise ValidationError(
+            "split shard artifact 集合不完整: "
+            f"missing={sorted(expected_split - actual_split)} "
+            f"extra={sorted(actual_split - expected_split)}"
+        )
+
+
+def shard_units(
+    inputs: MergeInputs, index: int
+) -> tuple[str, list[tuple[Path, dict[str, Any] | None]]]:
+    if index in inputs.retry_shards:
+        return "retry", [(inputs.retry_results_dir / f"shard-{index:02d}.json", None)]
+    if index in inputs.split_shards:
+        return "split", [
+            (inputs.split_results_dir / subshard_result_name(index, entry["subshard_index"]), entry)
+            for entry in inputs.splits_by_shard[index]
+        ]
+    return "original", [(inputs.original_results_dir / f"shard-{index:02d}.json", None)]
+
+
+def verify_unit_names(
+    result: dict[str, Any],
+    index: int,
+    result_source: str,
+    split_entry: dict[str, Any] | None,
+    names: list[str],
+) -> list[str]:
+    if split_entry is None:
+        if result.get("subshard_index") is not None or result.get("subshard_count") is not None:
+            raise ValidationError(f"shard {index} 的 {result_source} 结果不得带子分片字段")
+        return names
+    if (
+        result.get("subshard_index") != split_entry["subshard_index"]
+        or result.get("subshard_count") != split_entry["subshard_count"]
+    ):
+        raise ValidationError(f"shard {index} 子分片 {split_entry['subshard_index']} 的标识不匹配")
+    return split_entry["names"]
+
+
+def load_unit(
+    context: PlanContext,
+    index: int,
+    result_source: str,
+    path: Path,
+    split_entry: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    result = read_json(path)
+    verify_result_metadata(result, context, index)
+    unit_names = verify_unit_names(
+        result, index, result_source, split_entry, context.assignments[index]
+    )
+    entries = verify_result_entries(result, context, index, unit_names)
+    summary = {
+        "subshard_index": split_entry["subshard_index"] if split_entry else None,
+        "mutant_count": len(unit_names),
+        "duration_seconds": result["duration_seconds"],
+        "clean_test_count": result["clean_test_actual_count"],
+        "clean_test_started_at": result["clean_test_started_at"],
+        "clean_test_finished_at": result["clean_test_finished_at"],
+        "clean_test_duration_seconds": result["clean_test_duration_seconds"],
+        "mutmut_clean_noop_allowed": result["mutmut_clean_noop_allowed"],
+        "clean_stage_patch_hit": result["clean_stage_patch_hit"],
+        "clean_stage_patched_method": result["clean_stage_patched_method"],
+        "counts": dict(sorted(Counter(entry["status"] for entry in entries).items())),
+    }
+    return entries, summary
+
+
+def build_shard_summary(
+    index: int,
+    result_source: str,
+    original_job_id: int | None,
+    shard_entries: list[dict[str, Any]],
+    unit_summaries: list[dict[str, Any]],
+) -> dict[str, Any]:
+    summary = {
+        "index": index,
+        "result_source": result_source,
+        "original_job_id": original_job_id,
+        "mutant_count": len(shard_entries),
+        "duration_seconds": sum(unit["duration_seconds"] for unit in unit_summaries),
+        "clean_test_count": unit_summaries[0]["clean_test_count"],
+        "clean_test_started_at": unit_summaries[0]["clean_test_started_at"],
+        "clean_test_finished_at": unit_summaries[-1]["clean_test_finished_at"],
+        "clean_test_duration_seconds": sum(
+            unit["clean_test_duration_seconds"] for unit in unit_summaries
+        ),
+        "mutmut_clean_noop_allowed": all(
+            unit["mutmut_clean_noop_allowed"] for unit in unit_summaries
+        ),
+        "clean_stage_patch_hit": all(unit["clean_stage_patch_hit"] for unit in unit_summaries),
+        "clean_stage_patched_method": unit_summaries[0]["clean_stage_patched_method"],
+        "counts": dict(sorted(Counter(entry["status"] for entry in shard_entries).items())),
+    }
+    if result_source == "split":
+        summary["subshards"] = unit_summaries
+    return summary
+
+
+def load_results(inputs: MergeInputs) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    verify_artifact_sets(inputs)
+    context = inputs.context
+    retry_job_ids = {record["index"]: record["job_id"] for record in inputs.retry_plan["jobs"]}
+    split_job_ids = {
+        record["index"]: record["job_id"] for record in inputs.retry_plan["split_jobs"]
+    }
     all_results: list[dict[str, Any]] = []
     summaries: list[dict[str, Any]] = []
     seen: set[str] = set()
     for index, names in context.assignments.items():
-        result_source = "retry" if index in retry_set else "original"
-        results_dir = retry_results_dir if index in retry_set else original_results_dir
-        result = read_json(results_dir / f"shard-{index:02d}.json")
-        verify_result_metadata(result, context, index)
-        entries = verify_result_entries(result, context, index, names)
-        for entry in entries:
-            if entry["name"] in seen:
-                raise ValidationError(f"跨 shard 重复 mutant: {entry['name']}")
-            seen.add(entry["name"])
-        all_results.extend(entries)
-        counts = Counter(entry["status"] for entry in entries)
+        result_source, units = shard_units(inputs, index)
+        shard_entries: list[dict[str, Any]] = []
+        unit_summaries: list[dict[str, Any]] = []
+        for path, split_entry in units:
+            entries, unit_summary = load_unit(context, index, result_source, path, split_entry)
+            for entry in entries:
+                if entry["name"] in seen:
+                    raise ValidationError(f"跨 shard 重复 mutant: {entry['name']}")
+                seen.add(entry["name"])
+            shard_entries.extend(entries)
+            unit_summaries.append(unit_summary)
+        if {entry["name"] for entry in shard_entries} != set(names):
+            raise ValidationError(f"shard {index} 的结果命名集合与计划不一致")
+        all_results.extend(shard_entries)
+        original_job_id = {
+            "retry": retry_job_ids.get(index),
+            "split": split_job_ids.get(index),
+        }.get(result_source)
         summaries.append(
-            {
-                "index": index,
-                "result_source": result_source,
-                "original_job_id": next(
-                    (record["job_id"] for record in retry_plan["jobs"] if record["index"] == index),
-                    None,
-                ),
-                "mutant_count": len(names),
-                "duration_seconds": result["duration_seconds"],
-                "clean_test_count": result["clean_test_actual_count"],
-                "clean_test_started_at": result["clean_test_started_at"],
-                "clean_test_finished_at": result["clean_test_finished_at"],
-                "clean_test_duration_seconds": result["clean_test_duration_seconds"],
-                "mutmut_clean_noop_allowed": result["mutmut_clean_noop_allowed"],
-                "clean_stage_patch_hit": result["clean_stage_patch_hit"],
-                "clean_stage_patched_method": result["clean_stage_patched_method"],
-                "counts": dict(sorted(counts.items())),
-            }
+            build_shard_summary(
+                index, result_source, original_job_id, shard_entries, unit_summaries
+            )
         )
     return all_results, summaries
 
@@ -323,6 +533,8 @@ def write_full_outputs(
         "baseline_file_manifest_digest": context.baseline_manifest_digest,
         "retry_plan_digest": retry_plan["retry_plan_digest"],
         "retry_shards": retry_plan["retry_shards"],
+        "split_shards": retry_plan["split_shards"],
+        "split_subshard_count": len(retry_plan["splits"]),
         "mutant_count": data.coverage["executed_mutant_count"],
         "counts": dict(sorted(data.counts.items())),
         "shard_count": plan["shard_count"],
@@ -341,6 +553,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--original-results-dir", required=True)
     parser.add_argument("--retry-results-dir", required=True)
+    parser.add_argument("--split-results-dir", required=True)
     parser.add_argument("--retry-plan", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--run-attempt", type=int, required=True)
@@ -353,13 +566,20 @@ def main() -> int:
             Path("mutants/mutation-plan/baseline.json"),
         )
         retry_plan = read_json(Path(args.retry_plan))
-        retry_shards = verify_retry_plan(retry_plan, context, args.run_id, args.run_attempt)
+        retry_shards, split_shards, splits_by_shard = verify_retry_plan(
+            retry_plan, context, args.run_id, args.run_attempt
+        )
         all_results, summaries = load_results(
-            context,
-            Path(args.original_results_dir),
-            Path(args.retry_results_dir),
-            retry_shards,
-            retry_plan,
+            MergeInputs(
+                context=context,
+                original_results_dir=Path(args.original_results_dir),
+                retry_results_dir=Path(args.retry_results_dir),
+                split_results_dir=Path(args.split_results_dir),
+                retry_shards=retry_shards,
+                split_shards=split_shards,
+                splits_by_shard=splits_by_shard,
+                retry_plan=retry_plan,
+            )
         )
         coverage = build_coverage(context, {entry["name"] for entry in all_results})
         data = write_common_outputs(output_dir, coverage, summaries, all_results)
@@ -371,6 +591,7 @@ def main() -> int:
                     "counts": dict(sorted(data.counts.items())),
                     "retry_plan_digest": retry_plan["retry_plan_digest"],
                     "retry_shards": retry_shards,
+                    "split_shards": split_shards,
                     "shards": summaries,
                 },
             )
