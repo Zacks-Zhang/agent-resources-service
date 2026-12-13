@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 
 FORMAT_VERSION = 1
-RETRY_FORMAT_VERSION = 2
-MAX_PLATFORM_RETRIES = 4
+RETRY_FORMAT_VERSION = 3
+MAX_PLATFORM_RETRIES = 16
 MAX_TIMEOUT_SPLIT_SHARDS = 2
 MIN_SUBSHARDS = 2
 MAX_SUBSHARDS = 4
@@ -27,6 +27,7 @@ PLATFORM_SHUTDOWN_SIGNAL = (
     "stopped, or a manually started runner is canceled."
 )
 PLATFORM_CANCELLED_MESSAGE = "The operation was canceled."
+PLATFORM_LOST_COMMUNICATION = "The hosted runner lost communication with the server."
 CLEAN_AUDIT_PREFIX = "Verified clean stage patch:"
 
 

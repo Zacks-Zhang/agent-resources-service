@@ -11,6 +11,7 @@ from datetime import datetime
 from http.client import HTTPSConnection
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
@@ -23,6 +24,7 @@ from mutation_shard_common import (
     MAX_TIMEOUT_SPLIT_SHARDS,
     MIN_SUBSHARDS,
     PLATFORM_CANCELLED_MESSAGE,
+    PLATFORM_LOST_COMMUNICATION,
     PLATFORM_SHUTDOWN_SIGNAL,
     RETRY_FORMAT_VERSION,
     TIMEOUT_ANNOTATION_PATTERN,
@@ -41,12 +43,20 @@ UPLOAD_STEP = "Upload shard result"
 MAX_LOG_BYTES = 128 * 1024 * 1024
 API_PAGE_SIZE = 100
 HTTP_OK = 200
+HTTP_NOT_FOUND = 404
 HTTP_REDIRECTS = {301, 302, 303, 307, 308}
 SCRIPT_ERROR_MARKERS = ("ERROR:", "ValidationError", "完整 clean suite 失败", "未完整执行")
 RESOURCE_TRACKER_IGNORED = "Exception ignored in: <function ResourceTracker.__del__"
 RESOURCE_TRACKER_ERROR = "ChildProcessError: [Errno 10] No child processes"
 ALLOWED_GITHUB_ERRORS = {PLATFORM_SHUTDOWN_SIGNAL, PLATFORM_CANCELLED_MESSAGE}
 ALLOWED_UPLOAD_CONCLUSIONS = {"skipped", "success", "cancelled"}
+PENDING_UPLOAD_CONCLUSIONS = ALLOWED_UPLOAD_CONCLUSIONS | {None}
+ALLOWED_FAILURE_ANNOTATIONS = (
+    PLATFORM_SHUTDOWN_SIGNAL,
+    PLATFORM_CANCELLED_MESSAGE,
+    PLATFORM_LOST_COMMUNICATION,
+)
+RETRYABLE_REASONS = {"platform_shutdown", "platform_communication_loss"}
 
 
 @dataclass(frozen=True)
@@ -57,8 +67,15 @@ class RunIdentity:
 
 
 @dataclass(frozen=True)
+class JobLog:
+    available: bool
+    status: int
+    text: str
+
+
+@dataclass(frozen=True)
 class FailureEvidence:
-    logs: dict[int, str]
+    logs: dict[int, JobLog]
     annotations: dict[int, list[dict[str, Any]]]
 
 
@@ -103,19 +120,26 @@ class GitHubApi:
             raise ValidationError(f"GitHub API 返回 HTTP {status}: {path}")
         return json.loads(self._decode(payload))
 
-    def request_log(self, job_id: int) -> str:
+    def request_log(self, job_id: int) -> JobLog:
         path = f"/repos/{self.repository}/actions/jobs/{job_id}/logs"
         status, headers, payload = self._request(path)
         if status == HTTP_OK:
-            return self._decode(payload)
+            return JobLog(True, status, self._decode(payload))
+        if status == HTTP_NOT_FOUND:
+            return JobLog(False, status, "")
         if status not in HTTP_REDIRECTS:
             raise ValidationError(f"job {job_id} 的日志请求返回 HTTP {status}")
         location = headers.get("location")
         if not location or urlparse(location).scheme != "https":
             raise ValidationError(f"job {job_id} 的日志重定向无效")
         request = Request(location, headers={"User-Agent": "ars-quality-nightly"})
-        with urlopen(request, timeout=60) as response:
-            return self._decode(response.read(MAX_LOG_BYTES + 1))
+        try:
+            with urlopen(request, timeout=60) as response:
+                return JobLog(True, response.status, self._decode(response.read(MAX_LOG_BYTES + 1)))
+        except HTTPError as error:
+            if error.code == HTTP_NOT_FOUND:
+                return JobLog(False, error.code, "")
+            raise ValidationError(f"job {job_id} 的日志下载返回 HTTP {error.code}") from error
 
     def fetch_jobs(self, run_id: int) -> list[dict[str, Any]]:
         jobs: list[dict[str, Any]] = []
@@ -315,30 +339,95 @@ def common_log_reasons(log: str, context: PlanContext) -> tuple[dict[str, Any] |
     return clean_audit, reasons + clean_audit_reasons(clean_audit, context)
 
 
+def failure_annotation_messages(annotations: list[dict[str, Any]]) -> list[str]:
+    messages: list[str] = []
+    for annotation in annotations:
+        message = annotation.get("message")
+        if annotation.get("annotation_level") == "failure" and isinstance(message, str):
+            messages.append(message)
+    return messages
+
+
+def has_lost_communication_annotation(annotations: list[dict[str, Any]]) -> bool:
+    return any(
+        PLATFORM_LOST_COMMUNICATION in message
+        for message in failure_annotation_messages(annotations)
+    )
+
+
+def unexpected_failure_annotations(annotations: list[dict[str, Any]]) -> list[str]:
+    return [
+        message
+        for message in failure_annotation_messages(annotations)
+        if not any(allowed in message for allowed in ALLOWED_FAILURE_ANNOTATIONS)
+    ]
+
+
+def communication_loss_evidence(job: dict[str, Any], log: JobLog, lost_communication: bool) -> bool:
+    run_step = find_step(job, RUN_STEP)
+    return (
+        run_step is not None
+        and run_step.get("started_at") is not None
+        and run_step.get("conclusion") is None
+        and (lost_communication or not log.available)
+    )
+
+
+def communication_loss_reasons(
+    job: dict[str, Any], log: JobLog, annotations: list[dict[str, Any]], context: PlanContext
+) -> tuple[dict[str, Any] | None, list[str]]:
+    run_step = find_step(job, RUN_STEP)
+    upload_step = find_step(job, UPLOAD_STEP)
+    reasons: list[str] = []
+    if run_step is None or run_step.get("started_at") is None:
+        reasons.append("Run mutation shard 未启动")
+    elif run_step.get("conclusion") is not None:
+        reasons.append("Run mutation shard 已结束，不能按失联分类")
+    if upload_step is not None and upload_step.get("conclusion") not in PENDING_UPLOAD_CONCLUSIONS:
+        reasons.append("Upload shard result 含非平台错误")
+    if run_step is not None:
+        earlier = [
+            step for step in job.get("steps", []) if step.get("number", 0) < run_step["number"]
+        ]
+        if any(step.get("conclusion") != "success" for step in earlier):
+            reasons.append("mutation 前置步骤未全部成功")
+    unexpected = unexpected_failure_annotations(annotations)
+    if unexpected:
+        reasons.append(f"annotations 含其它 failure: {unexpected[:3]}")
+    if not log.available:
+        return None, reasons
+    return common_log_reasons(log.text, context)
+
+
 def classify_failure(
-    job: dict[str, Any], log: str, annotations: list[dict[str, Any]], context: PlanContext
+    job: dict[str, Any], log: JobLog, annotations: list[dict[str, Any]], context: PlanContext
 ) -> tuple[dict[str, Any], list[str]]:
     run_step = find_step(job, RUN_STEP)
     upload_step = find_step(job, UPLOAD_STEP)
     elapsed = duration_seconds(job)
-    errors = github_error_messages(log)
-    shutdown_signal = PLATFORM_SHUTDOWN_SIGNAL in log
+    errors = github_error_messages(log.text)
+    shutdown_signal = PLATFORM_SHUTDOWN_SIGNAL in log.text
     tokens = timeout_annotation_tokens(annotations)
-    clean_audit, log_reasons = common_log_reasons(log, context)
-    reasons = run_step_reasons(job) + log_reasons
-    if job.get("conclusion") not in {"failure", "cancelled"}:
-        reasons.append("job conclusion 不是 failure/cancelled")
+    lost_communication = has_lost_communication_annotation(annotations)
     if tokens or elapsed >= JOB_TIMEOUT_SECONDS:
         reason = "job_timeout"
-        reasons.extend(timeout_reasons(tokens, elapsed))
+        clean_audit, log_reasons = common_log_reasons(log.text, context)
+        reasons = run_step_reasons(job) + log_reasons + timeout_reasons(tokens, elapsed)
         if shutdown_signal:
             reasons.append("timeout job 同时含 runner shutdown signal，无法分类")
+    elif communication_loss_evidence(job, log, lost_communication):
+        reason = "platform_communication_loss"
+        clean_audit, reasons = communication_loss_reasons(job, log, annotations, context)
     else:
         reason = "platform_shutdown"
+        clean_audit, log_reasons = common_log_reasons(log.text, context)
+        reasons = run_step_reasons(job) + log_reasons
         if not shutdown_signal:
             reasons.append("日志缺少精确 runner shutdown signal")
         if PLATFORM_CANCELLED_MESSAGE not in errors:
             reasons.append("日志缺少 operation canceled")
+    if job.get("conclusion") not in {"failure", "cancelled"}:
+        reasons.append("job conclusion 不是 failure/cancelled")
     record = {
         "index": mutation_index(job),
         "job_id": job["id"],
@@ -352,8 +441,10 @@ def classify_failure(
         "timeout": reason == "job_timeout",
         "clean_audit": clean_audit,
         "reason": reason,
-        "retryable": not reasons and reason == "platform_shutdown",
+        "retryable": not reasons and reason in RETRYABLE_REASONS,
         "splittable": not reasons and reason == "job_timeout",
+        "log_available": log.available,
+        "lost_communication": lost_communication,
     }
     return record, reasons
 
@@ -478,8 +569,17 @@ def build_retry_plan(
 
 def load_fixture(path: Path) -> tuple[list[dict[str, Any]], FailureEvidence]:
     fixture = read_json(path)
+    logs: dict[int, JobLog] = {}
+    for job_id, entry in fixture.get("logs", {}).items():
+        status = entry.get("status") if isinstance(entry, dict) else None
+        text = entry.get("text", "") if isinstance(entry, dict) else None
+        if not isinstance(status, int) or isinstance(status, bool) or not isinstance(text, str):
+            raise ValidationError("fixture 日志条目必须含整数 status 与字符串 text")
+        if status not in {HTTP_OK, HTTP_NOT_FOUND}:
+            raise ValidationError(f"fixture 日志 status 无效: {status}")
+        logs[int(job_id)] = JobLog(status == HTTP_OK, status, text if status == HTTP_OK else "")
     evidence = FailureEvidence(
-        logs={int(job_id): log for job_id, log in fixture.get("logs", {}).items()},
+        logs=logs,
         annotations={
             int(job_id): items for job_id, items in fixture.get("annotations", {}).items()
         },
@@ -488,7 +588,7 @@ def load_fixture(path: Path) -> tuple[list[dict[str, Any]], FailureEvidence]:
 
 
 def fetch_evidence(api: GitHubApi, jobs: list[dict[str, Any]]) -> FailureEvidence:
-    logs: dict[int, str] = {}
+    logs: dict[int, JobLog] = {}
     annotations: dict[int, list[dict[str, Any]]] = {}
     for job in jobs:
         match = MUTATION_JOB_PATTERN.fullmatch(job.get("name", ""))

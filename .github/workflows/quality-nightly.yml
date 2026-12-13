@@ -163,7 +163,7 @@ jobs:
         with:
           name: mutation-plan-${{ github.run_attempt }}
           path: mutants
-      - name: Collect platform shutdown and job timeout failures
+      - name: Collect platform abort and job timeout failures
         id: collect
         env:
           GITHUB_TOKEN: ${{ github.token }}

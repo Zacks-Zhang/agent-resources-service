@@ -29,6 +29,23 @@ from mutation_shard_common import (
 )
 from mutmut.stats import status_by_exit_code
 
+SHUTDOWN_RETRY_EXPECTATIONS = {
+    "run_step_conclusion": "cancelled",
+    "shutdown_signal": True,
+    "timeout": False,
+    "reason": "platform_shutdown",
+    "retryable": True,
+    "log_available": True,
+}
+COMMUNICATION_LOSS_RETRY_EXPECTATIONS = {
+    "run_step_conclusion": None,
+    "timeout": False,
+    "reason": "platform_communication_loss",
+    "retryable": True,
+}
+RETRY_UPLOAD_CONCLUSIONS = frozenset({"skipped", "success", "cancelled"})
+COMMUNICATION_LOSS_UPLOAD_CONCLUSIONS = RETRY_UPLOAD_CONCLUSIONS | {None}
+
 
 @dataclass(frozen=True)
 class MergeData:
@@ -209,21 +226,13 @@ def verify_retry_clean_audit(clean_audit: Any, context: PlanContext) -> None:
         raise ValidationError("retry job 的 clean stage 缺少时间戳")
 
 
-def verify_retry_record(record: dict[str, Any], context: PlanContext) -> None:
-    expected = {
-        "run_step_conclusion": "cancelled",
-        "shutdown_signal": True,
-        "timeout": False,
-        "reason": "platform_shutdown",
-        "retryable": True,
-    }
+def verify_retry_record_common(
+    record: dict[str, Any], allowed_upload_conclusions: frozenset[str | None]
+) -> None:
     if record.get("original_conclusion") not in {"failure", "cancelled"}:
         raise ValidationError("retry job 的原始 conclusion 无效")
-    if record.get("upload_step_conclusion") not in {"skipped", "success", "cancelled"}:
+    if record.get("upload_step_conclusion") not in allowed_upload_conclusions:
         raise ValidationError("retry job 的原始上传步骤含非平台错误")
-    for key, value in expected.items():
-        if record.get(key) != value:
-            raise ValidationError(f"retry job 的 {key} 不匹配")
     if not isinstance(record.get("job_id"), int) or record["job_id"] < 1:
         raise ValidationError("retry job 缺少有效 job_id")
     duration = record.get("duration_seconds")
@@ -231,7 +240,44 @@ def verify_retry_record(record: dict[str, Any], context: PlanContext) -> None:
         raise ValidationError(f"retry job 时长无效或达到 {JOB_TIMEOUT_SECONDS // 60} 分钟上限")
     if not record.get("started_at") or not record.get("completed_at"):
         raise ValidationError("retry job 缺少时间戳")
+
+
+def verify_shutdown_retry_record(record: dict[str, Any], context: PlanContext) -> None:
+    verify_retry_record_common(record, RETRY_UPLOAD_CONCLUSIONS)
+    for key, value in SHUTDOWN_RETRY_EXPECTATIONS.items():
+        if record.get(key) != value:
+            raise ValidationError(f"retry job 的 {key} 不匹配")
     verify_retry_clean_audit(record.get("clean_audit"), context)
+
+
+def verify_communication_loss_retry_record(record: dict[str, Any], context: PlanContext) -> None:
+    verify_retry_record_common(record, COMMUNICATION_LOSS_UPLOAD_CONCLUSIONS)
+    for key, value in COMMUNICATION_LOSS_RETRY_EXPECTATIONS.items():
+        if record.get(key) != value:
+            raise ValidationError(f"retry job 的 {key} 不匹配")
+    log_available = record.get("log_available")
+    lost_communication = record.get("lost_communication")
+    if not isinstance(log_available, bool) or not isinstance(lost_communication, bool):
+        raise ValidationError("retry job 缺少 log_available 或 lost_communication 证据")
+    if log_available and not lost_communication:
+        raise ValidationError("retry job 缺少 runner 失联证据")
+    if not isinstance(record.get("shutdown_signal"), bool):
+        raise ValidationError("retry job 缺少 shutdown_signal 证据")
+    if log_available:
+        verify_retry_clean_audit(record.get("clean_audit"), context)
+        return
+    if record.get("clean_audit") is not None or record.get("shutdown_signal") is not False:
+        raise ValidationError("retry job 的无日志证据与 clean 审计不一致")
+
+
+def verify_retry_record(record: dict[str, Any], context: PlanContext) -> None:
+    reason = record.get("reason")
+    if reason == "platform_shutdown":
+        verify_shutdown_retry_record(record, context)
+    elif reason == "platform_communication_loss":
+        verify_communication_loss_retry_record(record, context)
+    else:
+        raise ValidationError(f"retry job 的 reason 无效: {reason}")
 
 
 def verify_result_metadata(result: dict[str, Any], context: PlanContext, index: int) -> None:
