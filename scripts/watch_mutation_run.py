@@ -34,6 +34,7 @@ MAX_LOG_ATTEMPTS = 5
 class WatchState:
     classified: dict[int, list[str]] = field(default_factory=dict)
     log_attempts: dict[int, int] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
 
 
 def unit_from_job(job: dict[str, Any]) -> UnitJob | None:
@@ -73,17 +74,21 @@ def scan(
             continue
         if state.log_attempts.get(job_id, 0) >= MAX_LOG_ATTEMPTS:
             continue
-        log = api.request_log(job_id)
-        if not log.available:
-            state.log_attempts[job_id] = state.log_attempts.get(job_id, 0) + 1
+        try:
+            log = api.request_log(job_id)
+            if not log.available:
+                state.log_attempts[job_id] = state.log_attempts.get(job_id, 0) + 1
+                continue
+            annotations = api.fetch_annotations(job_id)
+            record, reasons = classify_unit(
+                unit,
+                FailureEvidence(logs={job_id: log}, annotations={job_id: annotations}),
+                context,
+                run_attempt,
+            )
+        except Exception as error:
+            state.errors.append(f"job {job_id}: {error}")
             continue
-        annotations = api.fetch_annotations(job_id)
-        record, reasons = classify_unit(
-            unit,
-            FailureEvidence(logs={job_id: log}, annotations={job_id: annotations}),
-            context,
-            run_attempt,
-        )
         state.classified[job_id] = reasons
         if reasons:
             findings.append(
@@ -127,7 +132,12 @@ def main() -> int:
         )
         api = GitHubApi(args.repository, os.environ.get("GITHUB_TOKEN", ""))
         while time.monotonic() < deadline:
-            jobs = api.fetch_jobs(args.run_id)
+            try:
+                jobs = api.fetch_jobs(args.run_id)
+            except Exception as error:
+                state.errors.append(f"fetch_jobs: {error}")
+                time.sleep(args.poll_seconds)
+                continue
             findings = scan(api, jobs, context, args.run_attempt, state)
             if findings:
                 result["findings"] = findings
@@ -141,6 +151,7 @@ def main() -> int:
     result["classified_jobs"] = {
         str(job_id): reasons for job_id, reasons in state.classified.items()
     }
+    result["transient_errors"] = state.errors
     write_json(Path(args.output), result)
     if args.github_output:
         with Path(args.github_output).open("a") as handle:
