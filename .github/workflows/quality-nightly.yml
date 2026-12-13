@@ -311,7 +311,7 @@ jobs:
       needs.collect_round_1.result == 'success' &&
       (needs.collect_round_1.outputs.has_retries == 'true' || needs.collect_round_1.outputs.has_splits == 'true') &&
       (needs.collect_round_1.outputs.has_retries != 'true' || needs.mutation_retry_r1.result == 'success') &&
-      (needs.collect_round_1.outputs.has_splits != 'true' || needs.mutation_split_r1.result == 'success') }
+      (needs.collect_round_1.outputs.has_splits != 'true' || needs.mutation_split_r1.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -479,7 +479,7 @@ jobs:
       needs.collect_round_2.result == 'success' &&
       (needs.collect_round_2.outputs.has_retries == 'true' || needs.collect_round_2.outputs.has_splits == 'true') &&
       (needs.collect_round_2.outputs.has_retries != 'true' || needs.mutation_retry_r2.result == 'success') &&
-      (needs.collect_round_2.outputs.has_splits != 'true' || needs.mutation_split_r2.result == 'success') }
+      (needs.collect_round_2.outputs.has_splits != 'true' || needs.mutation_split_r2.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -761,9 +761,9 @@ jobs:
       - name: Fail when the final recovery round did not fully succeed
         if: >-
           ${{ always() && (
-          (needs.collect_round_3.result != 'success' && needs.collect_round_3.result == 'success' && ((needs.collect_round_3.outputs.has_retries == 'true' && needs.mutation_retry_r3.result != 'success') || (needs.collect_round_3.outputs.has_splits == 'true' && needs.mutation_split_r3.result != 'success'))) ||
-          (needs.collect_round_2.result != 'success' && needs.collect_round_3.result != 'success' && needs.collect_round_2.result == 'success' && ((needs.collect_round_2.outputs.has_retries == 'true' && needs.mutation_retry_r2.result != 'success') || (needs.collect_round_2.outputs.has_splits == 'true' && needs.mutation_split_r2.result != 'success'))) ||
-          (needs.collect_round_1.result != 'success' && needs.collect_round_2.result != 'success' && needs.collect_round_1.result == 'success' && ((needs.collect_round_1.outputs.has_retries == 'true' && needs.mutation_retry_r1.result != 'success') || (needs.collect_round_1.outputs.has_splits == 'true' && needs.mutation_split_r1.result != 'success')))
+          (needs.collect_round_3.result == 'success' && ((needs.collect_round_3.outputs.has_retries == 'true' && needs.mutation_retry_r3.result != 'success') || (needs.collect_round_3.outputs.has_splits == 'true' && needs.mutation_split_r3.result != 'success'))) ||
+          (needs.collect_round_3.result != 'success' && needs.collect_round_2.result == 'success' && ((needs.collect_round_2.outputs.has_retries == 'true' && needs.mutation_retry_r2.result != 'success') || (needs.collect_round_2.outputs.has_splits == 'true' && needs.mutation_split_r2.result != 'success'))) ||
+          (needs.collect_round_2.result != 'success' && needs.collect_round_3.result != 'success' && needs.collect_round_1.result == 'success' && ((needs.collect_round_1.outputs.has_retries == 'true' && needs.mutation_retry_r1.result != 'success') || (needs.collect_round_1.outputs.has_splits == 'true' && needs.mutation_split_r1.result != 'success')))
           ) }}
         run: |
           mkdir -p mutation-verdict
