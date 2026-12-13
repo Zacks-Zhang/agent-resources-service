@@ -6,7 +6,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from http.client import HTTPSConnection
 from pathlib import Path
@@ -20,6 +20,8 @@ from mutation_shard_common import (
     JOB_TIMEOUT_SECONDS,
     JOB_TIMEOUT_TOKEN,
     MAX_PLATFORM_RETRIES,
+    MAX_RECOVERY_JOBS,
+    MAX_RECOVERY_ROUNDS,
     MAX_SUBSHARDS,
     MAX_TIMEOUT_SPLIT_SHARDS,
     MIN_SUBSHARDS,
@@ -37,9 +39,14 @@ from mutation_shard_common import (
     write_json,
 )
 
-MUTATION_JOB_PATTERN = re.compile(r"^mutation \((\d+)\)$")
-RUN_STEP = "Run mutation shard"
-UPLOAD_STEP = "Upload shard result"
+BASE_JOB_PATTERN = re.compile(r"^mutation \((\d+)\)$")
+RETRY_JOB_PATTERN = re.compile(r"^mutation_retry_r(\d+) \((\d+)\)$")
+SPLIT_JOB_PATTERN = re.compile(r"^mutation_split_r(\d+) \((\d+)-(\d+)\)$")
+STEP_NAMES = {
+    "base": ("Run mutation shard", "Upload shard result"),
+    "retry": ("Run mutation shard retry", "Upload retry shard result"),
+    "split": ("Run mutation sub-shard", "Upload split shard result"),
+}
 MAX_LOG_BYTES = 128 * 1024 * 1024
 API_PAGE_SIZE = 100
 HTTP_OK = 200
@@ -71,6 +78,27 @@ class JobLog:
     available: bool
     status: int
     text: str
+
+
+@dataclass(frozen=True)
+class UnitJob:
+    kind: str
+    round: int
+    shard_index: int
+    subshard_index: int | None
+    job: dict[str, Any]
+
+    @property
+    def unit_id(self) -> str:
+        return unit_id(self.shard_index, self.subshard_index)
+
+    @property
+    def step_names(self) -> tuple[str, str]:
+        return STEP_NAMES[self.kind]
+
+
+def unit_id(shard_index: int, subshard_index: int | None) -> str:
+    return str(shard_index) if subshard_index is None else f"{shard_index}-{subshard_index}"
 
 
 @dataclass(frozen=True)
@@ -184,13 +212,6 @@ def duration_seconds(job: dict[str, Any]) -> float:
     return duration
 
 
-def mutation_index(job: dict[str, Any]) -> int:
-    match = MUTATION_JOB_PATTERN.fullmatch(job.get("name", ""))
-    if match is None:
-        raise ValidationError(f"非法 mutation job 名称: {job.get('name')}")
-    return int(match.group(1))
-
-
 def find_step(job: dict[str, Any], name: str) -> dict[str, Any] | None:
     matches = [step for step in job.get("steps", []) if step.get("name") == name]
     if len(matches) > 1:
@@ -251,27 +272,31 @@ def validate_job_identity(job: dict[str, Any], context: PlanContext, run_attempt
     return [reason for reason, failed in checks.items() if failed]
 
 
-def validate_success(job: dict[str, Any]) -> list[str]:
-    run_step = find_step(job, RUN_STEP)
-    upload_step = find_step(job, UPLOAD_STEP)
+def validate_success(unit: UnitJob) -> list[str]:
+    job = unit.job
+    run_step_name, upload_step_name = unit.step_names
+    run_step = find_step(job, run_step_name)
+    upload_step = find_step(job, upload_step_name)
     checks = {
         "job conclusion 不是 success": job.get("conclusion") != "success",
-        "Run mutation shard 未成功": not run_step or run_step.get("conclusion") != "success",
-        "Upload shard result 未成功": not upload_step or upload_step.get("conclusion") != "success",
+        f"{run_step_name} 未成功": not run_step or run_step.get("conclusion") != "success",
+        f"{upload_step_name} 未成功": not upload_step or upload_step.get("conclusion") != "success",
         f"job 达到 {JOB_TIMEOUT_SECONDS // 60} 分钟上限": duration_seconds(job)
         >= JOB_TIMEOUT_SECONDS,
     }
     return [reason for reason, failed in checks.items() if failed]
 
 
-def run_step_reasons(job: dict[str, Any]) -> list[str]:
-    run_step = find_step(job, RUN_STEP)
-    upload_step = find_step(job, UPLOAD_STEP)
+def run_step_reasons(unit: UnitJob) -> list[str]:
+    job = unit.job
+    run_step_name, upload_step_name = unit.step_names
+    run_step = find_step(job, run_step_name)
+    upload_step = find_step(job, upload_step_name)
     reasons: list[str] = []
     if not run_step or run_step.get("conclusion") != "cancelled":
-        reasons.append("Run mutation shard 不是取消")
+        reasons.append(f"{run_step_name} 不是取消")
     if not upload_step or upload_step.get("conclusion") not in ALLOWED_UPLOAD_CONCLUSIONS:
-        reasons.append("Upload shard result 含非平台错误")
+        reasons.append(f"{upload_step_name} 含非平台错误")
     if run_step:
         earlier = [
             step for step in job.get("steps", []) if step.get("number", 0) < run_step["number"]
@@ -363,8 +388,8 @@ def unexpected_failure_annotations(annotations: list[dict[str, Any]]) -> list[st
     ]
 
 
-def communication_loss_evidence(job: dict[str, Any], log: JobLog, lost_communication: bool) -> bool:
-    run_step = find_step(job, RUN_STEP)
+def communication_loss_evidence(unit: UnitJob, log: JobLog, lost_communication: bool) -> bool:
+    run_step = find_step(unit.job, unit.step_names[0])
     return (
         run_step is not None
         and run_step.get("started_at") is not None
@@ -374,17 +399,19 @@ def communication_loss_evidence(job: dict[str, Any], log: JobLog, lost_communica
 
 
 def communication_loss_reasons(
-    job: dict[str, Any], log: JobLog, annotations: list[dict[str, Any]], context: PlanContext
+    unit: UnitJob, log: JobLog, annotations: list[dict[str, Any]], context: PlanContext
 ) -> tuple[dict[str, Any] | None, list[str]]:
-    run_step = find_step(job, RUN_STEP)
-    upload_step = find_step(job, UPLOAD_STEP)
+    job = unit.job
+    run_step_name, upload_step_name = unit.step_names
+    run_step = find_step(job, run_step_name)
+    upload_step = find_step(job, upload_step_name)
     reasons: list[str] = []
     if run_step is None or run_step.get("started_at") is None:
-        reasons.append("Run mutation shard 未启动")
+        reasons.append(f"{run_step_name} 未启动")
     elif run_step.get("conclusion") is not None:
-        reasons.append("Run mutation shard 已结束，不能按失联分类")
+        reasons.append(f"{run_step_name} 已结束，不能按失联分类")
     if upload_step is not None and upload_step.get("conclusion") not in PENDING_UPLOAD_CONCLUSIONS:
-        reasons.append("Upload shard result 含非平台错误")
+        reasons.append(f"{upload_step_name} 含非平台错误")
     if run_step is not None:
         earlier = [
             step for step in job.get("steps", []) if step.get("number", 0) < run_step["number"]
@@ -400,10 +427,12 @@ def communication_loss_reasons(
 
 
 def classify_failure(
-    job: dict[str, Any], log: JobLog, annotations: list[dict[str, Any]], context: PlanContext
+    unit: UnitJob, log: JobLog, annotations: list[dict[str, Any]], context: PlanContext
 ) -> tuple[dict[str, Any], list[str]]:
-    run_step = find_step(job, RUN_STEP)
-    upload_step = find_step(job, UPLOAD_STEP)
+    job = unit.job
+    run_step_name, upload_step_name = unit.step_names
+    run_step = find_step(job, run_step_name)
+    upload_step = find_step(job, upload_step_name)
     elapsed = duration_seconds(job)
     errors = github_error_messages(log.text)
     shutdown_signal = PLATFORM_SHUTDOWN_SIGNAL in log.text
@@ -412,16 +441,16 @@ def classify_failure(
     if tokens or elapsed >= JOB_TIMEOUT_SECONDS:
         reason = "job_timeout"
         clean_audit, log_reasons = common_log_reasons(log.text, context)
-        reasons = run_step_reasons(job) + log_reasons + timeout_reasons(tokens, elapsed)
+        reasons = run_step_reasons(unit) + log_reasons + timeout_reasons(tokens, elapsed)
         if shutdown_signal:
             reasons.append("timeout job 同时含 runner shutdown signal，无法分类")
-    elif communication_loss_evidence(job, log, lost_communication):
+    elif communication_loss_evidence(unit, log, lost_communication):
         reason = "platform_communication_loss"
-        clean_audit, reasons = communication_loss_reasons(job, log, annotations, context)
+        clean_audit, reasons = communication_loss_reasons(unit, log, annotations, context)
     else:
         reason = "platform_shutdown"
         clean_audit, log_reasons = common_log_reasons(log.text, context)
-        reasons = run_step_reasons(job) + log_reasons
+        reasons = run_step_reasons(unit) + log_reasons
         if not shutdown_signal:
             reasons.append("日志缺少精确 runner shutdown signal")
         if PLATFORM_CANCELLED_MESSAGE not in errors:
@@ -429,7 +458,11 @@ def classify_failure(
     if job.get("conclusion") not in {"failure", "cancelled"}:
         reasons.append("job conclusion 不是 failure/cancelled")
     record = {
-        "index": mutation_index(job),
+        "index": unit.shard_index,
+        "subshard_index": unit.subshard_index,
+        "unit": unit.unit_id,
+        "kind": unit.kind,
+        "attempt_round": unit.round,
         "job_id": job["id"],
         "original_conclusion": job.get("conclusion"),
         "started_at": job.get("started_at"),
@@ -449,34 +482,132 @@ def classify_failure(
     return record, reasons
 
 
-def index_mutation_jobs(
-    jobs: list[dict[str, Any]], context: PlanContext
-) -> tuple[dict[int, dict[str, Any]], list[str]]:
-    jobs_by_index: dict[int, dict[str, Any]] = {}
-    errors: list[str] = []
-    for job in jobs:
-        if MUTATION_JOB_PATTERN.fullmatch(job.get("name", "")) is None:
-            continue
-        index = mutation_index(job)
-        if index not in context.assignments:
-            errors.append(f"存在计划外 mutation job: {job.get('name')}")
-        elif index in jobs_by_index:
-            errors.append(f"mutation job 重复: {index}")
+def unit_key(job: dict[str, Any]) -> tuple[str, tuple[int, ...]] | None:
+    name = job.get("name", "")
+    for kind, pattern in (
+        ("base", BASE_JOB_PATTERN),
+        ("retry", RETRY_JOB_PATTERN),
+        ("split", SPLIT_JOB_PATTERN),
+    ):
+        match = pattern.fullmatch(name)
+        if match:
+            return kind, tuple(int(group) for group in match.groups())
+    return None
+
+
+@dataclass
+class JobIndex:
+    context: PlanContext
+    round_number: int
+    base: dict[int, UnitJob] = field(default_factory=dict)
+    retry: dict[tuple[int, int], UnitJob] = field(default_factory=dict)
+    split: dict[tuple[int, int, int], UnitJob] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+
+    def register(self, job: dict[str, Any]) -> None:
+        key = unit_key(job)
+        if key is None:
+            return
+        kind, numbers = key
+        if kind == "base":
+            self.register_base(job, numbers[0])
+        elif kind == "retry":
+            self.register_retry(job, numbers)
         else:
-            jobs_by_index[index] = job
-    missing = sorted(set(context.assignments) - set(jobs_by_index))
+            self.register_split(job, numbers)
+
+    def register_base(self, job: dict[str, Any], index: int) -> None:
+        if index not in self.context.assignments:
+            self.errors.append(f"存在计划外 mutation job: {job.get('name')}")
+        elif index in self.base:
+            self.errors.append(f"mutation job 重复: {index}")
+        else:
+            self.base[index] = UnitJob("base", 0, index, None, job)
+
+    def register_retry(self, job: dict[str, Any], numbers: tuple[int, ...]) -> None:
+        attempt_round, index = numbers
+        if not 1 <= attempt_round < self.round_number:
+            self.errors.append(f"retry job 轮次无效: {job.get('name')}")
+        elif index not in self.context.assignments:
+            self.errors.append(f"存在计划外 retry job: {job.get('name')}")
+        elif (attempt_round, index) in self.retry:
+            self.errors.append(f"retry job 重复: {job.get('name')}")
+        else:
+            self.retry[(attempt_round, index)] = UnitJob("retry", attempt_round, index, None, job)
+
+    def register_split(self, job: dict[str, Any], numbers: tuple[int, ...]) -> None:
+        attempt_round, index, subshard = numbers
+        if not 1 <= attempt_round < self.round_number:
+            self.errors.append(f"split job 轮次无效: {job.get('name')}")
+        elif index not in self.context.assignments:
+            self.errors.append(f"存在计划外 split job: {job.get('name')}")
+        elif not 0 <= subshard < MAX_SUBSHARDS:
+            self.errors.append(f"split job 子分片无效: {job.get('name')}")
+        elif (attempt_round, index, subshard) in self.split:
+            self.errors.append(f"split job 重复: {job.get('name')}")
+        else:
+            self.split[(attempt_round, index, subshard)] = UnitJob(
+                "split", attempt_round, index, subshard, job
+            )
+
+
+def index_unit_jobs(
+    jobs: list[dict[str, Any]], context: PlanContext, round_number: int
+) -> tuple[
+    dict[int, UnitJob],
+    dict[tuple[int, int], UnitJob],
+    dict[tuple[int, int, int], UnitJob],
+    list[str],
+]:
+    registry = JobIndex(context, round_number)
+    for job in jobs:
+        registry.register(job)
+    missing = sorted(set(context.assignments) - set(registry.base))
     if missing:
-        errors.append(f"mutation job 缺失: {missing}")
-    return jobs_by_index, errors
+        registry.errors.append(f"mutation job 缺失: {missing}")
+    return registry.base, registry.retry, registry.split, registry.errors
 
 
-def classify_job(
-    job: dict[str, Any], evidence: FailureEvidence, context: PlanContext, run_attempt: int
+def latest_attempts(
+    index: int,
+    base: dict[int, UnitJob],
+    retry: dict[tuple[int, int], UnitJob],
+    split: dict[tuple[int, int, int], UnitJob],
+    errors: list[str],
+) -> list[UnitJob]:
+    retry_rounds = {attempt_round for (attempt_round, shard) in retry if shard == index}
+    split_rounds = {attempt_round for (attempt_round, shard, _) in split if shard == index}
+    if retry_rounds & split_rounds:
+        errors.append(f"shard {index} 同一轮同时重试与拆分")
+    action_rounds = sorted(retry_rounds | split_rounds)
+    if action_rounds and action_rounds != list(range(1, len(action_rounds) + 1)):
+        errors.append(f"shard {index} 的补跑轮次不连续: {action_rounds}")
+    if split_rounds:
+        attempt_round = max(split_rounds)
+        units = sorted(
+            (
+                unit
+                for (round_index, shard, _), unit in split.items()
+                if round_index == attempt_round and shard == index
+            ),
+            key=lambda unit: unit.subshard_index if unit.subshard_index is not None else -1,
+        )
+        if [unit.subshard_index for unit in units] != list(range(MAX_SUBSHARDS)):
+            errors.append(f"shard {index} 的第 {attempt_round} 轮子分片集合不完整")
+        return units
+    if retry_rounds:
+        return [retry[(max(retry_rounds), index)]]
+    return [base[index]] if index in base else []
+
+
+def classify_unit(
+    unit: UnitJob, evidence: FailureEvidence, context: PlanContext, run_attempt: int
 ) -> tuple[dict[str, Any] | None, list[str]]:
+    job = unit.job
     identity_reasons = validate_job_identity(job, context, run_attempt)
     conclusion = job.get("conclusion")
     if conclusion == "success":
-        return None, identity_reasons + validate_success(job)
+        return None, identity_reasons + validate_success(unit)
     if conclusion not in {"failure", "cancelled"}:
         return None, identity_reasons + [f"未知 job conclusion: {conclusion}"]
     job_id = job.get("id")
@@ -487,47 +618,118 @@ def classify_job(
     ):
         return None, identity_reasons + ["失败 job 缺少日志或 annotations"]
     record, reasons = classify_failure(
-        job, evidence.logs[job_id], evidence.annotations[job_id], context
+        unit, evidence.logs[job_id], evidence.annotations[job_id], context
     )
     return record, identity_reasons + reasons
 
 
-def build_retry_plan(
-    context: PlanContext, jobs: list[dict[str, Any]], evidence: FailureEvidence, run: RunIdentity
-) -> dict[str, Any]:
-    jobs_by_index, errors = index_mutation_jobs(jobs, context)
-    rejected: list[dict[str, Any]] = []
-    retry_jobs: list[dict[str, Any]] = []
-    split_jobs: list[dict[str, Any]] = []
-    for index in sorted(jobs_by_index):
-        job = jobs_by_index[index]
-        record, reasons = classify_job(job, evidence, context, run.run_attempt)
+@dataclass(frozen=True)
+class Classifier:
+    evidence: FailureEvidence
+    context: PlanContext
+    run_attempt: int
+
+    def classify(self, unit: UnitJob) -> tuple[dict[str, Any] | None, list[str]]:
+        return classify_unit(unit, self.evidence, self.context, self.run_attempt)
+
+
+@dataclass
+class PlanDraft:
+    rejected: list[dict[str, Any]] = field(default_factory=list)
+    retry_jobs: list[dict[str, Any]] = field(default_factory=list)
+    split_jobs: list[dict[str, Any]] = field(default_factory=list)
+
+
+def schedule_shard(
+    index: int, units: list[UnitJob], classifier: Classifier, draft: PlanDraft
+) -> None:
+    records: list[dict[str, Any]] = []
+    shard_rejected = False
+    for unit in units:
+        record, reasons = classifier.classify(unit)
         if reasons:
-            rejected.append({"index": index, "job_id": job.get("id"), "reasons": reasons})
+            draft.rejected.append(
+                {
+                    "unit": unit.unit_id,
+                    "index": index,
+                    "subshard_index": unit.subshard_index,
+                    "job_id": unit.job.get("id"),
+                    "reasons": reasons,
+                }
+            )
+            shard_rejected = True
         elif record is not None:
-            if record["reason"] == "job_timeout":
-                split_jobs.append(record)
-            else:
-                retry_jobs.append(record)
-    candidate_retry_shards = [record["index"] for record in retry_jobs]
-    candidate_split_shards = [record["index"] for record in split_jobs]
-    if len(candidate_retry_shards) > MAX_PLATFORM_RETRIES:
+            records.append(record)
+    if shard_rejected or not records:
+        return
+    if units[0].kind == "split":
+        if any(record["reason"] == "job_timeout" for record in records):
+            draft.rejected.append(
+                {
+                    "unit": units[0].unit_id,
+                    "index": index,
+                    "subshard_index": None,
+                    "job_id": None,
+                    "reasons": ["子分片超时且不支持再次拆分"],
+                }
+            )
+            return
+        draft.split_jobs.extend(records)
+        return
+    if records[0]["reason"] == "job_timeout":
+        draft.split_jobs.append(records[0])
+    else:
+        draft.retry_jobs.append(records[0])
+
+
+def cap_errors(
+    retry_shards: list[int], split_shards: list[int], jobs_before: int
+) -> tuple[list[str], int]:
+    errors: list[str] = []
+    if len(retry_shards) > MAX_PLATFORM_RETRIES:
         errors.append(
-            f"平台中止 shard 数量 {len(candidate_retry_shards)} 超过上限 {MAX_PLATFORM_RETRIES}"
+            f"平台中止 shard 数量 {len(retry_shards)} 超过每轮上限 {MAX_PLATFORM_RETRIES}"
         )
-    if len(candidate_split_shards) > MAX_TIMEOUT_SPLIT_SHARDS:
+    if len(split_shards) > MAX_TIMEOUT_SPLIT_SHARDS:
         errors.append(
-            f"超时 shard 数量 {len(candidate_split_shards)} 超过上限 {MAX_TIMEOUT_SPLIT_SHARDS}"
+            f"超时 shard 数量 {len(split_shards)} 超过每轮上限 {MAX_TIMEOUT_SPLIT_SHARDS}"
         )
-    valid = not errors and not rejected
+    used = jobs_before + len(retry_shards) + len(split_shards) * MAX_SUBSHARDS
+    if used > MAX_RECOVERY_JOBS:
+        errors.append(f"补跑 job 总数 {used} 超过上限 {MAX_RECOVERY_JOBS}")
+    return errors, used
+
+
+def build_retry_plan(
+    context: PlanContext,
+    jobs: list[dict[str, Any]],
+    evidence: FailureEvidence,
+    run: RunIdentity,
+    round_number: int,
+) -> dict[str, Any]:
+    if not 1 <= round_number <= MAX_RECOVERY_ROUNDS:
+        raise ValidationError(f"补跑轮次必须在 1..{MAX_RECOVERY_ROUNDS} 之间: {round_number}")
+    base, retry, split, errors = index_unit_jobs(jobs, context, round_number)
+    draft = PlanDraft()
+    classifier = Classifier(evidence, context, run.run_attempt)
+    for index in sorted(base):
+        units = latest_attempts(index, base, retry, split, errors)
+        schedule_shard(index, units, classifier, draft)
+    candidate_retry_shards = [record["index"] for record in draft.retry_jobs]
+    candidate_split_shards = sorted({record["index"] for record in draft.split_jobs})
+    cap_messages, recovery_jobs_used = cap_errors(
+        candidate_retry_shards, candidate_split_shards, len(retry) + len(split)
+    )
+    errors.extend(cap_messages)
+    valid = not errors and not draft.rejected
     splits: list[dict[str, Any]] = []
     if valid:
-        for record in split_jobs:
-            assignments = split_shard_assignment(context, record["index"], MAX_SUBSHARDS)
+        for index in candidate_split_shards:
+            assignments = split_shard_assignment(context, index, MAX_SUBSHARDS)
             for assignment in assignments:
                 splits.append(
                     {
-                        "shard_index": record["index"],
+                        "shard_index": index,
                         "subshard_index": assignment.index,
                         "subshard_count": len(assignments),
                         "mutant_count": len(assignment.names),
@@ -537,6 +739,7 @@ def build_retry_plan(
                 )
     plan = {
         "format_version": RETRY_FORMAT_VERSION,
+        "round": round_number,
         "valid": valid,
         "repository": run.repository,
         "run_id": run.run_id,
@@ -553,14 +756,17 @@ def build_retry_plan(
         "min_subshards": MIN_SUBSHARDS,
         "max_subshards": MAX_SUBSHARDS,
         "subshards_per_split_shard": MAX_SUBSHARDS,
+        "max_recovery_rounds": MAX_RECOVERY_ROUNDS,
+        "max_recovery_jobs": MAX_RECOVERY_JOBS,
+        "recovery_jobs_used": recovery_jobs_used,
         "candidate_retry_shards": candidate_retry_shards,
         "retry_shards": candidate_retry_shards if valid else [],
-        "jobs": retry_jobs,
+        "jobs": draft.retry_jobs,
         "candidate_split_shards": candidate_split_shards,
         "split_shards": candidate_split_shards if valid else [],
-        "split_jobs": split_jobs,
+        "split_jobs": draft.split_jobs,
         "splits": splits,
-        "rejected_jobs": rejected,
+        "rejected_jobs": draft.rejected,
         "errors": errors,
     }
     plan["retry_plan_digest"] = retry_plan_digest(plan)
@@ -591,8 +797,12 @@ def fetch_evidence(api: GitHubApi, jobs: list[dict[str, Any]]) -> FailureEvidenc
     logs: dict[int, JobLog] = {}
     annotations: dict[int, list[dict[str, Any]]] = {}
     for job in jobs:
-        match = MUTATION_JOB_PATTERN.fullmatch(job.get("name", ""))
-        if match and job.get("conclusion") in {"failure", "cancelled"}:
+        name = job.get("name", "")
+        is_unit = any(
+            pattern.fullmatch(name)
+            for pattern in (BASE_JOB_PATTERN, RETRY_JOB_PATTERN, SPLIT_JOB_PATTERN)
+        )
+        if is_unit and job.get("conclusion") in {"failure", "cancelled"}:
             logs[job["id"]] = api.request_log(job["id"])
             annotations[job["id"]] = api.fetch_annotations(job["id"])
     return FailureEvidence(logs=logs, annotations=annotations)
@@ -608,10 +818,15 @@ def write_github_output(path: str, plan: dict[str, Any]) -> None:
         output.write(f"split_ids={json.dumps(split_ids)}\n")
 
 
-def write_collection_error(output: Path, error: Exception) -> None:
+def write_collection_error(output: Path, error: Exception, round_number: int) -> None:
     write_json(
         output,
-        {"format_version": RETRY_FORMAT_VERSION, "valid": False, "errors": [str(error)]},
+        {
+            "format_version": RETRY_FORMAT_VERSION,
+            "round": round_number,
+            "valid": False,
+            "errors": [str(error)],
+        },
     )
 
 
@@ -620,6 +835,7 @@ def main() -> int:
     parser.add_argument("--repository", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--run-attempt", type=int, required=True)
+    parser.add_argument("--round", type=int, required=True)
     parser.add_argument("--fixture")
     parser.add_argument("--output", required=True)
     parser.add_argument("--github-output")
@@ -637,9 +853,9 @@ def main() -> int:
             api = GitHubApi(run.repository, os.environ.get("GITHUB_TOKEN", ""))
             jobs = api.fetch_jobs(run.run_id)
             evidence = fetch_evidence(api, jobs)
-        plan = build_retry_plan(context, jobs, evidence, run)
+        plan = build_retry_plan(context, jobs, evidence, run, args.round)
     except Exception as error:
-        write_collection_error(output, error)
+        write_collection_error(output, error, args.round)
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
     write_json(output, plan)
@@ -652,12 +868,14 @@ def main() -> int:
         json.dumps(
             {
                 "valid": True,
+                "round": plan["round"],
                 "retry_shards": plan["retry_shards"],
                 "split_shards": plan["split_shards"],
                 "split_ids": [
                     f"{split['shard_index']}-{split['subshard_index']}" for split in plan["splits"]
                 ],
                 "retry_plan_digest": plan["retry_plan_digest"],
+                "recovery_jobs_used": plan["recovery_jobs_used"],
             },
             sort_keys=True,
         )

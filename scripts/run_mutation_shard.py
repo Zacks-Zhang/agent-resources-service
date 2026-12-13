@@ -337,6 +337,7 @@ def main() -> int:
     parser.add_argument("--max-children", type=int, required=True)
     parser.add_argument("--subshard-index", type=int)
     parser.add_argument("--split-plan")
+    parser.add_argument("--round", type=int)
     args = parser.parse_args()
     if (args.subshard_index is None) != (args.split_plan is None):
         print("ERROR: --subshard-index 与 --split-plan 必须同时提供", file=sys.stderr)
@@ -386,7 +387,10 @@ def main() -> int:
         if args.subshard_index is None
         else subshard_result_name(args.shard_index, args.subshard_index)
     )
-    write_json(Path("mutation-results", result_name), result)
+    results_dir = Path("mutation-results")
+    if args.round is not None:
+        results_dir = results_dir / f"round-{args.round}"
+    write_json(results_dir / result_name, result)
     if isinstance(failure, ValidationError):
         print(f"ERROR: {failure}", file=sys.stderr)
         return 1

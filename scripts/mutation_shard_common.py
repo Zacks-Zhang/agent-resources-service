@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import Any
 
 FORMAT_VERSION = 1
-RETRY_FORMAT_VERSION = 3
+RETRY_FORMAT_VERSION = 4
 MAX_PLATFORM_RETRIES = 16
-MAX_TIMEOUT_SPLIT_SHARDS = 2
+MAX_TIMEOUT_SPLIT_SHARDS = 6
+MAX_RECOVERY_ROUNDS = 3
+MAX_RECOVERY_JOBS = 96
 MIN_SUBSHARDS = 2
 MAX_SUBSHARDS = 4
 MUTATION_JOB_TIMEOUT_MINUTES = 90
@@ -29,6 +31,15 @@ PLATFORM_SHUTDOWN_SIGNAL = (
 PLATFORM_CANCELLED_MESSAGE = "The operation was canceled."
 PLATFORM_LOST_COMMUNICATION = "The hosted runner lost communication with the server."
 CLEAN_AUDIT_PREFIX = "Verified clean stage patch:"
+RETRY_PLAN_NAME = "mutation-retry-plan-r{round}.json"
+
+
+def recovery_plan_name(round_number: int) -> str:
+    return RETRY_PLAN_NAME.format(round=round_number)
+
+
+def recovery_results_dir(round_number: int) -> str:
+    return f"round-{round_number}"
 
 
 class ValidationError(RuntimeError):

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +16,8 @@ from mutation_shard_common import (
     INCOMPLETE_STATUSES,
     JOB_TIMEOUT_SECONDS,
     MAX_PLATFORM_RETRIES,
+    MAX_RECOVERY_JOBS,
+    MAX_RECOVERY_ROUNDS,
     MAX_SUBSHARDS,
     MAX_TIMEOUT_SPLIT_SHARDS,
     MIN_SUBSHARDS,
@@ -23,6 +27,7 @@ from mutation_shard_common import (
     load_plan,
     module_from_source,
     read_json,
+    recovery_plan_name,
     retry_plan_digest,
     subshard_result_name,
     write_json,
@@ -45,6 +50,8 @@ COMMUNICATION_LOSS_RETRY_EXPECTATIONS = {
 }
 RETRY_UPLOAD_CONCLUSIONS = frozenset({"skipped", "success", "cancelled"})
 COMMUNICATION_LOSS_UPLOAD_CONCLUSIONS = RETRY_UPLOAD_CONCLUSIONS | {None}
+RETRY_RESULT_PATTERN = re.compile(r"^shard-\d{2}\.json$")
+SPLIT_RESULT_PATTERN = re.compile(r"^shard-\d{2}-sub-\d{2}\.json$")
 
 
 @dataclass(frozen=True)
@@ -75,6 +82,8 @@ def verify_retry_metadata(
         "min_subshards": MIN_SUBSHARDS,
         "max_subshards": MAX_SUBSHARDS,
         "subshards_per_split_shard": MAX_SUBSHARDS,
+        "max_recovery_rounds": MAX_RECOVERY_ROUNDS,
+        "max_recovery_jobs": MAX_RECOVERY_JOBS,
     }
     for key, value in expected.items():
         if plan.get(key) != value:
@@ -83,6 +92,13 @@ def verify_retry_metadata(
         raise ValidationError("retry plan digest 不匹配")
     if plan.get("errors") or plan.get("rejected_jobs"):
         raise ValidationError("retry plan 含拒绝项或错误")
+    if not isinstance(plan.get("round"), int) or isinstance(plan.get("round"), bool):
+        raise ValidationError("retry plan 缺少有效轮次")
+    if not 1 <= plan["round"] <= MAX_RECOVERY_ROUNDS:
+        raise ValidationError(f"retry plan 轮次超出 1..{MAX_RECOVERY_ROUNDS}")
+    used = plan.get("recovery_jobs_used")
+    if not isinstance(used, int) or isinstance(used, bool) or not 0 <= used <= MAX_RECOVERY_JOBS:
+        raise ValidationError("retry plan 的补跑 job 计数无效")
 
 
 def verified_retry_shards(plan: dict[str, Any], context: PlanContext) -> list[int]:
@@ -111,18 +127,37 @@ def verify_retry_records(records: Any, retry_shards: list[int], context: PlanCon
         verify_retry_record(record, context)
 
 
-def verify_retry_plan(
-    plan: dict[str, Any], context: PlanContext, run_id: int, run_attempt: int
-) -> tuple[list[int], list[int], dict[int, list[dict[str, Any]]]]:
-    if not isinstance(plan, dict):
-        raise ValidationError("retry plan 不是 JSON object")
-    verify_retry_metadata(plan, context, run_id, run_attempt)
-    retry_shards = verified_retry_shards(plan, context)
-    verify_retry_records(plan.get("jobs"), retry_shards, context)
-    split_shards = verified_split_shards(plan, context)
-    verify_split_records(plan.get("split_jobs"), split_shards, context)
-    splits_by_shard = verified_splits(plan, context, split_shards)
-    return retry_shards, split_shards, splits_by_shard
+def load_round_plans(
+    plans_dir: Path, context: PlanContext, run_id: int, run_attempt: int
+) -> list[dict[str, Any]]:
+    paths = sorted(
+        plans_dir.glob("mutation-retry-plan-r*.json"),
+        key=lambda path: int(path.stem.rsplit("-r", 1)[1]),
+    )
+    if not paths:
+        raise ValidationError("缺少 retry plan artifact")
+    plans: list[dict[str, Any]] = []
+    for expected_round, path in enumerate(paths, start=1):
+        if path.name != recovery_plan_name(expected_round):
+            raise ValidationError(f"retry plan 文件名与轮次不匹配: {path.name}")
+        plan = read_json(path)
+        if not isinstance(plan, dict):
+            raise ValidationError("retry plan 不是 JSON object")
+        verify_retry_metadata(plan, context, run_id, run_attempt)
+        if plan["round"] != expected_round:
+            raise ValidationError(f"retry plan 轮次不匹配: {plan['round']} != {expected_round}")
+        verify_retry_records(plan.get("jobs"), verified_retry_shards(plan, context), context)
+        split_shards = verified_split_shards(plan, context)
+        verify_split_records(plan.get("split_jobs"), split_shards, context)
+        verified_splits(plan, context, split_shards)
+        plans.append(plan)
+    for previous, current in pairwise(plans):
+        if not previous["retry_shards"] and not previous["split_shards"]:
+            raise ValidationError(f"第 {current['round']} 轮 retry plan 不应存在")
+        scheduled = len(current["retry_shards"]) + len(current["split_shards"]) * MAX_SUBSHARDS
+        if current["recovery_jobs_used"] != previous["recovery_jobs_used"] + scheduled:
+            raise ValidationError("retry plan 的补跑 job 累计计数不连续")
+    return plans
 
 
 def verified_split_shards(plan: dict[str, Any], context: PlanContext) -> list[int]:
@@ -147,13 +182,31 @@ def verified_split_shards(plan: dict[str, Any], context: PlanContext) -> list[in
 def verify_split_records(records: Any, split_shards: list[int], context: PlanContext) -> None:
     if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
         raise ValidationError("split plan 的 job 记录无效")
-    if [record.get("index") for record in records] != split_shards:
+    indices = [record.get("index") for record in records]
+    if indices != sorted(indices) or sorted(set(indices)) != split_shards:
         raise ValidationError("split plan 的 job 记录与 shard 集合不一致")
     for record in records:
         verify_split_record(record, context)
 
 
+def verify_resplit_record(record: dict[str, Any], context: PlanContext) -> None:
+    subshard_index = record.get("subshard_index")
+    if not isinstance(subshard_index, int) or isinstance(subshard_index, bool):
+        raise ValidationError("再次拆分的 job 记录缺少子分片 index")
+    if not 0 <= subshard_index < MAX_SUBSHARDS:
+        raise ValidationError("再次拆分的 job 记录子分片 index 越界")
+    if record.get("unit") != f"{record.get('index')}-{subshard_index}":
+        raise ValidationError("再次拆分的 job 记录 unit 不匹配")
+    verify_retry_record(record, context)
+
+
 def verify_split_record(record: dict[str, Any], context: PlanContext) -> None:
+    reason = record.get("reason")
+    if reason in {"platform_shutdown", "platform_communication_loss"}:
+        verify_resplit_record(record, context)
+        return
+    if reason != "job_timeout":
+        raise ValidationError(f"split job 的 reason 无效: {reason}")
     expected = {
         "run_step_conclusion": "cancelled",
         "shutdown_signal": False,
@@ -336,63 +389,105 @@ def verify_result_entries(
 class MergeInputs:
     context: PlanContext
     original_results_dir: Path
-    retry_results_dir: Path
-    split_results_dir: Path
-    retry_shards: list[int]
-    split_shards: list[int]
-    splits_by_shard: dict[int, list[dict[str, Any]]]
-    retry_plan: dict[str, Any]
+    recovery_results_dir: Path
+    plans: list[dict[str, Any]]
+
+
+def adopted_source(plans: list[dict[str, Any]], index: int) -> tuple[str, int]:
+    for plan in reversed(plans):
+        if index in plan["retry_shards"]:
+            return "retry", plan["round"]
+        if index in plan["split_shards"]:
+            return "split", plan["round"]
+    return "original", 0
+
+
+def plan_for_round(plans: list[dict[str, Any]], round_number: int) -> dict[str, Any]:
+    for plan in plans:
+        if plan["round"] == round_number:
+            return plan
+    raise ValidationError(f"缺少第 {round_number} 轮 retry plan")
+
+
+def failed_job_id(
+    plans: list[dict[str, Any]], index: int, result_source: str, result_round: int
+) -> int | None:
+    if result_source == "original":
+        return None
+    plan = plan_for_round(plans, result_round)
+    records = plan["jobs"] if result_source == "retry" else plan["split_jobs"]
+    for record in records:
+        if record.get("index") == index:
+            return record.get("job_id")
+    return None
 
 
 def verify_artifact_sets(inputs: MergeInputs) -> None:
-    retry_set = set(inputs.retry_shards)
-    split_set = set(inputs.split_shards)
     required_original = {
         f"shard-{index:02d}.json"
         for index in inputs.context.assignments
-        if index not in retry_set and index not in split_set
+        if adopted_source(inputs.plans, index)[0] == "original"
     }
     allowed_original = {f"shard-{index:02d}.json" for index in inputs.context.assignments}
-    expected_retry = {f"shard-{index:02d}.json" for index in inputs.retry_shards}
-    expected_split = {
-        subshard_result_name(entry["shard_index"], entry["subshard_index"])
-        for entries in inputs.splits_by_shard.values()
-        for entry in entries
-    }
     actual_original = {path.name for path in inputs.original_results_dir.glob("shard-*.json")}
-    actual_retry = {path.name for path in inputs.retry_results_dir.glob("shard-*.json")}
-    actual_split = {path.name for path in inputs.split_results_dir.glob("shard-*.json")}
     if not required_original <= actual_original or not actual_original <= allowed_original:
         raise ValidationError(
             "原始 shard artifact 集合不完整: "
             f"missing={sorted(required_original - actual_original)} "
             f"extra={sorted(actual_original - allowed_original)}"
         )
-    if actual_retry != expected_retry:
-        raise ValidationError(
-            "retry shard artifact 集合不完整: "
-            f"missing={sorted(expected_retry - actual_retry)} "
-            f"extra={sorted(actual_retry - expected_retry)}"
+    for plan in inputs.plans:
+        round_dir = inputs.recovery_results_dir / f"round-{plan['round']}"
+        expected_retry = {f"shard-{index:02d}.json" for index in plan["retry_shards"]}
+        expected_split = {
+            subshard_result_name(entry["shard_index"], entry["subshard_index"])
+            for entry in plan["splits"]
+        }
+        names = (
+            {path.name for path in round_dir.iterdir() if path.is_file()}
+            if round_dir.is_dir()
+            else set()
         )
-    if actual_split != expected_split:
-        raise ValidationError(
-            "split shard artifact 集合不完整: "
-            f"missing={sorted(expected_split - actual_split)} "
-            f"extra={sorted(actual_split - expected_split)}"
-        )
+        actual_retry = {name for name in names if RETRY_RESULT_PATTERN.match(name)}
+        actual_split = {name for name in names if SPLIT_RESULT_PATTERN.match(name)}
+        unexpected = names - actual_retry - actual_split
+        if unexpected:
+            raise ValidationError(
+                f"第 {plan['round']} 轮 recovery artifact 含未知文件: {sorted(unexpected)}"
+            )
+        if actual_retry != expected_retry:
+            raise ValidationError(
+                f"第 {plan['round']} 轮 retry artifact 集合不完整: "
+                f"missing={sorted(expected_retry - actual_retry)} "
+                f"extra={sorted(actual_retry - expected_retry)}"
+            )
+        if actual_split != expected_split:
+            raise ValidationError(
+                f"第 {plan['round']} 轮 split artifact 集合不完整: "
+                f"missing={sorted(expected_split - actual_split)} "
+                f"extra={sorted(actual_split - expected_split)}"
+            )
 
 
 def shard_units(
     inputs: MergeInputs, index: int
-) -> tuple[str, list[tuple[Path, dict[str, Any] | None]]]:
-    if index in inputs.retry_shards:
-        return "retry", [(inputs.retry_results_dir / f"shard-{index:02d}.json", None)]
-    if index in inputs.split_shards:
-        return "split", [
-            (inputs.split_results_dir / subshard_result_name(index, entry["subshard_index"]), entry)
-            for entry in inputs.splits_by_shard[index]
-        ]
-    return "original", [(inputs.original_results_dir / f"shard-{index:02d}.json", None)]
+) -> tuple[str, int, list[tuple[Path, dict[str, Any] | None]]]:
+    source, round_number = adopted_source(inputs.plans, index)
+    round_dir = inputs.recovery_results_dir / f"round-{round_number}"
+    if source == "retry":
+        return source, round_number, [(round_dir / f"shard-{index:02d}.json", None)]
+    if source == "split":
+        plan = plan_for_round(inputs.plans, round_number)
+        entries = [entry for entry in plan["splits"] if entry["shard_index"] == index]
+        return (
+            source,
+            round_number,
+            [
+                (round_dir / subshard_result_name(index, entry["subshard_index"]), entry)
+                for entry in entries
+            ],
+        )
+    return source, 0, [(inputs.original_results_dir / f"shard-{index:02d}.json", None)]
 
 
 def verify_unit_names(
@@ -477,15 +572,11 @@ def build_shard_summary(
 def load_results(inputs: MergeInputs) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     verify_artifact_sets(inputs)
     context = inputs.context
-    retry_job_ids = {record["index"]: record["job_id"] for record in inputs.retry_plan["jobs"]}
-    split_job_ids = {
-        record["index"]: record["job_id"] for record in inputs.retry_plan["split_jobs"]
-    }
     all_results: list[dict[str, Any]] = []
     summaries: list[dict[str, Any]] = []
     seen: set[str] = set()
     for index, names in context.assignments.items():
-        result_source, units = shard_units(inputs, index)
+        result_source, result_round, units = shard_units(inputs, index)
         shard_entries: list[dict[str, Any]] = []
         unit_summaries: list[dict[str, Any]] = []
         for path, split_entry in units:
@@ -499,15 +590,12 @@ def load_results(inputs: MergeInputs) -> tuple[list[dict[str, Any]], list[dict[s
         if {entry["name"] for entry in shard_entries} != set(names):
             raise ValidationError(f"shard {index} 的结果命名集合与计划不一致")
         all_results.extend(shard_entries)
-        original_job_id = {
-            "retry": retry_job_ids.get(index),
-            "split": split_job_ids.get(index),
-        }.get(result_source)
-        summaries.append(
-            build_shard_summary(
-                index, result_source, original_job_id, shard_entries, unit_summaries
-            )
+        original_job_id = failed_job_id(inputs.plans, index, result_source, result_round)
+        summary = build_shard_summary(
+            index, result_source, original_job_id, shard_entries, unit_summaries
         )
+        summary["result_round"] = result_round
+        summaries.append(summary)
     return all_results, summaries
 
 
@@ -564,7 +652,7 @@ def write_full_outputs(
     output_dir: Path,
     context: PlanContext,
     data: MergeData,
-    retry_plan: dict[str, Any],
+    plans: list[dict[str, Any]],
 ) -> None:
     baseline = context.baseline
     plan = context.plan
@@ -577,10 +665,11 @@ def write_full_outputs(
         "baseline_digest": plan["baseline_digest"],
         "plan_digest": plan["plan_digest"],
         "baseline_file_manifest_digest": context.baseline_manifest_digest,
-        "retry_plan_digest": retry_plan["retry_plan_digest"],
-        "retry_shards": retry_plan["retry_shards"],
-        "split_shards": retry_plan["split_shards"],
-        "split_subshard_count": len(retry_plan["splits"]),
+        "recovery_rounds": len(plans),
+        "retry_plan_digests": [item["retry_plan_digest"] for item in plans],
+        "retry_shards": sorted({index for item in plans for index in item["retry_shards"]}),
+        "split_shards": sorted({index for item in plans for index in item["split_shards"]}),
+        "split_subshard_count": sum(len(item["splits"]) for item in plans),
         "mutant_count": data.coverage["executed_mutant_count"],
         "counts": dict(sorted(data.counts.items())),
         "shard_count": plan["shard_count"],
@@ -598,9 +687,8 @@ def write_full_outputs(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--original-results-dir", required=True)
-    parser.add_argument("--retry-results-dir", required=True)
-    parser.add_argument("--split-results-dir", required=True)
-    parser.add_argument("--retry-plan", required=True)
+    parser.add_argument("--recovery-results-dir", required=True)
+    parser.add_argument("--plans-dir", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--run-attempt", type=int, required=True)
     parser.add_argument("--output-dir", required=True)
@@ -611,20 +699,13 @@ def main() -> int:
             Path("mutants/mutation-plan/shards.json"),
             Path("mutants/mutation-plan/baseline.json"),
         )
-        retry_plan = read_json(Path(args.retry_plan))
-        retry_shards, split_shards, splits_by_shard = verify_retry_plan(
-            retry_plan, context, args.run_id, args.run_attempt
-        )
+        plans = load_round_plans(Path(args.plans_dir), context, args.run_id, args.run_attempt)
         all_results, summaries = load_results(
             MergeInputs(
                 context=context,
                 original_results_dir=Path(args.original_results_dir),
-                retry_results_dir=Path(args.retry_results_dir),
-                split_results_dir=Path(args.split_results_dir),
-                retry_shards=retry_shards,
-                split_shards=split_shards,
-                splits_by_shard=splits_by_shard,
-                retry_plan=retry_plan,
+                recovery_results_dir=Path(args.recovery_results_dir),
+                plans=plans,
             )
         )
         coverage = build_coverage(context, {entry["name"] for entry in all_results})
@@ -635,9 +716,8 @@ def main() -> int:
                 {
                     "coverage": coverage,
                     "counts": dict(sorted(data.counts.items())),
-                    "retry_plan_digest": retry_plan["retry_plan_digest"],
-                    "retry_shards": retry_shards,
-                    "split_shards": split_shards,
+                    "recovery_rounds": len(plans),
+                    "retry_plan_digests": [item["retry_plan_digest"] for item in plans],
                     "shards": summaries,
                 },
             )
@@ -646,7 +726,7 @@ def main() -> int:
                 f"仅执行 {coverage['executed_mutant_count']}/{coverage['baseline_mutant_count']} "
                 "个 mutants，禁止作为完整 verdict"
             )
-        write_full_outputs(output_dir, context, data, retry_plan)
+        write_full_outputs(output_dir, context, data, plans)
     except ValidationError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         write_json(output_dir / "validation-error.json", {"error": str(error)})
