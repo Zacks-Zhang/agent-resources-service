@@ -474,6 +474,7 @@ class Runtime:
     collector: Any = None
     context: Any = None
     jobs: list[dict[str, Any]] = field(default_factory=list)
+    merge_relaxed: bool = False
 
     def ensure_loaded(self) -> None:
         if self.collector is None:
@@ -709,7 +710,7 @@ def _run_merge(work: Path, source_dir: Path) -> subprocess.CompletedProcess[str]
 
 
 def _assert_round_artifact_rule(runtime: Runtime, artifacts: dict[str, Path]) -> str:
-    """[构造输入] 占位原始 artifact，用于触发真实的每轮 recovery artifact 集合校验。"""
+    """[构造输入] 占位原始 artifact，用于验证失败 job 缺 artifact 时 merge 仍 fail closed。"""
     work = _prepare_merge_workdir(runtime, "merge-round-rule")
     original_dir = work / "mutation-results/original"
     original_dir.mkdir(parents=True, exist_ok=True)
@@ -723,12 +724,13 @@ def _assert_round_artifact_rule(runtime: Runtime, artifacts: dict[str, Path]) ->
     result = _run_merge(work, runtime.source_dir)
     check(result.returncode == 1, "占位原始 artifact 下 merge 仍必须 fail closed")
     check(
-        "第 1 轮 retry artifact 集合不完整" in result.stderr,
-        f"必须命中每轮 recovery artifact 集合校验: {result.stderr.strip()[:200]}",
+        f"shard-{PENDING_SHARDS[0]:02d}.json" in result.stderr,
+        f"错误必须点名缺失单元: {result.stderr.strip()[:200]}",
     )
     return (
-        "[构造输入] 原始 artifact 用占位文件补齐后，merge 仍因第 1 轮失败 job 无 artifact "
-        "而 fail closed（每轮集合校验）"
+        "[构造输入] 原始 artifact 用占位文件补齐后，"
+        "merge 仍因 6 个失败 job 无 artifact 而 fail closed: "
+        f"{result.stderr.strip()[:160]}"
     )
 
 
@@ -749,7 +751,7 @@ def _assert_retry_artifact_gap(runtime: Runtime, artifacts: dict[str, Path]) -> 
         )
     return (
         f"第 1 轮 retry artifact 缺失={missing}"
-        "（真实 artifact，merge 每轮集合校验必然 fail closed）"
+        "（真实 artifact 事实：6 个失败 job 未上传任何 artifact）"
     )
 
 
@@ -974,6 +976,213 @@ def _assert_empty_round_plans(runtime: Runtime, plan: dict[str, Any]) -> str:
     return "load_round_plans 接受 [r1, 空 r2]（轮次连续且累计计数连续）"
 
 
+VARIANT_ACCEPT = "accept"
+VARIANT_MISSING = "missing"
+VARIANT_EVIDENCE = "evidence"
+CONSTRUCTED_TIMESTAMP_START = "2026-12-13T00:00:00+00:00"
+CONSTRUCTED_TIMESTAMP_END = "2026-12-13T00:01:00+00:00"
+
+
+def case_s7(runtime: Runtime) -> list[str]:
+    import_merge()
+    if not runtime.merge_relaxed:
+        return ["被测 merge 未实现已验证平台失败放行，本用例不适用"]
+    runtime.ensure_loaded()
+    work = _prepare_merge_workdir(runtime, "merge-s7")
+    for name, path in runtime.evidence.recovery_artifacts().items():
+        shutil.copy2(path, work / "mutation-results/recovery/round-1" / name)
+    (work / "mutation-results/original").mkdir(parents=True, exist_ok=True)
+    result = _run_merge(work, runtime.source_dir)
+    details = [f"merge 退出码={result.returncode}", f"stderr={result.stderr.strip()[:400]}"]
+    check(result.returncode == 1, "run 6 真实证据下 merge 必须 fail closed")
+    check("被采用单元缺少结果 artifact" in result.stderr, "错误必须指明被采用单元的覆盖缺口")
+    check("recovery artifact 集合不完整" not in result.stderr, "错误不得被每轮集合校验掩盖")
+    for index in PENDING_SHARDS:
+        check(
+            f"shard-{index:02d}.json" in result.stderr,
+            f"错误必须点名缺失的被采用单元 shard-{index:02d}.json",
+        )
+    details.append(_assert_no_verdict(work))
+    return details
+
+
+def _assert_no_verdict(work: Path) -> str:
+    verdict_dir = work / "mutation-verdict"
+    produced = sorted(path.name for path in verdict_dir.glob("*")) if verdict_dir.is_dir() else []
+    check("validation-error.json" in produced, "必须写出 validation-error.json")
+    for forbidden in ("verdict.json", "coverage.json", "shards.json", "all-results.jsonl"):
+        check(forbidden not in produced, f"禁止产出 {forbidden}")
+    return f"verdict 目录产物={produced}"
+
+
+def case_s8(runtime: Runtime) -> list[str]:
+    import_merge()
+    if not runtime.merge_relaxed:
+        return ["被测 merge 未实现已验证平台失败放行，本用例不适用"]
+    runtime.ensure_loaded()
+    plan2 = runtime.build_plan(runtime.jobs, runtime.real_evidence(), 2)
+    check(plan2["valid"] is True, "真实证据构建的 round 2 计划必须有效")
+    details = [f"round 2 计划: retry={plan2['retry_shards']} split={plan2['split_shards']}"]
+    details.append(_assert_recursion_accepted(runtime, plan2))
+    details.append(_assert_missing_adopted_rejected(runtime, plan2))
+    details.append(_assert_unverified_evidence_rejected(runtime, plan2))
+    return details
+
+
+def _assert_recursion_accepted(runtime: Runtime, plan2: dict[str, Any]) -> str:
+    result = _run_constructed_recursion(runtime, plan2, "merge-s8-accept", VARIANT_ACCEPT)
+    check(
+        result.returncode == 0,
+        f"递归补跑补齐后 merge 必须接受: {result.stderr.strip()[:300]}",
+    )
+    verdict = runtime.scratch / "merge-s8-accept/mutation-verdict/verdict.json"
+    check(verdict.is_file(), "接受时必须产出 verdict.json")
+    return f"(a) 接受场景 merge 退出码={result.returncode}，已产出 verdict.json"
+
+
+def _assert_missing_adopted_rejected(runtime: Runtime, plan2: dict[str, Any]) -> str:
+    result = _run_constructed_recursion(runtime, plan2, "merge-s8-missing", VARIANT_MISSING)
+    check(result.returncode == 1, "删除被采用单元 artifact 后必须显式失败")
+    check(
+        "被采用单元缺少结果 artifact" in result.stderr,
+        f"必须报覆盖缺口: {result.stderr.strip()[:200]}",
+    )
+    return f"(b) 删除被采用单元 artifact 后 merge 退出码={result.returncode}（缺片显式失败）"
+
+
+def _assert_unverified_evidence_rejected(runtime: Runtime, plan2: dict[str, Any]) -> str:
+    result = _run_constructed_recursion(runtime, plan2, "merge-s8-evidence", VARIANT_EVIDENCE)
+    check(result.returncode == 1, "失败证据不成立时不得放行")
+    check(
+        "clean stage" in result.stderr,
+        f"必须命中失败证据校验: {result.stderr.strip()[:200]}",
+    )
+    return f"(c) 失败证据不成立时 merge 退出码={result.returncode}（不得因缺失而放行）"
+
+
+def _run_constructed_recursion(
+    runtime: Runtime, plan2: dict[str, Any], name: str, variant: str
+) -> subprocess.CompletedProcess[str]:
+    merge = import_merge()
+    work = _prepare_merge_workdir(runtime, name)
+    plan_to_write = copy.deepcopy(plan2)
+    if variant == VARIANT_EVIDENCE:
+        _tamper_failure_record(runtime, plan_to_write)
+    (work / "mutation-recovery/plans/mutation-retry-plan-r2.json").write_text(
+        json.dumps(plan_to_write, ensure_ascii=False, sort_keys=True)
+    )
+    _write_constructed_original(runtime, merge, work)
+    for artifact_name, path in runtime.evidence.recovery_artifacts().items():
+        shutil.copy2(path, work / "mutation-results/recovery/round-1" / artifact_name)
+    round_dir = work / "mutation-results/recovery/round-2"
+    round_dir.mkdir(parents=True, exist_ok=True)
+    _write_constructed_round(runtime, merge, plan_to_write, round_dir)
+    if variant == VARIANT_MISSING:
+        sorted(round_dir.iterdir())[0].unlink()
+    return _run_merge(work, runtime.source_dir)
+
+
+def _tamper_failure_record(runtime: Runtime, plan: dict[str, Any]) -> None:
+    """[构造输入] 破坏失败证据并重算 plan digest，使 merge 走到证据校验而不是 digest 校验。"""
+    for record in plan["jobs"] + plan["split_jobs"]:
+        if record.get("reason") == "platform_shutdown":
+            record["clean_audit"] = None
+            plan["retry_plan_digest"] = runtime.collector.retry_plan_digest(plan)
+            return
+    raise AssertionFailure("构造输入缺少可篡改的 platform_shutdown 记录")
+
+
+def _write_constructed_original(runtime: Runtime, merge: Any, work: Path) -> None:
+    original_dir = work / "mutation-results/original"
+    original_dir.mkdir(parents=True, exist_ok=True)
+    retry_shards = set(runtime.evidence.retry_plan_r1()["retry_shards"])
+    for index, names in runtime.context.assignments.items():
+        if index in retry_shards:
+            continue
+        result = _constructed_result(runtime, merge, index, names)
+        (original_dir / f"shard-{index:02d}.json").write_text(
+            json.dumps(result, ensure_ascii=False, sort_keys=True)
+        )
+
+
+def _write_constructed_round(
+    runtime: Runtime, merge: Any, plan: dict[str, Any], round_dir: Path
+) -> None:
+    for index in plan["retry_shards"]:
+        result = _constructed_result(runtime, merge, index, runtime.context.assignments[index])
+        (round_dir / f"shard-{index:02d}.json").write_text(
+            json.dumps(result, ensure_ascii=False, sort_keys=True)
+        )
+    for entry in plan["splits"]:
+        result = _constructed_result(runtime, merge, entry["shard_index"], entry["names"], entry)
+        name = merge.subshard_result_name(entry["shard_index"], entry["subshard_index"])
+        (round_dir / name).write_text(json.dumps(result, ensure_ascii=False, sort_keys=True))
+
+
+def _constructed_result(
+    runtime: Runtime,
+    merge: Any,
+    index: int,
+    names: list[str],
+    split_entry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """[构造输入] 生成满足 merge 全部结果校验的完整 shard/sub-shard 结果。"""
+    context = runtime.context
+    plan = context.plan
+    baseline = context.baseline
+    exit_code = _constructed_exit_code(merge)
+    status = merge.status_by_exit_code[exit_code]
+    results = [
+        {
+            "name": name,
+            "source_path": context.baseline_by_name[name],
+            "exit_code": exit_code,
+            "status": status,
+            "duration_seconds": 1.0,
+            "type_check_error": None,
+        }
+        for name in names
+    ]
+    return {
+        "format_version": merge.FORMAT_VERSION,
+        "scope": plan["scope"],
+        "shard_index": index,
+        "shard_count": plan["shard_count"],
+        "subshard_index": split_entry["subshard_index"] if split_entry else None,
+        "subshard_count": split_entry["subshard_count"] if split_entry else None,
+        "head_sha": baseline["head_sha"],
+        "tree_sha": baseline["tree_sha"],
+        "baseline_digest": plan["baseline_digest"],
+        "plan_digest": plan["plan_digest"],
+        "baseline_file_manifest_digest": context.baseline_manifest_digest,
+        "started_at": CONSTRUCTED_TIMESTAMP_START,
+        "finished_at": CONSTRUCTED_TIMESTAMP_END,
+        "duration_seconds": 60.0,
+        "clean_test_baseline_count": baseline["clean_test_count"],
+        "clean_test_actual_count": baseline["clean_test_count"],
+        "clean_test_started_at": CONSTRUCTED_TIMESTAMP_START,
+        "clean_test_finished_at": CONSTRUCTED_TIMESTAMP_END,
+        "clean_test_duration_seconds": 30.0,
+        "clean_test_count_matches": True,
+        "clean_stage_patch_hit": True,
+        "clean_stage_patched_method": "ForkRunner.run_clean_tests",
+        "mutmut_clean_noop_allowed": True,
+        "expected_mutant_count": len(names),
+        "executed_mutant_count": len(names),
+        "extra_names": [],
+        "complete": True,
+        "results": results,
+    }
+
+
+def _constructed_exit_code(merge: Any) -> int:
+    codes = sorted(code for code in merge.status_by_exit_code if isinstance(code, int))
+    for code in codes:
+        if merge.status_by_exit_code[code] not in merge.INCOMPLETE_STATUSES:
+            return code
+    raise AssertionFailure("找不到可用于构造结果的 exit_code")
+
+
 CASES: dict[str, tuple[str, str, Callable[[Runtime], list[str]]]] = {
     "S1": (REAL_KIND, "上一轮部分重试失败但预算未耗尽 → 仍应进入下一轮", case_s1),
     "S2": (REAL_KIND, "轮次门禁表达式求值（新旧对比）", case_s2),
@@ -981,6 +1190,14 @@ CASES: dict[str, tuple[str, str, Callable[[Runtime], list[str]]]] = {
     "S4": (CONSTRUCTED_KIND, "预算耗尽 → fail closed 且带可区分前缀", case_s4),
     "S5": (REAL_KIND, "重复失败升级为拆分 + 覆盖集合精确", case_s5),
     "S6": (CONSTRUCTED_KIND, "上一轮补跑全成功 → 空轮成功退出且下游跳过", case_s6),
+    "S7": (REAL_KIND, "run 6 真实证据下 merge 仍 fail closed 且错误指明覆盖缺口", case_s7),
+    "S8": (CONSTRUCTED_KIND, "递归补跑补齐后 merge 接受；缺片与证据不成立仍拒绝", case_s8),
+}
+
+NOT_APPLICABLE: dict[str, Callable[[Runtime], bool]] = {
+    "S5": lambda runtime: runtime.semantics != "commit2",
+    "S7": lambda runtime: not runtime.merge_relaxed,
+    "S8": lambda runtime: not runtime.merge_relaxed,
 }
 
 
@@ -990,6 +1207,14 @@ def detect_semantics(runtime: Runtime) -> str:
     runtime.ensure_loaded()
     parameters = inspect.signature(runtime.collector.schedule_shard).parameters
     return "commit2" if "failed_attempts" in parameters else "commit1"
+
+
+def detect_merge_relaxation() -> bool:
+    try:
+        merge = import_merge()
+    except Uncovered:
+        return False
+    return hasattr(merge, "verified_failed_result_names")
 
 
 def _report(results: list[CaseResult]) -> int:
@@ -1017,7 +1242,8 @@ def _run_case(runtime: Runtime, name: str) -> CaseResult:
     except Exception as error:  # noqa: BLE001 - smoke 需要区分意外异常与断言失败
         print(f"FAIL: {type(error).__name__}: {error}")
         return CaseResult(name, kind, title, STATUS_FAIL, [f"{type(error).__name__}: {error}"])
-    status = STATUS_NA if name == "S5" and runtime.semantics != "commit2" else STATUS_PASS
+    not_applicable = NOT_APPLICABLE.get(name)
+    status = STATUS_NA if not_applicable is not None and not_applicable(runtime) else STATUS_PASS
     for detail in details:
         print(f"  {detail}")
     print(status)
@@ -1046,6 +1272,7 @@ def _build_runtime(args: argparse.Namespace, scratch: Path) -> Runtime:
     )
     if args.semantics == "auto":
         runtime.semantics = detect_semantics(runtime)
+    runtime.merge_relaxed = detect_merge_relaxation()
     return runtime
 
 

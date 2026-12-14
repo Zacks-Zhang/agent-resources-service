@@ -422,7 +422,100 @@ def failed_job_id(
     return None
 
 
+def verified_attempt_round(record: dict[str, Any], plan: dict[str, Any]) -> int:
+    """失败记录所属的尝试轮次：必须与 kind 自洽，且早于调度它的 plan 轮次。"""
+    attempt_round = record.get("attempt_round")
+    kind = record.get("kind")
+    if not isinstance(attempt_round, int) or isinstance(attempt_round, bool):
+        raise ValidationError("失败记录缺少有效 attempt_round")
+    if kind == "base":
+        if attempt_round != 0:
+            raise ValidationError("base 失败记录的 attempt_round 必须为 0")
+    elif kind in {"retry", "split"}:
+        if not 1 <= attempt_round < plan["round"]:
+            raise ValidationError("补跑失败记录的 attempt_round 必须早于本轮")
+    else:
+        raise ValidationError(f"失败记录 kind 无效: {kind}")
+    return attempt_round
+
+
+def unit_result_name(record: dict[str, Any]) -> str:
+    subshard_index = record.get("subshard_index")
+    if subshard_index is None:
+        return f"shard-{record['index']:02d}.json"
+    return subshard_result_name(record["index"], subshard_index)
+
+
+def verified_failed_result_names(
+    plans: list[dict[str, Any]], context: PlanContext
+) -> dict[int, set[str]]:
+    """返回 {失败尝试轮次: 该轮已验证平台失败的结果文件名}。
+
+    只有通过 verify_retry_record / verify_split_record 的失败记录才计入；artifact 缺失本身
+    不构成放行依据，证据不成立的单元仍然要求 artifact 存在。
+    """
+    failures: dict[int, set[str]] = {}
+    for plan in plans:
+        for record in plan["jobs"]:
+            verify_retry_record(record, context)
+            attempt_round = verified_attempt_round(record, plan)
+            failures.setdefault(attempt_round, set()).add(unit_result_name(record))
+        for record in plan["split_jobs"]:
+            verify_split_record(record, context)
+            attempt_round = verified_attempt_round(record, plan)
+            failures.setdefault(attempt_round, set()).add(unit_result_name(record))
+    return failures
+
+
+def verify_adopted_units_present(inputs: MergeInputs) -> None:
+    """被采用为最终来源的单元必须存在结果 artifact；缺片必须显式失败。"""
+    missing: list[str] = []
+    for index in inputs.context.assignments:
+        _, _, units = shard_units(inputs, index)
+        missing.extend(path.name for path, _ in units if not path.is_file())
+    if missing:
+        raise ValidationError(f"被采用单元缺少结果 artifact（覆盖缺口）: {sorted(missing)}")
+
+
+def verify_round_artifacts(
+    plan: dict[str, Any], recovery_results_dir: Path, relaxed: set[str]
+) -> None:
+    round_dir = recovery_results_dir / f"round-{plan['round']}"
+    expected_retry = {f"shard-{index:02d}.json" for index in plan["retry_shards"]}
+    expected_split = {
+        subshard_result_name(entry["shard_index"], entry["subshard_index"])
+        for entry in plan["splits"]
+    }
+    names = (
+        {path.name for path in round_dir.iterdir() if path.is_file()}
+        if round_dir.is_dir()
+        else set()
+    )
+    actual_retry = {name for name in names if RETRY_RESULT_PATTERN.match(name)}
+    actual_split = {name for name in names if SPLIT_RESULT_PATTERN.match(name)}
+    unexpected = names - actual_retry - actual_split
+    if unexpected:
+        raise ValidationError(
+            f"第 {plan['round']} 轮 recovery artifact 含未知文件: {sorted(unexpected)}"
+        )
+    missing_retry = (expected_retry - relaxed) - actual_retry
+    extra_retry = actual_retry - expected_retry
+    if missing_retry or extra_retry:
+        raise ValidationError(
+            f"第 {plan['round']} 轮 retry artifact 集合不完整: "
+            f"missing={sorted(missing_retry)} extra={sorted(extra_retry)}"
+        )
+    missing_split = (expected_split - relaxed) - actual_split
+    extra_split = actual_split - expected_split
+    if missing_split or extra_split:
+        raise ValidationError(
+            f"第 {plan['round']} 轮 split artifact 集合不完整: "
+            f"missing={sorted(missing_split)} extra={sorted(extra_split)}"
+        )
+
+
 def verify_artifact_sets(inputs: MergeInputs) -> None:
+    verify_adopted_units_present(inputs)
     required_original = {
         f"shard-{index:02d}.json"
         for index in inputs.context.assignments
@@ -436,37 +529,9 @@ def verify_artifact_sets(inputs: MergeInputs) -> None:
             f"missing={sorted(required_original - actual_original)} "
             f"extra={sorted(actual_original - allowed_original)}"
         )
+    relaxed = verified_failed_result_names(inputs.plans, inputs.context)
     for plan in inputs.plans:
-        round_dir = inputs.recovery_results_dir / f"round-{plan['round']}"
-        expected_retry = {f"shard-{index:02d}.json" for index in plan["retry_shards"]}
-        expected_split = {
-            subshard_result_name(entry["shard_index"], entry["subshard_index"])
-            for entry in plan["splits"]
-        }
-        names = (
-            {path.name for path in round_dir.iterdir() if path.is_file()}
-            if round_dir.is_dir()
-            else set()
-        )
-        actual_retry = {name for name in names if RETRY_RESULT_PATTERN.match(name)}
-        actual_split = {name for name in names if SPLIT_RESULT_PATTERN.match(name)}
-        unexpected = names - actual_retry - actual_split
-        if unexpected:
-            raise ValidationError(
-                f"第 {plan['round']} 轮 recovery artifact 含未知文件: {sorted(unexpected)}"
-            )
-        if actual_retry != expected_retry:
-            raise ValidationError(
-                f"第 {plan['round']} 轮 retry artifact 集合不完整: "
-                f"missing={sorted(expected_retry - actual_retry)} "
-                f"extra={sorted(actual_retry - expected_retry)}"
-            )
-        if actual_split != expected_split:
-            raise ValidationError(
-                f"第 {plan['round']} 轮 split artifact 集合不完整: "
-                f"missing={sorted(expected_split - actual_split)} "
-                f"extra={sorted(actual_split - expected_split)}"
-            )
+        verify_round_artifacts(plan, inputs.recovery_results_dir, relaxed.get(plan["round"], set()))
 
 
 def shard_units(
