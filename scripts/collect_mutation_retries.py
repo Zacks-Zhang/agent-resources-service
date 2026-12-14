@@ -696,7 +696,7 @@ def cap_errors(
         )
     used = jobs_before + len(retry_shards) + len(split_shards) * MAX_SUBSHARDS
     if used > MAX_RECOVERY_JOBS:
-        errors.append(f"补跑 job 总数 {used} 超过上限 {MAX_RECOVERY_JOBS}")
+        errors.append(f"[budget-exhausted] 补跑 job 总数 {used} 超过上限 {MAX_RECOVERY_JOBS}")
     return errors, used
 
 
