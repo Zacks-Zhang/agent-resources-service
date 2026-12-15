@@ -45,6 +45,30 @@ PROBE_FORMAT_VERSION = 1
 PROBE_HEARTBEAT_SECONDS = 120.0
 PROBE_POLL_SECONDS = 5.0
 PROBE_NOTICE_TITLE = "mutation-shard-probe"
+RUNNER_SCRATCH_PATHS = ("mutation-results/", "mutation-recovery/")
+
+
+def exclude_runner_scratch_from_git() -> None:
+    """把 shard 作业自己的工作树产物登记为本 clone 的本地忽略项。
+
+    mutmut 启动时用 ``git diff --name-only <baseline commit>`` 与
+    ``git ls-files --others --exclude-standard`` 收集工作树里的非 .py 文件，
+    ``on_dependency_change = "rerun"`` 下任何一项都会强制本作业重新采集全量 stats。
+    探针 progress、shard 结果与补跑计划都不是源码，必须在 mutmut 启动前排除，
+    否则探针自己写出的 progress 文件就会触发全量重跑。
+    """
+    exclude = Path(".git/info/exclude")
+    if not exclude.parent.is_dir():
+        return
+    existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+    lines = existing.splitlines()
+    missing = [path for path in RUNNER_SCRATCH_PATHS if path not in lines]
+    if not missing:
+        return
+    with exclude.open("a", encoding="utf-8") as handle:
+        if existing and not existing.endswith("\n"):
+            handle.write("\n")
+        handle.write("".join(f"{path}\n" for path in missing))
 
 
 class TestCounter:
@@ -680,6 +704,7 @@ def main() -> int:
     except ValidationError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
+    exclude_runner_scratch_from_git()
     probe = ShardProbe(Path("mutation-results/probe"), probe_label(args), len(names))
     spawn_probe_heartbeat(probe_label(args), len(names))
     try:

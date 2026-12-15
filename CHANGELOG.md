@@ -15,6 +15,7 @@
 - 运行环境统一为 Python 3.12，应用包迁移为 `ars`，启动入口改为 `ars.main:app`。
 - 增加分支覆盖率、Ruff 复杂度与函数规模、模块大小、类型、依赖方向、Gherkin 和夜间变异测试门禁。
 - L1 executor 返工：调用方取消已进入 transport 的副作用请求时，在释放 revision lease 后发出 `outcome_unknown` audit 并原样重抛取消；明文 HTTP endpoint 默认拒绝 secret，只有管理员显式 `allow_plaintext_secrets=true` 才允许；补强 revoke 两段式回归断言；文档明确审计满载丢弃语义与公开构造器调用约定。
+- Quality Nightly mutation shard 作业不再触发 mutmut 的依赖变更全量重跑：mutmut 启动时用 `git diff --name-only <baseline commit>` 与 `git ls-files --others --exclude-standard` 收集工作树内的非 .py 文件，`on_dependency_change = "rerun"` 下任何一项都会重置结果并在本作业内重新采集全量 stats，replay 模式把 dispatch tarball 解压进工作树时 clean stage 会因 renderer 不可用而失败；现改为 replay 的 dispatch tarball 解压到仓库工作树之外（`$RUNNER_TEMP/dispatched`）且只把 `scripts/` 覆盖进仓库，shard 脚本在启动 mutmut 前把 `mutation-results/` 与 `mutation-recovery/` 登记为本 clone 的 `.git/info/exclude` 本地忽略项；探针 progress、shard 结果与补跑计划仍原样落盘并由既有 upload step 上传，mutant 覆盖、verdict 严格性、补跑轮次与 watchdog 语义全部不变。
 
 ### 新增
 - 新增 `scripts/smoke_recovery_gate.py`：用 run 6 真实证据驱动真实 collector、workflow 门禁表达式与 merge 脚本，验证部分重试失败仍进入下一轮、门禁新旧表达式差异、merge 严格性回归与预算耗尽 fail closed；证据缺失时以 UNCOVERED 退出码显式跳过，不依赖网络与 GitHub API。
