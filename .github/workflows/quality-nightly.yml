@@ -6,13 +6,22 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "full 取得完整 verdict；smoke 仅验证分片与汇总机制并故意失败"
+        description: "full 取得完整 verdict；smoke 仅验证分片与汇总机制并故意失败；replay 复用既有 run 的真实分片定义定向复现"
         required: true
         default: full
         type: choice
         options:
           - full
           - smoke
+          - replay
+      replay_run_id:
+        description: "replay 模式必填：提供 baseline 与 shard plan 的既有 run id"
+        required: false
+        type: string
+      replay_shards:
+        description: "replay 模式必填：逗号分隔的 shard index，例如 7,25,39,44,45,46,47"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -27,7 +36,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
-      shards: ${{ steps.plan.outputs.shards }}
+      shards: ${{ steps.plan.outputs.shards || steps.replay.outputs.shards }}
+      checkout_ref: ${{ steps.replay.outputs.checkout_ref }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -50,8 +60,64 @@ jobs:
           os.close(memfd)
           PY
       - run: uv sync --locked
+      - name: Restore replay baseline and shard plan
+        if: ${{ inputs.mode == 'replay' }}
+        id: replay
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPLAY_RUN_ID: ${{ inputs.replay_run_id }}
+          REPLAY_SHARDS: ${{ inputs.replay_shards }}
+        run: |
+          set -euo pipefail
+          if [ -z "${REPLAY_RUN_ID}" ] || [ -z "${REPLAY_SHARDS}" ]; then
+            echo "ERROR: replay 模式必须同时提供 replay_run_id 与 replay_shards" >&2
+            exit 1
+          fi
+          mkdir -p replay-artifacts
+          gh api "/repos/$GITHUB_REPOSITORY/actions/runs/${REPLAY_RUN_ID}/artifacts" --paginate \
+            -q '.artifacts[] | select(.expired == false) | "\(.id) \(.name)"' \
+            > replay-artifacts/index.tsv
+          baseline_id="$(awk '$2 ~ /^mutation-baseline-/ { print $1; exit }' replay-artifacts/index.tsv)"
+          plan_id="$(awk '$2 ~ /^mutation-plan-/ { print $1; exit }' replay-artifacts/index.tsv)"
+          if [ -z "$baseline_id" ] || [ -z "$plan_id" ]; then
+            echo "ERROR: run ${REPLAY_RUN_ID} 缺少未过期的 baseline 或 shard plan artifact" >&2
+            exit 1
+          fi
+          rm -rf mutants
+          mkdir -p mutants
+          gh api -H 'Accept: application/vnd.github+json' \
+            "/repos/$GITHUB_REPOSITORY/actions/artifacts/${baseline_id}/zip" \
+            > replay-artifacts/baseline.zip
+          gh api -H 'Accept: application/vnd.github+json' \
+            "/repos/$GITHUB_REPOSITORY/actions/artifacts/${plan_id}/zip" \
+            > replay-artifacts/plan.zip
+          unzip -q -o replay-artifacts/baseline.zip -d mutants
+          unzip -q -o replay-artifacts/plan.zip -d mutants
+          python - >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          from mutation_shard_common import load_plan
+
+          context = load_plan(
+              Path("mutants/mutation-plan/shards.json"),
+              Path("mutants/mutation-plan/baseline.json"),
+          )
+          shards = sorted(
+              {int(part) for part in os.environ["REPLAY_SHARDS"].split(",") if part.strip()}
+          )
+          unknown = [index for index in shards if index not in context.assignments]
+          if not shards or unknown:
+              raise SystemExit(f"ERROR: replay_shards 无效: unknown={unknown} shards={shards}")
+          print(f"shards={json.dumps(shards)}")
+          print(f"checkout_ref={context.baseline['head_sha']}")
+          PY
       - name: Generate baseline and shard plan
         id: plan
+        if: ${{ inputs.mode != 'replay' }}
         env:
           MUTATION_MODE: ${{ inputs.mode || 'full' }}
         run: |
@@ -103,6 +169,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          ref: ${{ needs.prepare.outputs.checkout_ref || github.sha }}
+      - name: Overlay dispatched probe scripts
+        if: ${{ needs.prepare.outputs.checkout_ref != '' && needs.prepare.outputs.checkout_ref != github.sha }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p .dispatched
+          gh api "/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" \
+            | tar -xz -C .dispatched --strip-components=1
+          cp -a .dispatched/scripts/. scripts/
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12.12"
@@ -143,7 +220,7 @@ jobs:
 
   collect_round_1:
     needs: [prepare, mutation]
-    if: ${{ always() && needs.prepare.result == 'success' }}
+    if: ${{ always() && needs.prepare.result == 'success' && inputs.mode != 'replay' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -697,7 +774,7 @@ jobs:
       - collect_round_3
       - mutation_retry_r3
       - mutation_split_r3
-    if: ${{ always() }}
+    if: ${{ always() && inputs.mode != 'replay' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

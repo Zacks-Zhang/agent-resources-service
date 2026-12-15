@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import resource
+import shutil
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -37,6 +42,10 @@ from mutmut.stats import status_by_exit_code
 from mutmut.utils.file_utils import change_cwd, setup_source_paths
 from mutmut.workers.isolation import ForkRunner
 
+PROBE_FORMAT_VERSION = 1
+PROBE_HEARTBEAT_SECONDS = 120.0
+PROBE_NOTICE_TITLE = "mutation-shard-probe"
+
 
 class TestCounter:
     def __init__(self) -> None:
@@ -45,6 +54,183 @@ class TestCounter:
     def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
         del nodeid, location
         self.count += 1
+
+
+def probe_resources() -> dict[str, Any]:
+    """采集区分尾部并发资源枯竭与平台事件所需的最小资源快照。"""
+    snapshot: dict[str, Any] = {}
+    try:
+        snapshot["loadavg"] = [round(value, 2) for value in os.getloadavg()]
+    except OSError:
+        snapshot["loadavg"] = None
+    try:
+        meminfo: dict[str, list[str]] = {}
+        with Path("/proc/meminfo").open(encoding="utf-8") as handle:
+            for line in handle:
+                key, _, value = line.partition(":")
+                meminfo[key] = value.split()
+        snapshot["mem_available_kb"] = int(meminfo["MemAvailable"][0])
+        snapshot["swap_free_kb"] = int(meminfo["SwapFree"][0])
+    except (OSError, KeyError, ValueError, IndexError):
+        snapshot["mem_available_kb"] = None
+        snapshot["swap_free_kb"] = None
+    try:
+        snapshot["disk_free_bytes"] = shutil.disk_usage(".").free
+    except OSError:
+        snapshot["disk_free_bytes"] = None
+    try:
+        children = resource.getrusage(resource.RUSAGE_CHILDREN)
+        snapshot["children_cpu_seconds"] = round(children.ru_utime + children.ru_stime, 3)
+        snapshot["children_max_rss_kb"] = children.ru_maxrss
+    except (OSError, ValueError):
+        snapshot["children_cpu_seconds"] = None
+        snapshot["children_max_rss_kb"] = None
+    try:
+        snapshot["process_count"] = len(os.listdir("/proc"))
+    except OSError:
+        snapshot["process_count"] = None
+    return snapshot
+
+
+class ShardProbe:
+    """失败分片可观测性探针。
+
+    逐 mutant 进度落盘到 mutation-results/probe/，并周期性重写快照与 notice annotation：
+    runner 失败时由既有 upload step 上传部分证据，runner 被平台杀死时仍可从 check-run
+    annotations 取回失败时刻的在途 mutant 与资源快照。探针只记录，不改变 mutant 覆盖。
+    """
+
+    def __init__(self, directory: Path, label: str, total: int) -> None:
+        self.label = label
+        self.total = total
+        self._lock = threading.Lock()
+        self._in_flight: dict[str, tuple[str, float]] = {}
+        self._submitted = 0
+        self._completed = 0
+        self._last_event = time.monotonic()
+        self._stop = threading.Event()
+        directory.mkdir(parents=True, exist_ok=True)
+        self._progress = directory / f"{label}-progress.jsonl"
+        self._snapshot = directory / f"{label}-snapshot.json"
+        self._final = directory / f"{label}-final.json"
+        self._progress.write_text("", encoding="utf-8")
+        self._thread = threading.Thread(
+            target=self._heartbeat_loop, name="mutation-shard-probe", daemon=True
+        )
+        self._thread.start()
+
+    def _now(self) -> str:
+        return datetime.now(UTC).isoformat()
+
+    def _append(self, record: dict[str, Any]) -> None:
+        with self._progress.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+            handle.flush()
+
+    def _record(self, reason: str) -> dict[str, Any]:
+        with self._lock:
+            in_flight = [
+                {
+                    "name": name,
+                    "started_at": started_at,
+                    "elapsed_seconds": round(time.monotonic() - started, 3),
+                }
+                for name, (started_at, started) in sorted(self._in_flight.items())
+            ]
+            submitted = self._submitted
+            completed = self._completed
+            silence = round(time.monotonic() - self._last_event, 3)
+        return {
+            "format_version": PROBE_FORMAT_VERSION,
+            "label": self.label,
+            "reason": reason,
+            "updated_at": self._now(),
+            "total": self.total,
+            "submitted": submitted,
+            "completed": completed,
+            "in_flight": in_flight,
+            "silence_seconds": silence,
+            "resources": probe_resources(),
+        }
+
+    def _write_snapshot(self, reason: str) -> dict[str, Any]:
+        record = self._record(reason)
+        temporary = self._snapshot.with_name(f"{self._snapshot.name}.tmp")
+        temporary.write_text(
+            json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, self._snapshot)
+        return record
+
+    def _notice(self, record: dict[str, Any]) -> None:
+        message = json.dumps(
+            {
+                "label": record["label"],
+                "completed": record["completed"],
+                "total": record["total"],
+                "in_flight": [item["name"] for item in record["in_flight"]],
+                "silence_seconds": record["silence_seconds"],
+                "resources": record["resources"],
+                "updated_at": record["updated_at"],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        # 单次 os.write 保持整行原子，且写 stderr 避免与 clean stage 审计行交错。
+        os.write(2, f"::notice title={PROBE_NOTICE_TITLE}::{escaped}\n".encode())
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop.wait(PROBE_HEARTBEAT_SECONDS):
+            try:
+                self._notice(self._write_snapshot("heartbeat"))
+            except Exception:
+                continue
+
+    def submitted(self, name: str) -> None:
+        with self._lock:
+            self._submitted += 1
+            self._in_flight[name] = (self._now(), time.monotonic())
+            self._last_event = time.monotonic()
+            first = self._submitted == 1
+            record = {
+                "event": "submitted",
+                "ts": self._now(),
+                "name": name,
+                "submitted": self._submitted,
+            }
+        self._append(record)
+        if first:
+            self._notice(self._write_snapshot("first-submit"))
+
+    def finished(self, name: str, exit_code: int, duration: float) -> None:
+        with self._lock:
+            self._completed += 1
+            self._in_flight.pop(name, None)
+            self._last_event = time.monotonic()
+            record = {
+                "event": "finished",
+                "ts": self._now(),
+                "name": name,
+                "exit_code": exit_code,
+                "duration_seconds": round(duration, 3),
+                "completed": self._completed,
+            }
+        self._append(record)
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=PROBE_HEARTBEAT_SECONDS)
+        reason = (
+            "completed" if self._completed == self.total and not self._in_flight else "incomplete"
+        )
+        record = self._write_snapshot(reason)
+        self._final.write_text(
+            json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        self._notice(record)
 
 
 @dataclass(frozen=True)
@@ -221,6 +407,7 @@ def execute_mutants(
     max_children: int,
     expected_clean_count: int,
     clean_suite: dict[str, Any],
+    probe: ShardProbe | None = None,
 ) -> BaseException | None:
     def verified_clean_stage(_: object, **__: object) -> int:
         clean_suite.update({"patch_hit": True, "patched_method": "ForkRunner.run_clean_tests"})
@@ -233,8 +420,26 @@ def execute_mutants(
         print_clean_audit(clean_suite)
         return 0
 
+    original_submit: Any = ForkRunner.submit
+    original_wait_for_result: Any = ForkRunner.wait_for_result
+
+    def probed_submit(self: Any, mutant_name: str, *args: Any, **kwargs: Any) -> Any:
+        if probe is not None:
+            probe.submitted(mutant_name)
+        return original_submit(self, mutant_name, *args, **kwargs)
+
+    def probed_wait_for_result(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original_wait_for_result(self, *args, **kwargs)
+        if probe is not None:
+            probe.finished(result.mutant_name, result.exit_code, result.duration)
+        return result
+
     try:
-        with patch.object(ForkRunner, "run_clean_tests", verified_clean_stage):
+        with (
+            patch.object(ForkRunner, "run_clean_tests", verified_clean_stage),
+            patch.object(ForkRunner, "submit", probed_submit),
+            patch.object(ForkRunner, "wait_for_result", probed_wait_for_result),
+        ):
             mutmut_main.cli.main(
                 args=["run", "--max-children", str(max_children), *names],
                 prog_name="mutmut",
@@ -331,6 +536,56 @@ def collect_result(run: ShardRun) -> dict[str, Any]:
     }
 
 
+def probe_label(args: argparse.Namespace) -> str:
+    label = f"shard-{args.shard_index:02d}"
+    if args.subshard_index is not None:
+        label = f"{label}-sub-{args.subshard_index:02d}"
+    if args.round is not None:
+        label = f"{label}-r{args.round}"
+    return label
+
+
+def execute_shard(
+    context: PlanContext,
+    args: argparse.Namespace,
+    names: list[str],
+    subshard_count: int | None,
+    probe: ShardProbe,
+) -> tuple[dict[str, Any], BaseException | None]:
+    started_at = datetime.now(UTC).isoformat()
+    started = time.monotonic()
+    clean_suite: dict[str, Any] = {}
+    failure = execute_mutants(
+        names,
+        args.max_children,
+        context.baseline["clean_test_count"],
+        clean_suite,
+        probe,
+    )
+    result = collect_result(
+        ShardRun(
+            context=context,
+            shard_index=args.shard_index,
+            names=names,
+            clean_suite=clean_suite,
+            started_at=started_at,
+            started=started,
+            subshard_index=args.subshard_index,
+            subshard_count=subshard_count,
+        )
+    )
+    result_name = (
+        f"shard-{args.shard_index:02d}.json"
+        if args.subshard_index is None
+        else subshard_result_name(args.shard_index, args.subshard_index)
+    )
+    results_dir = Path("mutation-results")
+    if args.round is not None:
+        results_dir = results_dir / f"round-{args.round}"
+    write_json(results_dir / result_name, result)
+    return result, failure
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--shard-index", type=int, required=True)
@@ -361,36 +616,11 @@ def main() -> int:
     except ValidationError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
-    started_at = datetime.now(UTC).isoformat()
-    started = time.monotonic()
-    clean_suite: dict[str, Any] = {}
-    failure = execute_mutants(
-        names,
-        args.max_children,
-        context.baseline["clean_test_count"],
-        clean_suite,
-    )
-    result = collect_result(
-        ShardRun(
-            context=context,
-            shard_index=args.shard_index,
-            names=names,
-            clean_suite=clean_suite,
-            started_at=started_at,
-            started=started,
-            subshard_index=args.subshard_index,
-            subshard_count=subshard_count,
-        )
-    )
-    result_name = (
-        f"shard-{args.shard_index:02d}.json"
-        if args.subshard_index is None
-        else subshard_result_name(args.shard_index, args.subshard_index)
-    )
-    results_dir = Path("mutation-results")
-    if args.round is not None:
-        results_dir = results_dir / f"round-{args.round}"
-    write_json(results_dir / result_name, result)
+    probe = ShardProbe(Path("mutation-results/probe"), probe_label(args), len(names))
+    try:
+        result, failure = execute_shard(context, args, names, subshard_count, probe)
+    finally:
+        probe.close()
     if isinstance(failure, ValidationError):
         print(f"ERROR: {failure}", file=sys.stderr)
         return 1

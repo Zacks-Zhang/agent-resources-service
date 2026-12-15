@@ -388,13 +388,25 @@ def unexpected_failure_annotations(annotations: list[dict[str, Any]]) -> list[st
     ]
 
 
+def communication_loss_shape(
+    run_step: dict[str, Any] | None, log: JobLog, lost_communication: bool
+) -> bool:
+    """平台失联签名。
+
+    runner 失联后 step 结论可能是 null，也可能仍被记为 failure。后者只有在同时出现
+    失联 annotation 与日志 HTTP 404 时才按平台失联分类，避免把真实失败误判为可重试。
+    """
+    if run_step is None or run_step.get("started_at") is None:
+        return False
+    conclusion = run_step.get("conclusion")
+    if conclusion is None:
+        return lost_communication or not log.available
+    return conclusion == "failure" and lost_communication and not log.available
+
+
 def communication_loss_evidence(unit: UnitJob, log: JobLog, lost_communication: bool) -> bool:
-    run_step = find_step(unit.job, unit.step_names[0])
-    return (
-        run_step is not None
-        and run_step.get("started_at") is not None
-        and run_step.get("conclusion") is None
-        and (lost_communication or not log.available)
+    return communication_loss_shape(
+        find_step(unit.job, unit.step_names[0]), log, lost_communication
     )
 
 
@@ -408,7 +420,9 @@ def communication_loss_reasons(
     reasons: list[str] = []
     if run_step is None or run_step.get("started_at") is None:
         reasons.append(f"{run_step_name} 未启动")
-    elif run_step.get("conclusion") is not None:
+    elif not communication_loss_shape(
+        run_step, log, has_lost_communication_annotation(annotations)
+    ):
         reasons.append(f"{run_step_name} 已结束，不能按失联分类")
     if upload_step is not None and upload_step.get("conclusion") not in PENDING_UPLOAD_CONCLUSIONS:
         reasons.append(f"{upload_step_name} 含非平台错误")
