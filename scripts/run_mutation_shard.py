@@ -7,7 +7,6 @@ import os
 import resource
 import shutil
 import sys
-import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -44,6 +43,7 @@ from mutmut.workers.isolation import ForkRunner
 
 PROBE_FORMAT_VERSION = 1
 PROBE_HEARTBEAT_SECONDS = 120.0
+PROBE_POLL_SECONDS = 5.0
 PROBE_NOTICE_TITLE = "mutation-shard-probe"
 
 
@@ -92,145 +92,209 @@ def probe_resources() -> dict[str, Any]:
     return snapshot
 
 
-class ShardProbe:
-    """失败分片可观测性探针。
+def probe_state(progress: Path, total: int) -> dict[str, Any]:
+    """从 append-only 进度文件重建在途 mutant、完成度与静默时长。"""
+    submitted = 0
+    completed = 0
+    in_flight: dict[str, str] = {}
+    last_event_at: str | None = None
+    for line in progress.read_text(encoding="utf-8").splitlines() if progress.is_file() else []:
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        last_event_at = event.get("ts", last_event_at)
+        if event.get("event") == "submitted":
+            submitted += 1
+            in_flight[event["name"]] = event["ts"]
+        elif event.get("event") == "finished":
+            completed += 1
+            in_flight.pop(event.get("name"), None)
+    now = datetime.now(UTC)
+    records: list[dict[str, Any]] = []
+    for name, started_at in sorted(in_flight.items()):
+        try:
+            started = datetime.fromisoformat(started_at)
+        except ValueError:
+            continue
+        records.append(
+            {
+                "name": name,
+                "started_at": started_at,
+                "elapsed_seconds": round((now - started).total_seconds(), 3),
+            }
+        )
+    silence = 0.0
+    if last_event_at is not None:
+        try:
+            silence = round((now - datetime.fromisoformat(last_event_at)).total_seconds(), 3)
+        except ValueError:
+            silence = 0.0
+    return {
+        "total": total,
+        "submitted": submitted,
+        "completed": completed,
+        "in_flight": records,
+        "last_event_at": last_event_at,
+        "silence_seconds": silence,
+    }
 
-    逐 mutant 进度落盘到 mutation-results/probe/，并周期性重写快照与 notice annotation：
-    runner 失败时由既有 upload step 上传部分证据，runner 被平台杀死时仍可从 check-run
-    annotations 取回失败时刻的在途 mutant 与资源快照。探针只记录，不改变 mutant 覆盖。
+
+def probe_snapshot(
+    progress: Path, snapshot: Path, label: str, total: int, reason: str
+) -> dict[str, Any]:
+    record = {
+        "format_version": PROBE_FORMAT_VERSION,
+        "label": label,
+        "reason": reason,
+        "updated_at": datetime.now(UTC).isoformat(),
+        **probe_state(progress, total),
+        "resources": probe_resources(),
+    }
+    temporary = snapshot.with_name(f"{snapshot.name}.tmp")
+    temporary.write_text(
+        json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, snapshot)
+    return record
+
+
+def probe_notice(record: dict[str, Any]) -> None:
+    message = json.dumps(
+        {
+            "label": record["label"],
+            "completed": record["completed"],
+            "total": record["total"],
+            "in_flight": [item["name"] for item in record["in_flight"]],
+            "silence_seconds": record["silence_seconds"],
+            "resources": record["resources"],
+            "updated_at": record["updated_at"],
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    # 单次 os.write 保持整行原子，且写 stderr 避免与 clean stage 审计行交错。
+    os.write(2, f"::notice title={PROBE_NOTICE_TITLE}::{escaped}\n".encode())
+
+
+def process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def probe_heartbeat_loop(label: str, total: int, parent_pid: int) -> None:
+    directory = Path("mutation-results/probe")
+    progress = directory / f"{label}-progress.jsonl"
+    snapshot = directory / f"{label}-snapshot.json"
+    ticks = max(1, int(PROBE_HEARTBEAT_SECONDS / PROBE_POLL_SECONDS))
+    while True:
+        for _ in range(ticks):
+            time.sleep(PROBE_POLL_SECONDS)
+            if not process_alive(parent_pid):
+                return
+        try:
+            probe_notice(probe_snapshot(progress, snapshot, label, total, "heartbeat"))
+        except Exception:
+            continue
+
+
+def spawn_probe_heartbeat(label: str, total: int) -> None:
+    """以双 fork 启动独立心跳进程。
+
+    心跳不能是 shard 进程的子进程：mutmut 的 ForkRunner 用 os.wait() 回收任意子进程，
+    多余子进程会让它取到未知 pid；shard 进程也必须保持单线程，否则 clean stage 与
+    ForkRunner fork 出的子进程会继承被后台线程持有的锁。
+    """
+    parent_pid = os.getpid()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setsid()
+            if os.fork() == 0:
+                probe_heartbeat_loop(label, total, parent_pid)
+        except BaseException:
+            pass
+        finally:
+            os._exit(0)
+    os.waitpid(pid, 0)
+
+
+class ShardProbe:
+    """失败分片可观测性探针（主进程单线程）。
+
+    主进程只把逐 mutant 事件追加写入 progress.jsonl；快照与 notice annotation 心跳由
+    spawn_probe_heartbeat 启动的独立进程承担。runner 失败时由既有 upload step 上传部分
+    证据，runner 被平台杀死时仍可从 check-run annotations 取回最后一次心跳。
+    探针只记录，不改变 mutant 覆盖与 verdict 语义。
     """
 
     def __init__(self, directory: Path, label: str, total: int) -> None:
         self.label = label
         self.total = total
-        self._lock = threading.Lock()
-        self._in_flight: dict[str, tuple[str, float]] = {}
         self._submitted = 0
         self._completed = 0
-        self._last_event = time.monotonic()
-        self._stop = threading.Event()
         directory.mkdir(parents=True, exist_ok=True)
         self._progress = directory / f"{label}-progress.jsonl"
         self._snapshot = directory / f"{label}-snapshot.json"
         self._final = directory / f"{label}-final.json"
         self._progress.write_text("", encoding="utf-8")
-        self._thread = threading.Thread(
-            target=self._heartbeat_loop, name="mutation-shard-probe", daemon=True
+        self._append(
+            {"event": "start", "ts": datetime.now(UTC).isoformat(), "label": label, "total": total}
         )
-        self._thread.start()
-
-    def _now(self) -> str:
-        return datetime.now(UTC).isoformat()
 
     def _append(self, record: dict[str, Any]) -> None:
         with self._progress.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
             handle.flush()
 
-    def _record(self, reason: str) -> dict[str, Any]:
-        with self._lock:
-            in_flight = [
-                {
-                    "name": name,
-                    "started_at": started_at,
-                    "elapsed_seconds": round(time.monotonic() - started, 3),
-                }
-                for name, (started_at, started) in sorted(self._in_flight.items())
-            ]
-            submitted = self._submitted
-            completed = self._completed
-            silence = round(time.monotonic() - self._last_event, 3)
-        return {
-            "format_version": PROBE_FORMAT_VERSION,
-            "label": self.label,
-            "reason": reason,
-            "updated_at": self._now(),
-            "total": self.total,
-            "submitted": submitted,
-            "completed": completed,
-            "in_flight": in_flight,
-            "silence_seconds": silence,
-            "resources": probe_resources(),
-        }
-
-    def _write_snapshot(self, reason: str) -> dict[str, Any]:
-        record = self._record(reason)
-        temporary = self._snapshot.with_name(f"{self._snapshot.name}.tmp")
-        temporary.write_text(
-            json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(temporary, self._snapshot)
-        return record
-
-    def _notice(self, record: dict[str, Any]) -> None:
-        message = json.dumps(
-            {
-                "label": record["label"],
-                "completed": record["completed"],
-                "total": record["total"],
-                "in_flight": [item["name"] for item in record["in_flight"]],
-                "silence_seconds": record["silence_seconds"],
-                "resources": record["resources"],
-                "updated_at": record["updated_at"],
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-        # 单次 os.write 保持整行原子，且写 stderr 避免与 clean stage 审计行交错。
-        os.write(2, f"::notice title={PROBE_NOTICE_TITLE}::{escaped}\n".encode())
-
-    def _heartbeat_loop(self) -> None:
-        while not self._stop.wait(PROBE_HEARTBEAT_SECONDS):
-            try:
-                self._notice(self._write_snapshot("heartbeat"))
-            except Exception:
-                continue
-
     def submitted(self, name: str) -> None:
-        with self._lock:
-            self._submitted += 1
-            self._in_flight[name] = (self._now(), time.monotonic())
-            self._last_event = time.monotonic()
-            first = self._submitted == 1
-            record = {
+        self._submitted += 1
+        self._append(
+            {
                 "event": "submitted",
-                "ts": self._now(),
+                "ts": datetime.now(UTC).isoformat(),
                 "name": name,
                 "submitted": self._submitted,
             }
-        self._append(record)
-        if first:
-            self._notice(self._write_snapshot("first-submit"))
+        )
 
     def finished(self, name: str, exit_code: int, duration: float) -> None:
-        with self._lock:
-            self._completed += 1
-            self._in_flight.pop(name, None)
-            self._last_event = time.monotonic()
-            record = {
+        self._completed += 1
+        self._append(
+            {
                 "event": "finished",
-                "ts": self._now(),
+                "ts": datetime.now(UTC).isoformat(),
                 "name": name,
                 "exit_code": exit_code,
                 "duration_seconds": round(duration, 3),
                 "completed": self._completed,
             }
-        self._append(record)
+        )
 
     def close(self) -> None:
-        self._stop.set()
-        self._thread.join(timeout=PROBE_HEARTBEAT_SECONDS)
-        reason = (
-            "completed" if self._completed == self.total and not self._in_flight else "incomplete"
+        self._append(
+            {
+                "event": "stop",
+                "ts": datetime.now(UTC).isoformat(),
+                "submitted": self._submitted,
+                "completed": self._completed,
+            }
         )
-        record = self._write_snapshot(reason)
+        record = probe_snapshot(self._progress, self._snapshot, self.label, self.total, "closed")
         self._final.write_text(
             json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        self._notice(record)
+        probe_notice(record)
 
 
 @dataclass(frozen=True)
@@ -617,6 +681,7 @@ def main() -> int:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
     probe = ShardProbe(Path("mutation-results/probe"), probe_label(args), len(names))
+    spawn_probe_heartbeat(probe_label(args), len(names))
     try:
         result, failure = execute_shard(context, args, names, subshard_count, probe)
     finally:
