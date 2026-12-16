@@ -1,0 +1,216 @@
+"""发布状态机与正交撤销建模测试。"""
+
+from __future__ import annotations
+
+from dataclasses import FrozenInstanceError, fields
+from datetime import UTC, datetime
+from typing import Any, cast
+
+import pytest
+
+from ars.domains.skill import (
+    CallerScope,
+    PublishEvidence,
+    ReleaseState,
+    RevocationFactReference,
+    SkillRelease,
+    next_states,
+)
+
+SCOPE = CallerScope(tenant_id="tenant-a", caller_id="caller-a")
+NOW = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+WATERMARK = 7
+STATE_FIELD = "state"
+COMPLETE = PublishEvidence(
+    dependencies_resolved=True,
+    scan_passed=True,
+    signature_verified=True,
+)
+
+
+def _release(state: ReleaseState = ReleaseState.DRAFT, **changes: object) -> SkillRelease:
+    base: dict[str, Any] = {
+        "caller": SCOPE,
+        "release_id": "release-1",
+        "skill_id": "skill-1",
+        "version_id": "version-1",
+        "lock_reference": "lock-1",
+        "state": state,
+        "evidence": COMPLETE,
+        "created_at": NOW,
+        "updated_at": NOW,
+    }
+    base.update(changes)
+    return SkillRelease(**base)
+
+
+class TestReleaseStateMachine:
+    def test_state_machine_follows_the_fixed_order(self) -> None:
+        assert next_states(ReleaseState.DRAFT) == (ReleaseState.RESOLVING,)
+        assert next_states(ReleaseState.RESOLVING) == (ReleaseState.SCANNING,)
+        assert next_states(ReleaseState.SCANNING) == (ReleaseState.VERIFIED,)
+        assert next_states(ReleaseState.VERIFIED) == (ReleaseState.PUBLISHED,)
+        assert next_states(ReleaseState.PUBLISHED) == (ReleaseState.DEPRECATED,)
+        assert next_states(ReleaseState.DEPRECATED) == ()
+
+    def test_every_node_is_reachable_in_order(self) -> None:
+        state = ReleaseState.DRAFT
+        visited = [state]
+        while next_states(state):
+            state = next_states(state)[0]
+            visited.append(state)
+
+        assert visited == [
+            ReleaseState.DRAFT,
+            ReleaseState.RESOLVING,
+            ReleaseState.SCANNING,
+            ReleaseState.VERIFIED,
+            ReleaseState.PUBLISHED,
+            ReleaseState.DEPRECATED,
+        ]
+
+    def test_next_states_rejects_non_state(self) -> None:
+        with pytest.raises(TypeError):
+            next_states(cast(Any, "draft"))
+
+    def test_each_node_can_advance_to_its_successor(self) -> None:
+        for state in ReleaseState:
+            release = _release(state)
+            for target in next_states(state):
+                assert release.can_advance_to(target)
+
+    def test_skipping_a_node_is_rejected(self) -> None:
+        release = _release(ReleaseState.DRAFT)
+
+        assert not release.can_advance_to(ReleaseState.SCANNING)
+        assert not release.can_advance_to(ReleaseState.PUBLISHED)
+
+    def test_deprecated_is_terminal(self) -> None:
+        release = _release(ReleaseState.DEPRECATED)
+
+        assert not release.can_advance_to(ReleaseState.DRAFT)
+        assert not release.can_advance_to(ReleaseState.PUBLISHED)
+
+    @pytest.mark.parametrize(
+        "evidence",
+        [
+            PublishEvidence(dependencies_resolved=False, scan_passed=True, signature_verified=True),
+            PublishEvidence(dependencies_resolved=True, scan_passed=False, signature_verified=True),
+            PublishEvidence(dependencies_resolved=True, scan_passed=True, signature_verified=False),
+            PublishEvidence(
+                dependencies_resolved=False, scan_passed=False, signature_verified=False
+            ),
+        ],
+    )
+    def test_verified_requires_complete_evidence(self, evidence: PublishEvidence) -> None:
+        release = _release(ReleaseState.SCANNING, evidence=evidence)
+
+        assert not release.can_advance_to(ReleaseState.VERIFIED)
+
+    def test_incomplete_evidence_names_the_missing_facts(self) -> None:
+        evidence = PublishEvidence(
+            dependencies_resolved=False, scan_passed=True, signature_verified=False
+        )
+
+        assert evidence.missing() == ("dependencies_resolved", "signature_verified")
+        assert evidence.complete is False
+
+    def test_missing_scan_evidence_is_named(self) -> None:
+        evidence = PublishEvidence(
+            dependencies_resolved=True, scan_passed=False, signature_verified=True
+        )
+
+        assert evidence.missing() == ("scan_passed",)
+
+    def test_complete_evidence_reports_no_missing_facts(self) -> None:
+        assert COMPLETE.missing() == ()
+        assert COMPLETE.complete is True
+
+    def test_evidence_rejects_non_boolean_values(self) -> None:
+        with pytest.raises(TypeError):
+            PublishEvidence(
+                dependencies_resolved=cast(Any, "yes"),
+                scan_passed=True,
+                signature_verified=True,
+            )
+
+
+class TestSkillRelease:
+    def test_release_pins_both_the_root_version_and_the_lock(self) -> None:
+        release = _release()
+
+        assert release.version_id == "version-1"
+        assert release.lock_reference == "lock-1"
+        assert release.key == ("tenant-a", "release-1")
+
+    def test_release_without_lock_reference_is_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            _release(lock_reference="")
+
+    def test_release_is_immutable(self) -> None:
+        release = _release()
+
+        with pytest.raises(FrozenInstanceError):
+            setattr(release, STATE_FIELD, ReleaseState.PUBLISHED)
+
+    def test_release_to_mapping_exposes_contract_fields(self) -> None:
+        payload = _release().to_mapping()
+
+        assert payload["state"] == "draft"
+        assert payload["lock_reference"] == "lock-1"
+        assert payload["published_at"] is None
+
+    def test_release_rejects_invalid_timestamps(self) -> None:
+        with pytest.raises(ValueError):
+            _release(created_at=datetime(2026, 12, 16, 12, 0))
+
+    def test_release_accepts_published_and_deprecated_timestamps(self) -> None:
+        release = _release(ReleaseState.PUBLISHED, published_at=NOW, deprecated_at=NOW)
+
+        assert release.published_at == NOW
+        assert release.deprecated_at == NOW
+
+    def test_release_rejects_a_malformed_revocation_reference(self) -> None:
+        with pytest.raises(TypeError):
+            _release(revocation_reference="index-1")  # type: ignore[arg-type]
+
+
+class TestOrthogonalRevocation:
+    def test_no_release_or_version_field_carries_a_revoked_status(self) -> None:
+        release_fields = {item.name for item in fields(SkillRelease)}
+        reference_fields = {item.name for item in fields(RevocationFactReference)}
+
+        assert not {name for name in release_fields if "revoked" in name}
+        assert not {name for name in reference_fields if "revoked" in name}
+
+    def test_revocation_reference_carries_only_an_index_pointer(self) -> None:
+        reference = RevocationFactReference(
+            index_ref=f"skill-revocation-index:{WATERMARK}",
+            index_digest="sha256:" + "a" * 64,
+            watermark=WATERMARK,
+        )
+
+        assert reference.index_ref == f"skill-revocation-index:{WATERMARK}"
+        assert reference.watermark == WATERMARK
+        assert not hasattr(reference, "revoked")
+
+    def test_revocation_reference_validates_its_parts(self) -> None:
+        with pytest.raises(ValueError):
+            RevocationFactReference(index_ref="", index_digest="sha256:" + "a" * 64, watermark=1)
+        with pytest.raises(ValueError):
+            RevocationFactReference(index_ref="index", index_digest="not-a-digest", watermark=1)
+        with pytest.raises(ValueError):
+            RevocationFactReference(
+                index_ref="index", index_digest="sha256:" + "a" * 64, watermark=0
+            )
+
+    def test_release_can_point_at_the_revocation_fact_index(self) -> None:
+        reference = RevocationFactReference(
+            index_ref="skill-revocation-index:3",
+            index_digest="sha256:" + "b" * 64,
+            watermark=3,
+        )
+
+        release = _release(revocation_reference=reference)
+
+        assert release.revocation_reference is reference

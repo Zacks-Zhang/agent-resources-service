@@ -1,0 +1,1914 @@
+openapi: 3.1.0
+info:
+  title: ARS Skill API v1
+  version: 1.0.0
+  description: "Skill 域的北向管理 API。Skill 是 caller 内的不可变制品集合：一次发布同时固定 root `SkillVersion` 与 `SkillLock` 引用，发布状态机固定为\n`draft -> resolving -> scanning -> verified -> published -> deprecated`，任何节点未通过验证都不能进入 `verified`。\n\n本契约归 D01 独占，其中依赖闭包、lock、bundle 与安装相关端点由下游依赖层实现，实现方不得修改本契约。ARS 只校验、存储与分发制品：不执行 Skill 自带脚本、包 lifecycle hook 或安装脚本；`allowed-tools` 仍是实验字段，不构成安全授权，最终权限由 caller 策略决定。\n\n所有端点按 (tenant_id, caller_id) 的 CallerScope/RLS 读取，跨 caller 访问与资源不存在返回相同的不可区分结果。"
+servers:
+  - url: /
+security:
+  - callerScope: []
+paths:
+  /api/v1/callers/{caller_id}/skills:
+    post:
+      tags:
+        - skill
+      operationId: create_skill
+      summary: "创建 Skill 根实体（需要 skill:admin）"
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillCreateIn"
+      responses:
+        201:
+          $ref: "#/components/responses/SkillCreated"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+    get:
+      tags:
+        - skill
+      operationId: list_skills
+      summary: 列出 caller 可见的 Skill
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/PageToken"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillList"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skills/{skill_id}:
+    get:
+      tags:
+        - skill
+      operationId: read_skill
+      summary: 读取 Skill 根实体
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+      responses:
+        200:
+          $ref: "#/components/responses/Skill"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skills/{skill_id}/versions:
+    post:
+      tags:
+        - skill
+      operationId: create_skill_version
+      summary: 登记不可变 Skill 版本
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: 版本一经写入即不可变：content digest 相同的重复提交按幂等重放处理，digest 不同则以 409 拒绝。ARS 在域内只做校验与存储，不执行制品内脚本。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillVersionCreateIn"
+      responses:
+        201:
+          $ref: "#/components/responses/SkillVersionCreated"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+    get:
+      tags:
+        - skill
+      operationId: list_skill_versions
+      summary: 列出 Skill 的不可变版本
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/PageToken"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillVersionList"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skills/{skill_id}/versions/{version_id}:
+    get:
+      tags:
+        - skill
+      operationId: read_skill_version
+      summary: 读取不可变 Skill 版本
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/VersionId"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillVersion"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skills/{skill_id}/versions/{version_id}/manifest:
+    get:
+      tags:
+        - skill
+      operationId: read_skill_manifest
+      summary: 读取版本的 manifest
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/VersionId"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillManifest"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skills/{skill_id}/versions/{version_id}/instructions:
+    get:
+      tags:
+        - skill
+      operationId: read_skill_instructions
+      summary: 读取版本的渐进披露入口指令
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/VersionId"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillInstructions"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skills/{skill_id}/versions/{version_id}/files/{path}:
+    get:
+      tags:
+        - skill
+      operationId: read_skill_file
+      summary: 按需读取版本内单个文件
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/VersionId"
+        - $ref: "#/components/parameters/FilePath"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillFile"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skills/{skill_id}/versions/{version_id}/scans:
+    post:
+      tags:
+        - skill
+      operationId: scan_skill_version
+      summary: 扫描根制品并记录扫描结论
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/VersionId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: 扫描只读取字节与元数据，绝不解包到磁盘、绝不执行制品内脚本或 hook。扫描必须防护 zip slip、符号链接逃逸、重复路径、超大解压比、非法 UTF-8、隐藏可执行文件与恶意 frontmatter，并限制文件数、单文件大小、总大小与闭包节点数。
+      responses:
+        201:
+          $ref: "#/components/responses/SkillScanCreated"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+    get:
+      tags:
+        - skill
+      operationId: list_skill_scans
+      summary: 列出版本的扫描记录
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/VersionId"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/PageToken"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillScanList"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skills/{skill_id}/releases:
+    post:
+      tags:
+        - skill
+      operationId: create_skill_release
+      summary: 发布 Skill（同时固定 root SkillVersion 与 SkillLock 引用）
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: "发布必须同时固定 root `SkillVersion` 与 `SkillLock` 引用，不能只固定根版本而在安装时重新解析。进入 `verified` 需要依赖闭包已解析、根制品扫描通过与发布证据完整三项同时成立；任一节点未通过验证都不能进入 `verified`。\n\n发布状态机固定为 `draft -> resolving -> scanning -> verified -> published -> deprecated`。撤销不是发布的状态字段：\"已撤销\" 只由独立撤销事实派生，本契约不暴露发布对象的 revoked 布尔值。"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillReleaseCreateIn"
+      responses:
+        201:
+          $ref: "#/components/responses/SkillReleaseCreated"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+    get:
+      tags:
+        - skill
+      operationId: list_skill_releases
+      summary: 列出 Skill 的发布
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/PageToken"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillReleaseList"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skills/{skill_id}/releases/{release_id}:
+    get:
+      tags:
+        - skill
+      operationId: read_skill_release
+      summary: 读取发布
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/ReleaseId"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillRelease"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      tags:
+        - skill
+      operationId: delete_skill_release
+      summary: 删除发布（先阻止新 resolve，再异步清理无引用对象）
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/ReleaseId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: 删除先阻断新 resolve，再异步清理无引用对象；被任何 retained lock 引用的制品不得因删除而清理。删除不抹除历史不可变记录。
+      responses:
+        202:
+          $ref: "#/components/responses/SkillReleaseDeleted"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skills/{skill_id}:deprecate:
+    post:
+      tags:
+        - skill
+      operationId: deprecate_skill
+      summary: "废弃 Skill（需要 skill:admin）"
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillDeprecateIn"
+      responses:
+        200:
+          $ref: "#/components/responses/Skill"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skill-sources:
+    post:
+      tags:
+        - skill
+      operationId: create_skill_source
+      summary: "登记 caller 级 Skill 来源（需要 skill:admin）"
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillSourceCreateIn"
+      responses:
+        201:
+          $ref: "#/components/responses/SkillSourceCreated"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+    get:
+      tags:
+        - skill
+      operationId: list_skill_sources
+      summary: 列出 caller 级来源
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/PageToken"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillSourceList"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skill-sources/{source_id}:
+    get:
+      tags:
+        - skill
+      operationId: read_skill_source
+      summary: 读取来源
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SourceId"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillSource"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+    patch:
+      tags:
+        - skill
+      operationId: update_skill_source
+      summary: 更新来源（每次变更产生新 revision）
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SourceId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillSourceUpdateIn"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillSource"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skill-sources/{source_id}/sync:
+    post:
+      tags:
+        - skill
+      operationId: sync_skill_source
+      summary: 同步来源中的 Skill 版本
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SourceId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: 同步按来源独立限流与熔断；单个来源的解析失败不影响其它 Skill 或其它来源。来源缺少不可变上游版本引用时必须显式拒绝，不得以下载时间伪装内容版本。
+      responses:
+        202:
+          $ref: "#/components/responses/SkillSyncAccepted"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        429:
+          $ref: "#/components/responses/RateLimited"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skills:resolve:
+    post:
+      tags:
+        - skill
+      operationId: resolve_skills
+      summary: 按任务描述、agent scope、能力与版本约束解析候选发布
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: "返回经策略过滤的候选、匹配依据，以及每个候选 release 的 `lock_id`、`closure_digest` 与完整节点/边闭包描述。候选数量与闭包大小有服务端上限，超限拒绝而非截断闭包。制品字节经 bundle 或 artifact API 获取，不把全部 Skill 文本或依赖包塞进模型上下文。"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillResolveIn"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillResolveResult"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skills/{skill_id}/versions/{version_id}/dependency-lock:resolve:
+    post:
+      tags:
+        - skill
+      operationId: resolve_dependency_lock
+      summary: 解析并锁定版本的依赖闭包
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SkillId"
+        - $ref: "#/components/parameters/VersionId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: "解析按规范化坐标排序进行：diamond 依赖必须收敛到同一精确版本，同一 `kind + namespace + name` 的版本约束无交集时冲突失败，循环依赖返回完整路径并失败，不静默选高版本或截断子树。只能取得 mutable tag、`latest` 或下载时 digest 而无法建立上游不可变引用的节点不得锁定。\n\n本端点由下游依赖层实现；契约归 D01 独占，实现方不得修改。"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillLock"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        429:
+          $ref: "#/components/responses/RateLimited"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skill-locks/{lock_id}:
+    get:
+      tags:
+        - skill
+      operationId: read_skill_lock
+      summary: 读取依赖锁及其闭包
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/LockId"
+      description: verified lock 不可变。重复读取或分发该 lock 永远得到相同 digest 闭包；只有显式重新锁定才生成新 lock。
+      responses:
+        200:
+          $ref: "#/components/responses/SkillLock"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skill-locks/{lock_id}/bundles:
+    post:
+      tags:
+        - skill
+      operationId: create_skill_bundle
+      summary: 为已验证的闭包生成 bundle manifest
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/LockId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: "只针对 verified、未撤销且来源/信任根仍被允许的闭包生成。manifest 含 `lock_id`、`closure_digest`、artifact digests、target runtime、安装顺序与 ARS 签名。静态扫描不能证明不存在隐蔽联网代码，最终防线是执行环境。"
+      responses:
+        201:
+          $ref: "#/components/responses/SkillBundle"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skill-locks/{lock_id}/artifacts/{node_id}:
+    get:
+      tags:
+        - skill
+      operationId: read_skill_lock_artifact
+      summary: 下载闭包内单个制品
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/LockId"
+        - $ref: "#/components/parameters/NodeId"
+      description: 下载时再次做 caller 授权、source/artifact 撤销检查与 digest 校验。
+      responses:
+        200:
+          $ref: "#/components/responses/SkillArtifact"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skill-installations:authorize:
+    post:
+      tags:
+        - skill
+      operationId: authorize_skill_installation
+      summary: 申请一次性安装许可（install grant）
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: grant 只授权安装，实际 active 事实仍在沙箱。grant 短期且一次性；撤销后即使旧 bundle 已下载也不能新激活。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillInstallationAuthorizeIn"
+      responses:
+        201:
+          $ref: "#/components/responses/SkillInstallation"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skill-installations/{installation_id}:activate:
+    post:
+      tags:
+        - skill
+      operationId: activate_skill_installation
+      summary: 激活安装（安装授权的线性化点）
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/InstallationId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: 激活前必须重新检查 grant、完整闭包与最新 source/artifact 撤销状态；不可达或许可失效时新安装 fail-closed。activate 是新安装授权的线性化点，之后发生的撤销按已授权/已运行实例处理。
+      responses:
+        200:
+          $ref: "#/components/responses/SkillInstallation"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+components:
+  securitySchemes:
+    callerScope:
+      type: apiKey
+      in: header
+      name: X-ARS-Caller-Scope
+      description: "v1.<b64url(payload)>.<b64url(hmac_sha256)>；payload 为\n{\"tenant_id\",\"caller_id\",\"scopes\":[...],\"exp\"}。所有端点需要 skill:caller，\n创建 Skill、发布、废弃、来源管理与依赖源增删改另需 skill:admin。\n路径 caller_id 必须等于令牌 caller_id。"
+  parameters:
+    CallerId:
+      name: caller_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Identifier"
+    SkillId:
+      name: skill_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Identifier"
+    VersionId:
+      name: version_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Identifier"
+    ReleaseId:
+      name: release_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Identifier"
+    SourceId:
+      name: source_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Identifier"
+    LockId:
+      name: lock_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Identifier"
+    NodeId:
+      name: node_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Identifier"
+    InstallationId:
+      name: installation_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Identifier"
+    FilePath:
+      name: path
+      in: path
+      required: true
+      description: 版本内相对路径；禁止父目录跳转。
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 1024
+        pattern: "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9._:-]{1,255}$"
+    PageSize:
+      name: page_size
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+    PageToken:
+      name: page_token
+      in: query
+      required: false
+      schema:
+        type: string
+        maxLength: 512
+  schemas:
+    Identifier:
+      type: string
+      pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+    Digest:
+      type: string
+      pattern: "^sha256:[0-9a-f]{64}$"
+    DateTime:
+      type: string
+      format: date-time
+      description: RFC3339，必须带时区；服务端统一输出 UTC。
+    SkillVisibility:
+      type: string
+      enum:
+        - private
+        - tenant
+        - public
+    SkillFileRole:
+      type: string
+      enum:
+        - instructions
+        - script
+        - reference
+        - asset
+        - other
+    ReleaseState:
+      type: string
+      enum:
+        - draft
+        - resolving
+        - scanning
+        - verified
+        - published
+        - deprecated
+      description: 发布状态机的节点；顺序即推进顺序。
+    ScanVerdict:
+      type: string
+      enum:
+        - passed
+        - failed
+        - rejected
+    ScanFindingCode:
+      type: string
+      enum:
+        - zip_slip
+        - symlink_escape
+        - duplicate_path
+        - expansion_ratio
+        - invalid_utf8
+        - hidden_executable
+        - malicious_frontmatter
+        - too_many_files
+        - file_too_large
+        - total_too_large
+        - too_many_closure_nodes
+        - entrypoint_missing
+        - frontmatter_missing
+    DependencyKind:
+      type: string
+      enum:
+        - skill
+        - runtime-package
+        - runtime-image
+    Skill:
+      type: object
+      required:
+        - skill_id
+        - name
+        - visibility
+        - tags
+        - created_at
+      additionalProperties: false
+      properties:
+        skill_id:
+          $ref: "#/components/schemas/Identifier"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        visibility:
+          $ref: "#/components/schemas/SkillVisibility"
+        tags:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        created_at:
+          $ref: "#/components/schemas/DateTime"
+    SkillCreateIn:
+      type: object
+      required:
+        - name
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        visibility:
+          $ref: "#/components/schemas/SkillVisibility"
+        tags:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+    SkillFile:
+      type: object
+      required:
+        - path
+        - content_digest
+        - size_bytes
+        - role
+      additionalProperties: false
+      properties:
+        path:
+          type: string
+          minLength: 1
+          maxLength: 1024
+        content_digest:
+          $ref: "#/components/schemas/Digest"
+        size_bytes:
+          type: integer
+          minimum: 0
+        role:
+          $ref: "#/components/schemas/SkillFileRole"
+    SkillVersion:
+      type: object
+      required:
+        - version_id
+        - skill_id
+        - format_version
+        - manifest
+        - entrypoint
+        - content_digest
+        - source_revision
+        - scan_status
+        - files
+        - created_at
+      additionalProperties: false
+      properties:
+        version_id:
+          $ref: "#/components/schemas/Identifier"
+        skill_id:
+          $ref: "#/components/schemas/Identifier"
+        format_version:
+          $ref: "#/components/schemas/Identifier"
+        manifest:
+          type: object
+        entrypoint:
+          type: string
+          minLength: 1
+        content_digest:
+          $ref: "#/components/schemas/Digest"
+        source_revision:
+          type: string
+          minLength: 1
+          description: 上游不可变 revision；不得用下载时间伪装内容版本。
+        scan_status:
+          $ref: "#/components/schemas/ScanVerdict"
+        source_id:
+          type:
+            - string
+            - null
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillFile"
+        created_at:
+          $ref: "#/components/schemas/DateTime"
+    SkillVersionCreateIn:
+      type: object
+      required:
+        - format_version
+        - manifest
+        - entrypoint
+        - content_digest
+        - source_revision
+      additionalProperties: false
+      properties:
+        format_version:
+          $ref: "#/components/schemas/Identifier"
+        manifest:
+          type: object
+        entrypoint:
+          type: string
+          minLength: 1
+        content_digest:
+          $ref: "#/components/schemas/Digest"
+        source_revision:
+          type: string
+          minLength: 1
+        source_id:
+          type:
+            - string
+            - null
+        scan_status:
+          $ref: "#/components/schemas/ScanVerdict"
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillFile"
+    SkillManifest:
+      type: object
+      required:
+        - version_id
+        - manifest
+      additionalProperties: false
+      properties:
+        version_id:
+          $ref: "#/components/schemas/Identifier"
+        manifest:
+          type: object
+    SkillInstructions:
+      type: object
+      required:
+        - version_id
+        - entrypoint
+        - content_digest
+      additionalProperties: false
+      properties:
+        version_id:
+          $ref: "#/components/schemas/Identifier"
+        entrypoint:
+          type: string
+          minLength: 1
+        content_digest:
+          $ref: "#/components/schemas/Digest"
+    ScanFinding:
+      type: object
+      required:
+        - code
+      additionalProperties: false
+      properties:
+        code:
+          $ref: "#/components/schemas/ScanFindingCode"
+        path:
+          type:
+            - string
+            - null
+          maxLength: 1024
+        detail:
+          type: string
+          maxLength: 512
+    SkillScan:
+      type: object
+      required:
+        - scan_id
+        - version_id
+        - content_digest
+        - verdict
+        - findings
+        - scanner_version
+        - scanned_at
+      additionalProperties: false
+      properties:
+        scan_id:
+          $ref: "#/components/schemas/Identifier"
+        version_id:
+          $ref: "#/components/schemas/Identifier"
+        content_digest:
+          $ref: "#/components/schemas/Digest"
+        verdict:
+          $ref: "#/components/schemas/ScanVerdict"
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScanFinding"
+        scanner_version:
+          type: string
+          minLength: 1
+        scanned_at:
+          $ref: "#/components/schemas/DateTime"
+    PublishEvidence:
+      type: object
+      required:
+        - dependencies_resolved
+        - scan_passed
+        - signature_verified
+      additionalProperties: false
+      description: 进入 verified 所需的三项验证证据；缺一不可。
+      properties:
+        dependencies_resolved:
+          type: boolean
+        scan_passed:
+          type: boolean
+        signature_verified:
+          type: boolean
+    SkillRelease:
+      type: object
+      required:
+        - release_id
+        - skill_id
+        - version_id
+        - lock_reference
+        - state
+        - evidence
+        - created_at
+        - updated_at
+      additionalProperties: false
+      description: "发布同时固定 root `SkillVersion` 与 `SkillLock` 引用。撤销不是发布的状态字段：\"已撤销\" 只由独立撤销事实派生，本对象不携带 revoked 布尔值。"
+      properties:
+        release_id:
+          $ref: "#/components/schemas/Identifier"
+        skill_id:
+          $ref: "#/components/schemas/Identifier"
+        version_id:
+          $ref: "#/components/schemas/Identifier"
+        lock_reference:
+          type: string
+          minLength: 1
+          description: 对已验证 SkillLock 的引用；安装时不得重新解析。
+        state:
+          $ref: "#/components/schemas/ReleaseState"
+        evidence:
+          $ref: "#/components/schemas/PublishEvidence"
+        created_at:
+          $ref: "#/components/schemas/DateTime"
+        updated_at:
+          $ref: "#/components/schemas/DateTime"
+        published_at:
+          type:
+            - string
+            - null
+          format: date-time
+        deprecated_at:
+          type:
+            - string
+            - null
+          format: date-time
+    SkillReleaseCreateIn:
+      type: object
+      required:
+        - version_id
+        - lock_reference
+      additionalProperties: false
+      properties:
+        version_id:
+          $ref: "#/components/schemas/Identifier"
+        lock_reference:
+          type: string
+          minLength: 1
+        evidence:
+          $ref: "#/components/schemas/PublishEvidence"
+    SkillDeprecateIn:
+      type: object
+      required:
+        - reason
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 512
+    SkillSource:
+      type: object
+      required:
+        - source_id
+        - kind
+        - namespace
+        - allowlist
+        - enabled
+        - revision
+        - created_at
+      additionalProperties: false
+      properties:
+        source_id:
+          $ref: "#/components/schemas/Identifier"
+        kind:
+          $ref: "#/components/schemas/Identifier"
+        namespace:
+          type: string
+          minLength: 1
+        allowlist:
+          type: array
+          items:
+            type: string
+            minLength: 1
+        enabled:
+          type: boolean
+          description: 禁用只阻止新解析与同步；已发布版本不受影响。
+        revision:
+          type: integer
+          minimum: 1
+        created_at:
+          $ref: "#/components/schemas/DateTime"
+    SkillSourceCreateIn:
+      type: object
+      required:
+        - kind
+        - namespace
+      additionalProperties: false
+      properties:
+        kind:
+          $ref: "#/components/schemas/Identifier"
+        namespace:
+          type: string
+          minLength: 1
+        allowlist:
+          type: array
+          items:
+            type: string
+            minLength: 1
+    SkillSourceUpdateIn:
+      type: object
+      additionalProperties: false
+      properties:
+        namespace:
+          type: string
+          minLength: 1
+        allowlist:
+          type: array
+          items:
+            type: string
+            minLength: 1
+        enabled:
+          type: boolean
+    SkillResolveIn:
+      type: object
+      required:
+        - task_description
+      additionalProperties: false
+      properties:
+        task_description:
+          type: string
+          minLength: 1
+          maxLength: 8192
+        agent_scope:
+          type:
+            - string
+            - null
+          maxLength: 256
+        required_capabilities:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
+        version_constraints:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
+    SkillResolveCandidate:
+      type: object
+      required:
+        - release_id
+        - skill_id
+        - version_id
+        - lock_id
+        - closure_digest
+        - match_reasons
+      additionalProperties: false
+      properties:
+        release_id:
+          $ref: "#/components/schemas/Identifier"
+        skill_id:
+          $ref: "#/components/schemas/Identifier"
+        version_id:
+          $ref: "#/components/schemas/Identifier"
+        lock_id:
+          $ref: "#/components/schemas/Identifier"
+        closure_digest:
+          $ref: "#/components/schemas/Digest"
+        match_reasons:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
+    SkillResolveResult:
+      type: object
+      required:
+        - candidates
+      additionalProperties: false
+      properties:
+        candidates:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillResolveCandidate"
+    SkillLockNode:
+      type: object
+      required:
+        - node_id
+        - kind
+        - namespace
+        - name
+        - version
+        - artifact_digest
+      additionalProperties: false
+      properties:
+        node_id:
+          $ref: "#/components/schemas/Identifier"
+        kind:
+          $ref: "#/components/schemas/DependencyKind"
+        namespace:
+          type: string
+          minLength: 1
+        name:
+          type: string
+          minLength: 1
+        version:
+          type: string
+          minLength: 1
+        artifact_digest:
+          $ref: "#/components/schemas/Digest"
+        source_id:
+          type:
+            - string
+            - null
+        source_revision:
+          type:
+            - string
+            - null
+    SkillLockEdge:
+      type: object
+      required:
+        - from_node_id
+        - to_node_id
+      additionalProperties: false
+      properties:
+        from_node_id:
+          $ref: "#/components/schemas/Identifier"
+        to_node_id:
+          $ref: "#/components/schemas/Identifier"
+    SkillLock:
+      type: object
+      required:
+        - lock_id
+        - version_id
+        - closure_digest
+        - state
+        - nodes
+        - edges
+      additionalProperties: false
+      properties:
+        lock_id:
+          $ref: "#/components/schemas/Identifier"
+        version_id:
+          $ref: "#/components/schemas/Identifier"
+        resolver_version:
+          type: string
+          minLength: 1
+        source_policy_revision:
+          type: integer
+          minimum: 1
+        closure_digest:
+          $ref: "#/components/schemas/Digest"
+        state:
+          type: string
+          enum:
+            - draft
+            - verified
+            - failed
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillLockNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillLockEdge"
+    SkillBundle:
+      type: object
+      required:
+        - lock_id
+        - closure_digest
+        - artifact_digests
+        - install_order
+      additionalProperties: false
+      properties:
+        lock_id:
+          $ref: "#/components/schemas/Identifier"
+        closure_digest:
+          $ref: "#/components/schemas/Digest"
+        artifact_digests:
+          type: array
+          items:
+            $ref: "#/components/schemas/Digest"
+        target_runtime:
+          type: object
+        install_order:
+          type: array
+          items:
+            $ref: "#/components/schemas/Identifier"
+        signature:
+          type: string
+          minLength: 1
+    SkillArtifact:
+      type: object
+      required:
+        - node_id
+        - content_digest
+      additionalProperties: false
+      properties:
+        node_id:
+          $ref: "#/components/schemas/Identifier"
+        content_digest:
+          $ref: "#/components/schemas/Digest"
+        size_bytes:
+          type: integer
+          minimum: 0
+    SkillInstallationAuthorizeIn:
+      type: object
+      required:
+        - lock_id
+        - bundle_digest
+        - sandbox_id
+      additionalProperties: false
+      properties:
+        lock_id:
+          $ref: "#/components/schemas/Identifier"
+        bundle_digest:
+          $ref: "#/components/schemas/Digest"
+        sandbox_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+    SkillInstallation:
+      type: object
+      required:
+        - installation_id
+        - lock_id
+        - state
+      additionalProperties: false
+      properties:
+        installation_id:
+          $ref: "#/components/schemas/Identifier"
+        lock_id:
+          $ref: "#/components/schemas/Identifier"
+        bundle_digest:
+          $ref: "#/components/schemas/Digest"
+        sandbox_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        state:
+          type: string
+          enum:
+            - authorized
+            - activated
+            - expired
+        expires_at:
+          type:
+            - string
+            - null
+          format: date-time
+    Task:
+      type: object
+      description: 异步任务（contracts/common/task.schema.json）
+      required:
+        - task_id
+        - tenant_id
+        - caller_id
+        - domain
+        - operation
+        - status
+        - request_hash
+        - task_owner_identity_digest
+        - authz_context_hash
+        - attempt
+        - created_at
+        - updated_at
+        - deadline_at
+      additionalProperties: false
+      properties:
+        task_id:
+          type: string
+        tenant_id:
+          type: string
+        caller_id:
+          type: string
+        domain:
+          type: string
+          enum:
+            - skill
+        operation:
+          type: string
+        status:
+          type: string
+        request_hash:
+          $ref: "#/components/schemas/Digest"
+        task_owner_identity_digest:
+          $ref: "#/components/schemas/Digest"
+        authz_context_hash:
+          $ref: "#/components/schemas/Digest"
+        attempt:
+          type: integer
+          minimum: 0
+        created_at:
+          $ref: "#/components/schemas/DateTime"
+        updated_at:
+          $ref: "#/components/schemas/DateTime"
+        deadline_at:
+          $ref: "#/components/schemas/DateTime"
+        result_ref:
+          type:
+            - string
+            - null
+        error:
+          type:
+            - object
+            - null
+          description: RFC 9457 problem details
+    Problem:
+      type: object
+      description: RFC 9457 problem details（contracts/common/problem-details.schema.json）
+      required:
+        - type
+        - title
+        - status
+        - code
+        - request_id
+        - retryable
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 100
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri
+        code:
+          type: string
+        request_id:
+          type: string
+        retryable:
+          type: boolean
+        retry_after_ms:
+          type: integer
+          minimum: 0
+        details:
+          type: array
+          items:
+            type: object
+            required:
+              - code
+              - message
+            additionalProperties: false
+            properties:
+              field:
+                type: string
+              code:
+                type: string
+              message:
+                type: string
+        extensions:
+          type: object
+          description: 反向域名扩展键（如 com.omniagent.ars/skill）
+          propertyNames:
+            pattern: "^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?:/[A-Za-z0-9][A-Za-z0-9._/-]*)?$"
+    SkillList:
+      type: object
+      required:
+        - items
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Skill"
+        next_page_token:
+          type:
+            - string
+            - null
+          maxLength: 512
+    SkillVersionList:
+      type: object
+      required:
+        - items
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillVersion"
+        next_page_token:
+          type:
+            - string
+            - null
+          maxLength: 512
+    SkillScanList:
+      type: object
+      required:
+        - items
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillScan"
+        next_page_token:
+          type:
+            - string
+            - null
+          maxLength: 512
+    SkillReleaseList:
+      type: object
+      required:
+        - items
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillRelease"
+        next_page_token:
+          type:
+            - string
+            - null
+          maxLength: 512
+    SkillSourceList:
+      type: object
+      required:
+        - items
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillSource"
+        next_page_token:
+          type:
+            - string
+            - null
+          maxLength: 512
+  responses:
+    SkillCreated:
+      description: Skill 已创建
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Skill"
+    Skill:
+      description: Skill 视图
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Skill"
+    SkillList:
+      description: Skill 列表
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillList"
+    SkillVersionCreated:
+      description: 不可变版本已登记
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillVersion"
+    SkillVersion:
+      description: 不可变版本视图
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillVersion"
+    SkillVersionList:
+      description: 不可变版本列表
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillVersionList"
+    SkillManifest:
+      description: 版本 manifest
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillManifest"
+    SkillInstructions:
+      description: 版本渐进披露入口指令
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillInstructions"
+    SkillFile:
+      description: 版本内单个文件的元数据
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillFile"
+    SkillScanCreated:
+      description: 扫描已记录
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillScan"
+    SkillScanList:
+      description: 扫描记录列表
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillScanList"
+    SkillReleaseCreated:
+      description: 发布已创建
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillRelease"
+    SkillRelease:
+      description: 发布视图
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillRelease"
+    SkillReleaseList:
+      description: 发布列表
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillReleaseList"
+    SkillReleaseDeleted:
+      description: 删除已受理；先阻断新 resolve，再异步清理无引用对象
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillRelease"
+    SkillSourceCreated:
+      description: 来源已登记
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillSource"
+    SkillSource:
+      description: 来源视图
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillSource"
+    SkillSourceList:
+      description: 来源列表
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillSourceList"
+    SkillSyncAccepted:
+      description: 同步已受理
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Task"
+    SkillResolveResult:
+      description: 候选发布与闭包描述
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillResolveResult"
+    SkillLock:
+      description: 依赖锁与其闭包
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillLock"
+    SkillBundle:
+      description: bundle manifest
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillBundle"
+    SkillArtifact:
+      description: 闭包内单个制品的元数据
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillArtifact"
+    SkillInstallation:
+      description: 安装视图
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillInstallation"
+    BadRequest:
+      description: 缺少 Idempotency-Key 等契约错误
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Unauthorized:
+      description: 缺失、无效或过期的 caller scope 令牌
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Forbidden:
+      description: 令牌缺少所需 scope
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    NotFound:
+      description: 资源不存在或跨 caller 访问（不可区分）
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Conflict:
+      description: 409：idempotency_key_conflict（同键异体重放）、immutable_artifact（版本内容变更）、release_state_conflict（发布状态机非法推进）、source_revision_conflict。响应为 application/problem+json。
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    InvalidRequest:
+      description: 请求体无效
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    RateLimited:
+      description: 单 source 独立限流已触发
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Unavailable:
+      description: 服务、caller scope 校验或来源不可用（fail closed）
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
