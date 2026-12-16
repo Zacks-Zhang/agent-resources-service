@@ -479,3 +479,115 @@ def test_not_checked_mutants_are_rejected_as_incomplete(
     }
     with pytest.raises(merger.ValidationError, match=r"mutant 未完成: \S+ \(not checked\)"):
         merger.verify_result_entries(result, context, _SHARD_INDEX, _MUTANT_NAMES)
+
+
+_ANNOTATION_REASON = "annotations 含其它 failure: "
+
+
+def _timeout_job() -> dict[str, Any]:
+    job = _platform_shutdown_job()
+    job["started_at"] = _TIMEOUT_JOB_STARTED_AT
+    job["completed_at"] = _TIMEOUT_JOB_COMPLETED_AT
+    return job
+
+
+def _non_platform_failure_annotation() -> dict[str, Any]:
+    return {"annotation_level": "failure", "message": "Process completed with exit code 1"}
+
+
+def _platform_annotations(collector: ModuleType) -> list[dict[str, Any]]:
+    return [
+        {"annotation_level": "failure", "message": collector.PLATFORM_SHUTDOWN_SIGNAL},
+        {"annotation_level": "failure", "message": collector.PLATFORM_CANCELLED_MESSAGE},
+    ]
+
+
+def _has_annotation_reason(reasons: list[str]) -> bool:
+    return any(
+        reason.startswith(_ANNOTATION_REASON) and "Process completed with exit code 1" in reason
+        for reason in reasons
+    )
+
+
+def test_b1_timeout_with_only_platform_timeout_annotation_still_splits(
+    collector: ModuleType,
+) -> None:
+    record, reasons = _classify(
+        collector, _timeout_job(), _timeout_log(collector), _timeout_annotations()
+    )
+    assert reasons == []
+    assert record is not None
+    assert record["reason"] == "job_timeout"
+    assert record["splittable"] is True
+
+
+def test_b2_timeout_with_non_platform_failure_annotation_is_rejected(
+    collector: ModuleType,
+) -> None:
+    annotations = _timeout_annotations() + [_non_platform_failure_annotation()]
+    record, reasons = _classify(collector, _timeout_job(), _timeout_log(collector), annotations)
+    assert _has_annotation_reason(reasons)
+    assert record is not None
+    assert record["reason"] == "job_timeout"
+    assert record["retryable"] is False
+    assert record["splittable"] is False
+    plan = _build_plan(collector, _timeout_job(), _timeout_log(collector), annotations)
+    assert plan["valid"] is False
+    assert plan["split_jobs"] == []
+    assert plan["jobs"] == []
+
+
+def test_b3_shutdown_with_only_platform_annotations_still_retries(
+    collector: ModuleType,
+) -> None:
+    record, reasons = _classify(
+        collector,
+        _platform_shutdown_job(),
+        _shutdown_log(collector),
+        _platform_annotations(collector),
+    )
+    assert reasons == []
+    assert record is not None
+    assert record["reason"] == "platform_shutdown"
+    assert record["retryable"] is True
+
+
+def test_b4_shutdown_with_non_platform_failure_annotation_is_rejected(
+    collector: ModuleType,
+) -> None:
+    annotations = [_non_platform_failure_annotation()]
+    record, reasons = _classify(
+        collector, _platform_shutdown_job(), _shutdown_log(collector), annotations
+    )
+    assert _has_annotation_reason(reasons)
+    assert record is not None
+    assert record["reason"] == "platform_shutdown"
+    assert record["retryable"] is False
+    plan = _build_plan(collector, _platform_shutdown_job(), _shutdown_log(collector), annotations)
+    assert plan["valid"] is False
+    assert plan["jobs"] == []
+
+
+def test_b5_communication_loss_with_non_platform_failure_annotation_is_rejected(
+    collector: ModuleType,
+) -> None:
+    job = _with_step(_platform_shutdown_job(), _RUN_STEP, None)
+    annotations = _loss_annotations(collector) + [_non_platform_failure_annotation()]
+    for log_text in (None, _clean_audit_line(collector)):
+        record, reasons = _classify(collector, job, log_text, annotations)
+        assert _has_annotation_reason(reasons)
+        assert record is not None
+        assert record["retryable"] is False
+
+
+def test_b6_log_404_with_loss_annotation_and_failed_run_step_is_still_communication_loss(
+    collector: ModuleType,
+) -> None:
+    """不可判定边界：日志 404 + 失联 annotation + run step failure，无其它证据时仍按失联放行。"""
+    job = _with_step(_platform_shutdown_job(), _RUN_STEP, "failure")
+    record, reasons = _classify(collector, job, None, _loss_annotations(collector))
+    assert reasons == []
+    assert record is not None
+    assert record["reason"] == "platform_communication_loss"
+    assert record["retryable"] is True
+    assert record["log_available"] is False

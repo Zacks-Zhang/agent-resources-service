@@ -394,12 +394,27 @@ def has_lost_communication_annotation(annotations: list[dict[str, Any]]) -> bool
     )
 
 
-def unexpected_failure_annotations(annotations: list[dict[str, Any]]) -> list[str]:
+def unexpected_failure_annotations(
+    annotations: list[dict[str, Any]], *, exclude_timeout: bool = False
+) -> list[str]:
+    """非平台 failure annotation。
+
+    平台自身的 shutdown / canceled / 失联消息始终豁免。exclude_timeout 仅供 job_timeout 分支
+    使用：额外豁免该分支自己预期的平台超时 annotation（其 token 由 timeout_reasons 校验）。
+    """
     return [
         message
         for message in failure_annotation_messages(annotations)
         if not any(allowed in message for allowed in ALLOWED_FAILURE_ANNOTATIONS)
+        and not (exclude_timeout and TIMEOUT_ANNOTATION_PATTERN.search(message))
     ]
+
+
+def annotation_reasons(
+    annotations: list[dict[str, Any]], *, exclude_timeout: bool = False
+) -> list[str]:
+    unexpected = unexpected_failure_annotations(annotations, exclude_timeout=exclude_timeout)
+    return [f"annotations 含其它 failure: {unexpected[:3]}"] if unexpected else []
 
 
 def communication_loss_shape(
@@ -441,9 +456,7 @@ def communication_loss_reasons(
     if upload_step is not None and upload_step.get("conclusion") not in PENDING_UPLOAD_CONCLUSIONS:
         reasons.append(f"{upload_step_name} 含非平台错误")
     reasons.extend(prerequisite_step_reasons(job, run_step))
-    unexpected = unexpected_failure_annotations(annotations)
-    if unexpected:
-        reasons.append(f"annotations 含其它 failure: {unexpected[:3]}")
+    reasons.extend(annotation_reasons(annotations))
     if not log.available:
         return None, reasons
     clean_audit, log_reasons = common_log_reasons(log.text, context)
@@ -465,7 +478,12 @@ def classify_failure(
     if tokens or elapsed >= JOB_TIMEOUT_SECONDS:
         reason = "job_timeout"
         clean_audit, log_reasons = common_log_reasons(log.text, context)
-        reasons = run_step_reasons(unit) + log_reasons + timeout_reasons(tokens, elapsed)
+        reasons = (
+            run_step_reasons(unit)
+            + log_reasons
+            + timeout_reasons(tokens, elapsed)
+            + annotation_reasons(annotations, exclude_timeout=True)
+        )
         if shutdown_signal:
             reasons.append("timeout job 同时含 runner shutdown signal，无法分类")
     elif communication_loss_evidence(unit, log, lost_communication):
@@ -474,7 +492,7 @@ def classify_failure(
     else:
         reason = "platform_shutdown"
         clean_audit, log_reasons = common_log_reasons(log.text, context)
-        reasons = run_step_reasons(unit) + log_reasons
+        reasons = run_step_reasons(unit) + log_reasons + annotation_reasons(annotations)
         if not shutdown_signal:
             reasons.append("日志缺少精确 runner shutdown signal")
         if PLATFORM_CANCELLED_MESSAGE not in errors:
