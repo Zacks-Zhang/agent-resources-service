@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -92,6 +93,11 @@ def test_raw_modules_and_vector_loader_cannot_depend_on_generated_types_or_netwo
                     }
                     assert node.module in allowed.get(path.name, set())
                 else:
+                    if (
+                        "MUTANT_UNDER_TEST" in os.environ
+                        and node.module == "mutmut.mutation.trampoline"
+                    ):
+                        continue
                     assert (node.module or "").partition(".")[0] in sys.stdlib_module_names
 
 
