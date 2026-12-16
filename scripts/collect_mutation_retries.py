@@ -64,6 +64,10 @@ ALLOWED_FAILURE_ANNOTATIONS = (
     PLATFORM_LOST_COMMUNICATION,
 )
 RETRYABLE_REASONS = {"platform_shutdown", "platform_communication_loss"}
+# 按设计 skipped 的前置步骤（replay 专用，full/smoke 模式下不执行）。只有步骤名在 allowlist
+# 内且 conclusion 恰为 "skipped" 才放行；同一步骤的 failure/cancelled/缺结论与任何其它
+# 前置步骤的非 success 仍然拒绝。
+DESIGNED_SKIPPED_PREREQUISITE_STEPS = frozenset({"Overlay dispatched probe scripts"})
 
 
 @dataclass(frozen=True)
@@ -287,6 +291,23 @@ def validate_success(unit: UnitJob) -> list[str]:
     return [reason for reason, failed in checks.items() if failed]
 
 
+def prerequisite_step_reasons(job: dict[str, Any], run_step: dict[str, Any] | None) -> list[str]:
+    if run_step is None:
+        return []
+    earlier = [
+        step for step in job.get("steps", []) if step.get("number", 0) < run_step["number"]
+    ]
+    unaccepted = any(
+        step.get("conclusion") != "success"
+        and not (
+            step.get("conclusion") == "skipped"
+            and step.get("name") in DESIGNED_SKIPPED_PREREQUISITE_STEPS
+        )
+        for step in earlier
+    )
+    return ["mutation 前置步骤未全部成功"] if unaccepted else []
+
+
 def run_step_reasons(unit: UnitJob) -> list[str]:
     job = unit.job
     run_step_name, upload_step_name = unit.step_names
@@ -297,12 +318,7 @@ def run_step_reasons(unit: UnitJob) -> list[str]:
         reasons.append(f"{run_step_name} 不是取消")
     if not upload_step or upload_step.get("conclusion") not in ALLOWED_UPLOAD_CONCLUSIONS:
         reasons.append(f"{upload_step_name} 含非平台错误")
-    if run_step:
-        earlier = [
-            step for step in job.get("steps", []) if step.get("number", 0) < run_step["number"]
-        ]
-        if any(step.get("conclusion") != "success" for step in earlier):
-            reasons.append("mutation 前置步骤未全部成功")
+    reasons.extend(prerequisite_step_reasons(job, run_step))
     return reasons
 
 
@@ -426,12 +442,7 @@ def communication_loss_reasons(
         reasons.append(f"{run_step_name} 已结束，不能按失联分类")
     if upload_step is not None and upload_step.get("conclusion") not in PENDING_UPLOAD_CONCLUSIONS:
         reasons.append(f"{upload_step_name} 含非平台错误")
-    if run_step is not None:
-        earlier = [
-            step for step in job.get("steps", []) if step.get("number", 0) < run_step["number"]
-        ]
-        if any(step.get("conclusion") != "success" for step in earlier):
-            reasons.append("mutation 前置步骤未全部成功")
+    reasons.extend(prerequisite_step_reasons(job, run_step))
     unexpected = unexpected_failure_annotations(annotations)
     if unexpected:
         reasons.append(f"annotations 含其它 failure: {unexpected[:3]}")
