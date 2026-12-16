@@ -188,9 +188,7 @@ def _evidence(
     available = log_text is not None
     status = _HTTP_OK if available else _HTTP_NOT_FOUND
     log = collector.JobLog(available, status, log_text or "")
-    return collector.FailureEvidence(
-        logs={job["id"]: log}, annotations={job["id"]: annotations}
-    )
+    return collector.FailureEvidence(logs={job["id"]: log}, annotations={job["id"]: annotations})
 
 
 def _classify(
@@ -274,9 +272,7 @@ def test_designed_skipped_overlay_allows_communication_loss_retry(
 ) -> None:
     job = _with_step(_platform_shutdown_job(), _RUN_STEP, None)
     text = _clean_audit_line(collector) if log_text else None
-    record, reasons = _classify(
-        collector, job, text, _loss_annotations(collector)
-    )
+    record, reasons = _classify(collector, job, text, _loss_annotations(collector))
     assert _PREREQUISITE_REASON not in reasons
     assert reasons == []
     assert record is not None
@@ -422,8 +418,7 @@ def test_clean_stage_failure_before_mutants_is_not_a_platform_retry(collector: M
     job = _with_step(_platform_shutdown_job(), _RUN_STEP, "failure")
     job["completed_at"] = "2026-12-15T06:19:30Z"
     log_text = (
-        f"{_RUN_STEP}\nValidationError: baseline 文件缺失: "
-        "contracts/common/golden/cursor.json\n"
+        f"{_RUN_STEP}\nValidationError: baseline 文件缺失: contracts/common/golden/cursor.json\n"
     )
     record, reasons = _classify(collector, job, log_text, [])
     assert _PREREQUISITE_REASON not in reasons

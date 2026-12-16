@@ -294,9 +294,7 @@ def validate_success(unit: UnitJob) -> list[str]:
 def prerequisite_step_reasons(job: dict[str, Any], run_step: dict[str, Any] | None) -> list[str]:
     if run_step is None:
         return []
-    earlier = [
-        step for step in job.get("steps", []) if step.get("number", 0) < run_step["number"]
-    ]
+    earlier = [step for step in job.get("steps", []) if step.get("number", 0) < run_step["number"]]
     unaccepted = any(
         step.get("conclusion") != "success"
         and not (
