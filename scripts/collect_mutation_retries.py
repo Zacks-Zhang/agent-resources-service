@@ -448,7 +448,8 @@ def communication_loss_reasons(
         reasons.append(f"annotations 含其它 failure: {unexpected[:3]}")
     if not log.available:
         return None, reasons
-    return common_log_reasons(log.text, context)
+    clean_audit, log_reasons = common_log_reasons(log.text, context)
+    return clean_audit, reasons + log_reasons
 
 
 def classify_failure(

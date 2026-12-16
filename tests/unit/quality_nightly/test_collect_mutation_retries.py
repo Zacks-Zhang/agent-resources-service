@@ -227,12 +227,19 @@ def _shutdown_path_reasons(collector: ModuleType, job: dict[str, Any]) -> list[s
     return collector.run_step_reasons(_unit(collector, job))
 
 
-def _loss_path_reasons(collector: ModuleType, job: dict[str, Any]) -> list[str]:
-    # 日志 HTTP 404 是失联的两种被接受证据之一，也是该函数返回累积 reasons 的分支。
-    log = collector.JobLog(False, _HTTP_NOT_FOUND, "")
+def _loss_path_reasons(collector: ModuleType, job: dict[str, Any], log: Any) -> list[str]:
     return collector.communication_loss_reasons(
         _unit(collector, job), log, _loss_annotations(collector), _context(collector)
     )[1]
+
+
+def _loss_path_reasons_log_404(collector: ModuleType, job: dict[str, Any]) -> list[str]:
+    return _loss_path_reasons(collector, job, collector.JobLog(False, _HTTP_NOT_FOUND, ""))
+
+
+def _loss_path_reasons_log_available(collector: ModuleType, job: dict[str, Any]) -> list[str]:
+    log = collector.JobLog(True, _HTTP_OK, _clean_audit_line(collector))
+    return _loss_path_reasons(collector, job, log)
 
 
 def test_allowlist_matches_only_the_conditional_overlay_step(collector: ModuleType) -> None:
@@ -306,8 +313,16 @@ def test_designed_skipped_overlay_allows_job_timeout_split(collector: ModuleType
 )
 @pytest.mark.parametrize(
     "reasons_of",
-    [_shutdown_path_reasons, _loss_path_reasons],
-    ids=["run_step_reasons", "communication_loss_reasons"],
+    [
+        _shutdown_path_reasons,
+        _loss_path_reasons_log_404,
+        _loss_path_reasons_log_available,
+    ],
+    ids=[
+        "run_step_reasons",
+        "communication_loss_reasons[log-404]",
+        "communication_loss_reasons[log-available]",
+    ],
 )
 def test_prerequisite_anomaly_is_rejected_unless_it_is_the_designed_skip(
     collector: ModuleType,
@@ -318,6 +333,64 @@ def test_prerequisite_anomaly_is_rejected_unless_it_is_the_designed_skip(
 ) -> None:
     job = _with_step(_platform_shutdown_job(), step_name, conclusion)
     assert (_PREREQUISITE_REASON in reasons_of(collector, job)) is rejected
+
+
+_LOSS_COUNTEREXAMPLES: list[tuple[str, tuple[str | None, str | None, bool, str]]] = [
+    ("overlay-failure", (_OVERLAY_STEP, "failure", False, _PREREQUISITE_REASON)),
+    ("overlay-cancelled", (_OVERLAY_STEP, "cancelled", False, _PREREQUISITE_REASON)),
+    ("overlay-no-conclusion", (_OVERLAY_STEP, None, False, _PREREQUISITE_REASON)),
+    ("download-failure", (_DOWNLOAD_STEP, "failure", False, _PREREQUISITE_REASON)),
+    ("upload-failure", (_UPLOAD_STEP, "failure", False, f"{_UPLOAD_STEP} 含非平台错误")),
+    ("non-platform-annotation", (None, None, True, "annotations 含其它 failure")),
+]
+
+
+def _loss_counterexample(
+    collector: ModuleType, case: tuple[str | None, str | None, bool, str]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    step_name, conclusion, non_platform_annotation, _ = case
+    job = _with_step(_platform_shutdown_job(), _RUN_STEP, None)
+    if step_name is not None:
+        job = _with_step(job, step_name, conclusion)
+    annotations = _loss_annotations(collector)
+    if non_platform_annotation:
+        annotations = annotations + [
+            {"annotation_level": "failure", "message": "Process completed with exit code 1"}
+        ]
+    return job, annotations
+
+
+@pytest.mark.parametrize("log_available", [True, False], ids=["log-available", "log-404"])
+@pytest.mark.parametrize(
+    "case",
+    [counterexample for _, counterexample in _LOSS_COUNTEREXAMPLES],
+    ids=[case_id for case_id, _ in _LOSS_COUNTEREXAMPLES],
+)
+def test_communication_loss_counterexamples_are_rejected_on_both_log_branches(
+    collector: ModuleType, case: tuple[str | None, str | None, bool, str], log_available: bool
+) -> None:
+    """失联路径的前置步骤、upload 与 annotation 拒绝原因在日志可得与 404 两个分支同样生效。"""
+    job, annotations = _loss_counterexample(collector, case)
+    log_text = _clean_audit_line(collector) if log_available else None
+    record, reasons = _classify(collector, job, log_text, annotations)
+    expected_reason = case[3]
+    assert any(reason.startswith(expected_reason) for reason in reasons)
+    assert record is not None
+    assert record["reason"] == "platform_communication_loss"
+    assert record["retryable"] is False
+
+
+def test_log_available_loss_with_overlay_failure_is_not_scheduled_for_retry(
+    collector: ModuleType,
+) -> None:
+    case = dict(_LOSS_COUNTEREXAMPLES)["overlay-failure"]
+    job, annotations = _loss_counterexample(collector, case)
+    log_text = _clean_audit_line(collector)
+    plan = _build_plan(collector, job, log_text, annotations)
+    assert plan["valid"] is False
+    assert plan["jobs"] == []
+    assert plan["split_jobs"] == []
+    assert _PREREQUISITE_REASON in plan["rejected_jobs"][0]["reasons"]
 
 
 def test_real_script_failure_with_designed_skip_is_not_retryable(collector: ModuleType) -> None:
