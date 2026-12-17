@@ -7,6 +7,12 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
+from _evidence_support import (
+    DEFAULT_CONTENT_DIGEST,
+    make_authority,
+    make_evidence,
+    make_proof,
+)
 
 from ars.domains.skill import (
     CallerScope,
@@ -35,11 +41,7 @@ def _reference(kind: EvidenceKind, identifier: str) -> EvidenceReference:
     )
 
 
-COMPLETE = PublishEvidence(
-    dependency_closure=_reference(EvidenceKind.DEPENDENCY_CLOSURE, "closure-1"),
-    scan_report=_reference(EvidenceKind.SKILL_SCAN, "scan-1"),
-    signature_provenance=_reference(EvidenceKind.SIGNATURE_PROVENANCE, "signature-1"),
-)
+COMPLETE = make_evidence()
 
 
 def _release(state: ReleaseState = ReleaseState.DRAFT, **changes: object) -> SkillRelease:
@@ -50,7 +52,7 @@ def _release(state: ReleaseState = ReleaseState.DRAFT, **changes: object) -> Ski
         "version_id": "version-1",
         "lock_reference": "lock-1",
         "state": state,
-        "evidence": COMPLETE if state.value in {"verified", "published", "deprecated"} else None,
+        "proof": (make_proof() if state.value in {"verified", "published", "deprecated"} else None),
         "created_at": NOW,
         "updated_at": NOW,
     }
@@ -91,7 +93,13 @@ class TestReleaseStateMachine:
         release = _release()
         release = release.advance(ReleaseState.RESOLVING, at=NOW)
         release = release.advance(ReleaseState.SCANNING, at=NOW)
-        release = release.advance(ReleaseState.VERIFIED, at=NOW, evidence=COMPLETE)
+        release = release.advance(
+            ReleaseState.VERIFIED,
+            at=NOW,
+            proof=make_proof(),
+            verifier=make_authority(),
+            content_digest=DEFAULT_CONTENT_DIGEST,
+        )
         release = release.advance(ReleaseState.PUBLISHED, at=NOW)
         release = release.advance(ReleaseState.DEPRECATED, at=NOW)
 
@@ -105,39 +113,60 @@ class TestReleaseStateMachine:
         assert not release.can_advance_to(ReleaseState.SCANNING)
         assert not release.can_advance_to(ReleaseState.PUBLISHED)
 
+    def test_advance_rejects_skipping_a_node(self) -> None:
+        with pytest.raises(ValueError):
+            _release(ReleaseState.DRAFT).advance(ReleaseState.SCANNING, at=NOW)
+
+    def test_can_advance_to_a_non_verified_successor(self) -> None:
+        assert _release(ReleaseState.DRAFT).can_advance_to(ReleaseState.RESOLVING)
+
     def test_deprecated_is_terminal(self) -> None:
         release = _release(ReleaseState.DEPRECATED)
 
         assert not release.can_advance_to(ReleaseState.DRAFT)
         assert not release.can_advance_to(ReleaseState.PUBLISHED)
 
-    @pytest.mark.parametrize(
-        "evidence",
-        [
-            PublishEvidence(
-                dependency_closure=None,
-                scan_report=_reference(EvidenceKind.SKILL_SCAN, "scan-1"),
-                signature_provenance=_reference(EvidenceKind.SIGNATURE_PROVENANCE, "sig-1"),
-            ),
-            PublishEvidence(
-                dependency_closure=_reference(EvidenceKind.DEPENDENCY_CLOSURE, "closure-1"),
-                scan_report=None,
-                signature_provenance=_reference(EvidenceKind.SIGNATURE_PROVENANCE, "sig-1"),
-            ),
-            PublishEvidence(
-                dependency_closure=_reference(EvidenceKind.DEPENDENCY_CLOSURE, "closure-1"),
-                scan_report=_reference(EvidenceKind.SKILL_SCAN, "scan-1"),
-                signature_provenance=None,
-            ),
-            PublishEvidence(),
-        ],
-    )
-    def test_verified_requires_complete_server_evidence(self, evidence: PublishEvidence) -> None:
+    def test_verified_requires_matching_server_proof(self) -> None:
         release = _release(ReleaseState.SCANNING)
+        proof = make_proof()
+        authority = make_authority()
 
-        assert not release.can_advance_to(ReleaseState.VERIFIED, evidence=evidence)
+        assert not release.can_advance_to(ReleaseState.VERIFIED)
+        assert release.can_advance_to(
+            ReleaseState.VERIFIED,
+            proof=proof,
+            verifier=authority,
+            content_digest=DEFAULT_CONTENT_DIGEST,
+        )
         with pytest.raises(ValueError):
-            release.advance(ReleaseState.VERIFIED, at=NOW, evidence=evidence)
+            release.advance(ReleaseState.VERIFIED, at=NOW)
+
+    def test_can_advance_rejects_invalid_proof_and_proof_is_only_for_verified(self) -> None:
+        release = _release(ReleaseState.SCANNING)
+        wrong_proof = make_proof(content_digest="sha256:" + "b" * 64)
+
+        assert not release.can_advance_to(
+            ReleaseState.VERIFIED,
+            proof=wrong_proof,
+            verifier=make_authority(),
+            content_digest=DEFAULT_CONTENT_DIGEST,
+        )
+        with pytest.raises(ValueError, match="only accepted"):
+            _release(ReleaseState.DRAFT).advance(ReleaseState.RESOLVING, at=NOW, proof=make_proof())
+
+    def test_advance_rejects_a_verifier_that_returns_different_evidence(self) -> None:
+        class _WrongVerifier:
+            def verify(self, proof: object, *, target: object) -> PublishEvidence:
+                return PublishEvidence()
+
+        with pytest.raises(ValueError, match="does not match"):
+            _release(ReleaseState.SCANNING).advance(
+                ReleaseState.VERIFIED,
+                at=NOW,
+                proof=make_proof(),
+                verifier=cast(Any, _WrongVerifier()),
+                content_digest=DEFAULT_CONTENT_DIGEST,
+            )
 
     def test_incomplete_evidence_names_the_missing_facts(self) -> None:
         evidence = PublishEvidence(
@@ -202,6 +231,10 @@ class TestSkillRelease:
     def test_release_rejects_a_malformed_revocation_reference(self) -> None:
         with pytest.raises(TypeError):
             _release(revocation_reference=cast(Any, "index-1"))
+
+    def test_verified_release_construction_rejects_a_mismatched_proof(self) -> None:
+        with pytest.raises(ValueError, match="does not match"):
+            _release(ReleaseState.VERIFIED, proof=make_proof(skill_id="skill-2"))
 
 
 class TestOrthogonalRevocation:

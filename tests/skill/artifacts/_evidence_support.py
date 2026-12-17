@@ -1,0 +1,133 @@
+"""Skill 发布证据测试夹具：只在测试侧提供 D02 reader 替身。"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from ars.domains.skill import (
+    CallerScope,
+    EvidenceKind,
+    EvidenceRecord,
+    EvidenceReference,
+    EvidenceVerificationTarget,
+    PublishEvidence,
+    ScanVerdict,
+    VerificationAuthority,
+    VerificationProof,
+    VerificationRequest,
+    file_digest,
+)
+
+DEFAULT_SCOPE = CallerScope(tenant_id="tenant-a", caller_id="caller-a")
+DEFAULT_NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+DEFAULT_CONTENT_DIGEST = "sha256:" + "a" * 64
+SECRET = b"r2-verification-secret-at-least-32-bytes"
+
+
+def record_digest(kind: EvidenceKind, reference_id: str) -> str:
+    return file_digest(f"{kind.value}:{reference_id}".encode())
+
+
+class StaticReader:
+    def __init__(self, records: dict[tuple[str, str], EvidenceRecord]) -> None:
+        self.records = records
+
+    def load(
+        self, *, scope: CallerScope, kind: EvidenceKind, reference_id: str
+    ) -> EvidenceRecord | None:
+        record = self.records.get((kind.value, reference_id))
+        if record is None or record.scope.key != scope.key:
+            return None
+        return record
+
+
+def make_records(
+    *,
+    scope: CallerScope = DEFAULT_SCOPE,
+    skill_id: str = "skill-1",
+    version_id: str = "version-1",
+    content_digest: str = DEFAULT_CONTENT_DIGEST,
+    scan_verdict: ScanVerdict = ScanVerdict.PASSED,
+) -> dict[tuple[str, str], EvidenceRecord]:
+    def record(
+        kind: EvidenceKind, reference_id: str, verdict: ScanVerdict | None = None
+    ) -> EvidenceRecord:
+        return EvidenceRecord(
+            kind=kind,
+            scope=scope,
+            skill_id=skill_id,
+            version_id=version_id,
+            content_digest=content_digest,
+            reference_id=reference_id,
+            digest=record_digest(kind, reference_id),
+            recorded_at=DEFAULT_NOW,
+            verdict=verdict,
+        )
+
+    return {
+        (EvidenceKind.DEPENDENCY_CLOSURE.value, "closure-1"): record(
+            EvidenceKind.DEPENDENCY_CLOSURE, "closure-1"
+        ),
+        (EvidenceKind.SKILL_SCAN.value, "scan-1"): record(
+            EvidenceKind.SKILL_SCAN, "scan-1", scan_verdict
+        ),
+        (EvidenceKind.SIGNATURE_PROVENANCE.value, "signature-1"): record(
+            EvidenceKind.SIGNATURE_PROVENANCE, "signature-1"
+        ),
+    }
+
+
+def make_evidence(
+    records: dict[tuple[str, str], EvidenceRecord] | None = None,
+) -> PublishEvidence:
+    records = records or make_records()
+    return PublishEvidence(
+        dependency_closure=EvidenceReference(
+            kind=EvidenceKind.DEPENDENCY_CLOSURE,
+            reference_id="closure-1",
+            digest=records[(EvidenceKind.DEPENDENCY_CLOSURE.value, "closure-1")].digest,
+        ),
+        scan_report=EvidenceReference(
+            kind=EvidenceKind.SKILL_SCAN,
+            reference_id="scan-1",
+            digest=records[(EvidenceKind.SKILL_SCAN.value, "scan-1")].digest,
+        ),
+        signature_provenance=EvidenceReference(
+            kind=EvidenceKind.SIGNATURE_PROVENANCE,
+            reference_id="signature-1",
+            digest=records[(EvidenceKind.SIGNATURE_PROVENANCE.value, "signature-1")].digest,
+        ),
+    )
+
+
+def make_authority(
+    records: dict[tuple[str, str], EvidenceRecord] | None = None,
+) -> VerificationAuthority:
+    return VerificationAuthority(secret=SECRET, reader=StaticReader(records or make_records()))
+
+
+def make_proof(
+    *,
+    scope: CallerScope = DEFAULT_SCOPE,
+    skill_id: str = "skill-1",
+    version_id: str = "version-1",
+    content_digest: str = DEFAULT_CONTENT_DIGEST,
+) -> VerificationProof:
+    records = make_records(
+        scope=scope,
+        skill_id=skill_id,
+        version_id=version_id,
+        content_digest=content_digest,
+    )
+    return make_authority(records).issue(
+        VerificationRequest(
+            target=EvidenceVerificationTarget(
+                scope=scope,
+                skill_id=skill_id,
+                version_id=version_id,
+                content_digest=content_digest,
+            ),
+            references=make_evidence(records),
+            issued_at=DEFAULT_NOW,
+        )
+    )

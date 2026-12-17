@@ -11,6 +11,11 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
+from _evidence_support import (
+    DEFAULT_CONTENT_DIGEST,
+    make_authority,
+    make_proof,
+)
 
 from ars.domains.skill import (
     CallerScope,
@@ -87,7 +92,7 @@ def _release(state: ReleaseState = ReleaseState.DRAFT, **changes: object) -> Ski
         "version_id": "version-1",
         "lock_reference": "lock-1",
         "state": state,
-        "evidence": None,
+        "proof": None,
         "created_at": NOW,
         "updated_at": NOW,
     }
@@ -223,13 +228,20 @@ class TestServerVerificationEvidence:
         assert release.can_advance_to(ReleaseState.VERIFIED) is False
         with pytest.raises(ValueError):
             release.advance(ReleaseState.VERIFIED, at=NOW)
-        advanced = release.advance(ReleaseState.VERIFIED, at=NOW, evidence=_evidence())
+        proof = make_proof()
+        advanced = release.advance(
+            ReleaseState.VERIFIED,
+            at=NOW,
+            proof=proof,
+            verifier=make_authority(),
+            content_digest=DEFAULT_CONTENT_DIGEST,
+        )
         assert advanced.state is ReleaseState.VERIFIED
-        assert advanced.evidence == _evidence()
+        assert advanced.evidence == proof.evidence
 
     def test_early_states_cannot_carry_verified_evidence(self) -> None:
         with pytest.raises(ValueError):
-            _release(ReleaseState.DRAFT, evidence=_evidence())
+            _release(ReleaseState.DRAFT, proof=make_proof())
 
 
 class TestScannerRework:
@@ -274,7 +286,7 @@ class TestScannerRework:
 
         assert verdict is ScanVerdict.FAILED
         assert "symlink_target_too_large" in {finding.code for finding in findings}
-        assert read_bytes == 0
+        assert read_bytes == len(FRONTMATTER)
 
     def test_expansion_ratio_uses_exact_cross_multiplication(self) -> None:
         entries = [

@@ -1,11 +1,7 @@
-"""Skill 发布实体、证据引用与发布状态机。
+"""Skill 发布实体与发布状态机。
 
-发布状态机固定为 draft → resolving → scanning → verified → published → deprecated。
-进入 verified 只能由服务端核验后的记录引用驱动：依赖闭包、SkillScan 与签名/
-provenance 各给出不可变引用与摘要，客户端不能提交布尔证据。
-
-撤销不是本实体的状态字段：``SkillRelease`` 只保存对撤销事实索引的正交引用位，
-"已撤销" 由撤销事实派生，参见 release_deletion.py。
+verified 只能通过服务端 verifier 签发并验真的 proof 进入；裸证据引用不是
+transition 输入。撤销不是发布对象的状态字段，只保留正交索引引用位。
 """
 
 from __future__ import annotations
@@ -24,6 +20,15 @@ from .artifact_scope import (
     ensure_positive,
     require_instance,
 )
+from .release_evidence import (
+    EvidenceKind,
+    EvidenceReference,
+    EvidenceVerificationError,
+    EvidenceVerificationTarget,
+    EvidenceVerifier,
+    PublishEvidence,
+)
+from .release_proof import VerificationProof
 
 __all__ = [
     "EvidenceKind",
@@ -68,108 +73,9 @@ def next_states(state: ReleaseState) -> tuple[ReleaseState, ...]:
     return _TRANSITIONS[state]
 
 
-class EvidenceKind(StrEnum):
-    """服务端验证记录的类型。"""
-
-    DEPENDENCY_CLOSURE = "dependency_closure"
-    SKILL_SCAN = "skill_scan"
-    SIGNATURE_PROVENANCE = "signature_provenance"
-
-
-@dataclass(frozen=True, slots=True)
-class EvidenceReference:
-    """指向服务端不可变验证记录的引用与摘要。"""
-
-    kind: EvidenceKind
-    reference_id: str
-    digest: str
-
-    def __post_init__(self) -> None:
-        require_instance(self.kind, EvidenceKind, "kind")
-        ensure_nonempty(self.reference_id, "reference_id")
-        ensure_digest(self.digest, "digest")
-
-    def to_mapping(self) -> dict[str, str]:
-        return {
-            "kind": self.kind.value,
-            "reference_id": self.reference_id,
-            "digest": self.digest,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class PublishEvidence:
-    """进入 verified 所需的三类服务端记录引用；缺失项不能视为通过。"""
-
-    dependency_closure: EvidenceReference | None = None
-    scan_report: EvidenceReference | None = None
-    signature_provenance: EvidenceReference | None = None
-
-    def __post_init__(self) -> None:
-        expected = (
-            ("dependency_closure", self.dependency_closure, EvidenceKind.DEPENDENCY_CLOSURE),
-            ("scan_report", self.scan_report, EvidenceKind.SKILL_SCAN),
-            (
-                "signature_provenance",
-                self.signature_provenance,
-                EvidenceKind.SIGNATURE_PROVENANCE,
-            ),
-        )
-        for name, reference, kind in expected:
-            if reference is None:
-                continue
-            require_instance(reference, EvidenceReference, name)
-            if reference.kind is not kind:
-                raise ValueError(f"{name} evidence kind must be {kind.value}")
-
-    @property
-    def complete(self) -> bool:
-        """三类服务端记录引用全部存在时，证据才完整。"""
-
-        return all(
-            reference is not None
-            for reference in (
-                self.dependency_closure,
-                self.scan_report,
-                self.signature_provenance,
-            )
-        )
-
-    def missing(self) -> tuple[str, ...]:
-        """返回尚未提供引用与摘要的证据名称。"""
-
-        missing: list[str] = []
-        if self.dependency_closure is None:
-            missing.append("dependency_closure")
-        if self.scan_report is None:
-            missing.append("scan_report")
-        if self.signature_provenance is None:
-            missing.append("signature_provenance")
-        return tuple(missing)
-
-    def to_mapping(self) -> dict[str, object]:
-        return {
-            "dependency_closure": (
-                self.dependency_closure.to_mapping()
-                if self.dependency_closure is not None
-                else None
-            ),
-            "scan_report": self.scan_report.to_mapping() if self.scan_report is not None else None,
-            "signature_provenance": (
-                self.signature_provenance.to_mapping()
-                if self.signature_provenance is not None
-                else None
-            ),
-        }
-
-
 @dataclass(frozen=True, slots=True)
 class RevocationFactReference:
-    """撤销事实索引的正交引用位。
-
-    本对象只携带索引引用与水位，不表达"是否已撤销"；撤销事实本身由独立撤销
-    记录承载，release 与 version 都不携带 revoked 状态字段。
-    """
+    """撤销事实索引的正交引用位；不表达对象自身的撤销状态。"""
 
     index_ref: str
     index_digest: str
@@ -190,11 +96,7 @@ class RevocationFactReference:
 
 @dataclass(frozen=True, slots=True)
 class SkillRelease:
-    """发布实体：固定 root SkillVersion 与 SkillLock 引用。
-
-    ``lock_reference`` 是对 SkillLock 的引用而非其实现；lock 的解析、闭包与
-    打包由下游依赖层负责，本层只保证发布同时固定两者而不在安装时重新解析。
-    """
+    """发布实体：固定 root SkillVersion 与 SkillLock 引用。"""
 
     caller: CallerScope
     release_id: str
@@ -202,7 +104,7 @@ class SkillRelease:
     version_id: str
     lock_reference: str
     state: ReleaseState
-    evidence: PublishEvidence | None
+    proof: VerificationProof | None
     created_at: datetime
     updated_at: datetime
     published_at: datetime | None = None
@@ -225,24 +127,52 @@ class SkillRelease:
                 self.revocation_reference, RevocationFactReference, "revocation_reference"
             )
         if self.state in _VERIFIED_STATES:
-            if self.evidence is None or not self.evidence.complete:
-                raise ValueError("verified release states require complete server evidence")
-        elif self.evidence is not None:
-            raise ValueError("verified evidence is only allowed after verification")
+            if not isinstance(self.proof, VerificationProof):
+                raise ValueError("verified release states require a server proof")
+            if (
+                self.proof.scope.key != self.caller.key
+                or self.proof.skill_id != self.skill_id
+                or self.proof.version_id != self.version_id
+                or not self.proof.evidence.complete
+            ):
+                raise ValueError("server proof does not match the release")
+        elif self.proof is not None:
+            raise ValueError("server proof is only allowed after verification")
+
+    @property
+    def evidence(self) -> PublishEvidence | None:
+        return self.proof.evidence if self.proof is not None else None
 
     @property
     def key(self) -> tuple[str, str, str]:
         return (self.caller.tenant_id, self.caller.caller_id, self.release_id)
 
     def can_advance_to(
-        self, target: ReleaseState, *, evidence: PublishEvidence | None = None
+        self,
+        target: ReleaseState,
+        *,
+        proof: VerificationProof | None = None,
+        verifier: EvidenceVerifier | None = None,
+        content_digest: str | None = None,
     ) -> bool:
-        """目标状态是否可达；verified 必须同时提供完整的服务端证据引用。"""
+        """目标状态是否可达；verified 需要匹配的服务端 proof。"""
 
         if target not in next_states(self.state):
             return False
         if target is ReleaseState.VERIFIED:
-            return evidence is not None and evidence.complete
+            if proof is None or verifier is None or content_digest is None:
+                return False
+            verification_target = EvidenceVerificationTarget(
+                scope=self.caller,
+                skill_id=self.skill_id,
+                version_id=self.version_id,
+                content_digest=content_digest,
+            )
+            try:
+                verifier.verify(proof, target=verification_target)
+            except EvidenceVerificationError:
+                return False
+            return True
         return True
 
     def advance(
@@ -250,15 +180,31 @@ class SkillRelease:
         target: ReleaseState,
         *,
         at: datetime,
-        evidence: PublishEvidence | None = None,
+        proof: VerificationProof | None = None,
+        verifier: EvidenceVerifier | None = None,
+        content_digest: str | None = None,
     ) -> SkillRelease:
-        """按固定状态机推进；verified 只能通过服务端证据引用进入。"""
+        """按固定状态机推进；verified 只接受服务端签发的 proof。"""
 
         ensure_aware(at, "at")
-        if not self.can_advance_to(target, evidence=evidence):
+        if target not in next_states(self.state):
             raise ValueError(f"release cannot advance from {self.state.value} to {target.value}")
         if target is ReleaseState.VERIFIED:
-            return replace(self, state=target, evidence=evidence, updated_at=at)
+            if proof is None or verifier is None or content_digest is None:
+                raise ValueError("verified transition requires proof and verifier")
+            ensure_digest(content_digest, "content_digest")
+            verification_target = EvidenceVerificationTarget(
+                scope=self.caller,
+                skill_id=self.skill_id,
+                version_id=self.version_id,
+                content_digest=content_digest,
+            )
+            evidence = verifier.verify(proof, target=verification_target)
+            if evidence != proof.evidence or not evidence.complete:
+                raise EvidenceVerificationError("verified evidence does not match the proof")
+            return replace(self, state=target, proof=proof, updated_at=at)
+        if proof is not None or verifier is not None or content_digest is not None:
+            raise ValueError("verification proof is only accepted for verified transition")
         if target is ReleaseState.PUBLISHED:
             return replace(self, state=target, published_at=at, updated_at=at)
         if target is ReleaseState.DEPRECATED:

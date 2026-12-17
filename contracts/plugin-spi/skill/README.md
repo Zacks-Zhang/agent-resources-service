@@ -16,7 +16,7 @@ provider 适配器不在本契约内实现。
 | `resolveDependencies` | 解析依赖闭包并返回候选节点与边；闭包不完整时显式失败。 |
 | `fetchDependencyMetadata` | 取得依赖节点的元数据（精确版本、来源、revision）。 |
 | `fetchArtifact` | 取得依赖制品字节；必须按不可变 digest 寻址。 |
-| `publishVersion` | 发布一个已扫描通过的版本；provider 不得自行改变扫描结论。 |
+| `publishVersion` | 宿主 verifier 从真实不可变记录签发 proof 后发布；provider 不得自行改变扫描结论或伪造证据。 |
 | `deprecate` | 废弃一个已发布版本；不得删除历史不可变记录。 |
 | `healthCheck` | 返回 provider 当前可用性；健康状态不改变授权或信任结论。 |
 
@@ -44,6 +44,7 @@ provider 适配器不在本契约内实现。
   版本进入可发布流程。
 - `closure_node_limit` 缺省为 64；超出上限时解析必须失败，不得截断闭包。
 - `locked_dependencies` 为真时 `dependency_source` 必须为真。
+- verified 证据只能由 ARS verifier 从真实记录签发内部 proof；provider 返回的引用不能替代 proof。
 
 ## 约束
 

@@ -1166,7 +1166,7 @@ components:
         - reference_id
         - digest
       additionalProperties: false
-      description: 服务端核验记录的不可变引用与摘要，客户端不得自行提交。
+      description: 服务端 verifier 从真实不可变记录读出的引用与摘要；客户端不得提交或伪造。
       properties:
         kind:
           $ref: "#/components/schemas/EvidenceKind"
@@ -1183,7 +1183,7 @@ components:
         - scan_report
         - signature_provenance
       additionalProperties: false
-      description: 进入 verified 所需的三类服务端记录引用；每项都绑定记录摘要，缺一不可。该对象只出现在服务端响应中。
+      description: "进入 verified 所需的三类服务端记录引用；每项都绑定记录摘要，缺一不可。领域 transition 只接受服务端 verifier 从真实记录签发并验真的内部 proof；scan 引用绑定 version_id、content_digest 与 verdict=passed。该对象只出现在服务端响应中。"
       properties:
         dependency_closure:
           $ref: "#/components/schemas/EvidenceReference"

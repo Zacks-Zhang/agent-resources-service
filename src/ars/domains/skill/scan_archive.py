@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import tarfile
 import zipfile
+import zlib
 from dataclasses import dataclass, replace
 from io import BytesIO
 from typing import Protocol
@@ -12,7 +13,11 @@ from typing import Protocol
 from .file_models import SkillFileRole
 from .scan_codes import (
     CODE_ARCHIVE_INVALID,
+    CODE_EXPANSION_RATIO,
+    CODE_FILE_TOO_LARGE,
     CODE_SYMLINK_TARGET_TOO_LARGE,
+    CODE_TOO_MANY_FILES,
+    CODE_TOTAL_TOO_LARGE,
 )
 from .scan_engine import scan_entries
 from .scan_models import ScanFinding, ScanVerdict
@@ -57,12 +62,6 @@ class _ReadBudget:
 @dataclass(frozen=True, slots=True)
 class _ZipMember:
     info: zipfile.ZipInfo
-    entry: ArchiveEntry
-
-
-@dataclass(frozen=True, slots=True)
-class _TarMember:
-    info: tarfile.TarInfo
     entry: ArchiveEntry
 
 
@@ -196,70 +195,130 @@ def _scan_zip(
     if preflight:
         return ScanVerdict.FAILED, preflight, 0
     budget = _ReadBudget(policy.limits.max_total_bytes)
-    try:
-        for index, member in enumerate(members):
-            with archive.open(member.info) as handle:
+    for index, member in enumerate(members):
+        try:
+            handle = archive.open(member.info)
+        except (
+            _BudgetExceeded,
+            zipfile.BadZipFile,
+            OSError,
+            RuntimeError,
+            NotImplementedError,
+            zlib.error,
+        ):
+            return _archive_invalid(budget.used)
+        try:
+            with handle:
                 entries[index] = _read_entry(handle, member.entry, policy, budget)
-    except (_BudgetExceeded, zipfile.BadZipFile, OSError):
-        finding = ScanFinding(
-            CODE_ARCHIVE_INVALID, None, "archive content is corrupt or exceeds the read budget"
-        )
-        return ScanVerdict.FAILED, [finding], budget.used
+        except (_BudgetExceeded, zipfile.BadZipFile, OSError, zlib.error):
+            return _archive_invalid(budget.used)
     verdict, findings = scan_entries(entries, policy, archive_bytes=archive_bytes)
     return verdict, findings, budget.used
 
 
-def _tar_members(archive: tarfile.TarFile) -> list[_TarMember]:
-    members: list[_TarMember] = []
-    for info in archive.getmembers():
-        if not info.isfile() and not info.issym() and not info.islnk():
-            continue
-        is_link = info.issym() or info.islnk()
-        size = (
-            len(info.linkname.encode("utf-8", errors="surrogateescape")) if is_link else info.size
+def _archive_invalid(read_bytes: int) -> tuple[ScanVerdict, list[ScanFinding], int]:
+    finding = ScanFinding(
+        CODE_ARCHIVE_INVALID, None, "archive content is corrupt or exceeds the read budget"
+    )
+    return ScanVerdict.FAILED, [finding], read_bytes
+
+
+def _tar_entry(info: tarfile.TarInfo) -> ArchiveEntry:
+    is_link = info.issym() or info.islnk()
+    size = len(info.linkname.encode("utf-8", errors="surrogateescape")) if is_link else info.size
+    return ArchiveEntry(
+        path=info.name,
+        size_bytes=size,
+        is_symlink=is_link,
+        link_target=info.linkname if is_link else None,
+        mode=info.mode,
+        executable=bool(info.mode & 0o111) and not is_link,
+    )
+
+
+def _tar_preflight(
+    entry: ArchiveEntry,
+    *,
+    count: int,
+    declared_total: int,
+    policy: ScanPolicy,
+    archive_bytes: int,
+) -> list[ScanFinding]:
+    limits = policy.limits
+    findings: list[ScanFinding] = []
+    normalized = _normalize(entry.path) or entry.path
+    if count > limits.max_files:
+        findings.append(
+            ScanFinding(CODE_TOO_MANY_FILES, None, "artifact exceeds the file count limit")
         )
-        entry = ArchiveEntry(
-            path=info.name,
-            size_bytes=size,
-            is_symlink=is_link,
-            link_target=info.linkname if is_link else None,
-            mode=info.mode,
-            executable=bool(info.mode & 0o111) and not is_link,
+    if entry.size_bytes > limits.max_file_bytes:
+        findings.append(
+            ScanFinding(CODE_FILE_TOO_LARGE, normalized, "entry exceeds the single file size limit")
         )
-        members.append(_TarMember(info=info, entry=entry))
-    return members
+    if declared_total > limits.max_total_bytes:
+        findings.append(
+            ScanFinding(CODE_TOTAL_TOO_LARGE, None, "artifact exceeds the total size limit")
+        )
+    if entry.is_symlink and entry.size_bytes > limits.max_symlink_target_bytes:
+        findings.append(
+            ScanFinding(
+                CODE_SYMLINK_TARGET_TOO_LARGE,
+                normalized,
+                "symbolic link target exceeds the scan limit",
+            )
+        )
+    if archive_bytes > 0 and declared_total > archive_bytes * limits.max_expansion_ratio:
+        findings.append(
+            ScanFinding(CODE_EXPANSION_RATIO, None, "artifact exceeds the expansion ratio limit")
+        )
+    return findings
 
 
 def _scan_tar(
     archive: tarfile.TarFile, policy: ScanPolicy, archive_bytes: int
 ) -> tuple[ScanVerdict, list[ScanFinding], int]:
-    members = _tar_members(archive)
-    entries = [member.entry for member in members]
-    preflight = _preflight(entries, policy, archive_bytes)
-    if preflight:
-        return ScanVerdict.FAILED, preflight, 0
+    closure_findings = _limit_findings([], policy)
+    if closure_findings:
+        return ScanVerdict.FAILED, closure_findings, 0
+    entries: list[ArchiveEntry] = []
     budget = _ReadBudget(policy.limits.max_total_bytes)
+    count = 0
+    declared_total = 0
     try:
-        for index, member in enumerate(members):
-            if member.info.issym() or member.info.islnk():
-                normalized = _normalize(member.entry.path) or member.entry.path
+        while True:
+            info = archive.next()
+            if info is None:
+                break
+            if not info.isfile() and not info.issym() and not info.islnk():
+                continue
+            count += 1
+            entry = _tar_entry(info)
+            declared_total += entry.size_bytes
+            preflight = _tar_preflight(
+                entry,
+                count=count,
+                declared_total=declared_total,
+                policy=policy,
+                archive_bytes=archive_bytes,
+            )
+            if preflight:
+                return ScanVerdict.FAILED, preflight, budget.used
+            if info.issym() or info.islnk():
+                normalized = _normalize(entry.path) or entry.path
                 entrypoint = _normalize(policy.entrypoint)
                 role = (
                     SkillFileRole.INSTRUCTIONS
                     if normalized == entrypoint
                     else _classify_path(normalized)
                 )
-                entries[index] = replace(member.entry, role=role)
+                entries.append(replace(entry, role=role))
                 continue
-            handle = archive.extractfile(member.info)
+            handle = archive.extractfile(info)
             if handle is None:
                 raise tarfile.TarError("regular tar member has no payload")
-            entries[index] = _read_entry(handle, member.entry, policy, budget)
-    except (_BudgetExceeded, tarfile.TarError, OSError):
-        finding = ScanFinding(
-            CODE_ARCHIVE_INVALID, None, "archive content is corrupt or exceeds the read budget"
-        )
-        return ScanVerdict.FAILED, [finding], budget.used
+            entries.append(_read_entry(handle, entry, policy, budget))
+    except (_BudgetExceeded, tarfile.TarError, OSError, EOFError, zlib.error):
+        return _archive_invalid(budget.used)
     verdict, findings = scan_entries(entries, policy, archive_bytes=archive_bytes)
     return verdict, findings, budget.used
 
@@ -275,8 +334,8 @@ def scan_archive_bytes_with_stats(
         if data[:2] == b"PK":
             with zipfile.ZipFile(BytesIO(data)) as archive:
                 return _scan_zip(archive, policy, len(data))
-        with tarfile.open(fileobj=BytesIO(data), mode="r:*") as archive:
+        with tarfile.open(fileobj=BytesIO(data), mode="r:*", bufsize=tarfile.BLOCKSIZE) as archive:
             return _scan_tar(archive, policy, len(data))
-    except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError):
+    except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError, zlib.error):
         finding = ScanFinding(CODE_ARCHIVE_INVALID, None, "archive container is invalid")
         return ScanVerdict.FAILED, [finding], 0

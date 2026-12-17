@@ -40,6 +40,14 @@ from .release_deletion import (
     plan_deletion,
     revocation_reference,
 )
+from .release_evidence import (
+    EvidenceRecord,
+    EvidenceRecordReader,
+    EvidenceVerificationError,
+    EvidenceVerificationTarget,
+    EvidenceVerifier,
+    VerificationRequest,
+)
 from .release_models import (
     EvidenceKind,
     EvidenceReference,
@@ -49,6 +57,7 @@ from .release_models import (
     SkillRelease,
     next_states,
 )
+from .release_proof import VerificationAuthority, VerificationProof
 from .scan_batch import BatchScanResult, scan_many
 from .scan_models import ScanFinding, ScanVerdict, SkillScan
 from .scan_rules import ScanLimits, ScanPolicy, scan_archive_bytes, scan_entries
@@ -63,7 +72,12 @@ __all__ = [
     "ContentDigestMismatch",
     "DeletionPlan",
     "EvidenceKind",
+    "EvidenceRecord",
+    "EvidenceRecordReader",
     "EvidenceReference",
+    "EvidenceVerificationError",
+    "EvidenceVerificationTarget",
+    "EvidenceVerifier",
     "ImmutableArtifact",
     "InMemoryArtifactStore",
     "InvalidRequest",
@@ -90,6 +104,9 @@ __all__ = [
     "SourceState",
     "StoredArtifact",
     "UnauthorizedCaller",
+    "VerificationAuthority",
+    "VerificationProof",
+    "VerificationRequest",
     "content_digest",
     "file_digest",
     "is_revoked",

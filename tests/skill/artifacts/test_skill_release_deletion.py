@@ -6,12 +6,10 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
+from _evidence_support import make_proof
 
 from ars.domains.skill import (
     CallerScope,
-    EvidenceKind,
-    EvidenceReference,
-    PublishEvidence,
     ReleaseState,
     RevocationFact,
     SkillRelease,
@@ -38,23 +36,7 @@ def _release() -> SkillRelease:
         version_id="version-1",
         lock_reference="lock-1",
         state=ReleaseState.PUBLISHED,
-        evidence=PublishEvidence(
-            dependency_closure=EvidenceReference(
-                kind=EvidenceKind.DEPENDENCY_CLOSURE,
-                reference_id="closure-1",
-                digest=DIGEST_A,
-            ),
-            scan_report=EvidenceReference(
-                kind=EvidenceKind.SKILL_SCAN,
-                reference_id="scan-1",
-                digest=DIGEST_B,
-            ),
-            signature_provenance=EvidenceReference(
-                kind=EvidenceKind.SIGNATURE_PROVENANCE,
-                reference_id="signature-1",
-                digest=DIGEST_C,
-            ),
-        ),
+        proof=make_proof(),
         created_at=NOW,
         updated_at=NOW,
     )

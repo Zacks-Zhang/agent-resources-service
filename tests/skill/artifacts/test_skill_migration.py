@@ -155,6 +155,15 @@ class TestMigrationScope:
         ):
             assert column in sql
 
+    def test_verified_scan_reference_is_bound_to_version_digest_and_passed_verdict(
+        self, sql: str
+    ) -> None:
+        assert "CREATE FUNCTION skill.validate_release_scan_report()" in sql
+        assert "scan_version_id <> NEW.version_id" in sql
+        assert "scan_content_digest <> version_content_digest" in sql
+        assert "scan_verdict <> 'passed'" in sql
+        assert "CREATE TRIGGER skill_releases_scan_report_guard" in sql
+
     def test_release_version_ownership_is_bound_by_a_composite_foreign_key(self, sql: str) -> None:
         assert "skill_versions_identity UNIQUE (tenant_id, caller_id, skill_id, version_id)" in sql
         assert "FOREIGN KEY (tenant_id, caller_id, skill_id, version_id)" in sql
@@ -165,6 +174,11 @@ class TestMigrationScope:
         assert "CREATE TABLE skill.skill_root_artifact_grants (" in sql
         assert "GRANT SELECT ON skill.skill_root_artifacts TO skill_app;" in sql
         assert "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA skill" not in sql
+
+    def test_versions_files_and_scans_are_append_only_for_the_runtime_role(self, sql: str) -> None:
+        for table in ("skill_versions", "skill_files", "skill_scans"):
+            assert f"GRANT SELECT, INSERT ON skill.{table} TO skill_app;" in sql
+            assert f"GRANT SELECT, INSERT, UPDATE, DELETE ON skill.{table} TO skill_app;" not in sql
 
 
 def test_the_migration_directory_has_no_unexpected_files() -> None:

@@ -224,6 +224,65 @@ CREATE INDEX skill_releases_skill_idx
 CREATE INDEX skill_releases_version_idx
     ON skill.skill_releases (tenant_id, caller_id, version_id);
 
+-- A verified release may cite only a passed scan of the same immutable version
+-- and root content digest. This binds the reference to the real scan row; it
+-- does not create or impersonate D02 dependency/signature fact tables.
+CREATE FUNCTION skill.validate_release_scan_report()
+RETURNS trigger LANGUAGE plpgsql SET search_path = '' AS $function$
+DECLARE
+    scan_version_id text;
+    scan_content_digest text;
+    scan_verdict text;
+    version_content_digest text;
+BEGIN
+    IF NEW.scan_report_ref IS NULL THEN
+        RETURN NEW;
+    END IF;
+
+    SELECT s.version_id, s.content_digest, s.verdict
+      INTO scan_version_id, scan_content_digest, scan_verdict
+      FROM skill.skill_scans AS s
+     WHERE s.tenant_id = NEW.tenant_id
+       AND s.caller_id = NEW.caller_id
+       AND s.scan_id = NEW.scan_report_ref;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'release scan report does not exist for caller'
+            USING ERRCODE = '23514';
+    END IF;
+
+    SELECT v.content_digest
+      INTO version_content_digest
+      FROM skill.skill_versions AS v
+     WHERE v.tenant_id = NEW.tenant_id
+       AND v.caller_id = NEW.caller_id
+       AND v.skill_id = NEW.skill_id
+       AND v.version_id = NEW.version_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'release version does not exist for caller'
+            USING ERRCODE = '23514';
+    END IF;
+
+    IF scan_version_id <> NEW.version_id THEN
+        RAISE EXCEPTION 'release scan report belongs to another version'
+            USING ERRCODE = '23514';
+    END IF;
+    IF scan_content_digest <> version_content_digest THEN
+        RAISE EXCEPTION 'release scan report content digest differs from version'
+            USING ERRCODE = '23514';
+    END IF;
+    IF scan_verdict <> 'passed' THEN
+        RAISE EXCEPTION 'release scan report did not pass'
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$function$;
+
+CREATE TRIGGER skill_releases_scan_report_guard
+BEFORE INSERT OR UPDATE OF scan_report_ref, skill_id, version_id
+ON skill.skill_releases
+FOR EACH ROW EXECUTE FUNCTION skill.validate_release_scan_report();
+
 -- Skill domain outbox. Columns and continuity follow kernel.events domain_events
 -- semantics; aggregate_seq is continuous per (domain, tenant, caller,
 -- aggregate_id) and the row is written in the same transaction as the state
@@ -315,9 +374,9 @@ GRANT SELECT ON skill.skill_root_artifacts TO skill_app;
 GRANT USAGE ON SCHEMA skill TO skill_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_sources TO skill_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skills TO skill_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_versions TO skill_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_files TO skill_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_scans TO skill_app;
+GRANT SELECT, INSERT ON skill.skill_versions TO skill_app;
+GRANT SELECT, INSERT ON skill.skill_files TO skill_app;
+GRANT SELECT, INSERT ON skill.skill_scans TO skill_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_releases TO skill_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_events TO skill_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_root_artifact_grants TO skill_app;
