@@ -99,7 +99,7 @@ class TestScanProtections:
         assert "expansion_ratio" in _codes(verdict, findings)
 
     def test_invalid_utf8_is_rejected(self) -> None:
-        data = _zip([("b.bin", b"\xff\xfe"), ("SKILL.md", FRONTMATTER.encode())])
+        data = _zip([("references/notes.txt", b"\xff\xfe"), ("SKILL.md", FRONTMATTER.encode())])
 
         verdict, findings = scan_archive_bytes(data, ScanPolicy())
 

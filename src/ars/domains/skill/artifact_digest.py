@@ -7,6 +7,8 @@ from collections.abc import Mapping, Sequence
 
 from ars.contracts.canonicalization import canonical_bytes
 
+from .artifact_scope import thaw_json
+
 __all__ = ["content_digest", "file_digest", "manifest_digest"]
 
 
@@ -23,7 +25,7 @@ def manifest_digest(manifest: Mapping[str, object]) -> str:
 
     if not isinstance(manifest, Mapping):
         raise TypeError("manifest must be a mapping")
-    return "sha256:" + hashlib.sha256(canonical_bytes(dict(manifest))).hexdigest()
+    return "sha256:" + hashlib.sha256(canonical_bytes(thaw_json(manifest))).hexdigest()
 
 
 def content_digest(*, manifest: Mapping[str, object], files: Sequence[Mapping[str, object]]) -> str:
@@ -43,5 +45,5 @@ def content_digest(*, manifest: Mapping[str, object], files: Sequence[Mapping[st
             }
         )
     entries.sort(key=lambda item: str(item["path"]))
-    payload = {"manifest": dict(manifest), "files": entries}
+    payload = {"manifest": thaw_json(manifest), "files": entries}
     return "sha256:" + hashlib.sha256(canonical_bytes(payload)).hexdigest()

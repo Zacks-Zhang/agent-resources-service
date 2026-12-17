@@ -10,6 +10,7 @@ import pytest
 
 from ars.domains.skill import (
     CallerScope,
+    ScanVerdict,
     Skill,
     SkillFile,
     SkillFileRole,
@@ -58,7 +59,7 @@ def _version(**changes: object) -> SkillVersion:
         "entrypoint": "SKILL.md",
         "content_digest": file_digest(b"root"),
         "source_revision": "commit-abc",
-        "scan_status": "passed",
+        "scan_status": ScanVerdict.PASSED,
         "files": (_file(),),
         "created_at": NOW,
     }
@@ -141,7 +142,7 @@ class TestSkillSource:
             created_at=NOW,
         )
 
-        assert source.key == ("tenant-a", "source-1")
+        assert source.key == ("tenant-a", "caller-a", "source-1")
         assert source.enabled is True
         assert source.revision == 1
 
@@ -182,8 +183,8 @@ class TestSkillVersion:
     def test_version_records_immutable_content_identity(self) -> None:
         version = _version()
 
-        assert version.key == ("tenant-a", "version-1")
-        assert version.scan_status == "passed"
+        assert version.key == ("tenant-a", "caller-a", "version-1")
+        assert version.scan_status is ScanVerdict.PASSED
         assert version.source_revision == "commit-abc"
         assert version.files[0].role is SkillFileRole.INSTRUCTIONS
 
@@ -220,6 +221,7 @@ class TestSkillVersion:
 
         assert payload["version_id"] == "version-1"
         assert payload["manifest"] == {"name": "demo"}
+        assert payload["scan_status"] == "passed"
         files = cast(list[dict[str, object]], payload["files"])
         assert files[0]["path"] == "SKILL.md"
 

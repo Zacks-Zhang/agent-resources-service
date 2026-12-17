@@ -938,6 +938,9 @@ components:
         - too_many_closure_nodes
         - entrypoint_missing
         - frontmatter_missing
+        - entrypoint_symlink
+        - symlink_target_too_large
+        - archive_invalid
     DependencyKind:
       type: string
       enum:
@@ -1010,6 +1013,10 @@ components:
           minimum: 0
         role:
           $ref: "#/components/schemas/SkillFileRole"
+    SkillFileContent:
+      type: string
+      format: binary
+      description: 按 caller 授权读取的单个文件原始字节；摘要与长度在响应头返回。
     SkillVersion:
       type: object
       required:
@@ -1098,20 +1105,9 @@ components:
         manifest:
           type: object
     SkillInstructions:
-      type: object
-      required:
-        - version_id
-        - entrypoint
-        - content_digest
-      additionalProperties: false
-      properties:
-        version_id:
-          $ref: "#/components/schemas/Identifier"
-        entrypoint:
-          type: string
-          minLength: 1
-        content_digest:
-          $ref: "#/components/schemas/Digest"
+      type: string
+      maxLength: 4194304
+      description: 渐进披露入口指令文本；摘要与长度在响应头返回。
     ScanFinding:
       type: object
       required:
@@ -1157,21 +1153,44 @@ components:
           minLength: 1
         scanned_at:
           $ref: "#/components/schemas/DateTime"
+    EvidenceKind:
+      type: string
+      enum:
+        - dependency_closure
+        - skill_scan
+        - signature_provenance
+    EvidenceReference:
+      type: object
+      required:
+        - kind
+        - reference_id
+        - digest
+      additionalProperties: false
+      description: 服务端核验记录的不可变引用与摘要，客户端不得自行提交。
+      properties:
+        kind:
+          $ref: "#/components/schemas/EvidenceKind"
+        reference_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        digest:
+          $ref: "#/components/schemas/Digest"
     PublishEvidence:
       type: object
       required:
-        - dependencies_resolved
-        - scan_passed
-        - signature_verified
+        - dependency_closure
+        - scan_report
+        - signature_provenance
       additionalProperties: false
-      description: 进入 verified 所需的三项验证证据；缺一不可。
+      description: 进入 verified 所需的三类服务端记录引用；每项都绑定记录摘要，缺一不可。该对象只出现在服务端响应中。
       properties:
-        dependencies_resolved:
-          type: boolean
-        scan_passed:
-          type: boolean
-        signature_verified:
-          type: boolean
+        dependency_closure:
+          $ref: "#/components/schemas/EvidenceReference"
+        scan_report:
+          $ref: "#/components/schemas/EvidenceReference"
+        signature_provenance:
+          $ref: "#/components/schemas/EvidenceReference"
     SkillRelease:
       type: object
       required:
@@ -1183,6 +1202,9 @@ components:
         - evidence
         - created_at
         - updated_at
+        - revocation_index_ref
+        - revocation_index_digest
+        - revocation_watermark
       additionalProperties: false
       description: "发布同时固定 root `SkillVersion` 与 `SkillLock` 引用。撤销不是发布的状态字段：\"已撤销\" 只由独立撤销事实派生，本对象不携带 revoked 布尔值。"
       properties:
@@ -1199,7 +1221,9 @@ components:
         state:
           $ref: "#/components/schemas/ReleaseState"
         evidence:
-          $ref: "#/components/schemas/PublishEvidence"
+          anyOf:
+            - $ref: "#/components/schemas/PublishEvidence"
+            - type: null
         created_at:
           $ref: "#/components/schemas/DateTime"
         updated_at:
@@ -1214,6 +1238,19 @@ components:
             - string
             - null
           format: date-time
+        revocation_index_ref:
+          type:
+            - string
+            - null
+        revocation_index_digest:
+          anyOf:
+            - $ref: "#/components/schemas/Digest"
+            - type: null
+        revocation_watermark:
+          anyOf:
+            - type: integer
+              minimum: 1
+            - type: null
     SkillReleaseCreateIn:
       type: object
       required:
@@ -1226,8 +1263,6 @@ components:
         lock_reference:
           type: string
           minLength: 1
-        evidence:
-          $ref: "#/components/schemas/PublishEvidence"
     SkillDeprecateIn:
       type: object
       required:
@@ -1337,6 +1372,8 @@ components:
         - lock_id
         - closure_digest
         - match_reasons
+        - nodes
+        - edges
       additionalProperties: false
       properties:
         release_id:
@@ -1355,6 +1392,14 @@ components:
             type: string
             minLength: 1
             maxLength: 256
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillLockNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillLockEdge"
     SkillResolveResult:
       type: object
       required:
@@ -1374,6 +1419,12 @@ components:
         - name
         - version
         - artifact_digest
+        - signature_ref
+        - signature_digest
+        - provenance_ref
+        - provenance_digest
+        - scan_report_ref
+        - scan_report_digest
       additionalProperties: false
       properties:
         node_id:
@@ -1399,6 +1450,21 @@ components:
           type:
             - string
             - null
+        signature_ref:
+          type: string
+          minLength: 1
+        signature_digest:
+          $ref: "#/components/schemas/Digest"
+        provenance_ref:
+          type: string
+          minLength: 1
+        provenance_digest:
+          $ref: "#/components/schemas/Digest"
+        scan_report_ref:
+          type: string
+          minLength: 1
+        scan_report_digest:
+          $ref: "#/components/schemas/Digest"
     SkillLockEdge:
       type: object
       required:
@@ -1487,6 +1553,10 @@ components:
         size_bytes:
           type: integer
           minimum: 0
+    SkillArtifactContent:
+      type: string
+      format: binary
+      description: 闭包内单个制品的原始字节；摘要、长度与 node_id 在响应头返回。
     SkillInstallationAuthorizeIn:
       type: object
       required:
@@ -1763,17 +1833,50 @@ components:
           schema:
             $ref: "#/components/schemas/SkillManifest"
     SkillInstructions:
-      description: 版本渐进披露入口指令
+      description: 版本渐进披露入口指令文本；摘要与长度在响应头返回
+      headers:
+        Content-Length:
+          required: true
+          description: 响应字节长度。
+          schema:
+            type: integer
+            minimum: 0
+        X-ARS-Content-Digest:
+          required: true
+          description: 响应字节的 sha256 内容摘要。
+          schema:
+            $ref: "#/components/schemas/Digest"
+        X-ARS-Entrypoint:
+          required: true
+          schema:
+            type: string
+            minLength: 1
       content:
-        application/json:
+        text/markdown:
           schema:
             $ref: "#/components/schemas/SkillInstructions"
     SkillFile:
-      description: 版本内单个文件的元数据
-      content:
-        application/json:
+      description: 版本内单个文件的原始字节；摘要、长度与角色在响应头返回
+      headers:
+        Content-Length:
+          required: true
+          description: 响应字节长度。
           schema:
-            $ref: "#/components/schemas/SkillFile"
+            type: integer
+            minimum: 0
+        X-ARS-Content-Digest:
+          required: true
+          description: 响应字节的 sha256 内容摘要。
+          schema:
+            $ref: "#/components/schemas/Digest"
+        X-ARS-File-Role:
+          required: true
+          schema:
+            $ref: "#/components/schemas/SkillFileRole"
+      content:
+        application/octet-stream:
+          schema:
+            $ref: "#/components/schemas/SkillFileContent"
     SkillScanCreated:
       description: 扫描已记录
       content:
@@ -1853,11 +1956,27 @@ components:
           schema:
             $ref: "#/components/schemas/SkillBundle"
     SkillArtifact:
-      description: 闭包内单个制品的元数据
-      content:
-        application/json:
+      description: 闭包内单个制品的原始字节；摘要、长度与 node_id 在响应头返回
+      headers:
+        Content-Length:
+          required: true
+          description: 响应字节长度。
           schema:
-            $ref: "#/components/schemas/SkillArtifact"
+            type: integer
+            minimum: 0
+        X-ARS-Content-Digest:
+          required: true
+          description: 响应字节的 sha256 内容摘要。
+          schema:
+            $ref: "#/components/schemas/Digest"
+        X-ARS-Node-Id:
+          required: true
+          schema:
+            $ref: "#/components/schemas/Identifier"
+      content:
+        application/octet-stream:
+          schema:
+            $ref: "#/components/schemas/SkillArtifactContent"
     SkillInstallation:
       description: 安装视图
       content:

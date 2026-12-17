@@ -1,4 +1,4 @@
-"""发布状态机与正交撤销建模测试。"""
+"""发布状态机、服务端证据引用与正交撤销建模测试。"""
 
 from __future__ import annotations
 
@@ -10,21 +10,35 @@ import pytest
 
 from ars.domains.skill import (
     CallerScope,
+    EvidenceKind,
+    EvidenceReference,
     PublishEvidence,
     ReleaseState,
     RevocationFactReference,
     SkillRelease,
+    file_digest,
     next_states,
 )
 
 SCOPE = CallerScope(tenant_id="tenant-a", caller_id="caller-a")
 NOW = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
 WATERMARK = 7
+INDEX_WATERMARK = 3
 STATE_FIELD = "state"
+
+
+def _reference(kind: EvidenceKind, identifier: str) -> EvidenceReference:
+    return EvidenceReference(
+        kind=kind,
+        reference_id=identifier,
+        digest=file_digest(identifier.encode()),
+    )
+
+
 COMPLETE = PublishEvidence(
-    dependencies_resolved=True,
-    scan_passed=True,
-    signature_verified=True,
+    dependency_closure=_reference(EvidenceKind.DEPENDENCY_CLOSURE, "closure-1"),
+    scan_report=_reference(EvidenceKind.SKILL_SCAN, "scan-1"),
+    signature_provenance=_reference(EvidenceKind.SIGNATURE_PROVENANCE, "signature-1"),
 )
 
 
@@ -36,7 +50,7 @@ def _release(state: ReleaseState = ReleaseState.DRAFT, **changes: object) -> Ski
         "version_id": "version-1",
         "lock_reference": "lock-1",
         "state": state,
-        "evidence": COMPLETE,
+        "evidence": COMPLETE if state.value in {"verified", "published", "deprecated"} else None,
         "created_at": NOW,
         "updated_at": NOW,
     }
@@ -73,11 +87,17 @@ class TestReleaseStateMachine:
         with pytest.raises(TypeError):
             next_states(cast(Any, "draft"))
 
-    def test_each_node_can_advance_to_its_successor(self) -> None:
-        for state in ReleaseState:
-            release = _release(state)
-            for target in next_states(state):
-                assert release.can_advance_to(target)
+    def test_release_advances_through_every_node_with_server_evidence(self) -> None:
+        release = _release()
+        release = release.advance(ReleaseState.RESOLVING, at=NOW)
+        release = release.advance(ReleaseState.SCANNING, at=NOW)
+        release = release.advance(ReleaseState.VERIFIED, at=NOW, evidence=COMPLETE)
+        release = release.advance(ReleaseState.PUBLISHED, at=NOW)
+        release = release.advance(ReleaseState.DEPRECATED, at=NOW)
+
+        assert release.state is ReleaseState.DEPRECATED
+        assert release.published_at == NOW
+        assert release.deprecated_at == NOW
 
     def test_skipping_a_node_is_rejected(self) -> None:
         release = _release(ReleaseState.DRAFT)
@@ -94,44 +114,51 @@ class TestReleaseStateMachine:
     @pytest.mark.parametrize(
         "evidence",
         [
-            PublishEvidence(dependencies_resolved=False, scan_passed=True, signature_verified=True),
-            PublishEvidence(dependencies_resolved=True, scan_passed=False, signature_verified=True),
-            PublishEvidence(dependencies_resolved=True, scan_passed=True, signature_verified=False),
             PublishEvidence(
-                dependencies_resolved=False, scan_passed=False, signature_verified=False
+                dependency_closure=None,
+                scan_report=_reference(EvidenceKind.SKILL_SCAN, "scan-1"),
+                signature_provenance=_reference(EvidenceKind.SIGNATURE_PROVENANCE, "sig-1"),
             ),
+            PublishEvidence(
+                dependency_closure=_reference(EvidenceKind.DEPENDENCY_CLOSURE, "closure-1"),
+                scan_report=None,
+                signature_provenance=_reference(EvidenceKind.SIGNATURE_PROVENANCE, "sig-1"),
+            ),
+            PublishEvidence(
+                dependency_closure=_reference(EvidenceKind.DEPENDENCY_CLOSURE, "closure-1"),
+                scan_report=_reference(EvidenceKind.SKILL_SCAN, "scan-1"),
+                signature_provenance=None,
+            ),
+            PublishEvidence(),
         ],
     )
-    def test_verified_requires_complete_evidence(self, evidence: PublishEvidence) -> None:
-        release = _release(ReleaseState.SCANNING, evidence=evidence)
+    def test_verified_requires_complete_server_evidence(self, evidence: PublishEvidence) -> None:
+        release = _release(ReleaseState.SCANNING)
 
-        assert not release.can_advance_to(ReleaseState.VERIFIED)
+        assert not release.can_advance_to(ReleaseState.VERIFIED, evidence=evidence)
+        with pytest.raises(ValueError):
+            release.advance(ReleaseState.VERIFIED, at=NOW, evidence=evidence)
 
     def test_incomplete_evidence_names_the_missing_facts(self) -> None:
         evidence = PublishEvidence(
-            dependencies_resolved=False, scan_passed=True, signature_verified=False
+            dependency_closure=None,
+            scan_report=_reference(EvidenceKind.SKILL_SCAN, "scan-1"),
+            signature_provenance=None,
         )
 
-        assert evidence.missing() == ("dependencies_resolved", "signature_verified")
+        assert evidence.missing() == ("dependency_closure", "signature_provenance")
         assert evidence.complete is False
-
-    def test_missing_scan_evidence_is_named(self) -> None:
-        evidence = PublishEvidence(
-            dependencies_resolved=True, scan_passed=False, signature_verified=True
-        )
-
-        assert evidence.missing() == ("scan_passed",)
 
     def test_complete_evidence_reports_no_missing_facts(self) -> None:
         assert COMPLETE.missing() == ()
         assert COMPLETE.complete is True
 
-    def test_evidence_rejects_non_boolean_values(self) -> None:
-        with pytest.raises(TypeError):
+    def test_evidence_rejects_a_reference_with_the_wrong_slot_kind(self) -> None:
+        with pytest.raises(ValueError, match="kind"):
             PublishEvidence(
-                dependencies_resolved=cast(Any, "yes"),
-                scan_passed=True,
-                signature_verified=True,
+                dependency_closure=_reference(EvidenceKind.SKILL_SCAN, "scan-1"),
+                scan_report=_reference(EvidenceKind.SKILL_SCAN, "scan-1"),
+                signature_provenance=_reference(EvidenceKind.SIGNATURE_PROVENANCE, "sig-1"),
             )
 
 
@@ -141,7 +168,7 @@ class TestSkillRelease:
 
         assert release.version_id == "version-1"
         assert release.lock_reference == "lock-1"
-        assert release.key == ("tenant-a", "release-1")
+        assert release.key == ("tenant-a", "caller-a", "release-1")
 
     def test_release_without_lock_reference_is_rejected(self) -> None:
         with pytest.raises(ValueError):
@@ -159,6 +186,8 @@ class TestSkillRelease:
         assert payload["state"] == "draft"
         assert payload["lock_reference"] == "lock-1"
         assert payload["published_at"] is None
+        assert payload["evidence"] is None
+        assert payload["revocation_index_ref"] is None
 
     def test_release_rejects_invalid_timestamps(self) -> None:
         with pytest.raises(ValueError):
@@ -172,7 +201,7 @@ class TestSkillRelease:
 
     def test_release_rejects_a_malformed_revocation_reference(self) -> None:
         with pytest.raises(TypeError):
-            _release(revocation_reference="index-1")  # type: ignore[arg-type]
+            _release(revocation_reference=cast(Any, "index-1"))
 
 
 class TestOrthogonalRevocation:
@@ -208,9 +237,12 @@ class TestOrthogonalRevocation:
         reference = RevocationFactReference(
             index_ref="skill-revocation-index:3",
             index_digest="sha256:" + "b" * 64,
-            watermark=3,
+            watermark=INDEX_WATERMARK,
         )
 
         release = _release(revocation_reference=reference)
+        payload = release.to_mapping()
 
         assert release.revocation_reference is reference
+        assert payload["revocation_index_ref"] == "skill-revocation-index:3"
+        assert payload["revocation_watermark"] == INDEX_WATERMARK

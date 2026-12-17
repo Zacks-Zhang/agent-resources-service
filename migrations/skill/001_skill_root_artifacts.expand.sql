@@ -91,6 +91,7 @@ CREATE TABLE skill.skill_versions (
         CHECK (scan_status IN ('passed', 'failed', 'rejected')),
     created_at timestamptz NOT NULL,
     PRIMARY KEY (tenant_id, caller_id, version_id),
+    CONSTRAINT skill_versions_identity UNIQUE (tenant_id, caller_id, skill_id, version_id),
     CONSTRAINT skill_versions_skill_fk FOREIGN KEY (tenant_id, caller_id, skill_id)
         REFERENCES skill.skills (tenant_id, caller_id, skill_id),
     CONSTRAINT skill_versions_source_fk FOREIGN KEY (tenant_id, caller_id, source_id)
@@ -170,9 +171,12 @@ CREATE TABLE skill.skill_releases (
     state text COLLATE "C" NOT NULL CHECK (state IN (
         'draft', 'resolving', 'scanning', 'verified', 'published', 'deprecated'
     )),
-    dependencies_resolved boolean NOT NULL DEFAULT false,
-    scan_passed boolean NOT NULL DEFAULT false,
-    signature_verified boolean NOT NULL DEFAULT false,
+    dependency_closure_ref text COLLATE "C",
+    dependency_closure_digest text COLLATE "C",
+    scan_report_ref text COLLATE "C",
+    scan_report_digest text COLLATE "C",
+    signature_provenance_ref text COLLATE "C",
+    signature_provenance_digest text COLLATE "C",
     revocation_index_ref text COLLATE "C",
     revocation_index_digest text COLLATE "C",
     revocation_watermark bigint CHECK (revocation_watermark IS NULL OR revocation_watermark >= 1),
@@ -181,13 +185,31 @@ CREATE TABLE skill.skill_releases (
     published_at timestamptz,
     deprecated_at timestamptz,
     PRIMARY KEY (tenant_id, caller_id, release_id),
-    CONSTRAINT skill_releases_version_fk FOREIGN KEY (tenant_id, caller_id, version_id)
-        REFERENCES skill.skill_versions (tenant_id, caller_id, version_id),
+    CONSTRAINT skill_releases_version_fk FOREIGN KEY (tenant_id, caller_id, skill_id, version_id)
+        REFERENCES skill.skill_versions (tenant_id, caller_id, skill_id, version_id),
     CONSTRAINT skill_releases_skill_fk FOREIGN KEY (tenant_id, caller_id, skill_id)
         REFERENCES skill.skills (tenant_id, caller_id, skill_id),
+    CONSTRAINT skill_releases_scan_report_fk FOREIGN KEY (tenant_id, caller_id, scan_report_ref)
+        REFERENCES skill.skill_scans (tenant_id, caller_id, scan_id),
     CONSTRAINT skill_releases_verified_evidence CHECK (
-        state NOT IN ('verified', 'published', 'deprecated')
-        OR (dependencies_resolved AND scan_passed AND signature_verified)
+        (
+            state IN ('verified', 'published', 'deprecated')
+            AND dependency_closure_ref IS NOT NULL
+            AND skill.is_digest(dependency_closure_digest)
+            AND scan_report_ref IS NOT NULL
+            AND skill.is_digest(scan_report_digest)
+            AND signature_provenance_ref IS NOT NULL
+            AND skill.is_digest(signature_provenance_digest)
+        )
+        OR (
+            state IN ('draft', 'resolving', 'scanning')
+            AND dependency_closure_ref IS NULL
+            AND dependency_closure_digest IS NULL
+            AND scan_report_ref IS NULL
+            AND scan_report_digest IS NULL
+            AND signature_provenance_ref IS NULL
+            AND signature_provenance_digest IS NULL
+        )
     ),
     CONSTRAINT skill_releases_revocation_reference CHECK (
         (revocation_index_ref IS NULL AND revocation_index_digest IS NULL
@@ -285,9 +307,18 @@ CREATE POLICY caller_scope ON skill.skill_root_artifact_grants USING (
 
 -- The physical blob catalogue is content addressed and shared; it exposes only
 -- the digest, the size and the storage reference. Reading bytes always goes
--- through the caller scoped grant table first.
+-- through the caller scoped grant table first. The migration owner (the
+-- independent ingestion identity) owns catalogue writes; skill_app receives
+-- SELECT only and never the blanket DML granted to caller-scoped tables.
 GRANT SELECT ON skill.skill_root_artifacts TO skill_app;
 
 GRANT USAGE ON SCHEMA skill TO skill_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA skill TO skill_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_sources TO skill_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skills TO skill_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_versions TO skill_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_files TO skill_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_scans TO skill_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_releases TO skill_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_events TO skill_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON skill.skill_root_artifact_grants TO skill_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA skill TO skill_app;

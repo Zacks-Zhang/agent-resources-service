@@ -9,6 +9,8 @@ import pytest
 
 from ars.domains.skill import (
     CallerScope,
+    EvidenceKind,
+    EvidenceReference,
     PublishEvidence,
     ReleaseState,
     RevocationFact,
@@ -37,7 +39,21 @@ def _release() -> SkillRelease:
         lock_reference="lock-1",
         state=ReleaseState.PUBLISHED,
         evidence=PublishEvidence(
-            dependencies_resolved=True, scan_passed=True, signature_verified=True
+            dependency_closure=EvidenceReference(
+                kind=EvidenceKind.DEPENDENCY_CLOSURE,
+                reference_id="closure-1",
+                digest=DIGEST_A,
+            ),
+            scan_report=EvidenceReference(
+                kind=EvidenceKind.SKILL_SCAN,
+                reference_id="scan-1",
+                digest=DIGEST_B,
+            ),
+            signature_provenance=EvidenceReference(
+                kind=EvidenceKind.SIGNATURE_PROVENANCE,
+                reference_id="signature-1",
+                digest=DIGEST_C,
+            ),
         ),
         created_at=NOW,
         updated_at=NOW,

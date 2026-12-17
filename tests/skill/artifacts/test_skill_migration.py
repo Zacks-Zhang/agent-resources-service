@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -30,39 +32,44 @@ def _run_runner(code: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _migration_facts() -> dict[str, object]:
+def _migrations() -> list[dict[str, str]]:
     result = _run_runner(
+        "import json\n"
         "from pathlib import Path\n"
         "from migrations._runner.runner import discover_migrations\n"
         "migrations = discover_migrations(Path('migrations/skill'), 'expand')\n"
-        "print(len(migrations))\n"
-        "print(migrations[0].revision)\n"
-        "print(migrations[0].path.name)\n"
-        "print(migrations[0].sql)\n"
+        "print(json.dumps([\n"
+        "    {'revision': item.revision, 'name': item.path.name, 'sql': item.sql}\n"
+        "    for item in migrations\n"
+        "]))\n"
     )
     assert result.returncode == 0, result.stderr
-    lines = result.stdout.split("\n")
-    return {
-        "count": int(lines[0]),
-        "revision": lines[1],
-        "name": lines[2],
-        "sql": "\n".join(lines[3:]),
-    }
+    parsed = json.loads(result.stdout)
+    assert isinstance(parsed, list)
+    return parsed
+
+
+def _revision_one() -> dict[str, str]:
+    matches = [item for item in _migrations() if item["revision"] == "1"]
+    assert len(matches) == 1
+    return matches[0]
 
 
 class TestMigrationDiscovery:
-    def test_the_domain_has_exactly_one_expand_migration(self) -> None:
-        facts = _migration_facts()
+    def test_the_domain_requires_revision_one_but_allows_followup_migrations(self) -> None:
+        migrations = _migrations()
 
-        assert facts["count"] == 1
-        assert facts["revision"] == "1"
+        assert [item["revision"] for item in migrations] == sorted(
+            (item["revision"] for item in migrations), key=int
+        )
+        assert "1" in {item["revision"] for item in migrations}
 
     def test_the_migration_file_name_follows_the_runner_naming_rule(self) -> None:
-        facts = _migration_facts()
-        names = [str(facts["name"])]
+        names = [item["name"] for item in _migrations()]
 
-        assert len(names) == 1
-        assert re.fullmatch(r"[0-9]+_[A-Za-z0-9][A-Za-z0-9_-]*\.expand\.sql", names[0])
+        assert "001_skill_root_artifacts.expand.sql" in names
+        for name in names:
+            assert re.fullmatch(r"[0-9]+_[A-Za-z0-9][A-Za-z0-9_-]*\.expand\.sql", name)
 
     def test_the_migration_passes_the_runner_sql_validation(self) -> None:
         result = _run_runner(
@@ -84,7 +91,7 @@ class TestMigrationDiscovery:
 class TestMigrationScope:
     @pytest.fixture(scope="class")
     def sql(self) -> str:
-        return str(_migration_facts()["sql"])
+        return _revision_one()["sql"]
 
     def test_the_migration_creates_the_six_root_entity_tables(self, sql: str) -> None:
         for table in (
@@ -138,18 +145,53 @@ class TestMigrationScope:
 
     def test_verified_releases_require_complete_evidence(self, sql: str) -> None:
         assert "skill_releases_verified_evidence" in sql
+        for column in (
+            "dependency_closure_ref",
+            "dependency_closure_digest",
+            "scan_report_ref",
+            "scan_report_digest",
+            "signature_provenance_ref",
+            "signature_provenance_digest",
+        ):
+            assert column in sql
+
+    def test_release_version_ownership_is_bound_by_a_composite_foreign_key(self, sql: str) -> None:
+        assert "skill_versions_identity UNIQUE (tenant_id, caller_id, skill_id, version_id)" in sql
+        assert "FOREIGN KEY (tenant_id, caller_id, skill_id, version_id)" in sql
+        assert "REFERENCES skill.skill_versions (tenant_id, caller_id, skill_id, version_id)" in sql
 
     def test_the_artifact_catalogue_is_shared_but_grants_are_caller_scoped(self, sql: str) -> None:
         assert "CREATE TABLE skill.skill_root_artifacts (" in sql
         assert "CREATE TABLE skill.skill_root_artifact_grants (" in sql
         assert "GRANT SELECT ON skill.skill_root_artifacts TO skill_app;" in sql
+        assert "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA skill" not in sql
 
 
 def test_the_migration_directory_has_no_unexpected_files() -> None:
     names = sorted(path.name for path in DIRECTORY.iterdir() if path.is_file())
 
-    assert len(names) == 1
-    assert names[0].endswith(".expand.sql")
+    assert "001_skill_root_artifacts.expand.sql" in names
+    assert all(
+        re.fullmatch(r"[0-9]+_[A-Za-z0-9][A-Za-z0-9_-]*\.expand\.sql", name) for name in names
+    )
+
+
+def test_discovery_accepts_a_followup_002_expand_migration(tmp_path: Path) -> None:
+    shutil.copy2(
+        DIRECTORY / "001_skill_root_artifacts.expand.sql",
+        tmp_path / "001_skill_root_artifacts.expand.sql",
+    )
+    (tmp_path / "002_dependency_closure.expand.sql").write_text("SELECT 1;\n", encoding="utf-8")
+
+    result = _run_runner(
+        "from pathlib import Path\n"
+        "from migrations._runner.runner import discover_migrations\n"
+        "print(','.join(item.revision for item in "
+        f"discover_migrations(Path({str(tmp_path)!r}), 'expand')))\n"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "1,2"
 
 
 def test_an_invalid_migration_name_is_rejected_by_the_runner(tmp_path: Path) -> None:

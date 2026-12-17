@@ -176,6 +176,7 @@ class TestContractEndpoints:
             "hidden_executable",
             "malicious_frontmatter",
         } <= codes
+        assert {"entrypoint_symlink", "symlink_target_too_large", "archive_invalid"} <= codes
 
     def test_publish_evidence_requires_the_three_verification_facts(
         self, spec: dict[str, Any]
@@ -183,10 +184,23 @@ class TestContractEndpoints:
         evidence = spec["components"]["schemas"]["PublishEvidence"]
 
         assert set(evidence["required"]) == {
-            "dependencies_resolved",
-            "scan_passed",
-            "signature_verified",
+            "dependency_closure",
+            "scan_report",
+            "signature_provenance",
         }
+        assert all(
+            value["$ref"] == "#/components/schemas/EvidenceReference"
+            for value in evidence["properties"].values()
+        )
+        assert "boolean" not in json.dumps(evidence)
+
+    def test_release_create_does_not_accept_client_supplied_evidence(
+        self, spec: dict[str, Any]
+    ) -> None:
+        create = spec["components"]["schemas"]["SkillReleaseCreateIn"]
+
+        assert "evidence" not in create["properties"]
+        assert set(create["required"]) == {"version_id", "lock_reference"}
 
     def test_release_pins_both_the_version_and_the_lock(self, spec: dict[str, Any]) -> None:
         release = spec["components"]["schemas"]["SkillRelease"]
@@ -211,6 +225,63 @@ class TestContractEndpoints:
             "revocation_index_digest",
             "revocation_watermark",
         }
+        assert revocation_fields <= set(release["required"])
+
+    def test_instructions_and_file_reads_return_bounded_content_with_headers(
+        self, spec: dict[str, Any]
+    ) -> None:
+        responses = spec["components"]["responses"]
+        instructions = responses["SkillInstructions"]
+        file_response = responses["SkillFile"]
+
+        assert instructions["content"]["text/markdown"]["schema"] == {
+            "$ref": "#/components/schemas/SkillInstructions"
+        }
+        assert file_response["content"]["application/octet-stream"]["schema"] == {
+            "$ref": "#/components/schemas/SkillFileContent"
+        }
+        for response in (instructions, file_response):
+            assert "Content-Length" in response["headers"]
+            assert "X-ARS-Content-Digest" in response["headers"]
+
+    def test_artifact_download_returns_octet_stream_with_integrity_headers(
+        self, spec: dict[str, Any]
+    ) -> None:
+        response = spec["components"]["responses"]["SkillArtifact"]
+
+        assert response["content"]["application/octet-stream"]["schema"] == {
+            "$ref": "#/components/schemas/SkillArtifactContent"
+        }
+        assert {"Content-Length", "X-ARS-Content-Digest", "X-ARS-Node-Id"} <= set(
+            response["headers"]
+        )
+
+    def test_resolve_candidate_contains_the_complete_node_edge_closure(
+        self, spec: dict[str, Any]
+    ) -> None:
+        candidate = spec["components"]["schemas"]["SkillResolveCandidate"]
+
+        assert {"nodes", "edges"} <= set(candidate["required"])
+        assert candidate["properties"]["nodes"]["items"] == {
+            "$ref": "#/components/schemas/SkillLockNode"
+        }
+        assert candidate["properties"]["edges"]["items"] == {
+            "$ref": "#/components/schemas/SkillLockEdge"
+        }
+
+    def test_lock_node_carries_signature_provenance_and_scan_report_references(
+        self, spec: dict[str, Any]
+    ) -> None:
+        node = spec["components"]["schemas"]["SkillLockNode"]
+
+        assert {
+            "signature_ref",
+            "signature_digest",
+            "provenance_ref",
+            "provenance_digest",
+            "scan_report_ref",
+            "scan_report_digest",
+        } <= set(node["required"])
 
 
 class TestProviderSpiContract:

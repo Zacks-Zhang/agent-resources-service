@@ -41,6 +41,8 @@ from .release_deletion import (
     revocation_reference,
 )
 from .release_models import (
+    EvidenceKind,
+    EvidenceReference,
     PublishEvidence,
     ReleaseState,
     RevocationFactReference,
@@ -60,6 +62,8 @@ __all__ = [
     "CallerScope",
     "ContentDigestMismatch",
     "DeletionPlan",
+    "EvidenceKind",
+    "EvidenceReference",
     "ImmutableArtifact",
     "InMemoryArtifactStore",
     "InvalidRequest",

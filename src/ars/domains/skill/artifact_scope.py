@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from types import MappingProxyType
+from typing import Any, cast
 
 from ars.contracts.canonicalization import canonical_bytes
 
@@ -24,6 +26,7 @@ __all__ = [
     "ensure_positive",
     "ensure_text",
     "require_instance",
+    "thaw_json",
 ]
 
 
@@ -75,12 +78,31 @@ def ensure_bounded(value: int, name: str, *, minimum: int, maximum: int) -> None
         raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
 
 
-def ensure_json_object(value: object, name: str) -> dict[str, Any]:
-    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+def _freeze_json(value: object) -> object:
+    if isinstance(value, Mapping):
+        return MappingProxyType({str(key): _freeze_json(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json(item) for item in value)
+    return value
+
+
+def thaw_json(value: object) -> object:
+    """把只读 JSON 树还原成可直接规范化的 dict/list 副本。"""
+
+    if isinstance(value, Mapping):
+        return {key: thaw_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [thaw_json(item) for item in value]
+    return value
+
+
+def ensure_json_object(value: object, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping) or any(not isinstance(key, str) for key in value):
         raise ValueError(f"{name} must be a JSON object with string keys")
-    result = dict(value)
-    canonical_bytes(result)
-    return result
+    plain = thaw_json(value)
+    object_value = cast(dict[str, Any], plain)
+    canonical_bytes(object_value)
+    return cast(Mapping[str, Any], _freeze_json(object_value))
 
 
 def require_instance(value: object, expected: type, name: str) -> None:

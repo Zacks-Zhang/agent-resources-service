@@ -8,6 +8,7 @@ RevocationIndexReference。
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -26,8 +27,10 @@ from .artifact_scope import (
     ensure_positive,
     ensure_text,
     require_instance,
+    thaw_json,
 )
 from .file_models import SkillFile, validate_file_set
+from .scan_models import ScanVerdict
 
 __all__ = ["Skill", "SkillSource", "SkillVersion", "SkillVisibility"]
 
@@ -71,6 +74,10 @@ class Skill:
         if self.created_at is not None:
             ensure_aware(self.created_at, "created_at")
 
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (self.caller.tenant_id, self.caller.caller_id, self.skill_id)
+
 
 @dataclass(frozen=True, slots=True)
 class SkillSource:
@@ -106,8 +113,8 @@ class SkillSource:
             ensure_aware(self.created_at, "created_at")
 
     @property
-    def key(self) -> tuple[str, str]:
-        return (self.caller.tenant_id, self.source_id)
+    def key(self) -> tuple[str, str, str]:
+        return (self.caller.tenant_id, self.caller.caller_id, self.source_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,11 +130,11 @@ class SkillVersion:
     version_id: str
     skill_id: str
     format_version: str
-    manifest: dict[str, Any]
+    manifest: Mapping[str, Any]
     entrypoint: str
     content_digest: str
     source_revision: str
-    scan_status: str
+    scan_status: ScanVerdict
     source_id: str | None = None
     files: tuple[SkillFile, ...] = field(default_factory=tuple)
     created_at: datetime | None = None
@@ -138,13 +145,13 @@ class SkillVersion:
         ensure_identifier(self.skill_id, "skill_id")
         ensure_identifier(self.format_version, "format_version")
         manifest = ensure_json_object(self.manifest, "manifest")
-        if len(canonical_bytes(manifest)) > _MAX_MANIFEST_BYTES:
+        if len(canonical_bytes(thaw_json(manifest))) > _MAX_MANIFEST_BYTES:
             raise ValueError("manifest exceeds the maximum size")
         object.__setattr__(self, "manifest", manifest)
         ensure_nonempty(self.entrypoint, "entrypoint")
         ensure_digest(self.content_digest, "content_digest")
         ensure_nonempty(self.source_revision, "source_revision")
-        ensure_identifier(self.scan_status, "scan_status")
+        require_instance(self.scan_status, ScanVerdict, "scan_status")
         if self.source_id is not None:
             ensure_identifier(self.source_id, "source_id")
         files = validate_file_set(tuple(self.files))
@@ -154,19 +161,19 @@ class SkillVersion:
             ensure_aware(self.created_at, "created_at")
 
     @property
-    def key(self) -> tuple[str, str]:
-        return (self.caller.tenant_id, self.version_id)
+    def key(self) -> tuple[str, str, str]:
+        return (self.caller.tenant_id, self.caller.caller_id, self.version_id)
 
     def to_mapping(self) -> dict[str, object]:
         return {
             "version_id": self.version_id,
             "skill_id": self.skill_id,
             "format_version": self.format_version,
-            "manifest": dict(self.manifest),
+            "manifest": thaw_json(self.manifest),
             "entrypoint": self.entrypoint,
             "content_digest": self.content_digest,
             "source_revision": self.source_revision,
-            "scan_status": self.scan_status,
+            "scan_status": self.scan_status.value,
             "source_id": self.source_id,
             "files": [entry.to_mapping() for entry in self.files],
         }

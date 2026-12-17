@@ -11,6 +11,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
+
 from ars.contracts.canonicalization import canonical_bytes
 from ars.contracts.schema import ContractSchemaError, validate_schema_definition
 
@@ -19,6 +22,8 @@ MANIFEST_PATH = Path("common/compatibility-v1.json")
 SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
 MAX_DISPLAY_LENGTH = 100
+SKILL_OPENAPI_PATH = "openapi/skill.yaml"
+SKILL_SPI_PATH = "plugin-spi/skill/README.md"
 ANNOTATIONS = frozenset({"title", "description", "$comment", "examples"})
 SCHEMA_VALUE_KEYWORDS = frozenset(
     {
@@ -109,6 +114,146 @@ def _load_json(path: Path, display_path: str) -> object:
         raise CompatibilityError(f"{display_path}: {error}") from error
 
 
+def _check_yaml_duplicate_keys(root: Node) -> None:
+    stack: list[Node] = [root]
+    visited: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in visited:
+            continue
+        visited.add(id(node))
+        if isinstance(node, MappingNode):
+            seen: set[tuple[str, str]] = set()
+            for key_node, value_node in node.value:
+                if not isinstance(key_node, ScalarNode):
+                    raise ValueError("YAML mapping keys must be scalars")
+                identity = (key_node.tag, key_node.value)
+                if identity in seen:
+                    raise ValueError(f"duplicate object key {key_node.value!r}")
+                seen.add(identity)
+                stack.extend((key_node, value_node))
+        elif isinstance(node, SequenceNode):
+            stack.extend(node.value)
+
+
+def _load_yaml(path: Path, display_path: str) -> object:
+    try:
+        text = path.read_text(encoding="utf-8")
+        node = yaml.compose(text, Loader=yaml.SafeLoader)
+        if node is None:
+            raise ValueError("YAML document is empty")
+        _check_yaml_duplicate_keys(node)
+        return _normalize_yaml(yaml.safe_load(text))
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as error:
+        raise CompatibilityError(f"{display_path}: {error}") from error
+
+
+def _normalize_yaml(value: object) -> object:
+    if isinstance(value, dict):
+        normalized: dict[str, object] = {}
+        for key, child in value.items():
+            if isinstance(key, (dict, list)):
+                raise ValueError("YAML mapping keys must be scalar")
+            text_key = str(key)
+            if text_key in normalized:
+                raise ValueError(f"duplicate object key {text_key!r}")
+            normalized[text_key] = _normalize_yaml(child)
+        return normalized
+    if isinstance(value, list):
+        return [_normalize_yaml(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise ValueError(f"unsupported YAML value type: {type(value).__name__}")
+
+
+def _collapse_whitespace(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _table_block(stripped: str) -> tuple[bool, dict[str, object] | None]:
+    if not stripped.startswith("|") or not stripped.endswith("|"):
+        return False, None
+    cells = [_collapse_whitespace(cell) for cell in stripped.strip("|").split("|")]
+    if all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+        return True, None
+    return True, {"kind": "table_row", "cells": cells}
+
+
+def _list_block(line: str) -> dict[str, object] | None:
+    bullet = re.fullmatch(r"\s*[-*]\s+(.+)", line)
+    ordered = re.fullmatch(r"\s*\d+\.\s+(.+)", line)
+    match = bullet or ordered
+    if match is None:
+        return None
+    return {"kind": "list_item", "text": _collapse_whitespace(match.group(1))}
+
+
+def _structured_block(line: str) -> tuple[bool, dict[str, object] | None]:
+    stripped = line.strip()
+    is_table, table_block = _table_block(stripped)
+    if is_table:
+        return True, table_block
+    list_block = _list_block(line)
+    if list_block is not None:
+        return True, list_block
+    return False, None
+
+
+def _markdown_semantic(text: str) -> list[dict[str, object]]:
+    """把 SPI README 归一化为标题、段落、列表与表格语义块。"""
+
+    blocks: list[dict[str, object]] = []
+    paragraph: list[str] = []
+    in_code = False
+
+    def flush_paragraph() -> None:
+        if paragraph:
+            blocks.append({"kind": "paragraph", "text": _collapse_whitespace(" ".join(paragraph))})
+            paragraph.clear()
+
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            flush_paragraph()
+            in_code = not in_code
+            blocks.append({"kind": "code_fence", "marker": stripped})
+            continue
+        if in_code:
+            blocks.append({"kind": "code_line", "text": line})
+            continue
+        if not stripped:
+            flush_paragraph()
+            continue
+        heading = re.fullmatch(r"(#{1,6})\s+(.+)", stripped)
+        if heading is not None:
+            flush_paragraph()
+            blocks.append(
+                {
+                    "kind": "heading",
+                    "level": len(heading.group(1)),
+                    "text": _collapse_whitespace(heading.group(2)),
+                }
+            )
+            continue
+        consumed, structured_block = _structured_block(line)
+        if consumed:
+            flush_paragraph()
+            if structured_block is not None:
+                blocks.append(structured_block)
+            continue
+        paragraph.append(stripped)
+    flush_paragraph()
+    return blocks
+
+
+def _load_text(path: Path, display_path: str) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise CompatibilityError(f"{display_path}: {error}") from error
+
+
 def _artifact_kind(relative_path: Path) -> str | None:
     if relative_path.name.endswith(".schema.json"):
         return "schema"
@@ -116,6 +261,10 @@ def _artifact_kind(relative_path: Path) -> str | None:
         return "golden"
     if relative_path.name.endswith(".json") and "golden" in relative_path.parts[:-1]:
         return "golden"
+    if relative_path.as_posix() == SKILL_OPENAPI_PATH:
+        return "openapi"
+    if relative_path.as_posix() == SKILL_SPI_PATH:
+        return "spi"
     return None
 
 
@@ -123,7 +272,9 @@ def _collect_paths(root: Path) -> dict[str, Path]:
     if not root.is_dir():
         raise CompatibilityError(f"{root}: contracts directory does not exist")
     artifacts: dict[str, Path] = {}
-    for path in root.rglob("*.json"):
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
         relative_path = path.relative_to(root)
         if _artifact_kind(relative_path) is not None:
             artifacts[relative_path.as_posix()] = path
@@ -151,6 +302,16 @@ def _validate_schema(value: object, relative: str) -> None:
         validate_schema_definition(value)
     except ContractSchemaError as error:
         raise CompatibilityError(f"{relative}: {error}") from error
+
+
+def _validate_openapi(value: object, relative: str) -> None:
+    if not isinstance(value, dict):
+        raise CompatibilityError(f"{relative}: OpenAPI root must be an object")
+    version = value.get("openapi")
+    if not isinstance(version, str) or not version.startswith("3.1"):
+        raise CompatibilityError(f"{relative}: /openapi must declare OpenAPI 3.1")
+    if not isinstance(value.get("paths"), dict) or not isinstance(value.get("components"), dict):
+        raise CompatibilityError(f"{relative}: /paths and /components must be objects")
 
 
 def _project_schema(value: object) -> object:
@@ -181,10 +342,16 @@ def _read_artifacts(root: Path) -> tuple[dict[str, Artifact], list[str]]:
     for relative, path in sorted(_collect_paths(root).items()):
         kind = _artifact_kind(Path(relative))
         try:
-            value = _load_json(path, relative)
-            if kind == "schema":
-                _validate_schema(value, relative)
-                value = _project_schema(value)
+            if kind == "openapi":
+                value = _load_yaml(path, relative)
+                _validate_openapi(value, relative)
+            elif kind == "spi":
+                value = _markdown_semantic(_load_text(path, relative))
+            else:
+                value = _load_json(path, relative)
+                if kind == "schema":
+                    _validate_schema(value, relative)
+                    value = _project_schema(value)
             artifacts[relative] = Artifact(value, _digest(value))
         except CompatibilityError as error:
             errors.append(str(error))
