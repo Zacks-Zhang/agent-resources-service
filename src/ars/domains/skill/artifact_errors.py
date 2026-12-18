@@ -1,0 +1,97 @@
+"""Skill 域稳定错误分类；消息固定，details 仅接受结构化的安全元数据。"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from types import MappingProxyType
+
+_STRING_DETAILS = {
+    "field": re.compile(r"[a-z][a-z0-9_.:-]{0,63}"),
+    "reason": re.compile(r"[a-z][a-z0-9_]{0,63}"),
+}
+_INTEGER_DETAILS = frozenset({"limit", "actual", "expected"})
+_MAX_DETAIL_INTEGER = (1 << 63) - 1
+
+__all__ = [
+    "ArtifactNotFound",
+    "ContentDigestMismatch",
+    "ImmutableArtifact",
+    "InvalidRequest",
+    "SkillError",
+    "UnauthorizedCaller",
+]
+
+
+def _freeze_details(details: Mapping[str, object] | None) -> Mapping[str, object]:
+    frozen: dict[str, object] = {}
+    if details is None:
+        return MappingProxyType(frozen)
+    if not isinstance(details, Mapping):
+        raise TypeError("details must be a structured mapping")
+    for key, value in details.items():
+        pattern = _STRING_DETAILS.get(key)
+        if pattern is not None:
+            if not isinstance(value, str) or pattern.fullmatch(value) is None:
+                raise ValueError("error detail value is invalid")
+        elif key in _INTEGER_DETAILS:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 0 <= value <= _MAX_DETAIL_INTEGER
+            ):
+                raise ValueError("error detail count is invalid")
+        else:
+            raise ValueError("error detail key is invalid")
+        frozen[key] = value
+    return MappingProxyType(frozen)
+
+
+class SkillError(Exception):
+    """code 与 HTTP 语义稳定；调用方不能注入自由文本消息或 details。"""
+
+    code = "skill_error"
+    status_code = 500
+    message = "skill error"
+    retryable = False
+
+    def __init__(self, *, details: Mapping[str, object] | None = None) -> None:
+        super().__init__(self.message)
+        self.details = _freeze_details(details)
+
+    @property
+    def detail(self) -> str:
+        return self.message
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self.code!r})"
+
+
+class InvalidRequest(SkillError):
+    code = "invalid_request"
+    status_code = 422
+    message = "skill request is invalid"
+
+
+class ArtifactNotFound(SkillError):
+    code = "artifact_not_found"
+    status_code = 404
+    message = "skill artifact is not found"
+
+
+class UnauthorizedCaller(SkillError):
+    code = "unauthorized_caller"
+    status_code = 403
+    message = "caller is not allowed to access this skill artifact"
+
+
+class ImmutableArtifact(SkillError):
+    code = "immutable_artifact"
+    status_code = 409
+    message = "skill artifact is immutable and cannot be modified"
+
+
+class ContentDigestMismatch(SkillError):
+    code = "content_digest_mismatch"
+    status_code = 422
+    message = "content digest does not match the stored artifact"
