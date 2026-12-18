@@ -151,7 +151,7 @@ class _DecompressedStream:
             self._gzip = zlib.decompressobj(16 + zlib.MAX_WBITS)
         elif self._kind == "bz2":
             self._bz2 = bz2.BZ2Decompressor()
-        elif self._kind == "xz":
+        else:
             self._xz = lzma.LZMADecompressor()
 
     def _input_chunk(self) -> bytes:
@@ -173,7 +173,7 @@ class _DecompressedStream:
             self._gzip = zlib.decompressobj(16 + zlib.MAX_WBITS)
         elif self._kind == "bz2":
             self._bz2 = bz2.BZ2Decompressor()
-        elif self._kind == "xz":
+        else:
             self._xz = lzma.LZMADecompressor()
 
     def _gzip_step(self, limit: int) -> bytes:

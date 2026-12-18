@@ -20,6 +20,8 @@ from ars.domains.skill.scan_tar_stream import (
 )
 
 READ_CHUNK = 1009
+FORWARD_OFFSET = 2
+FORWARD_SIZE = 4
 
 
 class _OverlongReader:
@@ -101,6 +103,19 @@ def test_bounded_stream_close_is_idempotent_and_tolerates_no_close_method() -> N
     no_close = _BoundedTarStream(_ReadOnly(), _ReadBudget(1))
     no_close.close()
     assert no_close.closed is True
+
+
+def test_bounded_stream_forward_seek_and_context_manager_keep_the_budget() -> None:
+    budget = _ReadBudget(FORWARD_SIZE)
+    forward = _BoundedTarStream(io.BytesIO(b"abcd"), budget)
+
+    with forward as entered:
+        assert entered is forward
+        assert forward.seek(FORWARD_OFFSET) == FORWARD_OFFSET
+        assert budget.used == FORWARD_OFFSET
+        assert forward.read(FORWARD_OFFSET) == b"cd"
+    assert budget.used == FORWARD_SIZE
+    assert forward.closed is True
 
 
 @pytest.mark.parametrize("codec", ["gzip", "bz2", "xz"])
