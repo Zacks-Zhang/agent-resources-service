@@ -1,11 +1,9 @@
-"""Skill 域稳定错误分类；消息固定，details 仅接受结构化的安全元数据。"""
-
 from __future__ import annotations
 
 import re
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any, Literal, overload
+from typing import Any
 
 _STRING_DETAILS = {
     "field": re.compile(r"[a-z][a-z0-9_.:-]{0,63}"),
@@ -14,6 +12,15 @@ _STRING_DETAILS = {
 _INTEGER_DETAILS = frozenset({"limit", "actual", "expected"})
 _MAX_DETAIL_INTEGER = (1 << 63) - 1
 _FIXED_FIELDS = frozenset({"code", "status_code", "message", "retryable"})
+
+__all__ = [
+    "ArtifactNotFound",
+    "ContentDigestMismatch",
+    "ImmutableArtifact",
+    "InvalidRequest",
+    "SkillError",
+    "UnauthorizedCaller",
+]
 
 
 def _freeze_details(details: Mapping[str, object] | None) -> Mapping[str, object]:
@@ -28,11 +35,7 @@ def _freeze_details(details: Mapping[str, object] | None) -> Mapping[str, object
             if not isinstance(value, str) or pattern.fullmatch(value) is None:
                 raise ValueError("error detail value is invalid")
         elif key in _INTEGER_DETAILS:
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, int)
-                or not 0 <= value <= _MAX_DETAIL_INTEGER
-            ):
+            if type(value) is not int or not 0 <= value <= _MAX_DETAIL_INTEGER:
                 raise ValueError("error detail count is invalid")
         else:
             raise ValueError("error detail key is invalid")
@@ -57,22 +60,7 @@ class SkillError(Exception):
         super().__init__(self.message)
         object.__setattr__(self, "_details", _freeze_details(details))
 
-    @overload
-    def __getattribute__(self, name: Literal["code", "message"]) -> str: ...
-
-    @overload
-    def __getattribute__(self, name: Literal["status_code"]) -> int: ...
-
-    @overload
-    def __getattribute__(self, name: Literal["retryable"]) -> bool: ...
-
-    @overload
-    def __getattribute__(self, name: Literal["details"]) -> Mapping[str, object]: ...
-
-    @overload
-    def __getattribute__(self, name: str) -> Any: ...
-
-    def __getattribute__(self, name: str) -> object:
+    def __getattribute__(self, name: str) -> Any:
         if name in _FIXED_FIELDS:
             return getattr(type(self), name)
         if name == "details":

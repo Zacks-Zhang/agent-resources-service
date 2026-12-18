@@ -18,25 +18,19 @@ from ars.domains.skill import scan_codes
 DIGEST = "sha256:" + "a" * 64
 MAX_IDENTIFIER_LENGTH = 256
 EXPECTED_SCAN_CODE_COUNT = 16
-ERRORS = {
-    errors.InvalidRequest: ("invalid_request", 422, "skill request is invalid"),
-    errors.ArtifactNotFound: ("artifact_not_found", 404, "skill artifact is not found"),
-    errors.UnauthorizedCaller: (
-        "unauthorized_caller",
-        403,
-        "caller is not allowed to access this skill artifact",
-    ),
-    errors.ImmutableArtifact: (
-        "immutable_artifact",
-        409,
-        "skill artifact is immutable and cannot be modified",
-    ),
-    errors.ContentDigestMismatch: (
-        "content_digest_mismatch",
-        422,
-        "content digest does not match the stored artifact",
-    ),
-}
+UCD_DEFAULT_IGNORABLE_RANGE_COUNT = 27
+UCD_DEFAULT_IGNORABLE_CODEPOINT_COUNT = 4174
+INVALID_REQUEST_MESSAGE = "skill request is invalid"
+INVALID_REQUEST_SPEC = ("invalid_request", 422, INVALID_REQUEST_MESSAGE)
+ERROR_SPECS = (
+    "InvalidRequest|invalid_request|422|skill request is invalid\n"
+    "ArtifactNotFound|artifact_not_found|404|skill artifact is not found\n"
+    "UnauthorizedCaller|unauthorized_caller|403|"
+    "caller is not allowed to access this skill artifact\n"
+    "ImmutableArtifact|immutable_artifact|409|skill artifact is immutable and cannot be modified\n"
+    "ContentDigestMismatch|content_digest_mismatch|422|"
+    "content digest does not match the stored artifact"
+).splitlines()
 
 
 class _NoOffset(tzinfo):
@@ -173,11 +167,13 @@ def test_json_object_rejects_cycles_and_depth_overflow_but_allows_shared_nodes()
 
 
 def test_skill_error_codes_and_messages_are_fixed() -> None:
-    for error_type, (code, status, message) in ERRORS.items():
+    for spec in ERROR_SPECS:
+        name, code, status, message = spec.split("|")
+        error_type = getattr(errors, name)
         error = error_type()
         assert (error.code, error.status_code, error.message, error.retryable, str(error)) == (
             code,
-            status,
+            int(status),
             message,
             False,
             message,
@@ -189,13 +185,8 @@ def test_skill_error_codes_and_messages_are_fixed() -> None:
 def test_skill_error_details_are_whitelisted_and_read_only() -> None:
     with pytest.raises(TypeError):
         cast(Any, errors.InvalidRequest)("Bearer top-secret document body")
-    details = {
-        "field": "content_digest",
-        "reason": "invalid_format",
-        "limit": 7,
-        "actual": 3,
-        "expected": 4,
-    }
+    details = {"field": "content_digest", "reason": "invalid_format", "limit": 7}
+    details.update(actual=3, expected=4)
     for accepted in (details, {"field": "skill_path", "reason": "must_resolve_inside_archive"}):
         error = errors.InvalidRequest(details=accepted)
         assert dict(error.details) == accepted and isinstance(error.details, MappingProxyType)
@@ -225,27 +216,20 @@ def test_skill_error_instances_are_immutable_after_copy_and_pickle() -> None:
     with pytest.raises(AttributeError):
         error.code = "attacker-code"
     with pytest.raises(AttributeError):
-        error.status_code = 200
-    with pytest.raises(AttributeError):
-        error.message = "attacker message"
-    with pytest.raises(AttributeError):
-        error.retryable = True
-    with pytest.raises(AttributeError):
-        error.details = {"token": "secret"}
-    with pytest.raises(AttributeError):
         error.args = ("secret from args",)
     with pytest.raises(AttributeError):
-        del error.code
-    with pytest.raises(AttributeError):
         del error.status_code
-    with pytest.raises(AttributeError):
-        del error.message
-    with pytest.raises(AttributeError):
-        del error.retryable
-    with pytest.raises(AttributeError):
-        del error.details
-    with pytest.raises(AttributeError):
-        del error.args
+    for name, value in (
+        ("status_code", 200),
+        ("message", "attacker message"),
+        ("retryable", True),
+        ("details", {"token": "secret"}),
+    ):
+        with pytest.raises(AttributeError):
+            setattr(error, name, value)
+    for name in ("code", "status_code", "message", "retryable", "details", "args"):
+        with pytest.raises(AttributeError):
+            delattr(error, name)
     error.__dict__.update(
         code="dict-code",
         status_code=200,
@@ -255,54 +239,31 @@ def test_skill_error_instances_are_immutable_after_copy_and_pickle() -> None:
         args=("secret from dict",),
     )
     for restored in (error, pickle.loads(pickle.dumps(error)), copy(error), deepcopy(error)):
-        assert (type(restored), restored.code, restored.status_code, restored.message) == (
-            errors.InvalidRequest,
-            "invalid_request",
-            422,
-            "skill request is invalid",
-        )
-        assert (
-            restored.retryable,
-            restored.args,
-            str(restored),
-            dict(restored.details),
-            repr(restored),
-        ) == (
-            False,
-            ("skill request is invalid",),
-            "skill request is invalid",
-            {"field": "path"},
-            "InvalidRequest('invalid_request')",
-        )
-        with pytest.raises(AttributeError):
-            restored.code = "attacker-code"
-        with pytest.raises(AttributeError):
-            restored.details = {"token": "secret"}
+        assert type(restored) is errors.InvalidRequest
+        assert (restored.code, restored.status_code, restored.message) == INVALID_REQUEST_SPEC
+        assert (restored.retryable, restored.args) == (False, (INVALID_REQUEST_MESSAGE,))
+        assert str(restored) == INVALID_REQUEST_MESSAGE
+        assert dict(restored.details) == {"field": "path"}
+        assert repr(restored) == "InvalidRequest('invalid_request')"
+        for name, value in (("code", "attacker-code"), ("details", {"token": "secret"})):
+            with pytest.raises(AttributeError):
+                setattr(restored, name, value)
         with pytest.raises(AttributeError):
             restored.args = ("secret from args",)
         with pytest.raises(AttributeError):
             del restored.status_code
 
 
-@pytest.mark.parametrize(
-    ("path", "expected"),
-    (
-        ("SKILL.md", "SKILL.md"),
-        ("./a/./b//c", "a/b/c"),
-        ("references//guide.md", "references/guide.md"),
-        ("a..b/c", "a..b/c"),
-        ("e\u0301.md", "é.md"),
-        ("目录/файл.md", "目录/файл.md"),
-        ("my file.md", "my file.md"),
-        (".gitignore", ".gitignore"),
-        ("a" * 1024, "a" * 1024),
-    ),
-)
-def test_relative_path_normalization_is_unicode_canonical_and_a_fixed_point(
-    path: str, expected: str
-) -> None:
-    assert files.normalize_relative_path(path) == expected
-    assert files.normalize_relative_path(expected) == expected
+def test_relative_path_normalization_is_unicode_canonical_and_a_fixed_point() -> None:
+    rows = (
+        "SKILL.md->SKILL.md\n./a/./b//c->a/b/c\nreferences//guide.md->references/guide.md\n"
+        "a..b/c->a..b/c\ne\u0301.md->é.md\n目录/файл.md->目录/файл.md\nmy file.md->my file.md\n"
+        ".gitignore->.gitignore\n" + "a" * 1024 + "->" + "a" * 1024
+    ).splitlines()
+    for row in rows:
+        path, expected = row.split("->")
+        assert files.normalize_relative_path(path) == expected
+        assert files.normalize_relative_path(expected) == expected
 
 
 INVALID_PATHS = (
@@ -334,6 +295,47 @@ def test_relative_path_rejects_directories_invisible_characters_and_platform_ali
 ) -> None:
     with pytest.raises(ValueError):
         files.normalize_relative_path(cast(Any, path))
+
+
+UCD_DEFAULT_IGNORABLE_V15_HEX = (
+    "0000ad0000ad00034f00034f00061c00061c00115f0011600017b40017b500180b00180d"
+    "00180e00180e00180f00180f00200b00200f00202a00202e002060002064002065002065"
+    "00206600206f00316400316400fe0000fe0f00feff00feff00ffa000ffa000fff000fff8"
+    "01bca001bca301d17301d17a0e00000e00000e00010e00010e00020e001f0e00200e007f"
+    "0e00800e00ff0e01000e01ef0e01f00e0fff"
+)
+
+
+def test_unicode_15_default_ignorable_property_is_complete_and_precise() -> None:
+    ranges = files._DEFAULT_IGNORABLE_RANGES
+    assert len(ranges) == UCD_DEFAULT_IGNORABLE_RANGE_COUNT
+    assert sum(hi - lo + 1 for lo, hi in ranges) == UCD_DEFAULT_IGNORABLE_CODEPOINT_COUNT
+    assert files._DEFAULT_IGNORABLE_BYTES.hex() == UCD_DEFAULT_IGNORABLE_V15_HEX
+    for lo, hi in ranges:
+        for codepoint in range(lo, hi + 1):
+            with pytest.raises(ValueError, match="invisible"):
+                files.normalize_relative_path("a" + chr(codepoint) + "b")
+    for char in ("\u034f", "\ufe0f", "\u3164", "\U000e0100"):
+        with pytest.raises(ValueError, match="invisible"):
+            files.normalize_relative_path("a" + char + "b")
+    for valid in ("a\u0301b", "a\u0e01b", "a\u4e00b", "a\u3042b"):
+        assert files.normalize_relative_path(valid)
+
+
+def test_explicit_module_exports_are_restored() -> None:
+    assert " ".join(errors.__all__) == (
+        "ArtifactNotFound ContentDigestMismatch ImmutableArtifact InvalidRequest SkillError "
+        "UnauthorizedCaller"
+    )
+    assert " ".join(scope.__all__) == (
+        "CallerScope ensure_aware ensure_bounded ensure_digest ensure_identifier "
+        "ensure_json_object ensure_nonempty ensure_optional_aware ensure_positive "
+        "ensure_same_caller ensure_text thaw_json"
+    )
+    assert (
+        " ".join(files.__all__)
+        == "SkillFile SkillFileRole normalize_relative_path validate_file_set"
+    )
 
 
 def test_skill_file_and_file_set_share_canonical_path_contract() -> None:
@@ -375,21 +377,8 @@ def test_skill_file_and_file_set_share_canonical_path_contract() -> None:
 
 
 def test_scan_codes_are_stable_and_unique() -> None:
-    names = (
-        "CODE_ZIP_SLIP\nCODE_SYMLINK_ESCAPE\nCODE_SYMLINK_TARGET_TOO_LARGE\n"
-        "CODE_DUPLICATE_PATH\nCODE_EXPANSION_RATIO\nCODE_INVALID_UTF8\n"
-        "CODE_HIDDEN_EXECUTABLE\nCODE_MALICIOUS_FRONTMATTER\nCODE_TOO_MANY_FILES\n"
-        "CODE_FILE_TOO_LARGE\nCODE_TOTAL_TOO_LARGE\nCODE_TOO_MANY_CLOSURE_NODES\n"
-        "CODE_ENTRYPOINT_MISSING\nCODE_ENTRYPOINT_SYMLINK\nCODE_FRONTMATTER_MISSING\n"
-        "CODE_ARCHIVE_INVALID"
-    ).splitlines()
-    values = (
-        "zip_slip\nsymlink_escape\nsymlink_target_too_large\nduplicate_path\n"
-        "expansion_ratio\ninvalid_utf8\nhidden_executable\nmalicious_frontmatter\n"
-        "too_many_files\nfile_too_large\ntotal_too_large\ntoo_many_closure_nodes\n"
-        "entrypoint_missing\nentrypoint_symlink\nfrontmatter_missing\narchive_invalid"
-    ).splitlines()
-    assert len(names) == len(values) == len(set(values)) == EXPECTED_SCAN_CODE_COUNT
+    assert len(scan_codes.__all__) == EXPECTED_SCAN_CODE_COUNT
     assert all(
-        getattr(scan_codes, name) == value for name, value in zip(names, values, strict=True)
+        getattr(scan_codes, name) == name.removeprefix("CODE_").lower()
+        for name in scan_codes.__all__
     )

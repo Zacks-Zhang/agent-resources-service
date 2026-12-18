@@ -1,5 +1,3 @@
-"""Skill 域的调用方隔离维度和共享输入校验基元。"""
-
 from __future__ import annotations
 
 import re
@@ -16,6 +14,21 @@ from .artifact_errors import ArtifactNotFound
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _MAX_JSON_DEPTH = 64
+
+__all__ = [
+    "CallerScope",
+    "ensure_aware",
+    "ensure_bounded",
+    "ensure_digest",
+    "ensure_identifier",
+    "ensure_json_object",
+    "ensure_nonempty",
+    "ensure_optional_aware",
+    "ensure_positive",
+    "ensure_same_caller",
+    "ensure_text",
+    "thaw_json",
+]
 
 
 def ensure_identifier(value: str, name: str) -> None:
@@ -52,10 +65,8 @@ def ensure_optional_aware(value: datetime | None, name: str) -> None:
 
 
 def ensure_positive(value: int, name: str, *, allow_zero: bool = False) -> None:
-    minimum = 0 if allow_zero else 1
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        kind = "non-negative" if allow_zero else "positive"
-        raise ValueError(f"{name} must be a {kind} integer")
+    if isinstance(value, bool) or not isinstance(value, int) or value < (0 if allow_zero else 1):
+        raise ValueError(f"{name} must be a valid integer")
 
 
 def ensure_bounded(value: int, name: str, *, minimum: int, maximum: int) -> None:
@@ -71,28 +82,26 @@ def _push_container(value: object, name: str, active: set[int]) -> int:
     return marker
 
 
-def _normalize_mapping(
-    value: Mapping[object, object], name: str, depth: int, active: set[int]
-) -> dict[str, object]:
-    marker = _push_container(value, name, active)
+def _norm_map(v: Mapping[object, object], name: str, dep: int, seen: set[int]) -> dict[str, object]:
+    marker = _push_container(v, name, seen)
     normalized: dict[str, object] = {}
-    for key, item in value.items():
+    for key, item in v.items():
         if not isinstance(key, str) or "\x00" in key:
             raise ValueError(f"{name} must be a JSON object with string keys")
-        normalized[key] = _normalize_json(item, name, depth + 1, active)
-    active.remove(marker)
+        normalized[key] = _norm_json(item, name, dep + 1, seen)
+    seen.remove(marker)
     return normalized
 
 
-def _normalize_json(value: object, name: str, depth: int, active: set[int]) -> object:
-    if depth > _MAX_JSON_DEPTH:
+def _norm_json(value: object, name: str, dep: int, seen: set[int]) -> object:
+    if dep > _MAX_JSON_DEPTH:
         raise ValueError(f"{name} exceeds the maximum JSON depth")
     if isinstance(value, Mapping):
-        return _normalize_mapping(value, name, depth, active)
+        return _norm_map(value, name, dep, seen)
     if type(value) is list:
-        marker = _push_container(value, name, active)
-        normalized = [_normalize_json(item, name, depth + 1, active) for item in value]
-        active.remove(marker)
+        marker = _push_container(value, name, seen)
+        normalized = [_norm_json(item, name, dep + 1, seen) for item in value]
+        seen.remove(marker)
         return normalized
     if type(value) is str:
         if "\x00" in value:
@@ -114,7 +123,7 @@ def _freeze_json(value: object) -> object:
 def ensure_json_object(value: object, name: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         raise ValueError(f"{name} must be a JSON object with string keys")
-    normalized = _normalize_mapping(value, name, 0, set())
+    normalized = _norm_map(value, name, 0, set())
     canonical_bytes(normalized)
     return cast(Mapping[str, object], _freeze_json(normalized))
 
@@ -142,7 +151,5 @@ class CallerScope:
 
 
 def ensure_same_caller(scope: CallerScope, resource_scope: CallerScope) -> None:
-    """Hide cross-caller resources with the same error used for missing artifacts."""
-
     if scope.key != resource_scope.key:
         raise ArtifactNotFound()
