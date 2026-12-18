@@ -1,0 +1,488 @@
+name: AI Review Route Metadata
+
+on:
+  push:
+    branches: [diag/ai-review-route-metadata-e10-2]
+
+permissions:
+  contents: read
+
+jobs:
+  route-metadata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Pull fixed PR-Agent image
+        run: docker pull pragent/pr-agent@sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe
+      - name: Compute route metadata with provider network disabled
+        env:
+          OPENAI_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI__API_BASE: ${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}
+          config.model: ${{ secrets.AI_REVIEW_MODEL || 'gpt-6-astra' }}
+          config.custom_model_max_tokens: ${{ secrets.AI_REVIEW_MAX_INPUT_TOKENS || '1000000' }}
+          config.max_model_tokens: ${{ secrets.AI_REVIEW_PROMPT_TOKEN_BUDGET || '100000' }}
+          config.max_output_tokens: ${{ vars.AI_REVIEW_MAX_OUTPUT_TOKENS || '64000' }}
+          LOGURU_LEVEL: CRITICAL
+        run: |
+          docker run --rm -i --network none --entrypoint python3 \
+            -e OPENAI_KEY \
+            -e OPENAI__API_BASE \
+            -e config.model \
+            -e config.custom_model_max_tokens \
+            -e config.max_model_tokens \
+            -e config.max_output_tokens \
+            -e LOGURU_LEVEL \
+            pragent/pr-agent@sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe - <<'PY'
+          import contextlib
+          import importlib.metadata
+          import io
+          import json
+          import logging
+          import os
+          import re
+          import socket
+          import sys
+          from urllib import parse
+
+
+          STAGE = "start"
+          NETWORK_ATTEMPTS = []
+
+
+          class NetworkAttemptBlocked(RuntimeError):
+              pass
+
+
+          def blocked_network(*args, **kwargs):
+              NETWORK_ATTEMPTS.append(1)
+              raise NetworkAttemptBlocked("network disabled")
+
+
+          def install_socket_guard():
+              socket.socket.connect = blocked_network
+              socket.socket.connect_ex = blocked_network
+              socket.socket.sendto = blocked_network
+              socket.socket.sendmsg = blocked_network
+              socket.create_connection = blocked_network
+              socket.getaddrinfo = blocked_network
+              socket.gethostbyname = blocked_network
+              socket.gethostbyname_ex = blocked_network
+              socket.gethostbyaddr = blocked_network
+
+
+          def socket_guard_active():
+              return (
+                  socket.socket.connect is blocked_network
+                  and socket.socket.connect_ex is blocked_network
+                  and socket.socket.sendto is blocked_network
+                  and socket.socket.sendmsg is blocked_network
+                  and socket.create_connection is blocked_network
+                  and socket.getaddrinfo is blocked_network
+                  and socket.gethostbyname is blocked_network
+                  and socket.gethostbyname_ex is blocked_network
+                  and socket.gethostbyaddr is blocked_network
+              )
+
+
+          def config_number(value):
+              present = value is not None and str(value).strip() != ""
+              numeric = None
+              if present:
+                  try:
+                      numeric = int(value)
+                  except (TypeError, ValueError, OverflowError):
+                      numeric = None
+              return {"present": present, "numeric": numeric}
+
+
+          def provider_category(value):
+              provider = str(value or "").strip().lower()
+              if not provider or provider == "none":
+                  return "other"
+              if provider == "openai":
+                  return "openai"
+              if provider in ("azure", "azure_text"):
+                  return "azure"
+              if provider == "azure_ai":
+                  return "azure_ai"
+              if provider == "openrouter":
+                  return "openrouter"
+              if provider in (
+                  "openai_like",
+                  "custom_openai",
+                  "aiohttp_openai",
+                  "text-completion-openai",
+                  "openai_compatible",
+                  "hosted_vllm",
+                  "ollama",
+                  "ollama_chat",
+              ) or "openai" in provider:
+                  return "compatible"
+              return "other"
+
+
+          def gpt6_class(handler, model_name):
+              recognized = handler._gpt6_model_name(str(model_name).removeprefix("openrouter/"))
+              if recognized == "gpt-6-astra":
+                  return "astra"
+              if recognized in GPT6_SOL_TIER_MODELS:
+                  return "sol"
+              if recognized:
+                  return "other"
+              return "none"
+
+
+          def resolve_openrouter_reasoning(handler, openrouter_model, effort, selected_param, configured_cap):
+              initial = {}
+              if selected_param == "max_completion_tokens":
+                  initial["max_completion_tokens"] = configured_cap or 0
+              elif selected_param == "max_tokens":
+                  initial["max_tokens"] = configured_cap or 0
+              updated = handler._apply_openrouter_request_controls(openrouter_model, dict(initial), effort)
+              reasoning = (updated.get("extra_body") or {}).get("reasoning")
+              if not isinstance(reasoning, dict) or not reasoning:
+                  return False, None, "none"
+              if reasoning.get("enabled") is False:
+                  return False, None, "disabled"
+              if isinstance(reasoning.get("effort"), str):
+                  return True, reasoning["effort"], "extra_body"
+              if isinstance(reasoning.get("max_tokens"), int):
+                  return False, None, "budget_only"
+              return False, None, "none"
+
+
+          def resolve_reasoning(
+              handler,
+              completion_model,
+              request_provider,
+              custom_llm_provider,
+              capability_model,
+              selected_param,
+              configured_cap,
+          ):
+              openrouter_model = handler._canonical_openrouter_model(completion_model, request_provider)
+              family_model = (
+                  openrouter_model.rsplit(":", 1)[0] if openrouter_model else completion_model
+              )
+              raw_gpt6 = handler._gpt6_model_name(family_model.removeprefix("openrouter/"))
+              preserved_gpt6_alias = (
+                  bool(openrouter_model)
+                  and family_model.endswith("_thinking")
+                  and raw_gpt6 in GPT6_SOL_TIER_MODELS
+              )
+              non_native_gpt6_model = (
+                  (
+                      request_provider not in ("openai", "azure", "azure_ai", "openrouter")
+                      or custom_llm_provider in ("azure_text", "text-completion-openai")
+                      or family_model.startswith(("azure_text/", "text-completion-openai/"))
+                  )
+                  and (
+                      raw_gpt6 or family_model.rsplit("/", 1)[-1].removesuffix("_thinking")
+                  )
+                  in GPT6_SOL_TIER_MODELS
+              )
+              gpt6_model = None if (non_native_gpt6_model or preserved_gpt6_alias) else raw_gpt6
+              is_gpt6_model = gpt6_model is not None
+              is_gpt5_model = handler._is_gpt5_model(family_model)
+
+              if is_gpt5_model or is_gpt6_model:
+                  effort = handler._validate_reasoning_effort(handler._default_reasoning_effort)
+                  lookup_model = _strip_openai_azure_prefixes(
+                      family_model.removeprefix("openrouter/")
+                  ).removesuffix("_thinking")
+                  if is_gpt6_model and (
+                      effort == ReasoningEffort.MINIMAL.value
+                      or (
+                          gpt6_model in GPT6_MODELS_WITHOUT_NONE_EFFORT
+                          and effort == ReasoningEffort.NONE.value
+                      )
+                  ):
+                      effort = ReasoningEffort.LOW.value
+                  elif (
+                      gpt6_model in GPT6_SOL_TIER_MODELS
+                      and request_provider in ("azure", "azure_ai")
+                      and effort == ReasoningEffort.MAX.value
+                  ):
+                      effort = ReasoningEffort.XHIGH.value
+                  elif not is_gpt6_model and effort == ReasoningEffort.MAX.value:
+                      try:
+                          supports_xhigh = litellm.get_model_info(lookup_model).get(
+                              "supports_xhigh_reasoning_effort"
+                          )
+                      except Exception:
+                          supports_xhigh = None
+                      effort = (
+                          ReasoningEffort.HIGH.value
+                          if supports_xhigh is False
+                          else ReasoningEffort.XHIGH.value
+                      )
+                  elif not is_gpt6_model and effort == ReasoningEffort.MINIMAL.value:
+                      try:
+                          supports_minimal = litellm.get_model_info(lookup_model).get(
+                              "supports_minimal_reasoning_effort"
+                          )
+                      except Exception:
+                          supports_minimal = None
+                      if supports_minimal is False:
+                          effort = ReasoningEffort.LOW.value
+
+                  if openrouter_model:
+                      inserted, resolved, field = resolve_openrouter_reasoning(
+                          handler, openrouter_model, effort, selected_param, configured_cap
+                      )
+                  elif gpt6_model in GPT6_SOL_TIER_MODELS and (
+                      effort == ReasoningEffort.XHIGH.value
+                      or (
+                          request_provider in ("azure", "azure_ai")
+                          and effort == ReasoningEffort.NONE.value
+                      )
+                  ):
+                      inserted, resolved, field = True, effort, "extra_body"
+                  else:
+                      inserted, resolved, field = True, effort, "top_level"
+                  return inserted, resolved, field, is_gpt6_model
+
+              reasoning_model = openrouter_model if preserved_gpt6_alias else family_model
+              reasoning_aliases = (
+                  (reasoning_model, reasoning_model.removesuffix("_thinking"))
+                  if non_native_gpt6_model and not preserved_gpt6_alias
+                  else (reasoning_model,)
+              )
+              qualifies = (
+                  handler._grok_reasoning_levels_for(reasoning_model) is not None
+                  or (
+                      not non_native_gpt6_model
+                      and not preserved_gpt6_alias
+                      and not handler._is_claude_family_model(reasoning_model)
+                      and handler._litellm_supports_reasoning(reasoning_model)
+                  )
+                  or any(
+                      candidate == configured or candidate.endswith("/" + configured)
+                      for candidate in reasoning_aliases
+                      for configured in handler.additional_reasoning_effort_models
+                  )
+              )
+              if not qualifies:
+                  return False, None, "none", False
+
+              effort = handler._resolve_reasoning_effort(
+                  openrouter_model or completion_model, handler._default_reasoning_effort
+              )
+              if openrouter_model:
+                  inserted, resolved, field = resolve_openrouter_reasoning(
+                      handler, openrouter_model, effort, selected_param, configured_cap
+                  )
+                  return inserted, resolved, field, False
+              return True, effort, "top_level", False
+
+
+          def compute_metadata():
+              global STAGE
+              global litellm
+              global GPT6_MODELS_WITHOUT_NONE_EFFORT, GPT6_SOL_TIER_MODELS
+              global _strip_openai_azure_prefixes, ReasoningEffort
+
+              STAGE = "socket_guard_before_import"
+              install_socket_guard()
+              os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+              os.environ.setdefault("OTEL.IS_ENABLED", "False")
+              os.environ.setdefault("config.output_run_cost", "false")
+              logging.disable(logging.CRITICAL)
+
+              stdout_capture = io.StringIO()
+              stderr_capture = io.StringIO()
+              with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(stderr_capture):
+                  STAGE = "import_pr_agent_and_litellm"
+                  import litellm
+                  from loguru import logger
+                  from pr_agent.algo import (
+                      GPT6_MODELS_WITHOUT_NONE_EFFORT,
+                      GPT6_SOL_TIER_MODELS,
+                  )
+                  from pr_agent.algo.ai_handlers.litellm_ai_handler import (
+                      LiteLLMAIHandler,
+                      PROVIDER_SETTING_ALIASES,
+                      _strip_openai_azure_prefixes,
+                  )
+                  from pr_agent.algo.utils import ReasoningEffort
+                  from pr_agent.config_loader import get_settings
+
+                  install_socket_guard()
+                  logger.remove()
+
+                  STAGE = "load_settings"
+                  settings = get_settings()
+                  openai_key = os.environ.get("OPENAI_KEY", "")
+                  if openai_key:
+                      settings.set("OPENAI.KEY", openai_key)
+
+                  STAGE = "initialize_handler"
+                  handler = LiteLLMAIHandler()
+                  install_socket_guard()
+
+                  STAGE = "route_normalization"
+                  user_model = str(settings.config.model)
+                  custom_llm_provider = handler._custom_llm_provider
+                  routed_model = handler._route_model_for_request(
+                      user_model, custom_llm_provider, handler.deployment_id
+                  )
+                  completion_model = handler._normalize_gpt5_model_for_request(
+                      routed_model, user_model, custom_llm_provider
+                  )
+                  request_provider = handler._resolve_configured_request_provider(
+                      routed_model, custom_llm_provider
+                  )
+                  openrouter_model = handler._canonical_openrouter_model(
+                      completion_model, request_provider
+                  )
+                  family_model = (
+                      openrouter_model.rsplit(":", 1)[0]
+                      if openrouter_model
+                      else completion_model
+                  )
+                  capability_model = (
+                      family_model
+                      if openrouter_model and openrouter_model.endswith((":nitro", ":floor"))
+                      else openrouter_model or completion_model
+                  )
+                  output_limit_provider = (
+                      custom_llm_provider
+                      if custom_llm_provider in ("azure_text", "text-completion-openai")
+                      else request_provider
+                  )
+                  STAGE = "output_parameter"
+                  selected_param = handler._output_token_limit_param(
+                      capability_model, output_limit_provider
+                  )
+                  if selected_param not in ("max_completion_tokens", "max_tokens"):
+                      selected_param = "other"
+
+                  STAGE = "supported_openai_params"
+                  supported_params = litellm.get_supported_openai_params(
+                      model=capability_model,
+                      custom_llm_provider=request_provider or custom_llm_provider or None,
+                  ) or []
+
+                  config_output_value = settings.config.get("max_output_tokens")
+                  config_model_value = settings.config.get("max_model_tokens")
+                  numeric_output = config_number(config_output_value)
+                  configured_cap = numeric_output["numeric"]
+
+                  STAGE = "reasoning_resolution"
+                  inserted, resolved_effort, reasoning_field, gpt6_path = resolve_reasoning(
+                      handler,
+                      completion_model,
+                      request_provider,
+                      custom_llm_provider,
+                      capability_model,
+                      selected_param,
+                      configured_cap,
+                  )
+
+                  normalized_configured_provider = PROVIDER_SETTING_ALIASES.get(
+                      custom_llm_provider, custom_llm_provider
+                  )
+                  api_base = str(settings.get("OPENAI.API_BASE") or "")
+                  base_host = (parse.urlsplit(api_base).hostname or "").lower()
+
+                  STAGE = "finalize"
+                  install_socket_guard()
+                  return {
+                      "event": "route_metadata",
+                      "outcome": "completed",
+                      "pr_agent_distribution_version": importlib.metadata.version("pr-agent"),
+                      "litellm_distribution_version": importlib.metadata.version("litellm"),
+                      "config_max_output_tokens": config_number(config_output_value),
+                      "config_max_model_tokens": config_number(config_model_value),
+                      "user_model_has_provider_prefix": "/" in user_model,
+                      "routed_model_gpt6_class": gpt6_class(handler, routed_model),
+                      "completion_model_gpt6_class": gpt6_class(handler, completion_model),
+                      "custom_provider_configured": bool(custom_llm_provider),
+                      "configured_provider_category": provider_category(normalized_configured_provider),
+                      "request_provider_category": provider_category(request_provider),
+                      "base_host_class": (
+                          "openai_official" if base_host == "api.openai.com" else "custom_redacted"
+                      ),
+                      "selected_output_parameter": selected_param,
+                      "selected_output_parameter_supported": selected_param in supported_params,
+                      "max_completion_tokens_supported": "max_completion_tokens" in supported_params,
+                      "max_tokens_supported": "max_tokens" in supported_params,
+                      "resolved_reasoning_effort": resolved_effort if inserted else "none",
+                      "reasoning_effort_inserted": bool(inserted),
+                      "reasoning_effort_field": reasoning_field,
+                      "gpt6_path": bool(gpt6_path),
+                      "litellm_supports_reasoning_metadata": bool(
+                          handler._litellm_supports_reasoning(family_model)
+                      ),
+                      "litellm_reasoning_effort_supported": "reasoning_effort" in supported_params,
+                      "socket_guard_active": socket_guard_active(),
+                      "network_attempts_observed": len(NETWORK_ATTEMPTS),
+                      "provider_requests_made": 0,
+                      "no_provider_network": (
+                          "PASS"
+                          if socket_guard_active() and len(NETWORK_ATTEMPTS) == 0
+                          else "FAIL"
+                      ),
+                  }
+
+
+          def scrub_secrets(value, secrets, replacements):
+              if isinstance(value, dict):
+                  return {scrub_secrets(k, secrets, replacements): scrub_secrets(v, secrets, replacements) for k, v in value.items()}
+              if isinstance(value, list):
+                  return [scrub_secrets(v, secrets, replacements) for v in value]
+              if not isinstance(value, str):
+                  return value
+              result = value
+              for secret in replacements:
+                  result = result.replace(secret, "<redacted>")
+              result = re.sub(r"(?i)Bearer\s+[^\s\"']+", "Bearer <redacted>", result)
+              result = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "<redacted>", result)
+              result = re.sub(r"ghp_[A-Za-z0-9]{10,}", "<redacted>", result)
+              result = re.sub(r"github_pat_[A-Za-z0-9_]{10,}", "<redacted>", result)
+              result = re.sub(r"glpat-[A-Za-z0-9_-]{10,}", "<redacted>", result)
+              result = re.sub(r"AKIA[0-9A-Z]{16}", "<redacted>", result)
+              return result[:240]
+
+
+          def main():
+              global STAGE
+              secret_values = {
+                  value
+                  for value in (
+                      os.environ.get("OPENAI_KEY", ""),
+                      os.environ.get("config.model", ""),
+                      os.environ.get("OPENAI__API_BASE", ""),
+                  )
+                  if value
+              }
+              replacements = set(secret_values)
+              for value in secret_values:
+                  replacements.add(parse.quote(value, safe=""))
+                  replacements.add(value.rstrip("/"))
+              replacements = sorted((value for value in replacements if value), key=len, reverse=True)
+              try:
+                  result = compute_metadata()
+                  if len(NETWORK_ATTEMPTS) != 0 or not socket_guard_active():
+                      raise NetworkAttemptBlocked("network guard assertion failed")
+              except Exception as exc:
+                  result = {
+                      "event": "route_metadata",
+                      "outcome": "stopped",
+                      "stage": STAGE,
+                      "exception_class": type(exc).__name__,
+                      "network_attempts_observed": len(NETWORK_ATTEMPTS),
+                      "provider_requests_made": 0,
+                      "no_provider_network": (
+                          "PASS" if socket_guard_active() and len(NETWORK_ATTEMPTS) == 0 else "FAIL"
+                      ),
+                  }
+                  print(json.dumps(scrub_secrets(result, secret_values, replacements), ensure_ascii=False, sort_keys=True))
+                  return 1
+              print(json.dumps(scrub_secrets(result, secret_values, replacements), ensure_ascii=False, sort_keys=True))
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
