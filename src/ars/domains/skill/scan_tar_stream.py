@@ -85,7 +85,20 @@ class _BoundedTarStream:
 
     def read(self, size: int = -1) -> bytes:
         if size is None or size < 0:
-            size = max(0, len(self._cache) - self._pos) + self._budget.remaining
+            chunks: list[bytes] = []
+            if self._pos < len(self._cache):
+                chunks.append(bytes(self._cache[self._pos :]))
+                self._pos = len(self._cache)
+            while self._budget.remaining > 0:
+                allowed = min(_CHUNK_BYTES, self._budget.remaining)
+                data = self._stream.read(allowed)
+                if not data:
+                    break
+                self._budget.consume(len(data))
+                self._cache.extend(data)
+                self._pos += len(data)
+                chunks.append(data)
+            return b"".join(chunks)
         if size == 0:
             return b""
         if self._pos < len(self._cache):

@@ -66,8 +66,7 @@ def test_bounded_stream_tracks_cache_forward_and_backward_positions() -> None:
     assert stream.seek(-1, io.SEEK_CUR) == 1
     assert stream.read(2) == b"b"
     assert stream.seek(0) == 0
-    assert stream.read(-1) == b"ab"
-    assert stream.read(1) == b"c"
+    assert stream.read(-1) == b"abc"
     with pytest.raises(_BudgetExceeded, match="hard memory budget"):
         stream.read(1)
 
@@ -79,6 +78,9 @@ def test_bounded_stream_rejects_budget_overflow_eof_seek_and_bad_readers() -> No
     with pytest.raises(_BudgetExceeded):
         budget.consume(3)
     assert _BoundedTarStream(io.BytesIO(), _ReadBudget(2)).read(1) == b""
+    assert _BoundedTarStream(io.BytesIO(), _ReadBudget(2)).read(-1) == b""
+    assert _BoundedTarStream(io.BytesIO(b"xy"), _ReadBudget(5)).read(-1) == b"xy"
+    assert _BoundedTarStream(io.BytesIO(b"abcdef"), _ReadBudget(3)).read(-1) == b"abc"
     with pytest.raises(_BudgetExceeded, match="hard memory budget"):
         _BoundedTarStream(_OverlongReader(), _ReadBudget(2)).read(2)
     with pytest.raises(_BudgetExceeded, match="tar skip"):
