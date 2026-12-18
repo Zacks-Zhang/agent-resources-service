@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pickle
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta, tzinfo
@@ -30,7 +31,6 @@ from ars.domains.skill.artifact_scope import (
     ensure_positive,
     ensure_same_caller,
     ensure_text,
-    require_instance,
     thaw_json,
 )
 from ars.domains.skill.file_models import (
@@ -222,10 +222,25 @@ def test_json_object_rejects_non_json_keys_and_values(value: object) -> None:
         ensure_json_object(value, "payload")
 
 
-def test_require_instance_is_exact_about_the_expected_type() -> None:
-    require_instance("value", str, "name")
-    with pytest.raises(TypeError, match="must be a str"):
-        require_instance(1, str, "name")
+def test_json_object_rejects_cycles_and_excessive_depth() -> None:
+    shared = [1]
+    assert thaw_json(ensure_json_object({"a": shared, "b": shared}, "payload")) == {
+        "a": [1],
+        "b": [1],
+    }
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+    cyclic_list: list[object] = []
+    cyclic_list.append(cyclic_list)
+    for invalid in (cyclic, {"root": cyclic_list}):
+        with pytest.raises(ValueError, match="cycle"):
+            ensure_json_object(invalid, "payload")
+    nested: object = 0
+    for _ in range(63):
+        nested = [nested]
+    assert isinstance(ensure_json_object({"root": nested}, "payload")["root"], tuple)
+    with pytest.raises(ValueError, match="depth"):
+        ensure_json_object({"root": [nested]}, "payload")
 
 
 @pytest.mark.parametrize(
@@ -261,7 +276,6 @@ def test_skill_error_codes_and_messages_are_fixed(
     assert error.code == code
     assert error.status_code == status
     assert error.message == message
-    assert error.detail == message
     assert str(error) == message
     assert error.retryable is False
     assert dict(error.details) == {}
@@ -301,6 +315,20 @@ def test_skill_error_does_not_accept_untrusted_message_or_details() -> None:
     ):
         with pytest.raises((TypeError, ValueError)):
             InvalidRequest(details=cast(Any, details))
+
+
+def test_skill_error_is_picklable_with_read_only_details() -> None:
+    restored = pickle.loads(pickle.dumps(InvalidRequest(details={"field": "path"})))
+
+    assert type(restored) is InvalidRequest
+    assert (restored.code, restored.status_code, restored.message, restored.retryable) == (
+        "invalid_request",
+        422,
+        "skill request is invalid",
+        False,
+    )
+    assert dict(restored.details) == {"field": "path"}
+    assert isinstance(restored.details, MappingProxyType)
 
 
 @pytest.mark.parametrize(
@@ -346,17 +374,12 @@ def test_relative_path_rejects_traversal_and_ambiguous_forms(path: object) -> No
         normalize_relative_path(cast(Any, path))
 
 
-def test_skill_file_normalizes_and_exposes_a_canonical_mapping() -> None:
+def test_skill_file_normalizes_path_and_applies_defaults() -> None:
     file = SkillFile("a/./b//c", DIGEST, 0)
 
     assert file.path == "a/b/c"
     assert file.role is SkillFileRole.REFERENCE
-    assert file.to_mapping() == {
-        "path": "a/b/c",
-        "content_digest": DIGEST,
-        "size_bytes": 0,
-        "role": "reference",
-    }
+    assert (file.content_digest, file.size_bytes) == (DIGEST, 0)
     assert SkillFile("max", DIGEST, 1 << 31, SkillFileRole.ASSET).size_bytes == 1 << 31
     with pytest.raises(FrozenInstanceError):
         cast(Any, file).path = "other"

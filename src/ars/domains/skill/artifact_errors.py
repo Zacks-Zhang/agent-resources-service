@@ -47,6 +47,10 @@ def _freeze_details(details: Mapping[str, object] | None) -> Mapping[str, object
     return MappingProxyType(frozen)
 
 
+def _restore_error(error_type: type[SkillError], details: dict[str, object]) -> SkillError:
+    return error_type(details=details)
+
+
 class SkillError(Exception):
     """code 与 HTTP 语义稳定；调用方不能注入自由文本消息或 details。"""
 
@@ -59,9 +63,8 @@ class SkillError(Exception):
         super().__init__(self.message)
         self.details = _freeze_details(details)
 
-    @property
-    def detail(self) -> str:
-        return self.message
+    def __reduce__(self) -> tuple[object, tuple[object, ...]]:
+        return (_restore_error, (type(self), dict(self.details)))
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self.code!r})"

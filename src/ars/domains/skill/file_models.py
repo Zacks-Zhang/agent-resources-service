@@ -57,14 +57,6 @@ class SkillFile:
         if not isinstance(self.role, SkillFileRole):
             raise TypeError("role must be a SkillFileRole")
 
-    def to_mapping(self) -> dict[str, object]:
-        return {
-            "path": self.path,
-            "content_digest": self.content_digest,
-            "size_bytes": self.size_bytes,
-            "role": self.role.value,
-        }
-
 
 def validate_file_set(files: Iterable[SkillFile]) -> tuple[SkillFile, ...]:
     entries = tuple(files)

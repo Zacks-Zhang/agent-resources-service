@@ -15,6 +15,7 @@ from .artifact_errors import ArtifactNotFound
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_MAX_JSON_DEPTH = 64
 
 __all__ = [
     "CallerScope",
@@ -28,7 +29,6 @@ __all__ = [
     "ensure_positive",
     "ensure_same_caller",
     "ensure_text",
-    "require_instance",
     "thaw_json",
 ]
 
@@ -78,20 +78,37 @@ def ensure_bounded(value: int, name: str, *, minimum: int, maximum: int) -> None
         raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
 
 
-def _normalize_mapping(value: Mapping[object, object], name: str) -> dict[str, object]:
+def _push_container(value: object, name: str, active: set[int]) -> int:
+    marker = id(value)
+    if marker in active:
+        raise ValueError(f"{name} contains a JSON cycle")
+    active.add(marker)
+    return marker
+
+
+def _normalize_mapping(
+    value: Mapping[object, object], name: str, depth: int, active: set[int]
+) -> dict[str, object]:
+    marker = _push_container(value, name, active)
     normalized: dict[str, object] = {}
     for key, item in value.items():
         if not isinstance(key, str) or "\x00" in key:
             raise ValueError(f"{name} must be a JSON object with string keys")
-        normalized[key] = _normalize_json(item, name)
+        normalized[key] = _normalize_json(item, name, depth + 1, active)
+    active.remove(marker)
     return normalized
 
 
-def _normalize_json(value: object, name: str) -> object:
+def _normalize_json(value: object, name: str, depth: int, active: set[int]) -> object:
+    if depth > _MAX_JSON_DEPTH:
+        raise ValueError(f"{name} exceeds the maximum JSON depth")
     if isinstance(value, Mapping):
-        return _normalize_mapping(value, name)
+        return _normalize_mapping(value, name, depth, active)
     if type(value) is list:
-        return [_normalize_json(item, name) for item in value]
+        marker = _push_container(value, name, active)
+        normalized = [_normalize_json(item, name, depth + 1, active) for item in value]
+        active.remove(marker)
+        return normalized
     if type(value) is str:
         if "\x00" in value:
             raise ValueError(f"{name} must not contain NUL")
@@ -112,7 +129,7 @@ def _freeze_json(value: object) -> object:
 def ensure_json_object(value: object, name: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         raise ValueError(f"{name} must be a JSON object with string keys")
-    normalized = _normalize_mapping(value, name)
+    normalized = _normalize_mapping(value, name, 0, set())
     canonical_bytes(normalized)
     return cast(Mapping[str, object], _freeze_json(normalized))
 
@@ -123,11 +140,6 @@ def thaw_json(value: object) -> object:
     if isinstance(value, (list, tuple)):
         return [thaw_json(item) for item in value]
     return value
-
-
-def require_instance(value: object, expected: type, name: str) -> None:
-    if not isinstance(value, expected):
-        raise TypeError(f"{name} must be a {expected.__name__}")
 
 
 @dataclass(frozen=True, slots=True)
