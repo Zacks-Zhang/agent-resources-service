@@ -343,6 +343,7 @@ def test_skill_error_is_picklable_with_read_only_details() -> None:
 )
 def test_relative_path_normalization(path: str, expected: str) -> None:
     assert normalize_relative_path(path) == expected
+    assert normalize_relative_path(expected) == expected
 
 
 @pytest.mark.parametrize(
@@ -364,6 +365,8 @@ def test_relative_path_normalization(path: str, expected: str) -> None:
         "a\nb",
         "C:/a",
         "c:a",
+        "./C:/a",
+        ".//c:a",
         "a" * 1025,
         "/" + "a" * 1024,
         None,

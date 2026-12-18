@@ -29,7 +29,7 @@ def normalize_relative_path(path: str) -> str:
         raise ValueError("path must be a bounded non-empty relative path")
     if _UNSAFE_PATH_CHAR.search(path) is not None or "\\" in path:
         raise ValueError("path contains an unsupported character")
-    if path.startswith("/") or _DRIVE_PREFIX.match(path) is not None or path.endswith("/"):
+    if path.startswith("/") or path.endswith("/"):
         raise ValueError("path must name a relative file")
     parts: list[str] = []
     for segment in path.split("/"):
@@ -40,7 +40,10 @@ def normalize_relative_path(path: str) -> str:
         parts.append(segment)
     if not parts:
         raise ValueError("path must name a file")
-    return "/".join(parts)
+    normalized = "/".join(parts)
+    if _DRIVE_PREFIX.match(normalized) is not None:
+        raise ValueError("path must name a relative file")
+    return normalized
 
 
 @dataclass(frozen=True, slots=True)
