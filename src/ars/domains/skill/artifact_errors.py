@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from types import MappingProxyType
+from typing import Any, Literal, overload
 
 _STRING_DETAILS = {
     "field": re.compile(r"[a-z][a-z0-9_.:-]{0,63}"),
@@ -12,15 +13,7 @@ _STRING_DETAILS = {
 }
 _INTEGER_DETAILS = frozenset({"limit", "actual", "expected"})
 _MAX_DETAIL_INTEGER = (1 << 63) - 1
-
-__all__ = [
-    "ArtifactNotFound",
-    "ContentDigestMismatch",
-    "ImmutableArtifact",
-    "InvalidRequest",
-    "SkillError",
-    "UnauthorizedCaller",
-]
+_FIXED_FIELDS = frozenset({"code", "status_code", "message", "retryable"})
 
 
 def _freeze_details(details: Mapping[str, object] | None) -> Mapping[str, object]:
@@ -52,8 +45,9 @@ def _restore_error(error_type: type[SkillError], details: dict[str, object]) -> 
 
 
 class SkillError(Exception):
-    """code 与 HTTP 语义稳定；调用方不能注入自由文本消息或 details。"""
+    """固定分类、只读 details 与不可重绑定的异常实例。"""
 
+    __slots__ = ("_details",)
     code = "skill_error"
     status_code = 500
     message = "skill error"
@@ -61,7 +55,40 @@ class SkillError(Exception):
 
     def __init__(self, *, details: Mapping[str, object] | None = None) -> None:
         super().__init__(self.message)
-        self.details = _freeze_details(details)
+        object.__setattr__(self, "_details", _freeze_details(details))
+
+    @overload
+    def __getattribute__(self, name: Literal["code", "message"]) -> str: ...
+
+    @overload
+    def __getattribute__(self, name: Literal["status_code"]) -> int: ...
+
+    @overload
+    def __getattribute__(self, name: Literal["retryable"]) -> bool: ...
+
+    @overload
+    def __getattribute__(self, name: Literal["details"]) -> Mapping[str, object]: ...
+
+    @overload
+    def __getattribute__(self, name: str) -> Any: ...
+
+    def __getattribute__(self, name: str) -> object:
+        if name in _FIXED_FIELDS:
+            return getattr(type(self), name)
+        if name == "details":
+            return object.__getattribute__(self, "_details")
+        if name == "args":
+            return (type(self).message,)
+        return super().__getattribute__(name)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("skill error instances are immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("skill error instances are immutable")
+
+    def __str__(self) -> str:
+        return type(self).message
 
     def __reduce__(self) -> tuple[object, tuple[object, ...]]:
         return (_restore_error, (type(self), dict(self.details)))

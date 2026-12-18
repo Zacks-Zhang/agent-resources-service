@@ -17,21 +17,6 @@ _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _MAX_JSON_DEPTH = 64
 
-__all__ = [
-    "CallerScope",
-    "ensure_aware",
-    "ensure_bounded",
-    "ensure_digest",
-    "ensure_identifier",
-    "ensure_json_object",
-    "ensure_nonempty",
-    "ensure_optional_aware",
-    "ensure_positive",
-    "ensure_same_caller",
-    "ensure_text",
-    "thaw_json",
-]
-
 
 def ensure_identifier(value: str, name: str) -> None:
     if not isinstance(value, str) or _IDENTIFIER.fullmatch(value) is None:

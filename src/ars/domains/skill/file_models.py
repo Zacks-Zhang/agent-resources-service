@@ -1,8 +1,13 @@
-"""Skill 制品文件条目、角色与相对路径规范化。"""
+"""Skill 文件条目与可移植普通文件相对路径契约。
+
+路径以 NFC 输出，拒绝目录形态、不可见/不可编码字符、别名段及跨平台保留名；
+文件集合以 NFC + casefold 为规范键，等价路径不能并存。
+"""
 
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -10,10 +15,11 @@ from enum import StrEnum
 from .artifact_scope import ensure_bounded, ensure_digest
 
 _MAX_PATH_LENGTH = 1024
-_UNSAFE_PATH_CHAR = re.compile(r"[\x00-\x1f\x7f]")
-_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
-
-__all__ = ["SkillFile", "SkillFileRole", "normalize_relative_path", "validate_file_set"]
+_FORBIDDEN = frozenset('<>:"|?*\\')
+_RESERVED = re.compile(
+    r"(?:CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])",
+    re.IGNORECASE,
+)
 
 
 class SkillFileRole(StrEnum):
@@ -24,26 +30,40 @@ class SkillFileRole(StrEnum):
     OTHER = "other"
 
 
+def _unsafe_char(char: str) -> bool:
+    category = unicodedata.category(char)
+    return char in _FORBIDDEN or category[0] == "C" or category in {"Zl", "Zp"}
+
+
+def _canonical_segment(segment: str) -> str:
+    if segment == "..":
+        raise ValueError("path must not traverse a parent directory")
+    if segment != segment.strip() or segment.endswith("."):
+        raise ValueError("path segment has an unsafe trailing alias")
+    if any(_unsafe_char(char) for char in segment):
+        raise ValueError("path contains an invisible or non-portable character")
+    if _RESERVED.fullmatch(segment.split(".", 1)[0].rstrip().upper()) is not None:
+        raise ValueError("path contains a reserved device name")
+    return segment
+
+
 def normalize_relative_path(path: str) -> str:
     if not isinstance(path, str) or not path or len(path) > _MAX_PATH_LENGTH:
         raise ValueError("path must be a bounded non-empty relative path")
-    if _UNSAFE_PATH_CHAR.search(path) is not None or "\\" in path:
-        raise ValueError("path contains an unsupported character")
-    if path.startswith("/") or path.endswith("/"):
+    try:
+        normalized = unicodedata.normalize("NFC", path)
+        normalized.encode("utf-8")
+    except UnicodeError:
+        raise ValueError("path must contain encodable Unicode scalar values") from None
+    raw_parts = normalized.split("/")
+    if normalized.startswith("/") or raw_parts[-1] in {"", "."}:
         raise ValueError("path must name a relative file")
     parts: list[str] = []
-    for segment in path.split("/"):
+    for segment in raw_parts:
         if segment in {"", "."}:
             continue
-        if segment == "..":
-            raise ValueError("path must not traverse a parent directory")
-        parts.append(segment)
-    if not parts:
-        raise ValueError("path must name a file")
-    normalized = "/".join(parts)
-    if _DRIVE_PREFIX.match(normalized) is not None:
-        raise ValueError("path must name a relative file")
-    return normalized
+        parts.append(_canonical_segment(segment))
+    return "/".join(parts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +87,8 @@ def validate_file_set(files: Iterable[SkillFile]) -> tuple[SkillFile, ...]:
     for entry in entries:
         if not isinstance(entry, SkillFile):
             raise TypeError("files must contain SkillFile entries")
-        if entry.path in seen:
+        key = unicodedata.normalize("NFC", entry.path.casefold())
+        if key in seen:
             raise ValueError(f"duplicate file path: {entry.path}")
-        seen.add(entry.path)
+        seen.add(key)
     return entries
