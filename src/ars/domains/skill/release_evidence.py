@@ -134,18 +134,20 @@ class EvidenceVerificationError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class EvidenceVerificationTarget:
-    """verifier 必须绑定的 caller、version 与内容摘要。"""
+    """verifier 必须绑定的 caller、version、内容摘要与固定依赖锁。"""
 
     scope: CallerScope
     skill_id: str
     version_id: str
     content_digest: str
+    lock_reference: str
 
     def __post_init__(self) -> None:
         require_instance(self.scope, CallerScope, "scope")
         ensure_identifier(self.skill_id, "skill_id")
         ensure_identifier(self.version_id, "version_id")
         ensure_digest(self.content_digest, "content_digest")
+        ensure_nonempty(self.lock_reference, "lock_reference")
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +176,7 @@ class EvidenceRecord:
     reference_id: str
     digest: str
     recorded_at: datetime
+    lock_reference: str | None = None
     verdict: ScanVerdict | None = None
     verified: bool = True
 
@@ -186,6 +189,8 @@ class EvidenceRecord:
         ensure_nonempty(self.reference_id, "reference_id")
         ensure_digest(self.digest, "digest")
         ensure_aware(self.recorded_at, "recorded_at")
+        if self.lock_reference is not None:
+            ensure_nonempty(self.lock_reference, "lock_reference")
         if self.verdict is not None:
             require_instance(self.verdict, ScanVerdict, "verdict")
         if not isinstance(self.verified, bool):
@@ -194,6 +199,8 @@ class EvidenceRecord:
             raise ValueError("scan evidence requires a verdict")
         if self.kind is not EvidenceKind.SKILL_SCAN and self.verdict is not None:
             raise ValueError("only scan evidence may carry a verdict")
+        if self.kind is EvidenceKind.DEPENDENCY_CLOSURE and self.lock_reference is None:
+            raise ValueError("dependency closure evidence requires lock_reference")
 
 
 class EvidenceRecordReader(Protocol):

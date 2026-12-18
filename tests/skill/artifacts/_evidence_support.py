@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -28,6 +29,24 @@ DEFAULT_CONTENT_DIGEST = "sha256:" + "a" * 64
 SECRET = b"r2-verification-secret-at-least-32-bytes"
 
 
+@dataclass(frozen=True, slots=True)
+class EvidenceFixture:
+    scope: CallerScope
+    skill_id: str
+    version_id: str
+    content_digest: str
+    lock_reference: str
+
+
+DEFAULT_FIXTURE = EvidenceFixture(
+    scope=DEFAULT_SCOPE,
+    skill_id="skill-1",
+    version_id="version-1",
+    content_digest=DEFAULT_CONTENT_DIGEST,
+    lock_reference="lock-1",
+)
+
+
 def record_digest(kind: EvidenceKind, reference_id: str) -> str:
     return file_digest(f"{kind.value}:{reference_id}".encode())
 
@@ -47,10 +66,7 @@ class StaticReader:
 
 def make_records(
     *,
-    scope: CallerScope = DEFAULT_SCOPE,
-    skill_id: str = "skill-1",
-    version_id: str = "version-1",
-    content_digest: str = DEFAULT_CONTENT_DIGEST,
+    fixture: EvidenceFixture = DEFAULT_FIXTURE,
     scan_verdict: ScanVerdict = ScanVerdict.PASSED,
 ) -> dict[tuple[str, str], EvidenceRecord]:
     def record(
@@ -58,13 +74,14 @@ def make_records(
     ) -> EvidenceRecord:
         return EvidenceRecord(
             kind=kind,
-            scope=scope,
-            skill_id=skill_id,
-            version_id=version_id,
-            content_digest=content_digest,
+            scope=fixture.scope,
+            skill_id=fixture.skill_id,
+            version_id=fixture.version_id,
+            content_digest=fixture.content_digest,
             reference_id=reference_id,
             digest=record_digest(kind, reference_id),
             recorded_at=DEFAULT_NOW,
+            lock_reference=fixture.lock_reference,
             verdict=verdict,
         )
 
@@ -116,12 +133,17 @@ def make_proof(
     skill_id: str = "skill-1",
     version_id: str = "version-1",
     content_digest: str = DEFAULT_CONTENT_DIGEST,
+    lock_reference: str = "lock-1",
 ) -> VerificationProof:
     records = make_records(
-        scope=scope,
-        skill_id=skill_id,
-        version_id=version_id,
-        content_digest=content_digest,
+        fixture=replace(
+            DEFAULT_FIXTURE,
+            scope=scope,
+            skill_id=skill_id,
+            version_id=version_id,
+            content_digest=content_digest,
+            lock_reference=lock_reference,
+        )
     )
     return make_authority(records).issue(
         VerificationRequest(
@@ -130,6 +152,7 @@ def make_proof(
                 skill_id=skill_id,
                 version_id=version_id,
                 content_digest=content_digest,
+                lock_reference=lock_reference,
             ),
             references=make_evidence(records),
             issued_at=DEFAULT_NOW,

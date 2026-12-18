@@ -278,6 +278,7 @@ class SkillRelease:
                 skill_id=recovery.skill_id,
                 version_id=recovery.version_id,
                 content_digest=content_digest,
+                lock_reference=recovery.lock_reference,
             )
             capability = verifier.verify(recovery.proof, target=verification_target)
             return _assemble_verified(recovery, capability, recovery.proof, verification_target)
@@ -289,6 +290,7 @@ class SkillRelease:
             skill_id=self.skill_id,
             version_id=self.version_id,
             content_digest=content_digest,
+            lock_reference=self.lock_reference,
         )
 
     def to_mapping(self) -> dict[str, object]:

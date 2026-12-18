@@ -275,7 +275,7 @@ class TestScannerRework:
         assert "file_too_large" in {finding.code for finding in findings}
         assert read_bytes == 0
 
-    def test_oversized_tar_symlink_target_is_bounded_before_reads(self) -> None:
+    def test_oversized_tar_symlink_target_is_charged_to_the_read_budget(self) -> None:
         data = _tar(
             [("SKILL.md", FRONTMATTER, 0o644)],
             [("link", "A" * 2_000_000)],
@@ -286,7 +286,8 @@ class TestScannerRework:
 
         assert verdict is ScanVerdict.FAILED
         assert "symlink_target_too_large" in {finding.code for finding in findings}
-        assert read_bytes == len(FRONTMATTER)
+        assert len(FRONTMATTER) < read_bytes < policy.limits.max_total_bytes
+        assert read_bytes < len(data)
 
     def test_expansion_ratio_uses_exact_cross_multiplication(self) -> None:
         entries = [

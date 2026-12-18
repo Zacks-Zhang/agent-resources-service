@@ -9,7 +9,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass, replace
 from io import BytesIO
-from typing import Protocol
+from typing import BinaryIO, cast
 
 from .file_models import SkillFileRole
 from .scan_codes import (
@@ -22,6 +22,13 @@ from .scan_codes import (
 )
 from .scan_engine import scan_entries
 from .scan_models import ScanFinding, ScanVerdict
+from .scan_tar_stream import (
+    _BoundedTarStream,
+    _BudgetExceeded,
+    _decompressed_stream,
+    _Readable,
+    _ReadBudget,
+)
 from .scan_types import (
     ArchiveEntry,
     ScanPolicy,
@@ -35,29 +42,6 @@ _CHUNK_BYTES = 8 * 1024
 _SIGNATURE_PREFIX_BYTES = 16
 _UNIX_FILE_TYPE = 0o170000
 _UNIX_SYMLINK_TYPE = 0o120000
-
-
-class _Readable(Protocol):
-    def read(self, size: int = -1, /) -> bytes: ...
-
-
-class _BudgetExceeded(ValueError):
-    """归档声明与实际读取不一致，硬预算已阻止继续读取。"""
-
-
-@dataclass(slots=True)
-class _ReadBudget:
-    limit: int
-    used: int = 0
-
-    @property
-    def remaining(self) -> int:
-        return self.limit - self.used
-
-    def consume(self, amount: int) -> None:
-        if amount < 0 or amount > self.remaining:
-            raise _BudgetExceeded("archive read exceeds the hard memory budget")
-        self.used += amount
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,17 +67,18 @@ def _preflight(
     return findings
 
 
-def _read_prefix(handle: _Readable, count: int, budget: _ReadBudget) -> bytes:
+def _read_prefix(handle: _Readable, count: int, budget: _ReadBudget | None) -> bytes:
     chunks: list[bytes] = []
     remaining = count
     while remaining > 0:
-        allowed = min(remaining, _CHUNK_BYTES, budget.remaining)
+        allowed = min(remaining, _CHUNK_BYTES, budget.remaining if budget is not None else count)
         if allowed <= 0:
             raise _BudgetExceeded("archive prefix read exceeds the hard memory budget")
         chunk = handle.read(allowed)
         if not chunk:
             break
-        budget.consume(len(chunk))
+        if budget is not None:
+            budget.consume(len(chunk))
         chunks.append(chunk)
         remaining -= len(chunk)
     return b"".join(chunks)
@@ -102,7 +87,7 @@ def _read_prefix(handle: _Readable, count: int, budget: _ReadBudget) -> bytes:
 def _read_text(
     handle: _Readable,
     size: int,
-    budget: _ReadBudget,
+    budget: _ReadBudget | None,
     *,
     keep: int,
 ) -> tuple[bytes, bool]:
@@ -111,14 +96,15 @@ def _read_text(
     remaining = size
     valid = True
     while remaining > 0:
-        allowed = min(remaining, _CHUNK_BYTES, budget.remaining)
+        allowed = min(remaining, _CHUNK_BYTES, budget.remaining if budget is not None else size)
         if allowed <= 0:
             raise _BudgetExceeded("text read exceeds the hard memory budget")
         chunk = handle.read(allowed)
         if not chunk:
             valid = False
             break
-        budget.consume(len(chunk))
+        if budget is not None:
+            budget.consume(len(chunk))
         remaining -= len(chunk)
         if len(prefix) < keep:
             prefix.extend(chunk[: keep - len(prefix)])
@@ -139,7 +125,7 @@ def _read_entry(
     handle: _Readable,
     entry: ArchiveEntry,
     policy: ScanPolicy,
-    budget: _ReadBudget,
+    budget: _ReadBudget | None,
 ) -> ArchiveEntry:
     normalized = _normalize(entry.path) or entry.path
     entrypoint = _normalize(policy.entrypoint)
@@ -283,22 +269,19 @@ def _tar_preflight(
 
 
 def _scan_tar(
-    archive: tarfile.TarFile, policy: ScanPolicy, archive_bytes: int
+    archive: tarfile.TarFile,
+    policy: ScanPolicy,
+    archive_bytes: int,
+    budget: _ReadBudget,
 ) -> tuple[ScanVerdict, list[ScanFinding], int]:
     closure_findings = _limit_findings([], policy)
     if closure_findings:
         return ScanVerdict.FAILED, closure_findings, 0
     entries: list[ArchiveEntry] = []
-    budget = _ReadBudget(policy.limits.max_total_bytes)
     count = 0
     declared_total = 0
     try:
-        while True:
-            info = archive.next()
-            if info is None:
-                break
-            if not info.isfile() and not info.issym() and not info.islnk():
-                continue
+        while (info := _next_tar_member(archive)) is not None:
             count += 1
             entry = _tar_entry(info)
             declared_total += entry.size_bytes
@@ -324,11 +307,32 @@ def _scan_tar(
             handle = archive.extractfile(info)
             if handle is None:
                 raise tarfile.TarError("regular tar member has no payload")
-            entries.append(_read_entry(handle, entry, policy, budget))
-    except (_BudgetExceeded, tarfile.TarError, OSError, EOFError, zlib.error):
+            entries.append(_read_entry(handle, entry, policy, None))
+    except (
+        _BudgetExceeded,
+        tarfile.TarError,
+        OSError,
+        EOFError,
+        zlib.error,
+        lzma.LZMAError,
+    ):
         return _archive_invalid(budget.used)
     verdict, findings = scan_entries(entries, policy, archive_bytes=archive_bytes)
     return verdict, findings, budget.used
+
+
+def _next_tar_member(archive: tarfile.TarFile) -> tarfile.TarInfo | None:
+    while True:
+        info = archive.next()
+        if info is None:
+            return None
+        if info.isdir():
+            if info.size != 0:
+                raise tarfile.TarError("directory member must not carry a payload")
+            continue
+        if not info.isfile() and not info.issym() and not info.islnk():
+            raise tarfile.TarError("unsupported tar member type")
+        return info
 
 
 def scan_archive_bytes_with_stats(
@@ -338,12 +342,21 @@ def scan_archive_bytes_with_stats(
 
     if not isinstance(data, bytes):
         raise TypeError("data must be bytes")
+    budget: _ReadBudget | None = None
     try:
         if data[:2] == b"PK":
             with zipfile.ZipFile(BytesIO(data)) as archive:
                 return _scan_zip(archive, policy, len(data))
-        with tarfile.open(fileobj=BytesIO(data), mode="r:*", bufsize=tarfile.BLOCKSIZE) as archive:
-            return _scan_tar(archive, policy, len(data))
+        budget = _ReadBudget(policy.limits.max_total_bytes)
+        with (
+            _BoundedTarStream(_decompressed_stream(data), budget) as stream,
+            tarfile.open(
+                fileobj=cast(BinaryIO, stream), mode="r:", bufsize=tarfile.BLOCKSIZE
+            ) as archive,
+        ):
+            return _scan_tar(archive, policy, len(data), budget)
+    except _BudgetExceeded:
+        return _archive_invalid(budget.used if budget is not None else 0)
     except (
         zipfile.BadZipFile,
         tarfile.TarError,
@@ -353,4 +366,4 @@ def scan_archive_bytes_with_stats(
         lzma.LZMAError,
     ):
         finding = ScanFinding(CODE_ARCHIVE_INVALID, None, "archive container is invalid")
-        return ScanVerdict.FAILED, [finding], 0
+        return ScanVerdict.FAILED, [finding], budget.used if budget is not None else 0

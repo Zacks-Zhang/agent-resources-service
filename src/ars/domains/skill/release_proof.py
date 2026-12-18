@@ -150,11 +150,12 @@ _ISSUED_CAPABILITIES: weakref.WeakSet[VerifiedEvidence] = weakref.WeakSet()
 def _proof_payload(claims: _ProofClaims) -> dict[str, object]:
     target = claims.target
     return {
-        "proof_version": 1,
+        "proof_version": 2,
         "scope": {"tenant_id": target.scope.tenant_id, "caller_id": target.scope.caller_id},
         "skill_id": target.skill_id,
         "version_id": target.version_id,
         "content_digest": target.content_digest,
+        "lock_reference": target.lock_reference,
         "evidence": claims.evidence.to_mapping(),
         "issued_at": claims.issued_at.isoformat(),
     }
@@ -315,6 +316,11 @@ class VerificationAuthority:
             raise EvidenceVerificationError("evidence record version mismatch")
         if record.content_digest != target.content_digest:
             raise EvidenceVerificationError("evidence record content digest mismatch")
+        if (
+            record.kind is EvidenceKind.DEPENDENCY_CLOSURE
+            and record.lock_reference != target.lock_reference
+        ):
+            raise EvidenceVerificationError("dependency closure evidence lock mismatch")
         if record.reference_id != reference.reference_id or record.digest != reference.digest:
             raise EvidenceVerificationError("evidence reference digest mismatch")
         if not record.verified:

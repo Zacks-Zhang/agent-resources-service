@@ -590,6 +590,181 @@ paths:
           $ref: "#/components/responses/RateLimited"
         503:
           $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skill-dependency-sources:
+    post:
+      tags:
+        - skill
+      operationId: create_skill_dependency_source
+      summary: "登记 caller 级依赖来源（需要 skill:admin）"
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: 登记产生 revision 1 与审计事件；来源按 caller 隔离。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillDependencySourceCreateIn"
+      responses:
+        201:
+          $ref: "#/components/responses/SkillDependencySourceCreated"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+    get:
+      tags:
+        - skill
+      operationId: list_skill_dependency_sources
+      summary: 列出 caller 级依赖来源
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/PageToken"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillDependencySourceList"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skill-dependency-sources/{source_id}:
+    get:
+      tags:
+        - skill
+      operationId: read_skill_dependency_source
+      summary: 读取依赖来源
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SourceId"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillDependencySource"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+    patch:
+      tags:
+        - skill
+      operationId: update_skill_dependency_source
+      summary: "更新依赖来源（需要 skill:admin）"
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SourceId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: 每次更新产生新 revision 与审计事件；disabled 仅阻止新解析，旧 lock 仍可读取。撤销必须走独立撤销端点。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillDependencySourceUpdateIn"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillDependencySource"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      tags:
+        - skill
+      operationId: delete_skill_dependency_source
+      summary: "删除依赖来源并保留 tombstone（需要 skill:admin）"
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SourceId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: "删除产生新 revision、`state=deleted` 与审计事件，不抹除历史；之后阻止该来源的新解析与同步。"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillDependencySource"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/callers/{caller_id}/skill-dependency-sources/{source_id}:revoke:
+    post:
+      tags:
+        - skill
+      operationId: revoke_skill_dependency_source
+      summary: "撤销依赖来源信任（需要 skill:admin）"
+      parameters:
+        - $ref: "#/components/parameters/CallerId"
+        - $ref: "#/components/parameters/SourceId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      description: 撤销产生新 revision 与审计事件；后续新解析，以及引用该来源的旧 lock 生成新 bundle 或安装均 fail-closed。不可变 lock 本身不被改写。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillDependencySourceRevokeIn"
+      responses:
+        200:
+          $ref: "#/components/responses/SkillDependencySource"
+        400:
+          $ref: "#/components/responses/BadRequest"
+        401:
+          $ref: "#/components/responses/Unauthorized"
+        403:
+          $ref: "#/components/responses/Forbidden"
+        404:
+          $ref: "#/components/responses/NotFound"
+        409:
+          $ref: "#/components/responses/Conflict"
+        422:
+          $ref: "#/components/responses/InvalidRequest"
+        503:
+          $ref: "#/components/responses/Unavailable"
   /api/v1/callers/{caller_id}/skills:resolve:
     post:
       tags:
@@ -1336,6 +1511,173 @@ components:
             minLength: 1
         enabled:
           type: boolean
+    SkillDependencySource:
+      type: object
+      required:
+        - source_id
+        - kind
+        - canonical_namespace
+        - allowlist
+        - credential_ref
+        - trust_roots
+        - signature_policy
+        - state
+        - revision
+        - audit_event_id
+        - created_at
+        - updated_at
+      additionalProperties: false
+      properties:
+        source_id:
+          $ref: "#/components/schemas/Identifier"
+        kind:
+          type: string
+          enum:
+            - registry
+            - oci
+        canonical_namespace:
+          type: string
+          minLength: 1
+        allowlist:
+          type: array
+          items:
+            type: string
+            minLength: 1
+        credential_ref:
+          type:
+            - string
+            - null
+          minLength: 1
+        trust_roots:
+          type: array
+          items:
+            $ref: "#/components/schemas/Identifier"
+          minItems: 1
+        signature_policy:
+          type: object
+          required:
+            - mode
+          additionalProperties: false
+          properties:
+            mode:
+              type: string
+              enum:
+                - required
+                - optional
+        state:
+          type: string
+          enum:
+            - active
+            - disabled
+            - revoked
+            - deleted
+          description: disabled 只阻止新解析；revoked 阻止旧 lock 产生新 bundle 与安装；deleted 是保留历史的 tombstone。
+        revision:
+          type: integer
+          minimum: 1
+        audit_event_id:
+          $ref: "#/components/schemas/Identifier"
+        created_at:
+          $ref: "#/components/schemas/DateTime"
+        updated_at:
+          $ref: "#/components/schemas/DateTime"
+    SkillDependencySourceCreateIn:
+      type: object
+      required:
+        - kind
+        - canonical_namespace
+        - trust_roots
+        - signature_policy
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum:
+            - registry
+            - oci
+        canonical_namespace:
+          type: string
+          minLength: 1
+        allowlist:
+          type: array
+          items:
+            type: string
+            minLength: 1
+        credential_ref:
+          type:
+            - string
+            - null
+          minLength: 1
+        trust_roots:
+          type: array
+          items:
+            $ref: "#/components/schemas/Identifier"
+          minItems: 1
+        signature_policy:
+          type: object
+          required:
+            - mode
+          additionalProperties: false
+          properties:
+            mode:
+              type: string
+              enum:
+                - required
+                - optional
+    SkillDependencySourceUpdateIn:
+      type: object
+      additionalProperties: false
+      properties:
+        canonical_namespace:
+          type: string
+          minLength: 1
+        allowlist:
+          type: array
+          items:
+            type: string
+            minLength: 1
+        credential_ref:
+          type:
+            - string
+            - null
+          minLength: 1
+        trust_roots:
+          type: array
+          items:
+            $ref: "#/components/schemas/Identifier"
+          minItems: 1
+        signature_policy:
+          type: object
+          required:
+            - mode
+          additionalProperties: false
+          properties:
+            mode:
+              type: string
+              enum:
+                - required
+                - optional
+        state:
+          type: string
+          enum:
+            - active
+            - disabled
+    SkillDependencySourceRevokeIn:
+      type: object
+      required:
+        - reason
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 512
+        evidence_ref:
+          type:
+            - string
+            - null
+          minLength: 1
+          maxLength: 512
     SkillResolveIn:
       type: object
       required:
@@ -1481,6 +1823,10 @@ components:
       required:
         - lock_id
         - version_id
+        - resolver_version
+        - dependency_declaration_digest
+        - source_policy_revision
+        - root_node_id
         - closure_digest
         - state
         - nodes
@@ -1494,9 +1840,13 @@ components:
         resolver_version:
           type: string
           minLength: 1
+        dependency_declaration_digest:
+          $ref: "#/components/schemas/Digest"
         source_policy_revision:
           type: integer
           minimum: 1
+        root_node_id:
+          $ref: "#/components/schemas/Identifier"
         closure_digest:
           $ref: "#/components/schemas/Digest"
         state:
@@ -1509,17 +1859,21 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SkillLockNode"
+          description: 按规范化坐标排序的完整依赖节点闭包；root 节点也包含在内。
         edges:
           type: array
           items:
             $ref: "#/components/schemas/SkillLockEdge"
+          description: 按 from/to 稳定排序的完整传递边，分发时不得截断。
     SkillBundle:
       type: object
       required:
         - lock_id
         - closure_digest
         - artifact_digests
+        - target_runtime
         - install_order
+        - signature
       additionalProperties: false
       properties:
         lock_id:
@@ -1532,6 +1886,7 @@ components:
             $ref: "#/components/schemas/Digest"
         target_runtime:
           type: object
+          minProperties: 1
         install_order:
           type: array
           items:
@@ -1789,6 +2144,21 @@ components:
             - string
             - null
           maxLength: 512
+    SkillDependencySourceList:
+      type: object
+      required:
+        - items
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillDependencySource"
+        next_page_token:
+          type:
+            - string
+            - null
+          maxLength: 512
   responses:
     SkillCreated:
       description: Skill 已创建
@@ -1931,6 +2301,24 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/SkillSourceList"
+    SkillDependencySourceCreated:
+      description: 依赖来源已登记
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillDependencySource"
+    SkillDependencySource:
+      description: 依赖来源视图
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillDependencySource"
+    SkillDependencySourceList:
+      description: 依赖来源列表
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/SkillDependencySourceList"
     SkillSyncAccepted:
       description: 同步已受理
       content:

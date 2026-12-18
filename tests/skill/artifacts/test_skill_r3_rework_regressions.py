@@ -190,12 +190,14 @@ VALID_TARGET = EvidenceVerificationTarget(
     skill_id="skill-1",
     version_id="version-1",
     content_digest=DEFAULT_CONTENT_DIGEST,
+    lock_reference="lock-1",
 )
 OTHER_TARGET = EvidenceVerificationTarget(
     scope=DEFAULT_SCOPE,
     skill_id="skill-1",
     version_id="version-1",
     content_digest=OTHER_DIGEST,
+    lock_reference="lock-1",
 )
 
 

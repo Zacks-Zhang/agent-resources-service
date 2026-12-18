@@ -125,6 +125,14 @@ class TestContractEndpoints:
                 "/api/v1/callers/{caller_id}/skills/{skill_id}/versions/{version_id}/files/{path}",
             ),
             ("post", "/api/v1/callers/{caller_id}/skill-sources/{source_id}/sync"),
+            ("post", "/api/v1/callers/{caller_id}/skill-dependency-sources"),
+            ("get", "/api/v1/callers/{caller_id}/skill-dependency-sources"),
+            ("patch", "/api/v1/callers/{caller_id}/skill-dependency-sources/{source_id}"),
+            ("delete", "/api/v1/callers/{caller_id}/skill-dependency-sources/{source_id}"),
+            (
+                "post",
+                "/api/v1/callers/{caller_id}/skill-dependency-sources/{source_id}:revoke",
+            ),
             ("post", "/api/v1/callers/{caller_id}/skills:resolve"),
             ("post", "/api/v1/callers/{caller_id}/skills/{skill_id}/releases"),
             ("post", "/api/v1/callers/{caller_id}/skills/{skill_id}:deprecate"),
@@ -208,11 +216,12 @@ class TestContractEndpoints:
         assert "version_id" in release["required"]
         assert "lock_reference" in release["required"]
 
-    def test_contract_never_exposes_a_revoked_status_field(self, spec: dict[str, Any]) -> None:
-        blob = json.dumps(spec)
-
-        assert '"revoked"' not in blob
-        assert "is_revoked" not in blob
+    def test_release_and_version_never_expose_a_revoked_status_field(
+        self, spec: dict[str, Any]
+    ) -> None:
+        for name in ("SkillRelease", "SkillVersion"):
+            properties = spec["components"]["schemas"][name]["properties"]
+            assert not {field for field in properties if "revoked" in field}
 
     def test_release_schema_keeps_only_the_revocation_index_pointer(
         self, spec: dict[str, Any]
@@ -282,6 +291,45 @@ class TestContractEndpoints:
             "scan_report_ref",
             "scan_report_digest",
         } <= set(node["required"])
+
+    def test_lock_requires_resolver_policy_and_complete_rooted_closure(
+        self, spec: dict[str, Any]
+    ) -> None:
+        lock = spec["components"]["schemas"]["SkillLock"]
+
+        assert {
+            "resolver_version",
+            "dependency_declaration_digest",
+            "source_policy_revision",
+            "root_node_id",
+            "nodes",
+            "edges",
+        } <= set(lock["required"])
+
+    def test_bundle_requires_target_runtime_and_ars_signature(self, spec: dict[str, Any]) -> None:
+        bundle = spec["components"]["schemas"]["SkillBundle"]
+
+        assert {"target_runtime", "signature"} <= set(bundle["required"])
+        assert bundle["properties"]["target_runtime"]["minProperties"] == 1
+
+    def test_dependency_source_mutations_expose_revision_audit_and_revocation(
+        self, spec: dict[str, Any]
+    ) -> None:
+        source = spec["components"]["schemas"]["SkillDependencySource"]
+        assert {"state", "revision", "audit_event_id", "updated_at"} <= set(source["required"])
+        assert source["properties"]["state"]["enum"] == [
+            "active",
+            "disabled",
+            "revoked",
+            "deleted",
+        ]
+        paths = spec["paths"]
+        collection = paths["/api/v1/callers/{caller_id}/skill-dependency-sources"]
+        item = paths["/api/v1/callers/{caller_id}/skill-dependency-sources/{source_id}"]
+        revoke = paths["/api/v1/callers/{caller_id}/skill-dependency-sources/{source_id}:revoke"]
+        assert {"post", "get"} == set(collection)
+        assert {"patch", "delete"} <= set(item)
+        assert "post" in revoke
 
 
 class TestProviderSpiContract:

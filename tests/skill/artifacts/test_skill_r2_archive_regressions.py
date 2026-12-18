@@ -9,11 +9,11 @@ import lzma
 import struct
 import tarfile
 import zipfile
-from collections.abc import Callable
 from typing import Any
 
 import pytest
 
+import ars.domains.skill.scan_archive as scan_archive_module
 from ars.domains.skill import ScanLimits, ScanPolicy, ScanVerdict, scan_archive_bytes
 
 FRONTMATTER = b"---\nname: demo\ndescription: demo skill\n---\nbody\n"
@@ -43,20 +43,25 @@ def _compress(kind: str, payload: bytes) -> bytes:
 
 def _count_decompressed_reads(monkeypatch: pytest.MonkeyPatch, kind: str) -> list[int]:
     counts: list[int] = []
-    if kind == "gzip":
-        target: Any = gzip.GzipFile
-    elif kind == "bz2":
-        target = bz2.BZ2File
-    else:
-        target = lzma.LZMAFile
-    original: Callable[..., bytes] = target.read
+    original = scan_archive_module._decompressed_stream
 
-    def counted(self: object, size: int = -1) -> bytes:
-        data = original(self, size)
-        counts.append(len(data))
-        return data
+    class _Counted:
+        def __init__(self, stream: Any) -> None:
+            self._stream = stream
 
-    monkeypatch.setattr(target, "read", counted)
+        def read(self, size: int = -1) -> bytes:
+            data = self._stream.read(size)
+            counts.append(len(data))
+            return data
+
+        def close(self) -> None:
+            self._stream.close()
+
+    def wrapped(data: bytes) -> object:
+        return _Counted(original(data))
+
+    assert kind in {"gzip", "bz2", "xz"}
+    monkeypatch.setattr(scan_archive_module, "_decompressed_stream", wrapped)
     return counts
 
 
@@ -146,7 +151,7 @@ def test_compressed_tar_count_and_total_limits_stop_before_next_payload(
     raw = _tar_bytes(
         [
             ("SKILL.md", FRONTMATTER),
-            ("assets/large.bin", b"0" * 600),
+            ("assets/large.bin", b"0" * 2_000),
         ]
     )
     data = _compress("gzip", raw)
@@ -165,8 +170,8 @@ def test_compressed_tar_count_and_total_limits_stop_before_next_payload(
         data,
         ScanPolicy(
             limits=ScanLimits(
-                max_file_bytes=1_024,
-                max_total_bytes=600,
+                max_file_bytes=2_048,
+                max_total_bytes=1_600,
                 max_expansion_ratio=100,
             )
         ),

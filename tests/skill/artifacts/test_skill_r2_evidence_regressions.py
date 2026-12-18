@@ -60,6 +60,7 @@ def _record(
         "reference_id": reference_id,
         "digest": _digest(kind, reference_id),
         "recorded_at": NOW,
+        "lock_reference": ("lock-1" if kind is EvidenceKind.DEPENDENCY_CLOSURE else None),
         "verdict": None,
         "verified": True,
     }
@@ -108,12 +109,15 @@ def _authority(
     return VerificationAuthority(secret=SECRET, reader=_Reader(records or _records()))
 
 
-def _target(content_digest: str = DIGEST) -> EvidenceVerificationTarget:
+def _target(
+    content_digest: str = DIGEST, lock_reference: str = "lock-1"
+) -> EvidenceVerificationTarget:
     return EvidenceVerificationTarget(
         scope=SCOPE,
         skill_id="skill-1",
         version_id="version-1",
         content_digest=content_digest,
+        lock_reference=lock_reference,
     )
 
 

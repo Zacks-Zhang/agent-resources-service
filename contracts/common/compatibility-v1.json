@@ -14,7 +14,7 @@
     "identity/delegation-entry.schema.json": "sha256:4800c0feafa001609794d97640730605a659fdc2929cda8e074a566bdde30646",
     "identity/golden/digests.json": "sha256:d7d201e204cda9310642d182dec92465cc0eec7350fadabf17b39dda548918d4",
     "identity/task-owner-identity.schema.json": "sha256:ca1a6e73340011094e9a8b590eacea25a315435965876b65cc4e43f89d409adc",
-    "openapi/skill.yaml": "sha256:bcf39ad9ea263408536bf7ef4ffcb05c82dcbdb26e118ddd949c1bacdf6a1d99",
+    "openapi/skill.yaml": "sha256:031c7334d6a072797714b425c9665a244b355bbda71f5f826ebda5c52022fedf",
     "plugin-spi/common/spi.schema.json": "sha256:5dac327fa26cd83afe832c816691bf81c6ce02bd0ecb9dded9d6aeb81b4e27b4",
     "plugin-spi/skill/README.md": "sha256:da3d030a2c41e26e767afe30bc3b01e2f049c6f286aa6612505a65c1397c27da",
     "plugin-trust/golden/digests.json": "sha256:2393f37c7117f27227999091343a23f9952d56c4eeab0a9994f1f8c9465afe33",
