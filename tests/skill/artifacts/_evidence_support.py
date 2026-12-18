@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any, cast
 
 from ars.domains.skill import (
     CallerScope,
@@ -11,12 +12,15 @@ from ars.domains.skill import (
     EvidenceReference,
     EvidenceVerificationTarget,
     PublishEvidence,
+    ReleaseState,
     ScanVerdict,
+    SkillRelease,
     VerificationAuthority,
     VerificationProof,
     VerificationRequest,
     file_digest,
 )
+from ars.domains.skill.release_models import ReleaseRecovery
 
 DEFAULT_SCOPE = CallerScope(tenant_id="tenant-a", caller_id="caller-a")
 DEFAULT_NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
@@ -130,4 +134,35 @@ def make_proof(
             references=make_evidence(records),
             issued_at=DEFAULT_NOW,
         )
+    )
+
+
+def make_release_recovery(
+    state: ReleaseState = ReleaseState.DRAFT, **changes: object
+) -> ReleaseRecovery:
+    base: dict[str, object] = {
+        "caller": DEFAULT_SCOPE,
+        "release_id": "release-1",
+        "skill_id": "skill-1",
+        "version_id": "version-1",
+        "lock_reference": "lock-1",
+        "state": state,
+        "proof": (
+            make_proof()
+            if state in {ReleaseState.VERIFIED, ReleaseState.PUBLISHED, ReleaseState.DEPRECATED}
+            else None
+        ),
+        "created_at": DEFAULT_NOW,
+        "updated_at": DEFAULT_NOW,
+    }
+    base.update(changes)
+    return cast(Any, ReleaseRecovery)(**base)
+
+
+def make_final_release(
+    state: ReleaseState = ReleaseState.PUBLISHED, **changes: object
+) -> SkillRelease:
+    recovery = make_release_recovery(state, **changes)
+    return SkillRelease.rehydrate(
+        recovery, verifier=make_authority(), content_digest=DEFAULT_CONTENT_DIGEST
     )

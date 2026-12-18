@@ -25,6 +25,7 @@ from ars.domains.skill import (
     file_digest,
     next_states,
 )
+from ars.domains.skill.release_models import ReleaseRecovery
 
 SCOPE = CallerScope(tenant_id="tenant-a", caller_id="caller-a")
 NOW = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
@@ -57,6 +58,12 @@ def _release(state: ReleaseState = ReleaseState.DRAFT, **changes: object) -> Ski
         "updated_at": NOW,
     }
     base.update(changes)
+    if state in {ReleaseState.VERIFIED, ReleaseState.PUBLISHED, ReleaseState.DEPRECATED}:
+        return SkillRelease.rehydrate(
+            ReleaseRecovery(**base),
+            verifier=make_authority(),
+            content_digest=DEFAULT_CONTENT_DIGEST,
+        )
     return SkillRelease(**base)
 
 
@@ -159,7 +166,7 @@ class TestReleaseStateMachine:
             def verify(self, proof: object, *, target: object) -> PublishEvidence:
                 return PublishEvidence()
 
-        with pytest.raises(ValueError, match="does not match"):
+        with pytest.raises(ValueError, match="not issued"):
             _release(ReleaseState.SCANNING).advance(
                 ReleaseState.VERIFIED,
                 at=NOW,
@@ -232,9 +239,19 @@ class TestSkillRelease:
         with pytest.raises(TypeError):
             _release(revocation_reference=cast(Any, "index-1"))
 
-    def test_verified_release_construction_rejects_a_mismatched_proof(self) -> None:
-        with pytest.raises(ValueError, match="does not match"):
-            _release(ReleaseState.VERIFIED, proof=make_proof(skill_id="skill-2"))
+    def test_public_constructor_rejects_verified_state_even_with_mismatched_proof(self) -> None:
+        with pytest.raises(ValueError, match="verifier-issued factory"):
+            SkillRelease(
+                caller=SCOPE,
+                release_id="release-1",
+                skill_id="skill-1",
+                version_id="version-1",
+                lock_reference="lock-1",
+                state=ReleaseState.VERIFIED,
+                proof=make_proof(skill_id="skill-2"),
+                created_at=NOW,
+                updated_at=NOW,
+            )
 
 
 class TestOrthogonalRevocation:

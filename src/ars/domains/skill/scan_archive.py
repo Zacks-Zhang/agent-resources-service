@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import lzma
 import tarfile
 import zipfile
 import zlib
@@ -205,12 +206,19 @@ def _scan_zip(
             RuntimeError,
             NotImplementedError,
             zlib.error,
+            lzma.LZMAError,
         ):
             return _archive_invalid(budget.used)
         try:
             with handle:
                 entries[index] = _read_entry(handle, member.entry, policy, budget)
-        except (_BudgetExceeded, zipfile.BadZipFile, OSError, zlib.error):
+        except (
+            _BudgetExceeded,
+            zipfile.BadZipFile,
+            OSError,
+            zlib.error,
+            lzma.LZMAError,
+        ):
             return _archive_invalid(budget.used)
     verdict, findings = scan_entries(entries, policy, archive_bytes=archive_bytes)
     return verdict, findings, budget.used
@@ -336,6 +344,13 @@ def scan_archive_bytes_with_stats(
                 return _scan_zip(archive, policy, len(data))
         with tarfile.open(fileobj=BytesIO(data), mode="r:*", bufsize=tarfile.BLOCKSIZE) as archive:
             return _scan_tar(archive, policy, len(data))
-    except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError, zlib.error):
+    except (
+        zipfile.BadZipFile,
+        tarfile.TarError,
+        EOFError,
+        OSError,
+        zlib.error,
+        lzma.LZMAError,
+    ):
         finding = ScanFinding(CODE_ARCHIVE_INVALID, None, "archive container is invalid")
         return ScanVerdict.FAILED, [finding], 0

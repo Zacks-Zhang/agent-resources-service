@@ -193,7 +193,8 @@ def test_verifier_issues_proof_only_from_matching_real_records() -> None:
     assert proof.version_id == "version-1"
     assert proof.content_digest == DIGEST
     assert proof.evidence.complete is True
-    assert authority.verify(proof, target=_target()) == proof.evidence
+    capability = authority.verify(proof, target=_target())
+    assert capability.evidence == proof.evidence
 
 
 def test_verified_transition_accepts_server_proof_and_rejects_raw_evidence() -> None:

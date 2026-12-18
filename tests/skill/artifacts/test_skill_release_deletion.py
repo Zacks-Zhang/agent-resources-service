@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
-from _evidence_support import make_proof
+from _evidence_support import make_final_release
 
 from ars.domains.skill import (
     CallerScope,
@@ -29,14 +29,9 @@ SEQUENCE = 2
 
 
 def _release() -> SkillRelease:
-    return SkillRelease(
+    return make_final_release(
+        ReleaseState.PUBLISHED,
         caller=SCOPE,
-        release_id="release-1",
-        skill_id="skill-1",
-        version_id="version-1",
-        lock_reference="lock-1",
-        state=ReleaseState.PUBLISHED,
-        proof=make_proof(),
         created_at=NOW,
         updated_at=NOW,
     )

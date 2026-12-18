@@ -22,7 +22,7 @@ from .artifact_scope import (
 from .scan_models import ScanVerdict
 
 if TYPE_CHECKING:
-    from .release_proof import VerificationProof
+    from .release_proof import VerificationProof, VerifiedEvidence
 
 __all__ = [
     "EvidenceKind",
@@ -209,4 +209,4 @@ class EvidenceVerifier(Protocol):
 
     def verify(
         self, proof: VerificationProof, *, target: EvidenceVerificationTarget
-    ) -> PublishEvidence: ...
+    ) -> VerifiedEvidence: ...

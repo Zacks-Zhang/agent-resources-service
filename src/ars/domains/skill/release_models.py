@@ -1,14 +1,17 @@
 """Skill 发布实体与发布状态机。
 
-verified 只能通过服务端 verifier 签发并验真的 proof 进入；裸证据引用不是
-transition 输入。撤销不是发布对象的状态字段，只保留正交索引引用位。
+公开构造器只接受未验证状态；verified/published/deprecated 只能由 verifier
+签发 capability 后的内部 factory 或经过重新验签的 rehydrate 路径生成。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+import weakref
+from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from enum import StrEnum
+from threading import Lock
+from typing import cast
 
 from .artifact_scope import (
     CallerScope,
@@ -28,12 +31,18 @@ from .release_evidence import (
     EvidenceVerifier,
     PublishEvidence,
 )
-from .release_proof import VerificationProof
+from .release_proof import (
+    VerificationProof,
+    VerifiedEvidence,
+    _consume_verified_capability,
+    _is_issued_capability,
+)
 
 __all__ = [
     "EvidenceKind",
     "EvidenceReference",
     "PublishEvidence",
+    "ReleaseRecovery",
     "ReleaseState",
     "RevocationFactReference",
     "SkillRelease",
@@ -95,6 +104,24 @@ class RevocationFactReference:
 
 
 @dataclass(frozen=True, slots=True)
+class ReleaseRecovery:
+    """持久化/重建输入；verified 状态仍须由 rehydrate 重新验签。"""
+
+    caller: CallerScope
+    release_id: str
+    skill_id: str
+    version_id: str
+    lock_reference: str
+    state: ReleaseState
+    proof: VerificationProof | None
+    created_at: datetime
+    updated_at: datetime
+    published_at: datetime | None = None
+    deprecated_at: datetime | None = None
+    revocation_reference: RevocationFactReference | None = None
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class SkillRelease:
     """发布实体：固定 root SkillVersion 与 SkillLock 引用。"""
 
@@ -112,6 +139,9 @@ class SkillRelease:
     revocation_reference: RevocationFactReference | None = None
 
     def __post_init__(self) -> None:
+        self._validate_fields(allow_verified=False)
+
+    def _validate_fields(self, *, allow_verified: bool) -> None:
         require_instance(self.caller, CallerScope, "caller")
         ensure_identifier(self.release_id, "release_id")
         ensure_identifier(self.skill_id, "skill_id")
@@ -127,15 +157,10 @@ class SkillRelease:
                 self.revocation_reference, RevocationFactReference, "revocation_reference"
             )
         if self.state in _VERIFIED_STATES:
-            if not isinstance(self.proof, VerificationProof):
-                raise ValueError("verified release states require a server proof")
-            if (
-                self.proof.scope.key != self.caller.key
-                or self.proof.skill_id != self.skill_id
-                or self.proof.version_id != self.version_id
-                or not self.proof.evidence.complete
-            ):
-                raise ValueError("server proof does not match the release")
+            if not allow_verified:
+                raise ValueError(
+                    "verified release states require a verifier-issued factory or rehydrate"
+                )
         elif self.proof is not None:
             raise ValueError("server proof is only allowed after verification")
 
@@ -146,6 +171,22 @@ class SkillRelease:
     @property
     def key(self) -> tuple[str, str, str]:
         return (self.caller.tenant_id, self.caller.caller_id, self.release_id)
+
+    def _recovery(self) -> ReleaseRecovery:
+        return ReleaseRecovery(
+            caller=self.caller,
+            release_id=self.release_id,
+            skill_id=self.skill_id,
+            version_id=self.version_id,
+            lock_reference=self.lock_reference,
+            state=self.state,
+            proof=self.proof,
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+            published_at=self.published_at,
+            deprecated_at=self.deprecated_at,
+            revocation_reference=self.revocation_reference,
+        )
 
     def can_advance_to(
         self,
@@ -159,20 +200,17 @@ class SkillRelease:
 
         if target not in next_states(self.state):
             return False
+        if self.state in _VERIFIED_STATES and not _is_trusted_release(self):
+            return False
         if target is ReleaseState.VERIFIED:
             if proof is None or verifier is None or content_digest is None:
                 return False
-            verification_target = EvidenceVerificationTarget(
-                scope=self.caller,
-                skill_id=self.skill_id,
-                version_id=self.version_id,
-                content_digest=content_digest,
-            )
+            verification_target = self._verification_target(content_digest)
             try:
-                verifier.verify(proof, target=verification_target)
+                capability = verifier.verify(proof, target=verification_target)
             except EvidenceVerificationError:
                 return False
-            return True
+            return _is_issued_capability(capability, target=verification_target, proof=proof)
         return True
 
     def advance(
@@ -184,32 +222,74 @@ class SkillRelease:
         verifier: EvidenceVerifier | None = None,
         content_digest: str | None = None,
     ) -> SkillRelease:
-        """按固定状态机推进；verified 只接受服务端签发的 proof。"""
+        """按状态机推进；verified 只接受 verifier capability 驱动的 factory。"""
 
         ensure_aware(at, "at")
         if target not in next_states(self.state):
             raise ValueError(f"release cannot advance from {self.state.value} to {target.value}")
+        if self.state in _VERIFIED_STATES and not _is_trusted_release(self):
+            raise EvidenceVerificationError("verified release was not created by verifier factory")
         if target is ReleaseState.VERIFIED:
             if proof is None or verifier is None or content_digest is None:
                 raise ValueError("verified transition requires proof and verifier")
             ensure_digest(content_digest, "content_digest")
-            verification_target = EvidenceVerificationTarget(
-                scope=self.caller,
-                skill_id=self.skill_id,
-                version_id=self.version_id,
-                content_digest=content_digest,
+            verification_target = self._verification_target(content_digest)
+            capability = verifier.verify(proof, target=verification_target)
+            recovery = replace(
+                self._recovery(), state=ReleaseState.VERIFIED, proof=proof, updated_at=at
             )
-            evidence = verifier.verify(proof, target=verification_target)
-            if evidence != proof.evidence or not evidence.complete:
-                raise EvidenceVerificationError("verified evidence does not match the proof")
-            return replace(self, state=target, proof=proof, updated_at=at)
+            return _assemble_verified(recovery, capability, proof, verification_target)
         if proof is not None or verifier is not None or content_digest is not None:
             raise ValueError("verification proof is only accepted for verified transition")
         if target is ReleaseState.PUBLISHED:
-            return replace(self, state=target, published_at=at, updated_at=at)
+            recovery = replace(
+                self._recovery(),
+                state=target,
+                published_at=at,
+                updated_at=at,
+            )
+            return _assemble_trusted_transition(recovery)
         if target is ReleaseState.DEPRECATED:
-            return replace(self, state=target, deprecated_at=at, updated_at=at)
+            recovery = replace(
+                self._recovery(),
+                state=target,
+                deprecated_at=at,
+                updated_at=at,
+            )
+            return _assemble_trusted_transition(recovery)
         return replace(self, state=target, updated_at=at)
+
+    @classmethod
+    def rehydrate(
+        cls,
+        recovery: ReleaseRecovery,
+        *,
+        verifier: EvidenceVerifier | None = None,
+        content_digest: str | None = None,
+    ) -> SkillRelease:
+        """从持久化输入重建；最终状态必须重新由 verifier 验签 proof。"""
+
+        require_instance(recovery, ReleaseRecovery, "recovery")
+        if recovery.state in _VERIFIED_STATES:
+            if recovery.proof is None or verifier is None or content_digest is None:
+                raise ValueError("verified rehydrate requires proof and verifier")
+            verification_target = EvidenceVerificationTarget(
+                scope=recovery.caller,
+                skill_id=recovery.skill_id,
+                version_id=recovery.version_id,
+                content_digest=content_digest,
+            )
+            capability = verifier.verify(recovery.proof, target=verification_target)
+            return _assemble_verified(recovery, capability, recovery.proof, verification_target)
+        return _assemble_unverified(recovery)
+
+    def _verification_target(self, content_digest: str) -> EvidenceVerificationTarget:
+        return EvidenceVerificationTarget(
+            scope=self.caller,
+            skill_id=self.skill_id,
+            version_id=self.version_id,
+            content_digest=content_digest,
+        )
 
     def to_mapping(self) -> dict[str, object]:
         revocation = (
@@ -234,3 +314,68 @@ class SkillRelease:
             "deprecated_at": self.deprecated_at.isoformat() if self.deprecated_at else None,
             **revocation,
         }
+
+
+_TRUSTED_LOCK = Lock()
+_TRUSTED_VERIFIED_RELEASES: dict[
+    int,
+    tuple[
+        weakref.ReferenceType[SkillRelease],
+        tuple[str, EvidenceVerificationTarget, PublishEvidence],
+    ],
+] = {}
+
+
+def _mark_trusted(release: SkillRelease) -> None:
+    proof = cast(VerificationProof, release.proof)
+    snapshot = (proof.signature, proof.target, proof.evidence)
+    key = id(release)
+
+    def _remove(_ref: weakref.ReferenceType[SkillRelease]) -> None:
+        with _TRUSTED_LOCK:
+            _TRUSTED_VERIFIED_RELEASES.pop(key, None)
+
+    with _TRUSTED_LOCK:
+        _TRUSTED_VERIFIED_RELEASES[key] = (weakref.ref(release, _remove), snapshot)
+
+
+def _is_trusted_release(release: SkillRelease) -> bool:
+    proof = release.proof
+    if not isinstance(proof, VerificationProof):
+        return False
+    with _TRUSTED_LOCK:
+        entry = _TRUSTED_VERIFIED_RELEASES.get(id(release))
+        if entry is None or entry[0]() is not release:
+            return False
+        signature, target, evidence = entry[1]
+    return proof.signature == signature and proof.target == target and proof.evidence == evidence
+
+
+def _assemble_common(recovery: ReleaseRecovery, *, allow_verified: bool) -> SkillRelease:
+    release = object.__new__(SkillRelease)
+    for field in fields(SkillRelease):
+        object.__setattr__(release, field.name, getattr(recovery, field.name))
+    release._validate_fields(allow_verified=allow_verified)
+    return release
+
+
+def _assemble_unverified(recovery: ReleaseRecovery) -> SkillRelease:
+    return _assemble_common(recovery, allow_verified=False)
+
+
+def _assemble_verified(
+    recovery: ReleaseRecovery,
+    capability: VerifiedEvidence,
+    proof: VerificationProof,
+    target: EvidenceVerificationTarget,
+) -> SkillRelease:
+    _consume_verified_capability(capability, target=target, proof=proof)
+    release = _assemble_common(recovery, allow_verified=True)
+    _mark_trusted(release)
+    return release
+
+
+def _assemble_trusted_transition(recovery: ReleaseRecovery) -> SkillRelease:
+    release = _assemble_common(recovery, allow_verified=True)
+    _mark_trusted(release)
+    return release
