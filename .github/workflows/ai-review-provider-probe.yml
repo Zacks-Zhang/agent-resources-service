@@ -1,0 +1,338 @@
+name: AI Review Provider Probe
+
+on:
+  push:
+    branches: [diag/ai-review-provider-probe-e10]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Run controlled synthetic provider probe
+        env:
+          OPENAI_KEY: ${{ secrets.OPENAI_API_KEY }}
+          AI_REVIEW_MODEL: ${{ secrets.AI_REVIEW_MODEL || 'gpt-6-astra' }}
+          AI_REVIEW_BASE_URL: ${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import time
+          from urllib import error, parse, request
+
+          MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+          REQUEST_TIMEOUT_SECONDS = 180
+          SYNTHETIC_MESSAGES = [
+              {"role": "system", "content": "Return only a numbered list. Do not explain."},
+              {"role": "user", "content": "List the integers from 1 through 5000, one per line."},
+          ]
+
+          SECRET_VALUES = {
+              value
+              for value in (
+                  os.environ.get("OPENAI_KEY", ""),
+                  os.environ.get("AI_REVIEW_MODEL", ""),
+                  os.environ.get("AI_REVIEW_BASE_URL", ""),
+              )
+              if value
+          }
+          SECRET_REPLACEMENTS = set()
+          for value in SECRET_VALUES:
+              SECRET_REPLACEMENTS.add(value)
+              SECRET_REPLACEMENTS.add(parse.quote(value, safe=""))
+              SECRET_REPLACEMENTS.add(value.rstrip("/"))
+          SECRET_REPLACEMENTS = sorted(
+              (value for value in SECRET_REPLACEMENTS if value), key=len, reverse=True
+          )
+
+          def scrub(text):
+              value = str(text).replace("\r", " ").replace("\n", " ")
+              for secret in SECRET_REPLACEMENTS:
+                  value = value.replace(secret, "<redacted>")
+              value = re.sub(r"(?i)Bearer\s+[^\s\"']+", "Bearer <redacted>", value)
+              value = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "<redacted>", value)
+              value = re.sub(r"ghp_[A-Za-z0-9]{10,}", "<redacted>", value)
+              value = re.sub(r"github_pat_[A-Za-z0-9_]{10,}", "<redacted>", value)
+              value = re.sub(r"glpat-[A-Za-z0-9_-]{10,}", "<redacted>", value)
+              value = re.sub(r"AKIA[0-9A-Z]{16}", "<redacted>", value)
+              return value[:240]
+
+          def sanitize_value(value):
+              if value is None or isinstance(value, (bool, int, float)):
+                  return value
+              if isinstance(value, dict):
+                  return {scrub(key): sanitize_value(item) for key, item in value.items()}
+              if isinstance(value, list):
+                  return [sanitize_value(item) for item in value]
+              return scrub(value)
+
+          def emit(record):
+              safe_record = sanitize_value(record)
+              line = json.dumps(safe_record, ensure_ascii=False, sort_keys=True)
+              print(line, flush=True)
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as summary:
+                      summary.write(line + "\n")
+
+          def safe_error_component(value):
+              if isinstance(value, bool) or value is None:
+                  return None
+              if isinstance(value, int):
+                  return value
+              if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", value):
+                  return scrub(value)
+              return None
+
+          def error_fields(exc):
+              if not isinstance(exc, error.HTTPError):
+                  return {}
+              result = {}
+              try:
+                  raw = exc.read(65536)
+                  payload = json.loads(raw.decode("utf-8"))
+                  error_obj = payload.get("error", {}) if isinstance(payload, dict) else {}
+                  if isinstance(error_obj, dict):
+                      code = safe_error_component(error_obj.get("code"))
+                      error_type = safe_error_component(error_obj.get("type"))
+                      if code is not None:
+                          result["provider_error_code"] = code
+                      if error_type is not None:
+                          result["provider_error_type"] = error_type
+              except Exception:
+                  pass
+              return result
+
+          def usage_value(usage, *paths):
+              for path in paths:
+                  current = usage
+                  for part in path:
+                      if not isinstance(current, dict):
+                          current = None
+                          break
+                      current = current.get(part)
+                  if isinstance(current, int) and not isinstance(current, bool):
+                      return current
+              return None
+
+          def build_endpoint(base_url):
+              base = base_url.rstrip("/")
+              if base.endswith("/chat/completions"):
+                  return base
+              return base + "/chat/completions"
+
+          class NoRedirect(request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          OPENER = request.build_opener(NoRedirect)
+
+          class StopProbe(Exception):
+              pass
+
+          ATTEMPTS = [0]
+
+          def run_probe(label, max_completion_tokens):
+              started = time.monotonic()
+              record = {
+                  "event": "probe_request",
+                  "request_label": label,
+                  "max_completion_tokens": max_completion_tokens,
+                  "reasoning_effort": "medium",
+                  "synthetic_message_count": len(SYNTHETIC_MESSAGES),
+              }
+              endpoint = build_endpoint(os.environ["AI_REVIEW_BASE_URL"])
+              payload = json.dumps(
+                  {
+                      "model": os.environ["AI_REVIEW_MODEL"],
+                      "messages": SYNTHETIC_MESSAGES,
+                      "max_completion_tokens": max_completion_tokens,
+                      "reasoning_effort": "medium",
+                  }
+              ).encode("utf-8")
+              http_request = request.Request(
+                  endpoint,
+                  data=payload,
+                  method="POST",
+                  headers={
+                      "Authorization": "Bearer " + os.environ["OPENAI_KEY"],
+                      "Content-Type": "application/json",
+                  },
+              )
+              try:
+                  ATTEMPTS[0] += 1
+                  with OPENER.open(http_request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                      record["http_status"] = response.status
+                      raw = response.read(MAX_RESPONSE_BYTES + 1)
+              except error.HTTPError as exc:
+                  record["http_status"] = exc.code
+                  record.update(error_fields(exc))
+                  record["error_type"] = "HTTPError"
+                  record["outcome"] = "stopped"
+                  record["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+                  emit(record)
+                  raise StopProbe from None
+              except error.URLError as exc:
+                  record["error_type"] = "URLError"
+                  record["error_reason_type"] = type(exc.reason).__name__
+                  record["outcome"] = "stopped"
+                  record["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+                  emit(record)
+                  raise StopProbe from None
+              except Exception as exc:
+                  record["error_type"] = type(exc).__name__
+                  record["outcome"] = "stopped"
+                  record["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+                  emit(record)
+                  raise StopProbe from None
+
+              record["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+              if len(raw) > MAX_RESPONSE_BYTES:
+                  record["field_error"] = "response_too_large"
+                  record["outcome"] = "stopped"
+                  emit(record)
+                  raise StopProbe
+
+              try:
+                  response_payload = json.loads(raw.decode("utf-8"))
+              except Exception as exc:
+                  record["field_error"] = type(exc).__name__
+                  record["outcome"] = "stopped"
+                  emit(record)
+                  raise StopProbe from None
+
+              if not isinstance(response_payload, dict):
+                  record["field_error"] = "response_root_not_object"
+                  record["outcome"] = "stopped"
+                  emit(record)
+                  raise StopProbe
+
+              response_id = response_payload.get("id")
+              if response_id is not None:
+                  record["response_id"] = sanitize_value(response_id)
+              response_model = response_payload.get("model")
+              record["response_model"] = (
+                  "<redacted>"
+                  if isinstance(response_model, str) and response_model in SECRET_VALUES
+                  else sanitize_value(response_model)
+              )
+
+              choices = response_payload.get("choices")
+              if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                  record["field_error"] = "missing_choices_0"
+                  record["outcome"] = "stopped"
+                  emit(record)
+                  raise StopProbe
+
+              choice = choices[0]
+              finish_reason = choice.get("finish_reason")
+              if finish_reason is not None:
+                  record["finish_reason"] = sanitize_value(finish_reason)
+              else:
+                  record["finish_reason"] = None
+
+              message = choice.get("message")
+              if isinstance(message, dict):
+                  content = message.get("content")
+                  record["content_type"] = type(content).__name__
+                  if isinstance(content, str):
+                      record["content_empty"] = not content.strip()
+                      record["content_chars"] = len(content)
+                  elif content is None:
+                      record["content_empty"] = True
+                      record["content_chars"] = 0
+                  elif isinstance(content, list):
+                      record["content_empty"] = len(content) == 0
+                      record["content_chars"] = None
+                  else:
+                      record["content_empty"] = False
+                      record["content_chars"] = None
+              else:
+                  record["field_error"] = "missing_choice_message"
+                  record["outcome"] = "stopped"
+                  emit(record)
+                  raise StopProbe
+
+              usage = response_payload.get("usage")
+              if not isinstance(usage, dict):
+                  record["usage_present"] = False
+                  record["field_error"] = "usage_missing"
+                  record["outcome"] = "stopped"
+                  emit(record)
+                  raise StopProbe
+
+              record["usage_present"] = True
+              record["prompt_tokens"] = usage_value(usage, ("prompt_tokens",))
+              record["completion_tokens"] = usage_value(usage, ("completion_tokens",))
+              record["total_tokens"] = usage_value(usage, ("total_tokens",))
+              record["reasoning_tokens"] = usage_value(
+                  usage,
+                  ("completion_tokens_details", "reasoning_tokens"),
+                  ("output_tokens_details", "reasoning_tokens"),
+              )
+              record["cached_tokens"] = usage_value(
+                  usage,
+                  ("prompt_tokens_details", "cached_tokens"),
+                  ("prompt_cache_hit_tokens",),
+              )
+
+              field_errors = []
+              if record["finish_reason"] is None:
+                  field_errors.append("finish_reason_missing")
+              if record["completion_tokens"] is None:
+                  field_errors.append("usage.completion_tokens_missing")
+              if field_errors:
+                  record["field_errors"] = field_errors
+                  record["outcome"] = "stopped"
+                  emit(record)
+                  raise StopProbe
+
+              record["outcome"] = "completed"
+              emit(record)
+
+          def main():
+              try:
+                  run_probe("A", 1024)
+                  run_probe("B", 8192)
+              except StopProbe:
+                  emit(
+                      {
+                          "event": "probe_summary",
+                          "requests_attempted": ATTEMPTS[0],
+                          "outcome": "stopped",
+                      }
+                  )
+                  return 1
+              except Exception as exc:
+                  emit(
+                      {
+                          "event": "probe_fatal",
+                          "error_type": type(exc).__name__,
+                          "outcome": "stopped",
+                      }
+                  )
+                  emit(
+                      {
+                          "event": "probe_summary",
+                          "requests_attempted": ATTEMPTS[0],
+                          "outcome": "stopped",
+                      }
+                  )
+                  return 1
+              emit(
+                  {
+                      "event": "probe_summary",
+                      "requests_attempted": ATTEMPTS[0],
+                      "outcome": "completed",
+                  }
+              )
+              return 0
+
+          sys.exit(main())
+          PY
