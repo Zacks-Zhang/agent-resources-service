@@ -314,7 +314,16 @@ INVALID_PATHS = (
         ).splitlines()
     )
     + ("CON", "con.txt", "PRN.log", "AUX", "NUL", "COM1", "LPT9.txt", "CONIN$")
-    + ("a\nb", "\u0085", "\u2028", r"a\b", "a" * 1025, "/" + "a" * 1024, None)
+    + (
+        "a\nb",
+        "\u0085",
+        "\u2028",
+        r"a\b",
+        "\u0958" * 600,
+        "a" * 1025,
+        "/" + "a" * 1024,
+        None,
+    )
     + tuple("a" + c + "b" for c in '<>:"|?*\\')
 )
 

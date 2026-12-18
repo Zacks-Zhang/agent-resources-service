@@ -55,6 +55,8 @@ def normalize_relative_path(path: str) -> str:
         normalized.encode("utf-8")
     except UnicodeError:
         raise ValueError("path must contain encodable Unicode scalar values") from None
+    if len(normalized) > _MAX_PATH_LENGTH:
+        raise ValueError("path exceeds the canonical length limit")
     raw_parts = normalized.split("/")
     if normalized.startswith("/") or raw_parts[-1] in {"", "."}:
         raise ValueError("path must name a relative file")
