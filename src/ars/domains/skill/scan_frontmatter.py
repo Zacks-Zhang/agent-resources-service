@@ -12,8 +12,6 @@ from typing import NoReturn
 
 from .artifact_errors import InvalidRequest
 
-__all__ = [name for name in globals() if name.startswith(("MAX_", "Normalized", "normalize"))]
-
 MAX_FRONTMATTER_BYTES = 4096
 MAX_FRONTMATTER_FIELDS = 64
 MAX_FRONTMATTER_VALUE_CHARS = 1024
@@ -90,21 +88,23 @@ def _extract(text: str) -> tuple[str, str]:
     return payload, trailing[1:]
 
 
-def _mapping_entry(line: str) -> tuple[str, str]:
+def _mapping_entry(line: str, *, top_level: bool) -> tuple[str, str]:
     colon = line.find(":")
     if colon <= 0:
         _reject("malformed_frontmatter")
-    key = _field_key(line[:colon])
+    key = _field_key(line[:colon], top_level=top_level)
     tail = line[colon + 1 :]
     if tail and not tail.startswith(" "):
         _reject("malformed_frontmatter")
     return key, tail[1:] if tail else ""
 
 
-def _field_key(raw_key: object) -> str:
-    if not isinstance(raw_key, str) or raw_key != raw_key.strip():
+def _field_key(raw_key: object, *, top_level: bool) -> str:
+    if not isinstance(raw_key, str) or not raw_key or raw_key != raw_key.strip():
         _reject("malformed_frontmatter")
     key = _safe_text(unicodedata.normalize("NFC", raw_key))
+    if top_level and key.startswith("---"):
+        _reject("malformed_frontmatter")
     if _ambiguous(key):
         _reject("unsupported_frontmatter_type")
     if any(char.isspace() or char in _YAML_KEY_FORBIDDEN for char in key):
@@ -168,7 +168,7 @@ class _Parser:
     def _metadata_line(self, line: str) -> None:
         if self.metadata is None:
             _reject("malformed_frontmatter")
-        key, raw_value = _mapping_entry(line[2:])
+        key, raw_value = _mapping_entry(line[2:], top_level=False)
         if not raw_value:
             _reject("unsupported_frontmatter_syntax")
         if key in self.metadata:
@@ -178,7 +178,7 @@ class _Parser:
     def _top_line(self, line: str) -> None:
         if line.startswith(" "):
             _reject("malformed_frontmatter")
-        key, raw_value = _mapping_entry(line)
+        key, raw_value = _mapping_entry(line, top_level=True)
         if key in self.fields:
             _reject("duplicate_frontmatter_key")
         self.metadata = None
@@ -225,7 +225,7 @@ def _freeze_fields(raw_fields: object) -> MappingProxyType[str, object]:
         _reject("malformed_frontmatter")
     fields: dict[str, object] = {}
     for raw_key, raw_value in raw_fields.items():
-        key = _field_key(raw_key)
+        key = _field_key(raw_key, top_level=True)
         if key in fields:
             _reject("duplicate_frontmatter_key")
         if isinstance(raw_value, Mapping):
@@ -233,7 +233,7 @@ def _freeze_fields(raw_fields: object) -> MappingProxyType[str, object]:
                 _reject("unsupported_frontmatter_syntax")
             nested: dict[str, str] = {}
             for child_key, child_value in raw_value.items():
-                child = _field_key(child_key)
+                child = _field_key(child_key, top_level=False)
                 if child in nested:
                     _reject("duplicate_frontmatter_key")
                 nested[child] = _string_value(child_value)
@@ -273,3 +273,12 @@ def normalize_frontmatter(source: str | bytes) -> NormalizedFrontmatter:
     payload, body = _extract(text)
     raw_fields = _Parser().parse(payload)
     return NormalizedFrontmatter(raw_fields, body)
+
+
+__all__ = [
+    "MAX_FRONTMATTER_BYTES",
+    "MAX_FRONTMATTER_FIELDS",
+    "MAX_FRONTMATTER_VALUE_CHARS",
+    "NormalizedFrontmatter",
+    "normalize_frontmatter",
+]

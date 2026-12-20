@@ -56,6 +56,43 @@ def _reject_model(fields: object, reason: str, body: object = "") -> None:
     assert captured.value.details["reason"] == reason
 
 
+def test_frontmatter_all_has_exact_static_order() -> None:
+    assert fm.__all__ == [
+        "MAX_FRONTMATTER_BYTES",
+        "MAX_FRONTMATTER_FIELDS",
+        "MAX_FRONTMATTER_VALUE_CHARS",
+        "NormalizedFrontmatter",
+        "normalize_frontmatter",
+    ]
+
+
+def test_frontmatter_star_import_exposes_core_api() -> None:
+    namespace: dict[str, object] = {}
+    exec("from ars.domains.skill.scan_frontmatter import *", namespace)
+    assert {"NormalizedFrontmatter", "normalize_frontmatter"} <= namespace.keys()
+
+
+def test_direct_and_raw_frontmatter_reject_delimiter_keys() -> None:
+    for key in ("---", "---foo"):
+        _reject_model({key: "value"}, "malformed_frontmatter")
+        _reject(f"---\n{key}: value\n---\n", "malformed_frontmatter")
+    legal = fm.NormalizedFrontmatter(cast(Any, {"-": "value", "--": "value"}), "")
+    assert fm.normalize_frontmatter(legal.render()) == legal
+
+
+def test_direct_and_raw_frontmatter_reject_empty_keys() -> None:
+    for fields in ({"": "value"}, {"metadata": {"": "value"}}):
+        _reject_model(fields, "malformed_frontmatter")
+    for source in ("---\n: value\n---\n", "---\nmetadata:\n  : value\n---\n"):
+        _reject(source, "malformed_frontmatter")
+    legal = fm.NormalizedFrontmatter(
+        cast(Any, {"name": "demo", "metadata": {"author": "example"}}), ""
+    )
+    assert fm.normalize_frontmatter(legal.render()) == legal
+    nested = fm.NormalizedFrontmatter(cast(Any, {"metadata": {"---foo": "value"}}), "")
+    assert fm.normalize_frontmatter(nested.render()) == nested
+
+
 def test_normalization_is_an_immutable_idempotent_fixed_point() -> None:
     source = (
         "---\ndescription: 'Use: safely'\nname: demo\nlicense: \"Apache-2.0\"\n"
