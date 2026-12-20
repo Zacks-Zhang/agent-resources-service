@@ -15,7 +15,7 @@ from .artifact_errors import InvalidRequest
 MAX_FRONTMATTER_BYTES = 4096
 MAX_FRONTMATTER_FIELDS = 64
 MAX_FRONTMATTER_VALUE_CHARS = 1024
-_ACTIVE_YAML = frozenset("&*!|>#@`,]}")
+_ACTIVE_YAML = frozenset("&*!|>#@%`,]}")
 _YAML_KEY_FORBIDDEN = frozenset(":\"'#[]{}&*!|>%@`,")
 _IMPLICIT = "|~|null|true|false|yes|no|on|off|.nan|.inf|+.nan|-.nan|+.inf|-.inf|"
 _AMBIGUOUS = re.compile(
@@ -138,7 +138,7 @@ def _quoted(raw: str) -> str:
 
 
 def _plain(raw: str) -> str:
-    if raw[0] in _ACTIVE_YAML or raw.startswith(("- ", "? ")):
+    if raw[0] in _ACTIVE_YAML or raw in {"-", "?"} or raw.startswith(("- ", "? ")):
         _reject("unsupported_frontmatter_syntax")
     if raw.startswith(("[", "{")):
         _reject("unsupported_frontmatter_type")

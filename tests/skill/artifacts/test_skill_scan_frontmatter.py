@@ -161,10 +161,23 @@ def test_frontmatter_enforces_budgets_and_safe_plain_forms() -> None:
     assert len(source.encode()) <= fm.MAX_FRONTMATTER_BYTES < error.details["actual"]
     body = "x" * (fm.MAX_FRONTMATTER_BYTES * 2)
     assert fm.normalize_frontmatter(f"---\nname: demo\n---\n{body}").body == body
-    for accepted in ("https://example.test/a", "Bash(git:*)"):
-        assert (
-            fm.normalize_frontmatter(f"---\nvalue: {accepted}\n---\n").fields["value"] == accepted
-        )
+    for accepted in ("-foo", "?foo", "https://example.test/a", "Bash(git:*)"):
+        document = fm.normalize_frontmatter(f"---\nvalue: {accepted}\n---\n")
+        assert document.fields["value"] == accepted
+        assert fm.normalize_frontmatter(document.render()) == document
+
+
+@pytest.mark.parametrize("value", ("%foo", "-", "?"))
+def test_raw_plain_scalar_rejects_reserved_indicators(value: str) -> None:
+    _reject(f"---\nvalue: {value}\n---\n", "unsupported_frontmatter_syntax")
+
+
+def test_direct_model_values_are_canonicalized_before_normalization() -> None:
+    for value in ("%foo", "-", "?"):
+        document = fm.NormalizedFrontmatter(cast(Any, {"value": value}), "")
+        assert document.fields["value"] == value
+        assert f'value: "{value}"' in document.render()
+        assert fm.normalize_frontmatter(document.render()) == document
 
 
 def test_direct_model_validates_freezes_and_rejects_invalid_input() -> None:
