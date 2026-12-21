@@ -164,7 +164,7 @@ def structure_results(scenario_state: dict[str, Any]) -> None:
     duplicates = scenario_state["duplicates_result"]
     assert duplicates.state is ScanState.FAILED
     assert _codes(duplicates) == (scan_codes.CODE_DUPLICATE_PATH,)
-    assert duplicates.findings[0].path == "\u00e4sset.md"
+    assert duplicates.findings[0].path == "\u00c4sset.md"
     for result in scenario_state["missing_results"]:
         assert result.state is ScanState.FAILED
         assert _codes(result) == (scan_codes.CODE_ENTRYPOINT_MISSING,)
@@ -306,6 +306,42 @@ def attempt_invalid_scans(scenario_state: dict[str, Any]) -> None:
 def invalid_scan_results(scenario_state: dict[str, Any]) -> None:
     checks = scenario_state["checks"]
     assert len(checks) == EXPECTED_REJECTIONS and all(checks)
+
+
+def test_duplicate_group_representative_and_digest_are_order_independent() -> None:
+    documents = [
+        _doc("SKILL.md"),
+        _doc("\u00c4sset.md", b"\xff"),
+        _doc("\u00e4SSET.md", b"second"),
+        _doc("bad", b"\xff"),
+    ]
+    orders = (
+        documents,
+        list(reversed(documents)),
+        [documents[2], documents[3], documents[0], documents[1]],
+    )
+    # SkillFile paths are already NFC; use the lexicographic minimum input path per group.
+    expected_findings = {
+        ScanFinding(scan_codes.CODE_DUPLICATE_PATH, path="\u00c4sset.md"),
+        ScanFinding(scan_codes.CODE_INVALID_UTF8, path="\u00c4sset.md"),
+        ScanFinding(scan_codes.CODE_INVALID_UTF8, path="bad"),
+    }
+    results: list[ScanResult] = []
+    for ordered in orders:
+        before = list(ordered)
+        result = engine.scan_documents(SUBJECT, ordered)
+        results.append(result)
+        assert ordered == before
+        assert all(after is prior for after, prior in zip(ordered, before, strict=True))
+    assert all(result.state is ScanState.FAILED for result in results)
+    outcomes = [(result.findings, result.digest) for result in results]
+    assert outcomes == [outcomes[0]] * len(outcomes)
+    assert set(results[0].findings) == expected_findings
+    duplicates = [
+        finding for finding in results[0].findings if finding.code == scan_codes.CODE_DUPLICATE_PATH
+    ]
+    assert len(duplicates) == 1 and duplicates[0].path == "\u00c4sset.md"
+    assert len({result.digest for result in results}) == 1
 
 
 def test_module_source_has_no_external_io_dynamic_execution_or_archive_parsing() -> None:

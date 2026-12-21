@@ -134,17 +134,24 @@ def _content_findings(document: ScanDocument) -> list[ScanFinding]:
     return findings
 
 
-def _document_findings(documents: tuple[ScanDocument, ...]) -> list[ScanFinding]:
-    findings: list[ScanFinding] = []
-    seen: set[str] = set()
-    entrypoint_present = False
+def _duplicate_findings(documents: tuple[ScanDocument, ...]) -> list[ScanFinding]:
+    groups: dict[str, list[str]] = {}
     for document in documents:
         path = document.file.path
         key = unicodedata.normalize("NFC", path.casefold())
-        if key in seen:
-            findings.append(ScanFinding(scan_codes.CODE_DUPLICATE_PATH, path=path))
-        else:
-            seen.add(key)
+        groups.setdefault(key, []).append(path)
+    return [
+        ScanFinding(scan_codes.CODE_DUPLICATE_PATH, path=min(paths))
+        for paths in groups.values()
+        if len(paths) > 1
+    ]
+
+
+def _document_findings(documents: tuple[ScanDocument, ...]) -> list[ScanFinding]:
+    findings = _duplicate_findings(documents)
+    entrypoint_present = False
+    for document in documents:
+        path = document.file.path
         entrypoint_present = entrypoint_present or path == "SKILL.md"
         findings.extend(_content_findings(document))
     if not entrypoint_present:
