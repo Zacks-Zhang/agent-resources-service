@@ -1,9 +1,6 @@
-"""Deterministic SHA-256 digests for Skill root artifacts."""
-
-from __future__ import annotations
-
 import hashlib
 from collections.abc import Iterable, Mapping
+from types import MappingProxyType
 
 from ars.contracts.canonicalization import canonical_bytes
 
@@ -21,8 +18,20 @@ def file_digest(content: bytes) -> str:
 
 
 def manifest_digest(manifest: Mapping[str, object]) -> str:
-    frozen = ensure_json_object(manifest, "manifest")
+    frozen = _normalize_manifest(manifest)
     return "sha256:" + hashlib.sha256(canonical_bytes(thaw_json(frozen))).hexdigest()
+
+
+def _normalize_manifest(manifest: Mapping[str, object]) -> Mapping[str, object]:
+    source: object = thaw_json(manifest) if isinstance(manifest, MappingProxyType) else manifest
+    return ensure_json_object(source, "manifest")
+
+
+def _canonical_version_files(files: Iterable[SkillFile]) -> tuple[SkillFile, ...]:
+    validated = validate_file_set(files)
+    if len(validated) > _MAX_FILES:
+        raise ValueError("files must not exceed 256 entries")
+    return tuple(sorted(validated, key=lambda entry: entry.path))
 
 
 def version_content_digest(
@@ -33,15 +42,12 @@ def version_content_digest(
     files: Iterable[SkillFile],
 ) -> str:
     ensure_identifier(format_version, "format_version")
-    frozen_manifest = ensure_json_object(manifest, "manifest")
+    frozen_manifest = _normalize_manifest(manifest)
     normalized_manifest = thaw_json(frozen_manifest)
     if len(canonical_bytes(normalized_manifest)) > _MAX_MANIFEST_BYTES:
         raise ValueError("manifest exceeds 64 KiB")
     normalized_entrypoint = normalize_relative_path(entrypoint)
-    validated_files = validate_file_set(files)
-    if len(validated_files) > _MAX_FILES:
-        raise ValueError("files must not exceed 256 entries")
-    ordered_files = tuple(sorted(validated_files, key=lambda entry: entry.path))
+    ordered_files = _canonical_version_files(files)
     entry = next((item for item in ordered_files if item.path == normalized_entrypoint), None)
     if entry is None or entry.role is not SkillFileRole.INSTRUCTIONS:
         raise ValueError("entrypoint must name an instructions file")

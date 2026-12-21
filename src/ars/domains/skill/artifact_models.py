@@ -1,12 +1,9 @@
-"""Internal metadata and immutable version models for Skill root artifacts."""
-
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import cast
 
-from .artifact_digest import version_content_digest
+from .artifact_digest import _canonical_version_files, version_content_digest
 from .artifact_errors import ContentDigestMismatch
 from .artifact_scope import (
     CallerScope,
@@ -16,12 +13,11 @@ from .artifact_scope import (
     ensure_optional_aware,
     ensure_positive,
     ensure_text,
-    thaw_json,
 )
-from .file_models import SkillFile, normalize_relative_path, validate_file_set
+from .file_models import SkillFile, normalize_relative_path
 from .scan_types import ScanState
 
-_MAX_FILES, _MAX_REVISION_LENGTH = 256, 1024
+_MAX_REVISION_LENGTH = 1024
 _TERMINAL_SCAN_STATES = frozenset({ScanState.PASSED, ScanState.FAILED})
 
 
@@ -131,19 +127,16 @@ class SkillVersion:
             or self.scan_state not in _TERMINAL_SCAN_STATES
         ):
             raise ValueError("scan_state must be a terminal ScanState")
-        files = validate_file_set(self.files)
-        if len(files) > _MAX_FILES:
-            raise ValueError("files must not exceed 256 entries")
+        files = _canonical_version_files(self.files)
         entrypoint = normalize_relative_path(self.entrypoint)
         ensure_digest(self.content_digest, "content_digest")
         if self.source_id is not None:
             ensure_identifier(self.source_id, "source_id")
         ensure_optional_aware(self.created_at, "created_at")
         manifest = ensure_json_object(self.manifest, "manifest")
-        normalized_manifest = cast(Mapping[str, object], thaw_json(manifest))
         actual = version_content_digest(
             format_version=self.format_version,
-            manifest=normalized_manifest,
+            manifest=manifest,
             entrypoint=entrypoint,
             files=files,
         )

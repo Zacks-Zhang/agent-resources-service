@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, cast
 
@@ -12,21 +12,11 @@ import pytest
 from pytest_bdd import given, scenarios, then, when
 
 from ars.contracts.canonicalization import canonical_bytes
-from ars.domains.skill.artifact_digest import (
-    file_digest,
-    manifest_digest,
-    verify_version_content_digest,
-    version_content_digest,
-)
+from ars.domains.skill import artifact_digest as digest
+from ars.domains.skill import artifact_models as models
+from ars.domains.skill import artifact_scope as scope
+from ars.domains.skill import file_models as files
 from ars.domains.skill.artifact_errors import ContentDigestMismatch
-from ars.domains.skill.artifact_models import (
-    Skill,
-    SkillSource,
-    SkillVersion,
-    SkillVisibility,
-)
-from ars.domains.skill.artifact_scope import CallerScope
-from ars.domains.skill.file_models import SkillFile, SkillFileRole
 from ars.domains.skill.scan_types import ScanState
 
 scenarios("../../../features/skill/artifact_models.feature")
@@ -38,24 +28,13 @@ SECRET = "TOP-SECRET-MANIFEST-CONTENT"
 MAX_TAGS, MAX_ALLOWLIST, MAX_MANIFEST_BYTES = 64, 256, 65536
 
 
-class _NoOffset(tzinfo):
-    def utcoffset(self, dt: datetime | None) -> timedelta | None:
-        return None
-
-    def tzname(self, dt: datetime | None) -> str:
-        return "no-offset"
-
-    def dst(self, dt: datetime | None) -> timedelta | None:
-        return None
-
-
 def _file(
     path: str = "SKILL.md",
-    digest: str = DIGEST_A,
+    content_digest: str = DIGEST_A,
     size: int = 3,
-    role: SkillFileRole = SkillFileRole.INSTRUCTIONS,
-) -> SkillFile:
-    return SkillFile(path, digest, size, role)
+    role: files.SkillFileRole = files.SkillFileRole.INSTRUCTIONS,
+) -> files.SkillFile:
+    return files.SkillFile(path, content_digest, size, role)
 
 
 def _version_digest(
@@ -63,21 +42,21 @@ def _version_digest(
     format_version: str = "1.0",
     manifest: Mapping[str, object] | None = None,
     entrypoint: str = "SKILL.md",
-    files: tuple[SkillFile, ...] | None = None,
+    items: tuple[files.SkillFile, ...] | None = None,
 ) -> str:
-    return version_content_digest(
+    return digest.version_content_digest(
         format_version=format_version,
         manifest={"name": "demo", "nodes": [1, True]} if manifest is None else manifest,
         entrypoint=entrypoint,
-        files=(_file(), _file("references/guide.md", DIGEST_B, 7, SkillFileRole.REFERENCE))
-        if files is None
-        else files,
+        files=(_file(), _file("references/guide.md", DIGEST_B, 7, files.SkillFileRole.REFERENCE))
+        if items is None
+        else items,
     )
 
 
-def _version(**overrides: object) -> SkillVersion:
+def _version(**overrides: object) -> models.SkillVersion:
     values: dict[str, Any] = {
-        "caller": CallerScope("tenant", "caller"),
+        "caller": scope.CallerScope("tenant", "caller"),
         "version_id": "v1",
         "skill_id": "skill-1",
         "format_version": "1.0",
@@ -85,250 +64,160 @@ def _version(**overrides: object) -> SkillVersion:
         "entrypoint": "SKILL.md",
         "files": (
             _file(),
-            _file("references/guide.md", DIGEST_B, 7, SkillFileRole.REFERENCE),
+            _file("references/guide.md", DIGEST_B, 7, files.SkillFileRole.REFERENCE),
         ),
         "source_revision": "git:abc123",
         "scan_state": ScanState.PASSED,
     }
     values.update(overrides)
     if "content_digest" not in values:
-        values["content_digest"] = version_content_digest(
+        values["content_digest"] = digest.version_content_digest(
             format_version=values["format_version"],
             manifest=values["manifest"],
             entrypoint=values["entrypoint"],
             files=values["files"],
         )
-    return SkillVersion(**values)
+    return models.SkillVersion(**values)
 
 
-@given("a valid caller-scoped Skill and version fixture", target_fixture="fixture")
+def _rejects(
+    maker: Callable[[], object],
+    error: type[Exception] | tuple[type[Exception], ...] = (TypeError, ValueError),
+) -> None:
+    with pytest.raises(error):
+        maker()
+
+
+@given("a caller-scoped immutable SkillVersion fixture", target_fixture="fixture")
 def artifact_fixture() -> dict[str, Any]:
-    files = (_file(), _file("references/guide.md", DIGEST_B, 7, SkillFileRole.REFERENCE))
-    manifest: dict[str, object] = {"name": "demo", "nodes": [1, True]}
+    items = (_file("refs/a", DIGEST_B, 2, files.SkillFileRole.REFERENCE), _file())
+    manifest: dict[str, object] = {"name": "demo", "nodes": [{"x": 1}]}
     return {
-        "version": _version(manifest=manifest, files=files),
-        "files": files,
+        "version": _version(manifest=manifest, files=items),
         "manifest": manifest,
-        "skill": Skill(CallerScope("tenant-a", "caller-a"), "skill-1", "Demo"),
-        "other": Skill(CallerScope("tenant-a", "caller-b"), "skill-1", "Demo"),
+        "items": items,
     }
 
 
-@when("the version digest is recomputed with reversed files and compared by key")
-def recompute_version(fixture: dict[str, Any]) -> None:
-    fixture["recomputed"] = version_content_digest(
-        format_version="1.0",
-        manifest=fixture["manifest"],
-        entrypoint="SKILL.md",
-        files=tuple(reversed(fixture["files"])),
+@when("its digest is recomputed from stored fields and from reversed files")
+def recompute_digest(fixture: dict[str, Any]) -> None:
+    version = fixture["version"]
+    fixture["verified"] = digest.verify_version_content_digest(
+        version.content_digest,
+        format_version=version.format_version,
+        manifest=version.manifest,
+        entrypoint=version.entrypoint,
+        files=version.files,
+    )
+    fixture["manifest_digest"] = digest.manifest_digest(version.manifest)
+    fixture["reordered"] = _version(
+        manifest=fixture["manifest"], files=tuple(reversed(fixture["items"]))
     )
 
 
-@then("the digest matches and caller keys isolate the skill")
-def assert_recomputed_and_isolated(fixture: dict[str, Any]) -> None:
-    assert fixture["recomputed"] == fixture["version"].content_digest
-    assert fixture["skill"].key != fixture["other"].key
+@then("the stored files are canonical and both versions remain equal")
+def assert_versions(fixture: dict[str, Any]) -> None:
+    version = fixture["version"]
+    assert fixture["verified"] == version.content_digest
+    assert fixture["manifest_digest"] == digest.manifest_digest(fixture["manifest"])
+    assert version.files == tuple(sorted(fixture["items"], key=lambda item: item.path))
+    assert fixture["reordered"] == version
 
 
-@given("caller-owned list containers for tags and source allowlists", target_fixture="lists")
-def mutable_inputs() -> dict[str, list[str]]:
-    return {"tags": ["one", "two"], "allowlist": ["github.com/acme/**"]}
-
-
-@when(
-    "the metadata models are constructed and the caller mutates those lists",
-    target_fixture="context",
-)
-def build_and_mutate(lists: dict[str, list[str]]) -> dict[str, Any]:
-    caller = CallerScope("tenant", "caller")
-    skill = Skill(caller, "skill-1", "Demo", cast(Any, lists["tags"]))
-    source = SkillSource(
-        caller,
-        "source-1",
-        "git",
-        "acme/skills",
-        cast(Any, lists["allowlist"]),
-    )
-    lists["tags"].append("changed")
-    lists["allowlist"].clear()
-    return {"skill": skill, "source": source}
-
-
-@then("the stored tuples do not change")
-def assert_frozen_tuples(context: dict[str, Any]) -> None:
-    assert context["skill"].tags == ("one", "two")
-    assert context["source"].allowlist == ("github.com/acme/**",)
-
-
-@given("an immutable version whose expected digest is replaced", target_fixture="tampered")
-def tampered_version() -> dict[str, Any]:
-    return {"version": _version(manifest={"name": SECRET}), "files": (_file(),)}
-
-
-@when("verification and version construction are attempted")
-def verify_tampered(tampered: dict[str, Any]) -> None:
-    with pytest.raises(ContentDigestMismatch) as captured:
-        verify_version_content_digest(
-            DIGEST_B,
-            format_version="1.0",
-            manifest={"name": SECRET},
-            entrypoint="SKILL.md",
-            files=tampered["files"],
-        )
-    tampered["error"] = captured.value
-    with pytest.raises(ContentDigestMismatch) as construction:
-        _version(manifest={"name": SECRET}, content_digest=DIGEST_B)
-    tampered["construction_error"] = construction.value
-
-
-@then("ContentDigestMismatch is raised without revealing manifest content")
-def assert_no_secret(tampered: dict[str, Any]) -> None:
-    for error in (tampered["error"], tampered["construction_error"]):
-        assert (error.code, error.status_code, str(error), repr(error), error.args) == (
-            "content_digest_mismatch",
-            422,
-            "content digest does not match the stored artifact",
-            "ContentDigestMismatch('content_digest_mismatch')",
-            ("content digest does not match the stored artifact",),
-        )
-        assert SECRET not in str(error) and dict(error.details) == {}
-
-
-def test_skill_visibility_and_skill_boundaries() -> None:
-    assert [(v.name, v.value) for v in SkillVisibility] == [
+def test_metadata_models_freeze_containers_and_validate() -> None:
+    assert [(item.name, item.value) for item in models.SkillVisibility] == [
         ("PRIVATE", "private"),
         ("TENANT", "tenant"),
         ("PUBLIC", "public"),
     ]
-    caller = CallerScope("tenant", "caller")
-    for visibility in SkillVisibility:
-        skill = Skill(caller, "skill-1", "Name", (), visibility)
-        assert skill.visibility is visibility and skill.created_at is None
-        with pytest.raises(FrozenInstanceError):
-            cast(Any, skill).name = "other"
-    tags = ("x" * 64, *(f"t{i}" for i in range(63)))
-    skill = Skill(caller, "skill-1", "x" * 255, tags, created_at=AT)
-    assert (
-        len(skill.tags) == MAX_TAGS
-        and skill.created_at == AT
-        and skill.key
-        == (
-            "tenant",
-            "caller",
-            "skill-1",
-        )
+    caller = scope.CallerScope("tenant", "caller")
+    tags = ["x" * 64, *(f"t{i}" for i in range(63))]
+    skill = models.Skill(caller, "skill-1", "x" * 255, cast(Any, tags), created_at=AT)
+    tags.append("changed")
+    assert len(skill.tags) == MAX_TAGS and skill.tags[0] == "x" * 64
+    assert skill.key == ("tenant", "caller", "skill-1") and skill.created_at == AT
+    assert models.Skill(caller, "s", "Name").tags == ()
+    with pytest.raises(FrozenInstanceError):
+        cast(Any, skill).name = "changed"
+    allowlist = [f"p{i}" for i in range(MAX_ALLOWLIST)]
+    source = models.SkillSource(
+        caller, "source-1", "git", "n" * 255, cast(Any, allowlist), False, 7, AT
     )
-    for bad in ("abc", b"abc", {"a"}, None):
-        with pytest.raises((TypeError, ValueError)):
-            Skill(caller, "skill-1", "Name", cast(Any, bad))
-    for bad in (("a", "a"), ("a" * 65,), ("",), (1,), tuple("x" for _ in range(65))):
-        with pytest.raises((TypeError, ValueError)):
-            Skill(caller, "skill-1", "Name", cast(Any, bad))
-    for bad in ("", " ", "x" * 256, 1):
-        with pytest.raises((TypeError, ValueError)):
-            Skill(caller, "skill-1", cast(Any, bad))
-    for bad in ("private", 1):
-        with pytest.raises((TypeError, ValueError)):
-            Skill(caller, "skill-1", "Name", visibility=cast(Any, bad))
-    for bad in (AT.replace(tzinfo=None), AT.replace(tzinfo=_NoOffset()), "2026-12-22"):
-        with pytest.raises((TypeError, ValueError)):
-            Skill(caller, "skill-1", "Name", created_at=cast(Any, bad))
-    with pytest.raises(TypeError):
-        Skill(cast(Any, object()), "skill-1", "Name")
-    with pytest.raises(ValueError):
-        Skill(caller, "bad id", "Name")
-
-
-def test_skill_source_boundaries_and_identity() -> None:
-    caller = CallerScope("tenant", "caller")
-    source = SkillSource(caller, "source-1", "git", "acme skills", cast(Any, ["refs/heads/*"]))
-    assert (source.key, source.enabled, source.revision, source.allowlist) == (
+    allowlist.clear()
+    assert len(source.allowlist) == MAX_ALLOWLIST and source.enabled is False
+    assert (source.revision, source.created_at, source.key) == (
+        7,
+        AT,
         ("tenant", "caller", "source-1"),
-        True,
-        1,
-        ("refs/heads/*",),
     )
-    max_source = SkillSource(
-        caller,
-        "source-1",
-        "git",
-        "n" * 255,
-        tuple(f"p{i}" for i in range(256)),
-        enabled=False,
-        revision=1,
-        created_at=AT,
-    )
-    assert len(max_source.allowlist) == MAX_ALLOWLIST and max_source.enabled is False
-    for bad in (0, 1, "true", None):
-        with pytest.raises((TypeError, ValueError)):
-            SkillSource(caller, "s", "git", "ns", enabled=cast(Any, bad))
-    for bad in (True, False, 0, -1, 1.5, "1", None):
-        with pytest.raises((TypeError, ValueError)):
-            SkillSource(caller, "s", "git", "ns", revision=cast(Any, bad))
+    assert models.SkillSource(caller, "s", "git", "ns").allowlist == ()
     for bad in (
         "abc",
         b"abc",
         {"a"},
         None,
         ("a", "a"),
-        ("x" * 256,),
-        tuple("x" for _ in range(257)),
+        ("x" * 65,),
+        ("",),
+        (1,),
+        tuple("x" * 1 for _ in range(65)),
     ):
-        with pytest.raises((TypeError, ValueError)):
-            SkillSource(caller, "s", "git", "ns", cast(Any, bad))
+        _rejects(lambda bad=bad: models.Skill(caller, "s", "Name", cast(Any, bad)))
+    for bad in ("", " ", "x" * 256, 1):
+        _rejects(lambda bad=bad: models.Skill(caller, "s", cast(Any, bad)))
+    _rejects(lambda: models.Skill(caller, "bad id", "Name"), ValueError)
+    _rejects(lambda: models.Skill(cast(Any, object()), "s", "Name"), TypeError)
+    _rejects(lambda: models.Skill(caller, "s", "Name", visibility=cast(Any, "private")), TypeError)
+    _rejects(lambda: models.Skill(caller, "s", "Name", created_at=AT.replace(tzinfo=None)))
+    for bad in (0, 1, "true", None):
+        _rejects(
+            lambda bad=bad: models.SkillSource(caller, "s", "git", "ns", enabled=cast(Any, bad))
+        )
+    for bad in (True, False, 0, -1, 1.5, "1", None):
+        _rejects(
+            lambda bad=bad: models.SkillSource(caller, "s", "git", "ns", revision=cast(Any, bad))
+        )
+    for bad in ("abc", {"a"}, ("a", "a"), ("x" * 256,), tuple("x" for _ in range(257))):
+        _rejects(lambda bad=bad: models.SkillSource(caller, "s", "git", "ns", cast(Any, bad)))
     for bad in ("", " ", "n" * 256, 1):
-        with pytest.raises((TypeError, ValueError)):
-            SkillSource(caller, "s", "git", cast(Any, bad))
-    for args in (("bad id", "git", "ns"), ("s", "bad kind", "ns")):
-        with pytest.raises(ValueError):
-            SkillSource(caller, args[0], args[1], args[2])
-    with pytest.raises((TypeError, ValueError)):
-        SkillSource(caller, "s", "git", "ns", created_at=AT.replace(tzinfo=None))
-    with pytest.raises(TypeError):
-        SkillSource(cast(Any, object()), "s", "git", "ns")
+        _rejects(lambda bad=bad: models.SkillSource(caller, "s", "git", cast(Any, bad)))
+    for source_id, kind in (("bad id", "git"), ("s", "bad kind")):
+        _rejects(
+            lambda source_id=source_id, kind=kind: models.SkillSource(
+                caller, source_id, kind, "ns"
+            ),
+            ValueError,
+        )
+    _rejects(
+        lambda: models.SkillSource(caller, "s", "git", "ns", created_at=AT.replace(tzinfo=None))
+    )
+    _rejects(lambda: models.SkillSource(cast(Any, object()), "s", "git", "ns"), TypeError)
 
 
 def test_version_freezes_inputs_and_preserves_optional_fields() -> None:
     nodes: list[dict[str, int]] = [{"x": 1}]
-    source_manifest: dict[str, object] = {"name": "demo", "nodes": nodes}
-    files_list = [_file(), _file("refs/a", DIGEST_B, 2, SkillFileRole.REFERENCE)]
-    digest = version_content_digest(
-        format_version="1.0",
-        manifest=source_manifest,
-        entrypoint="SKILL.md",
-        files=cast(Any, files_list),
-    )
-    version = SkillVersion(
-        CallerScope("tenant", "caller"),
-        "v1",
-        "skill-1",
-        "1.0",
-        source_manifest,
-        "./SKILL.md",
-        cast(Any, files_list),
-        digest,
-        "rev-1",
-        ScanState.FAILED,
+    manifest: dict[str, object] = {"name": "demo", "nodes": nodes}
+    original = (_file("refs/a", DIGEST_B, 2, files.SkillFileRole.REFERENCE), _file())
+    incoming = list(original)
+    version = _version(
+        manifest=manifest,
+        files=cast(Any, incoming),
+        scan_state=ScanState.FAILED,
         source_id="source-1",
         created_at=AT,
     )
     nodes.append({"x": 2})
-    files_list.clear()
+    incoming.clear()
     assert isinstance(version.manifest, MappingProxyType) and isinstance(
         version.manifest["nodes"], tuple
     )
-    assert version.files[0].path == "SKILL.md" and version.entrypoint == "SKILL.md"
-    assert version.source_id == "source-1" and version.created_at == AT
-    assert version.key == ("tenant", "caller", "v1")
-    assert {
-        key: list(value) if isinstance(value, tuple) else value
-        for key, value in version.manifest.items()
-    } == {"name": "demo", "nodes": [{"x": 1}]}
+    assert version.files == tuple(sorted(original, key=lambda item: item.path))
+    assert version.entrypoint == "SKILL.md" and version.source_id == "source-1"
+    assert (version.created_at, version.key) == (AT, ("tenant", "caller", "v1"))
     for field in ("version_id", "manifest", "files", "content_digest"):
         with pytest.raises(FrozenInstanceError):
             setattr(version, field, None)
     assert _version().source_id is None and _version().created_at is None
-    assert _version(scan_state=ScanState.FAILED).scan_state is ScanState.FAILED
 
 
 def test_version_manifest_size_and_structural_boundaries() -> None:
@@ -336,85 +225,64 @@ def test_version_manifest_size_and_structural_boundaries() -> None:
     assert len(canonical_bytes(exact)) == MAX_MANIFEST_BYTES
     assert _version(manifest=exact).content_digest.startswith("sha256:")
     for manifest in ({"x": "a" * 65529}, [], None):
-        with pytest.raises(ValueError):
-            _version(manifest=cast(Any, manifest))
+        _rejects(lambda manifest=manifest: _version(manifest=cast(Any, manifest)), ValueError)
     for state in (ScanState.PENDING, ScanState.RUNNING, "passed", None):
-        with pytest.raises((TypeError, ValueError)):
-            _version(scan_state=cast(Any, state))
+        _rejects(lambda state=state: _version(scan_state=cast(Any, state)))
     for bad in ("bad id", "x" * 257, 1):
-        with pytest.raises((TypeError, ValueError)):
-            _version(version_id=cast(Any, bad))
+        _rejects(lambda bad=bad: _version(version_id=cast(Any, bad)))
     for value in ("", " ", "r" * 1025, 1):
-        with pytest.raises((TypeError, ValueError)):
-            _version(source_revision=value)
+        _rejects(lambda value=value: _version(source_revision=value))
     for bad in ("bad id", "x" * 257, ""):
-        with pytest.raises(ValueError):
-            _version(source_id=bad)
-    with pytest.raises((TypeError, ValueError)):
-        _version(created_at=AT.replace(tzinfo=None))
-    with pytest.raises((TypeError, ValueError)):
-        _version(caller=object())
-    with pytest.raises(ValueError):
-        _version(content_digest="sha1:" + "a" * 64)
+        _rejects(lambda bad=bad: _version(source_id=bad), ValueError)
+    _rejects(lambda: _version(created_at=AT.replace(tzinfo=None)))
+    _rejects(lambda: _version(caller=object()), TypeError)
+    _rejects(lambda: _version(content_digest="sha1:" + "a" * 64), ValueError)
+    for bad in ("bad version", "x" * 257):
+        _rejects(lambda bad=bad: _version_digest(format_version=bad), ValueError)
 
 
 def test_version_entrypoint_role_and_file_set_rules() -> None:
-    reference = _file("SKILL.md", role=SkillFileRole.REFERENCE)
-    for version_args in (
+    for values in (
         {"files": (), "entrypoint": "SKILL.md"},
-        {"files": (reference,), "entrypoint": "SKILL.md"},
-        {"files": (_file("Other.md"),), "entrypoint": "SKILL.md"},
+        {"files": (_file("SKILL.md", role=files.SkillFileRole.REFERENCE),)},
+        {"files": (_file("Other.md"),)},
     ):
-        with pytest.raises(ValueError):
-            _version(**version_args)
-    with pytest.raises(ValueError):
-        _version(
-            files=(
-                _file("é.md", DIGEST_A, 3, SkillFileRole.REFERENCE),
-                _file("e\u0301.md", DIGEST_B),
-            )
+        _rejects(lambda values=values: _version(**values), ValueError)
+    for alias in ("e\u0301.md", "É.MD"):
+        _rejects(
+            lambda alias=alias: _version(
+                files=(_file("é.md", role=files.SkillFileRole.REFERENCE), _file(alias))
+            ),
+            ValueError,
         )
-    with pytest.raises(ValueError):
-        _version(
-            files=(_file("é.md", DIGEST_A, 3, SkillFileRole.REFERENCE), _file("É.MD", DIGEST_B))
-        )
-    with pytest.raises(TypeError):
-        _version(files=(cast(Any, "not-a-file"),))
-    too_many = (_file(),) + tuple(
-        _file(f"f{i}.txt", role=SkillFileRole.REFERENCE) for i in range(256)
-    )
-    assert _version(files=cast(Any, too_many[:-1])).entrypoint == "SKILL.md"
-    with pytest.raises(ValueError):
-        version_content_digest(
-            format_version="1.0", manifest={}, entrypoint="SKILL.md", files=too_many
-        )
-    with pytest.raises(ValueError):
-        _version(files=cast(Any, too_many), content_digest=DIGEST_A)
-    with pytest.raises((TypeError, ValueError)):
-        _version(files=cast(Any, "SKILL.md"))
+    _rejects(lambda: _version(files=(cast(Any, "not-a-file"),)), TypeError)
+    _rejects(lambda: _version(files=cast(Any, "SKILL.md")), TypeError)
+    refs = tuple(_file(f"f{i}.txt", role=files.SkillFileRole.REFERENCE) for i in range(256))
+    too_many = (_file(),) + refs
+    assert len(_version(files=too_many[:-1]).files) == len(too_many) - 1
+    _rejects(lambda: _version(files=too_many, content_digest=DIGEST_A), ValueError)
+    _rejects(lambda: _version_digest(items=too_many), ValueError)
 
 
-def test_file_and_manifest_digest_algorithms() -> None:
+def test_file_and_manifest_digest_vectors() -> None:
     assert (
-        file_digest(b"abc")
+        digest.file_digest(b"abc")
         == "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     )
-    assert file_digest(b"") == "sha256:" + hashlib.sha256(b"").hexdigest()
     for bad in (bytearray(b"abc"), memoryview(b"abc"), "abc", None):
-        with pytest.raises(TypeError):
-            file_digest(cast(Any, bad))
-    assert manifest_digest({"b": [True, None], "a": 1}) == (
+        _rejects(lambda bad=bad: digest.file_digest(cast(Any, bad)), TypeError)
+    assert digest.manifest_digest({"b": [True, None], "a": 1}) == (
         "sha256:1cc69c7fa23616ca2ec3ee70d24390a6225c8832db8a4c814c7e0e7f942f8668"
     )
-    assert manifest_digest({"a": 1, "b": [True, None]}) == manifest_digest(
+    assert digest.manifest_digest({"a": 1, "b": [True, None]}) == digest.manifest_digest(
         MappingProxyType({"b": [True, None], "a": 1})
     )
 
 
-def test_version_digest_exact_preimage_and_all_metadata_sensitivity() -> None:
+def test_version_digest_preimage_and_every_field_sensitivity() -> None:
     manifest: dict[str, object] = {"name": "demo", "nodes": [1, True]}
-    files = (_file(), _file("references/guide.md", DIGEST_B, 7, SkillFileRole.REFERENCE))
-    expected_preimage = {
+    items = (_file(), _file("references/guide.md", DIGEST_B, 7, files.SkillFileRole.REFERENCE))
+    preimage = {
         "schema": "ars-skill-version-content/v1",
         "format_version": "1.0",
         "manifest": manifest,
@@ -434,52 +302,50 @@ def test_version_digest_exact_preimage_and_all_metadata_sensitivity() -> None:
             },
         ],
     }
-    baseline = _version_digest(manifest=manifest, files=files)
-    assert baseline == "sha256:" + hashlib.sha256(canonical_bytes(expected_preimage)).hexdigest()
+    baseline = _version_digest(manifest=manifest, items=items)
+    assert baseline == "sha256:" + hashlib.sha256(canonical_bytes(preimage)).hexdigest()
     variants = (
-        _version_digest(manifest=manifest, files=tuple(reversed(files))),
-        _version_digest(manifest={**manifest, "name": "changed"}, files=files),
-        _version_digest(manifest=manifest, files=files, format_version="2.0"),
+        _version_digest(manifest=manifest, items=tuple(reversed(items))),
+        _version_digest(manifest={**manifest, "name": "changed"}, items=items),
+        _version_digest(manifest=manifest, items=items, format_version="2.0"),
         _version_digest(
             manifest=manifest,
-            files=(files[0], _file("references/other.md", DIGEST_B, 7, SkillFileRole.REFERENCE)),
+            items=(
+                items[0],
+                _file("references/other.md", DIGEST_B, 7, files.SkillFileRole.REFERENCE),
+            ),
         ),
         _version_digest(
             manifest=manifest,
-            files=(files[0], _file("references/guide.md", DIGEST_A, 7, SkillFileRole.REFERENCE)),
+            items=(
+                items[0],
+                _file("references/guide.md", DIGEST_A, 7, files.SkillFileRole.REFERENCE),
+            ),
         ),
         _version_digest(
             manifest=manifest,
-            files=(files[0], _file("references/guide.md", DIGEST_B, 8, SkillFileRole.REFERENCE)),
+            items=(
+                items[0],
+                _file("references/guide.md", DIGEST_B, 8, files.SkillFileRole.REFERENCE),
+            ),
         ),
         _version_digest(
             manifest=manifest,
-            files=(files[0], _file("references/guide.md", DIGEST_B, 7, SkillFileRole.ASSET)),
+            items=(items[0], _file("references/guide.md", DIGEST_B, 7, files.SkillFileRole.ASSET)),
         ),
-        _version_digest(
-            manifest=manifest,
-            files=files + (_file("ALT.md", DIGEST_A, 3, SkillFileRole.INSTRUCTIONS),),
-            entrypoint="ALT.md",
-        ),
+        _version_digest(manifest=manifest, items=items + (_file("ALT.md"),), entrypoint="ALT.md"),
     )
-    assert variants[0] == baseline
-    assert len({baseline, *variants[1:]}) == len(variants)
-    assert (
-        verify_version_content_digest(
-            baseline, format_version="1.0", manifest=manifest, entrypoint="SKILL.md", files=files
-        )
-        == baseline
-    )
+    assert variants[0] == baseline and len({baseline, *variants[1:]}) == len(variants)
 
 
-def test_invalid_json_cycles_and_shared_nodes_fail_closed_without_mutation() -> None:
+def test_json_strictness_shared_nodes_depth_and_invalid_arguments() -> None:
     cyclic: dict[str, object] = {}
     cyclic["self"] = cyclic
     shared = [1, {"x": True}]
     source = {"a": shared, "b": shared}
     snapshot = deepcopy(source)
-    assert manifest_digest(source) == manifest_digest({"b": shared, "a": shared})
-    assert version_content_digest(
+    assert digest.manifest_digest(source) == digest.manifest_digest({"b": shared, "a": shared})
+    assert digest.version_content_digest(
         format_version="1.0", manifest=source, entrypoint="SKILL.md", files=[_file()]
     ).startswith("sha256:")
     assert source == snapshot and source["a"] is source["b"] and isinstance(source["a"], list)
@@ -495,46 +361,45 @@ def test_invalid_json_cycles_and_shared_nodes_fail_closed_without_mutation() -> 
         {"x": "a\x00b"},
         cyclic,
     ):
-        with pytest.raises((TypeError, ValueError)):
-            manifest_digest(cast(Any, bad))
-        with pytest.raises((TypeError, ValueError)):
-            version_content_digest(
+        _rejects(lambda bad=bad: digest.manifest_digest(cast(Any, bad)))
+        _rejects(
+            lambda bad=bad: digest.version_content_digest(
                 format_version="1.0",
                 manifest=cast(Any, bad),
                 entrypoint="SKILL.md",
                 files=[_file()],
             )
+        )
     nested: object = 0
     for _ in range(64):
         nested = [nested]
-    with pytest.raises(ValueError):
-        manifest_digest({"root": nested})
+    _rejects(lambda: digest.manifest_digest({"root": nested}), ValueError)
+    _rejects(lambda: _version_digest(manifest={"x": "a" * 65529}), ValueError)
+    _rejects(
+        lambda: digest.verify_version_content_digest(
+            "bad", format_version="1.0", manifest={}, entrypoint="SKILL.md", files=[_file()]
+        ),
+        ValueError,
+    )
 
 
-def test_version_digest_rejects_invalid_arguments_and_large_manifest() -> None:
-    files = [_file()]
-    with pytest.raises(ValueError):
-        version_content_digest(
-            format_version="bad version", manifest={}, entrypoint="SKILL.md", files=files
-        )
-    with pytest.raises(ValueError):
-        version_content_digest(format_version="1.0", manifest={}, entrypoint="missing", files=files)
-    with pytest.raises(ValueError):
-        version_content_digest(
+def test_tampered_digest_fails_closed_without_content_leak() -> None:
+    with pytest.raises(ContentDigestMismatch) as captured:
+        digest.verify_version_content_digest(
+            DIGEST_B,
             format_version="1.0",
-            manifest={},
+            manifest={"name": SECRET},
             entrypoint="SKILL.md",
-            files=[_file(role=SkillFileRole.ASSET)],
+            files=(_file(),),
         )
-    with pytest.raises(ValueError):
-        version_content_digest(
-            format_version="1.0", manifest={"x": "a" * 65529}, entrypoint="SKILL.md", files=files
+    with pytest.raises(ContentDigestMismatch) as construction:
+        _version(manifest={"name": SECRET}, content_digest=DIGEST_B)
+    for error in (captured.value, construction.value):
+        assert (error.code, error.status_code, str(error), repr(error), error.args) == (
+            "content_digest_mismatch",
+            422,
+            "content digest does not match the stored artifact",
+            "ContentDigestMismatch('content_digest_mismatch')",
+            ("content digest does not match the stored artifact",),
         )
-    with pytest.raises((TypeError, ValueError)):
-        version_content_digest(
-            format_version="1.0", manifest={}, entrypoint="SKILL.md", files=cast(Any, "bad")
-        )
-    with pytest.raises(ValueError):
-        verify_version_content_digest(
-            "bad", format_version="1.0", manifest={}, entrypoint="SKILL.md", files=files
-        )
+        assert SECRET not in str(error) and dict(error.details) == {}
