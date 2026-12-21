@@ -156,7 +156,7 @@ def budget_streams(state: dict[str, Any]) -> None:
         (_CountingStream(too_many), ScanLimits(1, 10000, 100000), len(first) + 512),
         (
             _CountingStream(_tar(first, _member("extra.txt", b"x"))),
-            ScanLimits(10, 10000, len(first) + 5),
+            ScanLimits(10, 10000, len(first)),
             len(first) + 1,
         ),
     )
