@@ -1,21 +1,27 @@
 from __future__ import annotations
 
 import ast
+import io
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, cast
 
 import pytest
 from pytest_bdd import given, scenarios, then, when
 
 from ars.domains.skill import scan_codes
+from ars.domains.skill import scan_tar_stream as tar_module
 from ars.domains.skill.scan_engine import ScanLimits
+from ars.domains.skill.scan_tar_stream import scan_tar_stream
 from ars.domains.skill.scan_types import ScanState
 
 scenarios("../../../features/skill/tar_stream_limits.feature")
 
 SUBJECT = "sha256:" + "c" * 64
 VALID_SKILL = b"---\nname: demo\n---\n# Instructions\n"
-ZERO_BLOCK = b"\0" * 512
+_BLOCK = 512
+ZERO_BLOCK = b"\0" * _BLOCK
+_EXPECTED_HIDDEN = 2
+_EXPECTED_FINDINGS = 4
 
 
 def _bytes(value: str | bytes) -> bytes:
@@ -25,26 +31,32 @@ def _bytes(value: str | bytes) -> bytes:
 def _header(
     name: str | bytes,
     *,
-    kind: bytes = b"0",
-    link: str = "",
-    size: int = 0,
-    mode: int = 0o644,
+    options: dict[str, Any] | None = None,
     checksum_delta: int = 0,
 ) -> bytes:
-    block = bytearray(512)
+    values = {} if options is None else options
+    kind: bytes = values.get("kind", b"0")
+    link: str = values.get("link", "")
+    size: int = values.get("size", 0)
+    mode: int = values.get("mode", 0o644)
+    size_field: bytes = values.get("size_field", f"{size:011o}\0".encode("ascii"))
+    block = bytearray(_BLOCK)
     raw_name = _bytes(name)
     block[: len(raw_name)] = raw_name
     block[100:108] = f"{mode:07o}\0".encode("ascii")
     block[108:116] = b"0000000\0"
     block[116:124] = b"0000000\0"
-    block[124:136] = f"{size:011o}\0".encode("ascii")
+    block[124:136] = size_field
     block[136:148] = b"00000000000\0"
     block[148:156] = b"        "
     block[156:157] = kind
     raw_link = _bytes(link)
     block[157 : 157 + len(raw_link)] = raw_link
-    block[257:263] = b"ustar\0"
-    block[263:265] = b"00"
+    block[257:263] = values.get("magic", b"ustar\0")
+    block[263:265] = values.get("version", b"00")
+    block[329:337] = values.get("devmajor", b"0000000\0")
+    prefix = _bytes(values.get("prefix", ""))
+    block[345 : 345 + len(prefix)] = prefix
     checksum = sum(block) + checksum_delta
     block[148:156] = f"{checksum:06o}\0 ".encode("ascii")
     return bytes(block)
@@ -53,23 +65,15 @@ def _header(
 def _member(
     name: str | bytes,
     data: bytes = b"",
-    *,
-    kind: bytes = b"0",
-    link: str = "",
-    size: int | None = None,
-    mode: int = 0o644,
-    checksum_delta: int = 0,
+    **options: Any,
 ) -> bytes:
-    declared = len(data) if size is None else size
-    header = _header(
-        name,
-        kind=kind,
-        link=link,
-        size=declared,
-        mode=mode,
-        checksum_delta=checksum_delta,
-    )
-    padding = b"\0" * ((-len(data)) % 512)
+    declared = options.pop("size", len(data))
+    if declared is None:
+        declared = len(data)
+    options["size"] = declared
+    checksum_delta = options.pop("checksum_delta", 0)
+    header = _header(name, options=options, checksum_delta=checksum_delta)
+    padding = b"\0" * ((-len(data)) % _BLOCK)
     return header + data + padding
 
 
@@ -77,25 +81,31 @@ def _tar(*members: bytes, tail: bytes = b"") -> bytes:
     return b"".join(members) + ZERO_BLOCK * 2 + tail
 
 
-class _CountingStream:
+class _CountingStream(io.BytesIO):
     def __init__(self, data: bytes) -> None:
-        self._data = data
+        super().__init__(data)
         self.requests: list[int] = []
 
-    def read(self, size: int) -> bytes:
-        self.requests.append(size)
-        chunk = self._data[:size]
-        self._data = self._data[size:]
-        return chunk
+    def read(self, size: int | None = -1, /) -> bytes:
+        self.requests.append(-1 if size is None else size)
+        return super().read(size)
 
     @property
     def consumed(self) -> int:
         return sum(self.requests)
 
 
-def _scan(data: bytes, **limits: int) -> Any:
-    from ars.domains.skill.scan_tar_stream import scan_tar_stream
+class _BadStream:
+    def __init__(self, behavior: str) -> None:
+        self.behavior = behavior
 
+    def read(self, size: int) -> bytes | str:
+        if self.behavior == "raise":
+            raise OSError("broken stream")
+        return self.behavior if self.behavior == "text" else b"x" * (size + 1)
+
+
+def _scan(data: bytes, **limits: int) -> Any:
     configured = ScanLimits(
         limits.get("max_files", 4096),
         limits.get("max_file_bytes", 4 * 1024 * 1024),
@@ -116,13 +126,17 @@ def safe_archives(state: dict[str, Any]) -> None:
         _member("SKILL.md", VALID_SKILL),
         _member("references/", kind=b"5", mode=0o755),
         _member("references/guide.md", b"guide\n"),
+        _member("notes.txt", b"notes\n", prefix="references", devmajor=b"0000001\0"),
+        _member("assets/data.bin", b"x" * _BLOCK),
+        _member("assets/empty.bin", b""),
         _member(
             "references/guide-link.md",
             kind=b"1",
             link="references/guide.md",
         ),
     )
-    state["archives"] = (data,)
+    gnu = _tar(_member("SKILL.md", VALID_SKILL, magic=b"ustar ", version=b" \0"), tail=ZERO_BLOCK)
+    state["archives"] = (data, gnu)
 
 
 @when("each archive is scanned repeatedly")
@@ -164,8 +178,6 @@ def budget_streams(state: dict[str, Any]) -> None:
 
 @when("the bounded TAR scans encounter each budget")
 def scan_budgets(state: dict[str, Any]) -> None:
-    from ars.domains.skill.scan_tar_stream import scan_tar_stream
-
     streams = state["budgets"]
     state["budget_results"] = tuple(
         (scan_tar_stream(SUBJECT, stream, limits=limits), stream, consumed)
@@ -186,7 +198,7 @@ def bounded_results(state: dict[str, Any]) -> None:
         assert tuple(finding.code for finding in result.findings) == (code,)
         assert result.findings[0].path == path
         assert stream.consumed == consumed
-        assert stream.requests and all(0 < request <= 512 for request in stream.requests)
+        assert stream.requests and all(0 < request <= _BLOCK for request in stream.requests)
 
 
 @given("TAR streams with unsupported extensions, checksum damage, truncation, and trailing bytes")
@@ -198,12 +210,20 @@ def damaged_streams(state: dict[str, Any]) -> None:
     padding = bytearray(_member("SKILL.md", b"x"))
     padding[513] = 1
     damaged = (
-        _header("SKILL.md", size=1, checksum_delta=1) + b"x",
-        _header("SKILL.md", size=2048) + b"x" * 600,
+        _header("SKILL.md", options={"size": 1}, checksum_delta=1) + b"x",
+        _header("SKILL.md", options={"size": 2048}) + b"x" * 600,
         _tar(_member("SKILL.md", b"x"), tail=b"junk"),
         _tar(bytes(padding)),
         _tar(_member("SKILL.md", b"x", mode=0o040755)),
         _tar(_member("directory/", b"x", kind=b"5", mode=0o755)),
+        _tar(_member("bad", b"x", size_field=b"00000000008\0")),
+        _tar(_member("blank", b"x", size_field=b"            ")),
+        _tar(_member(b"name\0x", b"x")),
+        _tar(_member(b"", b"x")),
+        _tar(_member(b"\xff", b"x")),
+        _tar(_member("bad-magic", b"x", magic=b"broken")),
+        ZERO_BLOCK + _member("after-zero", b"x") + ZERO_BLOCK * 2,
+        _tar(_member("SKILL.md", b"x"), tail=b"x" * _BLOCK),
     )
     state["extensions"] = extensions
     state["damaged"] = damaged
@@ -211,8 +231,6 @@ def damaged_streams(state: dict[str, Any]) -> None:
 
 @when("the damaged stream is scanned")
 def scan_damaged(state: dict[str, Any]) -> None:
-    from ars.domains.skill.scan_tar_stream import scan_tar_stream
-
     state["extension_results"] = tuple(
         (scan_tar_stream(SUBJECT, stream), stream, kind) for stream, kind in state["extensions"]
     )
@@ -226,8 +244,8 @@ def damaged_results(state: dict[str, Any]) -> None:
         assert tuple(finding.code for finding in result.findings) == (
             scan_codes.CODE_ARCHIVE_INVALID,
         )
-        assert stream.consumed == 512
-        assert stream.requests == [512]
+        assert stream.consumed == _BLOCK
+        assert stream.requests == [_BLOCK]
     for result in state["damaged_results"]:
         assert result.state is ScanState.FAILED
         assert tuple(finding.code for finding in result.findings) == (
@@ -287,6 +305,14 @@ def unsafe_archives(state: dict[str, Any]) -> None:
             _tar(_member("parent", b"x"), _member("parent/child", b"y")),
             scan_codes.CODE_ARCHIVE_INVALID,
         ),
+        (
+            _tar(_member("parent/child", b"x"), _member("parent", b"y")),
+            scan_codes.CODE_ARCHIVE_INVALID,
+        ),
+        (
+            _tar(_member("alias", b"x", kind=b"1", link="target", size=1)),
+            scan_codes.CODE_ARCHIVE_INVALID,
+        ),
     )
     state["unsafe"] = cases
 
@@ -327,22 +353,25 @@ def content_results(state: dict[str, Any]) -> None:
     assert first.state is ScanState.FAILED
     codes = tuple(finding.code for finding in first.findings)
     assert codes.count(scan_codes.CODE_INVALID_UTF8) == 1
-    assert codes.count(scan_codes.CODE_HIDDEN_EXECUTABLE) == 2
+    assert codes.count(scan_codes.CODE_HIDDEN_EXECUTABLE) == _EXPECTED_HIDDEN
     assert codes.count(scan_codes.CODE_MALICIOUS_FRONTMATTER) == 1
-    assert len(codes) == 4
+    assert len(codes) == _EXPECTED_FINDINGS
 
 
 def test_invalid_arguments_and_no_external_io_or_tar_library() -> None:
-    from ars.domains.skill import scan_tar_stream as module
-
     stream = _CountingStream(_tar())
     with pytest.raises(ValueError):
-        module.scan_tar_stream("invalid", stream)
+        scan_tar_stream("invalid", stream)
     assert stream.requests == []
     with pytest.raises(TypeError):
-        module.scan_tar_stream(SUBJECT, object())
+        scan_tar_stream(SUBJECT, cast(BinaryIO, object()))
+    with pytest.raises(TypeError):
+        scan_tar_stream(SUBJECT, stream, limits=cast(Any, object()))
+    for behavior in ("raise", "text", "large"):
+        result = scan_tar_stream(SUBJECT, cast(BinaryIO, _BadStream(behavior)))
+        assert [finding.code for finding in result.findings] == [scan_codes.CODE_ARCHIVE_INVALID]
 
-    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    tree = ast.parse(Path(tar_module.__file__).read_text(encoding="utf-8"))
     imports = {
         alias.name.split(".", 1)[0]
         for node in ast.walk(tree)
