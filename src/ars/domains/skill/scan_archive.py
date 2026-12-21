@@ -116,7 +116,9 @@ class _DecodedReader:
         while True:
             if self._decoder.needs_input:
                 pending = self._source.read(min(_CHUNK, size))
-                if not pending and not self._source.exceeded:
+                if not pending:
+                    if self._source.exceeded:
+                        return b""
                     raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
             else:
                 pending = b""
