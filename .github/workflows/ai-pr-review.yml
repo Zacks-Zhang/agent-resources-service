@@ -80,6 +80,9 @@ jobs:
         env:
           OPENAI_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI__API_BASE: ${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}
+          litellm.custom_llm_provider: openai
+          litellm.force_streaming_custom_llm_provider: openai
+          litellm.force_streaming_api_base_substrings: '[${{ toJSON(secrets.AI_REVIEW_BASE_URL || ''https://api.openai.com/v1'') }}]'
           GITHUB_TOKEN: ${{ github.token }}
           config.model: ${{ secrets.AI_REVIEW_MODEL || 'gpt-6-astra' }}
           config.ai_timeout: ${{ vars.AI_REVIEW_MODEL_TIMEOUT_SECONDS || '3600' }}

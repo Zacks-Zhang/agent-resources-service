@@ -4,6 +4,7 @@
 
 ### 变更
 
+- AI PR Review 启用受控 OpenAI force-streaming：设置 `litellm.custom_llm_provider=openai` 与 `litellm.force_streaming_custom_llm_provider=openai`，并以现有 `OPENAI__API_BASE` 运行时值经 `toJSON` 构造单元素 `litellm.force_streaming_api_base_substrings` 列表；命中请求发送 `stream=true` 与 `stream_options.include_usage=true`，不改变模型、64000 输出 cap、fallback、审批或 finding/verdict 语义。空 content 与 `finish_reason=length` 仍 fail closed；配置由固定镜像本地 mock 验证，移除三项配置可回退，换模型或端点须重验。真实 provider 由合并后下一次真实 AI Review 验证，失败即停。
 - AI PR Review 的默认超时预算提高：`review` job 由 60 分钟提高到 90 分钟，单次模型请求由 1800 秒提高到 3600 秒；保留 `AI_REVIEW_TIMEOUT_MINUTES` 与 `AI_REVIEW_MODEL_TIMEOUT_SECONDS` 覆盖，其他模型、fallback、触发、权限、审批与 finding/verdict 语义不变。
 - AI PR Review 增加受控输出 token 预算：`config.max_output_tokens` 默认 64000，可由仓库变量 `AI_REVIEW_MAX_OUTPUT_TOKENS` 覆盖，用于修复 reasoning 与可见回答共用输出预算时 provider 返回空 content、`finish_reason=length` 的截断根因；当前 `gpt-6-astra` 支持 1..128000 output tokens（含 reasoning），文档同步配置范围、输入预算区分、timeout 边界与换模型复核要求。
 - Quality Nightly mutation 分类器三个分支对非平台 failure annotation 的检查统一：平台中止与 job 超时分支此前不计入非平台 failure annotation，只经 annotation 通道出现的真实非平台失败会被判为可重试（超时→拆分、平台中止→重试）；现三条分支共用同一检查并各自只豁免自己预期的平台 annotation（超时分支豁免 GitHub 自身的超时 annotation，其时长 token 仍由超时校验），拒绝原因沿用「annotations 含其它 failure」。同时修正文档边界表述：早于 mutant 阶段的失败仅在可由步骤结论、日志内容或非平台 failure annotation 正面证据确认时不可重试，日志不可得且只有失联 annotation 时与 runner 失联不可区分、按平台失联处理（已知边界）；补齐平台中止要求 run step conclusion 恰为 `cancelled` 以及两条分支 upload 结论允许集合的差异。
