@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from . import scan_codes
-from .artifact_errors import InvalidRequest
+from . import scan_codes, scan_rules
 from .artifact_scope import ensure_digest, ensure_positive
-from .file_models import SkillFile, SkillFileRole
-from .scan_frontmatter import normalize_frontmatter
+from .file_models import SkillFile
 from .scan_models import ScanFinding, ScanResult
 
 DEFAULT_MAX_FILES = 4096
@@ -27,20 +24,6 @@ __all__ = [
     "ScanLimits",
     "scan_documents",
 ]
-
-_EXECUTABLE_MAGICS = (
-    b"#!",
-    b"\x7fELF",
-    b"\xfe\xed\xfa\xce",
-    b"\xce\xfa\xed\xfe",
-    b"\xfe\xed\xfa\xcf",
-    b"\xcf\xfa\xed\xfe",
-    b"\xca\xfe\xba\xbe",
-    b"\xbe\xba\xfe\xca",
-    b"\xca\xfe\xba\xbf",
-    b"\xbf\xba\xfe\xca",
-    b"MZ",
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,66 +82,6 @@ def _collect_documents(
     return tuple(collected)
 
 
-def _hidden_script(document: ScanDocument) -> bool:
-    if document.file.role is not SkillFileRole.SCRIPT:
-        return False
-    return any(segment.startswith(".") for segment in document.file.path.split("/"))
-
-
-def _frontmatter_finding(document: ScanDocument) -> ScanFinding | None:
-    try:
-        normalize_frontmatter(document.content)
-    except InvalidRequest as error:
-        code = (
-            scan_codes.CODE_FRONTMATTER_MISSING
-            if error.details.get("reason") == "frontmatter_missing"
-            else scan_codes.CODE_MALICIOUS_FRONTMATTER
-        )
-        return ScanFinding(code, path=document.file.path)
-    return None
-
-
-def _content_findings(document: ScanDocument) -> list[ScanFinding]:
-    findings: list[ScanFinding] = []
-    if _hidden_script(document) or document.content.startswith(_EXECUTABLE_MAGICS):
-        findings.append(ScanFinding(scan_codes.CODE_HIDDEN_EXECUTABLE, path=document.file.path))
-    try:
-        document.content.decode("utf-8")
-    except UnicodeDecodeError:
-        findings.append(ScanFinding(scan_codes.CODE_INVALID_UTF8, path=document.file.path))
-        return findings
-    if document.file.path == "SKILL.md":
-        frontmatter = _frontmatter_finding(document)
-        if frontmatter is not None:
-            findings.append(frontmatter)
-    return findings
-
-
-def _duplicate_findings(documents: tuple[ScanDocument, ...]) -> list[ScanFinding]:
-    groups: dict[str, list[str]] = {}
-    for document in documents:
-        path = document.file.path
-        key = unicodedata.normalize("NFC", path.casefold())
-        groups.setdefault(key, []).append(path)
-    return [
-        ScanFinding(scan_codes.CODE_DUPLICATE_PATH, path=min(paths))
-        for paths in groups.values()
-        if len(paths) > 1
-    ]
-
-
-def _document_findings(documents: tuple[ScanDocument, ...]) -> list[ScanFinding]:
-    findings = _duplicate_findings(documents)
-    entrypoint_present = False
-    for document in documents:
-        path = document.file.path
-        entrypoint_present = entrypoint_present or path == "SKILL.md"
-        findings.extend(_content_findings(document))
-    if not entrypoint_present:
-        findings.append(ScanFinding(scan_codes.CODE_ENTRYPOINT_MISSING))
-    return findings
-
-
 def scan_documents(
     subject_digest: str,
     documents: Iterable[ScanDocument],
@@ -171,7 +94,7 @@ def scan_documents(
     collected = _collect_documents(documents, limits)
     if isinstance(collected, ScanFinding):
         return ScanResult.failed(subject_digest, findings=(collected,))
-    findings = tuple(_document_findings(collected))
+    findings = scan_rules.evaluate_document_rules(collected)
     if findings:
         return ScanResult.failed(subject_digest, findings=findings)
     return ScanResult.passed(subject_digest)
