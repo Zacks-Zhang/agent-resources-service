@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import bz2
 import hashlib
-import io
 import lzma
 import stat
 import struct
 import unicodedata
-import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO, NamedTuple, cast
 
 from . import scan_codes
 from .artifact_scope import ensure_digest, ensure_positive
@@ -33,6 +31,8 @@ _FLAGS = 0x0806
 _ZIP64_16, _ZIP64_32 = 0xFFFF, 0xFFFFFFFF
 _LZMA_HEADER, _LZMA_VERSION, _LZMA_PROPS, _LZMA_PB, _LZMA_MIN_DICT = 9, 9, 5, 4, 4096
 _SCRIPT_SUFFIXES = (".sh", ".bash", ".py", ".js", ".ts", ".rb", ".pl", ".ps1", ".bat")
+_FILE_TOO_LARGE = scan_codes.CODE_FILE_TOO_LARGE
+_TOTAL_TOO_LARGE = scan_codes.CODE_TOTAL_TOO_LARGE
 
 
 class ArchiveFormat(StrEnum):
@@ -62,8 +62,7 @@ class _Failure(Exception):
     path: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _Entry:
+class _Entry(NamedTuple):
     path: str
     directory: bool
     method: int
@@ -75,10 +74,8 @@ class _Entry:
 
 class _InputReader:
     def __init__(self, stream: BinaryIO, limit: int) -> None:
-        self.stream = stream
-        self.limit = limit
-        self.consumed = 0
-        self.exceeded = False
+        self.stream, self.limit = stream, limit
+        self.consumed, self.exceeded = 0, False
 
     def read(self, size: int) -> bytes:
         if size <= 0 or self.exceeded:
@@ -148,13 +145,11 @@ def _tar_scan(
     return result
 
 
-def _zip_name(raw: bytes, flags: int, expected: str) -> tuple[str, bool]:
+def _zip_name(raw: bytes, flags: int) -> tuple[str, bool]:
     try:
         value = raw.decode("utf-8" if flags & 0x800 else "cp437")
     except UnicodeDecodeError:
         raise _Failure(scan_codes.CODE_ARCHIVE_INVALID) from None
-    if value != expected:
-        raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
     drive = len(value) > 1 and value[0].isascii() and value[0].isalpha() and value[1] == ":"
     if value.startswith(("/", "\\")) or "\\" in value or drive or ".." in value.split("/"):
         raise _Failure(scan_codes.CODE_ZIP_SLIP)
@@ -182,53 +177,59 @@ def _directory_end(data: bytes) -> tuple[int, int, int]:
     return total, cd_offset, end
 
 
-def _located_record(info: zipfile.ZipInfo, data: bytes, cd_offset: int) -> tuple[_Entry, int, int]:
-    flags, method = info.flag_bits, info.compress_type
-    crc, packed, size = info.CRC, info.compress_size, info.file_size
-    if flags & ~_FLAGS or method not in _METHODS or _ZIP64_32 in (packed, size, info.header_offset):
+def _located_record(
+    data: bytes, position: int, cd_offset: int, cd_end: int
+) -> tuple[_Entry, int, int, int]:
+    if position + 46 > cd_end or data[position : position + 4] != b"PK\x01\x02":
         raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
-    offset = info.header_offset
+    _, _, flags, method = struct.unpack_from("<HHHH", data, position + 4)
+    crc, packed, size = struct.unpack_from("<III", data, position + 16)
+    name_len, extra_len, comment_len, disk = struct.unpack_from("<HHHH", data, position + 28)
+    mode = struct.unpack_from("<I", data, position + 38)[0] >> 16
+    offset = struct.unpack_from("<I", data, position + 42)[0]
+    next_position = position + 46 + name_len + extra_len + comment_len
+    if next_position > cd_end or disk or flags & ~_FLAGS or method not in _METHODS:
+        raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
+    if _ZIP64_32 in (packed, size, offset):
+        raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
+    name_raw = data[position + 46 : position + 46 + name_len]
+    path, directory = _zip_name(name_raw, flags)
     if offset + 30 > cd_offset or data[offset : offset + 4] != b"PK\x03\x04":
         raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
     local_flags, local_method = struct.unpack_from("<HH", data, offset + 6)
-    local_crc, local_compressed, local_size = struct.unpack_from("<III", data, offset + 14)
-    name_len, extra_len = struct.unpack_from("<HH", data, offset + 26)
-    name_start = offset + 30
-    data_start = name_start + name_len + extra_len
+    local_crc, local_packed, local_size = struct.unpack_from("<III", data, offset + 14)
+    local_name_len, local_extra_len = struct.unpack_from("<HH", data, offset + 26)
+    data_start = offset + 30 + local_name_len + local_extra_len
     data_end = data_start + packed
-    if data_end > cd_offset:
+    if data_end > cd_offset or data[offset + 30 : offset + 30 + local_name_len] != name_raw:
         raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
-    local = (local_flags, local_method, local_crc, local_compressed, local_size)
+    local = (local_flags, local_method, local_crc, local_packed, local_size)
     if local != (flags, method, crc, packed, size):
         raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
-    path, directory = _zip_name(data[name_start : name_start + name_len], flags, info.filename)
-    mode = info.external_attr >> 16
     kind = stat.S_IFMT(mode)
     unsafe_directory = directory and (method or crc or packed or size)
-    if (
-        kind not in {0, stat.S_IFREG, stat.S_IFDIR}
-        or (kind == stat.S_IFDIR and not directory)
-        or unsafe_directory
-        or (not directory and kind == stat.S_IFDIR)
-    ):
+    bad_kind = kind not in {0, stat.S_IFREG, stat.S_IFDIR}
+    if bad_kind or (kind == stat.S_IFDIR and not directory) or unsafe_directory:
         raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
     entry = _Entry(
-        path,
-        directory,
-        method,
-        crc,
-        packed,
-        size,
-        mode or (0o755 if directory else 0o644),
+        path, directory, method, crc, packed, size, mode or (0o755 if directory else 0o644)
     )
-    return entry, data_start, data_end
+    return entry, data_start, data_end, next_position
 
 
-def _zip_records(data: bytes) -> tuple[tuple[_Entry, int, int], ...]:
-    _total, cd_offset, _end = _directory_end(data)
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        infos = tuple(archive.infolist())
-        return tuple(_located_record(info, data, cd_offset) for info in infos)
+def _zip_records(data: bytes, max_entries: int) -> Iterator[tuple[_Entry, int, int]]:
+    declared, cd_offset, cd_end = _directory_end(data)
+    if declared > max_entries:
+        raise _Failure(scan_codes.CODE_TOO_MANY_FILES)
+    position, count = cd_offset, 0
+    while position < cd_end:
+        if count >= max_entries:
+            raise _Failure(scan_codes.CODE_TOO_MANY_FILES)
+        entry, data_start, data_end, position = _located_record(data, position, cd_offset, cd_end)
+        count += 1
+        yield entry, data_start, data_end
+    if count != declared:
+        raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
 
 
 def _zip_role(path: str, mode: int) -> SkillFileRole:
@@ -249,25 +250,15 @@ def _lzma_decoder(raw: bytes) -> tuple[lzma.LZMADecompressor, bytes]:
     dictionary = int.from_bytes(raw[5:9], "little")
     if lp > _LZMA_PB or pb > _LZMA_PB or not _LZMA_MIN_DICT <= dictionary <= _MAX_LZMA_DICTIONARY:
         raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
-    decoder = lzma.LZMADecompressor(
-        format=lzma.FORMAT_RAW,
-        filters=[
-            {
-                "id": lzma.FILTER_LZMA1,
-                "dict_size": dictionary,
-                "lc": lc,
-                "lp": lp,
-                "pb": pb,
-            }
-        ],
-    )
+    spec = {"id": lzma.FILTER_LZMA1, "dict_size": dictionary, "lc": lc, "lp": lp, "pb": pb}
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[spec])
     return decoder, raw[9:]
 
 
 def _decode_entry(entry: _Entry, raw: bytes, limits: ArchiveLimits, total: int) -> bytes:
-    allowed = min(limits.scan_limits.max_file_bytes, limits.scan_limits.max_total_bytes - total)
-    content = bytearray()
-    produced = 0
+    max_file = limits.scan_limits.max_file_bytes
+    allowed = min(max_file, limits.scan_limits.max_total_bytes - total)
+    content, produced = bytearray(), 0
 
     def accept(chunk: bytes) -> None:
         nonlocal produced
@@ -275,11 +266,7 @@ def _decode_entry(entry: _Entry, raw: bytes, limits: ArchiveLimits, total: int) 
         if produced > entry.size:
             raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
         if produced > allowed:
-            code = (
-                scan_codes.CODE_FILE_TOO_LARGE
-                if produced > limits.scan_limits.max_file_bytes
-                else scan_codes.CODE_TOTAL_TOO_LARGE
-            )
+            code = _FILE_TOO_LARGE if produced > max_file else _TOTAL_TOO_LARGE
             raise _Failure(code, entry.path)
         content.extend(chunk)
 
@@ -306,35 +293,37 @@ def _decode_entry(entry: _Entry, raw: bytes, limits: ArchiveLimits, total: int) 
 
 def _drain(
     decoder: Any,
-    pending: bytes,
+    raw: bytes,
     limit: Callable[[], int],
     accept: Callable[[bytes], None],
-    *,
     deflate: bool,
 ) -> None:
+    pending, position = b"", 0
     while True:
+        wants_input = not pending if deflate else decoder.needs_input
+        if wants_input and position < len(raw):
+            pending = raw[position : position + _CHUNK]
+            position += len(pending)
+        elif wants_input and not deflate:
+            raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
         chunk = decoder.decompress(pending, limit())
         pending = decoder.unconsumed_tail if deflate else b""
         accept(chunk)
         if decoder.eof:
-            if pending or decoder.unused_data:
+            if pending or decoder.unused_data or position < len(raw):
                 raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
             return
-        if (not pending and not chunk) if deflate else decoder.needs_input:
+        if deflate and not pending and position >= len(raw) and not chunk:
+            raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
+        if not deflate and decoder.needs_input and position >= len(raw):
             raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
 
 
 def _zip_scan(subject_digest: str, stream: BinaryIO, limits: ArchiveLimits) -> ScanResult:
     data = _InputReader(stream, limits.max_archive_bytes).read_all()
-    located = _zip_records(data)
-    seen: dict[str, str] = {}
-    files: set[str] = set()
-    parents: set[str] = set()
-    total = 0
-    entrypoint = False
-    for entry, data_start, data_end in located:
-        if not entry.directory and len(files) >= limits.scan_limits.max_files:
-            raise _Failure(scan_codes.CODE_TOO_MANY_FILES)
+    seen, files, parents = {}, set(), set()
+    total, entrypoint = 0, False
+    for entry, data_start, data_end in _zip_records(data, limits.scan_limits.max_files):
         key = unicodedata.normalize("NFC", entry.path.casefold())
         if key in seen:
             raise _Failure(scan_codes.CODE_DUPLICATE_PATH, min(seen[key], entry.path))
@@ -350,15 +339,10 @@ def _zip_scan(subject_digest: str, stream: BinaryIO, limits: ArchiveLimits) -> S
             parents.update(ancestors)
             continue
         content = _decode_entry(entry, data[data_start:data_end], limits, total)
-        file = SkillFile(
-            entry.path,
-            "sha256:" + hashlib.sha256(content).hexdigest(),
-            len(content),
-            _zip_role(entry.path, entry.mode),
-        )
-        result = scan_documents(
-            subject_digest, (ScanDocument(file, content),), limits=limits.scan_limits
-        )
+        digest = "sha256:" + hashlib.sha256(content).hexdigest()
+        file = SkillFile(entry.path, digest, len(content), _zip_role(entry.path, entry.mode))
+        document = ScanDocument(file, content)
+        result = scan_documents(subject_digest, (document,), limits=limits.scan_limits)
         findings = tuple(f for f in result.findings if f.code != scan_codes.CODE_ENTRYPOINT_MISSING)
         if findings:
             return ScanResult.failed(subject_digest, findings=findings)
