@@ -3,13 +3,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
-from .artifact_digest import _canonical_version_files, version_content_digest
+from . import artifact_digest as digest
 from .artifact_errors import ContentDigestMismatch
 from .artifact_scope import (
     CallerScope,
     ensure_digest,
     ensure_identifier,
-    ensure_json_object,
     ensure_optional_aware,
     ensure_positive,
     ensure_text,
@@ -127,14 +126,14 @@ class SkillVersion:
             or self.scan_state not in _TERMINAL_SCAN_STATES
         ):
             raise ValueError("scan_state must be a terminal ScanState")
-        files = _canonical_version_files(self.files)
+        files = digest._canonical_version_files(self.files)
         entrypoint = normalize_relative_path(self.entrypoint)
         ensure_digest(self.content_digest, "content_digest")
         if self.source_id is not None:
             ensure_identifier(self.source_id, "source_id")
         ensure_optional_aware(self.created_at, "created_at")
-        manifest = ensure_json_object(self.manifest, "manifest")
-        actual = version_content_digest(
+        manifest = digest._normalize_manifest(self.manifest)
+        actual = digest.version_content_digest(
             format_version=self.format_version,
             manifest=manifest,
             entrypoint=entrypoint,

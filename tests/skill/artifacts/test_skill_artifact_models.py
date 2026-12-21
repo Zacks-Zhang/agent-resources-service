@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, cast
@@ -217,6 +217,7 @@ def test_version_freezes_inputs_and_preserves_optional_fields() -> None:
     for field in ("version_id", "manifest", "files", "content_digest"):
         with pytest.raises(FrozenInstanceError):
             setattr(version, field, None)
+    assert replace(version, version_id="v2").manifest == version.manifest
     assert _version().source_id is None and _version().created_at is None
 
 
