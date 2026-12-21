@@ -20,8 +20,6 @@ SUBJECT = "sha256:" + "c" * 64
 VALID_SKILL = b"---\nname: demo\n---\n# Instructions\n"
 _BLOCK = 512
 ZERO_BLOCK = b"\0" * _BLOCK
-_EXPECTED_HIDDEN = 2
-_EXPECTED_FINDINGS = 4
 
 
 def _bytes(value: str | bytes) -> bytes:
@@ -151,6 +149,36 @@ def stable_passes(state: dict[str, Any]) -> None:
         assert first.digest == second.digest
         assert first.state is ScanState.PASSED
         assert first.findings == () and first.error is None
+
+
+@given("an archive whose hardlinks fit physical input but exceed the logical total budget")
+def hardlink_logical_budget(state: dict[str, Any]) -> None:
+    skill = _member("SKILL.md", VALID_SKILL)
+    target = _member("references/large.bin", b"x" * 16_000)
+    links = tuple(
+        _member(f"references/link-{index}.bin", kind=b"1", link="references/large.bin")
+        for index in range(5)
+    )
+    data = _tar(skill, target, *links)
+    state["logical"] = (_CountingStream(data), ScanLimits(10, 16_000, 60_000))
+    state["logical_consumed"] = len(skill) + len(target) + 3 * _BLOCK
+    state["logical_size"] = len(data)
+
+
+@when("the logical budget scan reaches an aliasing member")
+def scan_logical_budget(state: dict[str, Any]) -> None:
+    stream, limits = state["logical"]
+    state["logical_result"] = scan_tar_stream(SUBJECT, stream, limits=limits)
+
+
+@then("total_too_large is returned before consuming later members")
+def logical_budget_result(state: dict[str, Any]) -> None:
+    result = state["logical_result"]
+    stream = state["logical"][0]
+    assert result.state is ScanState.FAILED
+    assert [finding.code for finding in result.findings] == [scan_codes.CODE_TOTAL_TOO_LARGE]
+    assert stream.consumed == state["logical_consumed"] < state["logical_size"]
+    assert all(0 < request <= _BLOCK for request in stream.requests)
 
 
 @given("counting streams that cross each TAR resource budget")
@@ -329,33 +357,46 @@ def unsafe_results(state: dict[str, Any]) -> None:
         assert tuple(finding.code for finding in result.findings) == (expected,)
 
 
-@given("a TAR archive containing invalid UTF-8, hidden executables, and malicious frontmatter")
-def content_archive(state: dict[str, Any]) -> None:
-    members = (
-        _member("SKILL.md", b"---\nname: &anchor demo\n---\n"),
-        _member("broken.txt", b"\xff"),
-        _member(".hidden/tool", b"plain", mode=0o755),
-        _member("launcher", b"#!/bin/sh\nexit 0\n"),
+@given("a TAR stream whose first member violates S03 content rules and has later members")
+def deterministic_content_failures(state: dict[str, Any]) -> None:
+    first_members = (
+        (
+            _member("SKILL.md", b"---\nname: &anchor demo\n---\n"),
+            scan_codes.CODE_MALICIOUS_FRONTMATTER,
+        ),
+        (_member("broken.txt", b"\xff"), scan_codes.CODE_INVALID_UTF8),
+        (
+            _member(".hidden/tool", b"plain", mode=0o755),
+            scan_codes.CODE_HIDDEN_EXECUTABLE,
+        ),
     )
-    state["member_orders"] = (_tar(*members), _tar(*reversed(members)))
+    later = _member("references/later.bin", b"x" * 32_768)
+    state["content_cases"] = tuple(
+        (_tar(first, later), len(first), code) for first, code in first_members
+    )
 
 
-@when("the archive is scanned in different member orders")
-def scan_content_orders(state: dict[str, Any]) -> None:
-    state["content_results"] = tuple(_scan(data) for data in state["member_orders"])
+@when("the archive is scanned repeatedly")
+def scan_content_failures(state: dict[str, Any]) -> None:
+    state["content_results"] = tuple(
+        (_CountingStream(data), _CountingStream(data), first_size, code)
+        for data, first_size, code in state["content_cases"]
+    )
+    state["content_results"] = tuple(
+        (scan_tar_stream(SUBJECT, first), scan_tar_stream(SUBJECT, second), first, size, code)
+        for first, second, size, code in state["content_results"]
+    )
 
 
-@then("the same ordered findings and digest are returned")
+@then("the same ordered content findings and digest are returned after only the first member")
 def content_results(state: dict[str, Any]) -> None:
-    first, second = state["content_results"]
-    assert first == second
-    assert first.digest == second.digest
-    assert first.state is ScanState.FAILED
-    codes = tuple(finding.code for finding in first.findings)
-    assert codes.count(scan_codes.CODE_INVALID_UTF8) == 1
-    assert codes.count(scan_codes.CODE_HIDDEN_EXECUTABLE) == _EXPECTED_HIDDEN
-    assert codes.count(scan_codes.CODE_MALICIOUS_FRONTMATTER) == 1
-    assert len(codes) == _EXPECTED_FINDINGS
+    for first, second, first_stream, first_size, expected in state["content_results"]:
+        assert first == second
+        assert first.digest == second.digest
+        assert first.state is ScanState.FAILED
+        assert tuple(finding.code for finding in first.findings) == (expected,)
+        assert first_stream.consumed == first_size
+        assert all(0 < request <= _BLOCK for request in first_stream.requests)
 
 
 def test_invalid_arguments_and_no_external_io_or_tar_library() -> None:
