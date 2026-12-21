@@ -80,49 +80,53 @@ def valid_result(scenario_state: dict[str, Any]) -> None:
 @given("document sets beyond each resource budget")
 def over_budget_documents(scenario_state: dict[str, Any]) -> None:
     consumed: list[int] = []
+    total_consumed: list[int] = []
 
     def stream() -> Iterator[engine.ScanDocument]:
         for index in count():
             consumed.append(index)
             yield _doc(f"file-{index}.txt", b"x")
 
+    def total_stream() -> Iterator[engine.ScanDocument]:
+        for index, size in enumerate((4, 4, 1, 1)):
+            total_consumed.append(index)
+            yield _doc(f"total-{index}.txt", b"x" * size)
+
     scenario_state["stream"] = stream
     scenario_state["consumed"] = consumed
-    scenario_state["resource_cases"] = (
-        ((_doc("large.txt", b"12345"),), engine.ScanLimits(10, 4, 99), ("file_too_large",)),
-        (
-            (
-                _doc("a.txt", b"1234"),
-                _doc("b.txt", b"1234"),
-                _doc("c.txt", b"1"),
-                _doc("d.txt", b"1"),
-            ),
-            engine.ScanLimits(10, 4, 8),
-            ("total_too_large",),
-        ),
-    )
+    scenario_state["total_stream"] = total_stream
+    scenario_state["total_consumed"] = total_consumed
 
 
 @when("each document set is scanned")
 def scan_resources(scenario_state: dict[str, Any]) -> None:
-    scenario_state["resource_results"] = tuple(
-        engine.scan_documents(SUBJECT, documents, limits=limits)
-        for documents, limits, _expected in scenario_state["resource_cases"]
+    scenario_state["file_result"] = engine.scan_documents(
+        SUBJECT,
+        (_doc("large.txt", b"12345"),),
+        limits=engine.ScanLimits(10, 4, 4),
+    )
+    scenario_state["total_result"] = engine.scan_documents(
+        SUBJECT,
+        scenario_state["total_stream"](),
+        limits=engine.ScanLimits(10, 4, 8),
     )
     scenario_state["count_result"] = engine.scan_documents(
         SUBJECT,
         scenario_state["stream"](),
-        limits=engine.ScanLimits(2, 4, 99),
+        limits=engine.ScanLimits(2, 4, 2),
     )
 
 
-@then("the matching resource code is reported and iteration stops at the file cap")
+@then("the matching resource code is returned at the exact violating element")
 def resource_results(scenario_state: dict[str, Any]) -> None:
-    for result, (_documents, _limits, expected) in zip(
-        scenario_state["resource_results"], scenario_state["resource_cases"], strict=True
-    ):
-        assert result.state is ScanState.FAILED and _codes(result) == expected
+    file_result = scenario_state["file_result"]
+    total_result = scenario_state["total_result"]
     count_result = scenario_state["count_result"]
+    assert file_result.state is ScanState.FAILED
+    assert _codes(file_result) == (scan_codes.CODE_FILE_TOO_LARGE,)
+    assert total_result.state is ScanState.FAILED
+    assert _codes(total_result) == (scan_codes.CODE_TOTAL_TOO_LARGE,)
+    assert scenario_state["total_consumed"] == [0, 1, 2]
     assert _codes(count_result) == (scan_codes.CODE_TOO_MANY_FILES,)
     assert scenario_state["consumed"] == [0, 1, 2]
     boundary_documents = (_doc("SKILL.md"), _doc("empty.txt", b""))

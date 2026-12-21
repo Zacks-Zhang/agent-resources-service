@@ -8,10 +8,10 @@ Feature: Deterministic in-memory Skill scanning
     When the document set is scanned repeatedly
     Then the scan passes without findings or input mutation
 
-  Scenario: Resource budgets stop oversized document sets before content scanning
+  Scenario: Resource budgets stop on the first violating document
     Given document sets beyond each resource budget
     When each document set is scanned
-    Then the matching resource code is reported and iteration stops at the file cap
+    Then the matching resource code is returned at the exact violating element
 
   Scenario: Duplicate paths and a missing entrypoint fail closed
     Given equivalent duplicate paths and a document set without SKILL.md

@@ -80,31 +80,23 @@ class ScanDocument:
 
 
 def _collect_documents(
-    documents: Iterable[ScanDocument], max_files: int
-) -> tuple[ScanDocument, ...] | None:
+    documents: Iterable[ScanDocument], limits: ScanLimits
+) -> tuple[ScanDocument, ...] | ScanFinding:
     collected: list[ScanDocument] = []
+    total = 0
     for document in iter(documents):
-        if len(collected) == max_files:
-            return None
+        if len(collected) == limits.max_files:
+            return ScanFinding(scan_codes.CODE_TOO_MANY_FILES)
         if not isinstance(document, ScanDocument):
             raise TypeError("documents must contain ScanDocument instances")
+        size = len(document.content)
+        if size > limits.max_file_bytes:
+            return ScanFinding(scan_codes.CODE_FILE_TOO_LARGE, path=document.file.path)
+        if total + size > limits.max_total_bytes:
+            return ScanFinding(scan_codes.CODE_TOTAL_TOO_LARGE, path=document.file.path)
+        total += size
         collected.append(document)
     return tuple(collected)
-
-
-def _limit_findings(documents: tuple[ScanDocument, ...], limits: ScanLimits) -> list[ScanFinding]:
-    findings: list[ScanFinding] = []
-    total = 0
-    total_reported = False
-    for document in documents:
-        size = len(document.content)
-        total += size
-        if size > limits.max_file_bytes:
-            findings.append(ScanFinding(scan_codes.CODE_FILE_TOO_LARGE, path=document.file.path))
-        if total > limits.max_total_bytes and not total_reported:
-            findings.append(ScanFinding(scan_codes.CODE_TOTAL_TOO_LARGE, path=document.file.path))
-            total_reported = True
-    return findings
 
 
 def _hidden_script(document: ScanDocument) -> bool:
@@ -169,15 +161,9 @@ def scan_documents(
     ensure_digest(subject_digest, "subject_digest")
     if not isinstance(limits, ScanLimits):
         raise TypeError("limits must be ScanLimits")
-    collected = _collect_documents(documents, limits.max_files)
-    if collected is None:
-        return ScanResult.failed(
-            subject_digest,
-            findings=(ScanFinding(scan_codes.CODE_TOO_MANY_FILES),),
-        )
-    limit_findings = _limit_findings(collected, limits)
-    if limit_findings:
-        return ScanResult.failed(subject_digest, findings=tuple(limit_findings))
+    collected = _collect_documents(documents, limits)
+    if isinstance(collected, ScanFinding):
+        return ScanResult.failed(subject_digest, findings=(collected,))
     findings = tuple(_document_findings(collected))
     if findings:
         return ScanResult.failed(subject_digest, findings=findings)
