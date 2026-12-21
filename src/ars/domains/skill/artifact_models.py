@@ -145,6 +145,9 @@ class SkillVersion:
         object.__setattr__(self, "entrypoint", entrypoint)
         object.__setattr__(self, "files", files)
 
+    def __hash__(self) -> int:
+        return hash((self.key, self.content_digest))
+
     @property
     def key(self) -> tuple[str, str, str]:
         return (self.caller.tenant_id, self.caller.caller_id, self.version_id)

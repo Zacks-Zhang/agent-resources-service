@@ -217,7 +217,9 @@ def test_version_freezes_inputs_and_preserves_optional_fields() -> None:
     for field in ("version_id", "manifest", "files", "content_digest"):
         with pytest.raises(FrozenInstanceError):
             setattr(version, field, None)
-    assert replace(version, version_id="v2").manifest == version.manifest
+    rebuilt, copy = replace(version, version_id="v2"), replace(version)
+    assert rebuilt.manifest == version.manifest and hash(copy) == hash(version)
+    assert len({version, copy}) == 1 and {version: 1}[copy] == 1
     assert _version().source_id is None and _version().created_at is None
 
 
