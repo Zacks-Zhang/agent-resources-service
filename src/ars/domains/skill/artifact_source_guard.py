@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields
 from enum import StrEnum
 from typing import cast
 
@@ -98,7 +98,7 @@ class SourceDecision:
             _bounded(self.retry_after_ms, 1)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class ArtifactSourceGuard:
     caller: CallerScope
     source_id: str
@@ -111,6 +111,21 @@ class ArtifactSourceGuard:
     generation: int
     outstanding: tuple[SourcePermit, ...]
 
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        raise TypeError("ArtifactSourceGuard must be created with open()")
+
+    @classmethod
+    def _make(cls, **values: object) -> ArtifactSourceGuard:
+        instance = object.__new__(cls)
+        for name, value in values.items():
+            object.__setattr__(instance, name, value)
+        return instance
+
+    def _copy(self, **changes: object) -> ArtifactSourceGuard:
+        values = {field.name: getattr(self, field.name) for field in fields(self)}
+        values.update(changes)
+        return self._make(**values)
+
     @classmethod
     def open(
         cls, caller: CallerScope, source_id: str, policy: SourceGuardPolicy, now_ms: int = 0
@@ -120,26 +135,25 @@ class ArtifactSourceGuard:
         if not isinstance(policy, SourceGuardPolicy):
             raise TypeError("policy must be a SourceGuardPolicy")
         _time(now_ms, 0)
-        return cls(
-            caller,
-            source_id,
-            policy,
-            now_ms,
-            policy.burst * _SCALE,
-            SourceCircuitState.CLOSED,
-            0,
-            None,
-            0,
-            (),
+        return cls._make(
+            caller=caller,
+            source_id=source_id,
+            policy=policy,
+            now_ms=now_ms,
+            tokens_milli=policy.burst * _SCALE,
+            circuit_state=SourceCircuitState.CLOSED,
+            consecutive_failures=0,
+            opened_at_ms=None,
+            generation=0,
+            outstanding=(),
         )
 
     def _advance(self, now_ms: int) -> ArtifactSourceGuard:
         refilled = self.tokens_milli + (now_ms - self.now_ms) * self.policy.refill_per_second
-        return replace(self, now_ms=now_ms, tokens_milli=min(self.policy.burst * _SCALE, refilled))
+        return self._copy(now_ms=now_ms, tokens_milli=min(self.policy.burst * _SCALE, refilled))
 
     def _trip(self, now_ms: int, failures: int) -> ArtifactSourceGuard:
-        return replace(
-            self,
+        return self._copy(
             circuit_state=SourceCircuitState.OPEN,
             consecutive_failures=failures,
             opened_at_ms=now_ms,
@@ -158,8 +172,7 @@ class ArtifactSourceGuard:
                     SourceDenialReason.CIRCUIT_OPEN,
                     open_until_ms - now_ms,
                 )
-            next_guard = replace(
-                next_guard,
+            next_guard = next_guard._copy(
                 circuit_state=SourceCircuitState.HALF_OPEN,
                 opened_at_ms=None,
                 generation=_next_generation(next_guard.generation),
@@ -174,8 +187,7 @@ class ArtifactSourceGuard:
         permit = SourcePermit(
             next_guard.caller, next_guard.source_id, next_guard.generation, now_ms
         )
-        next_guard = replace(
-            next_guard,
+        next_guard = next_guard._copy(
             tokens_milli=next_guard.tokens_milli - _SCALE,
             outstanding=(*next_guard.outstanding, permit),
         )
@@ -201,24 +213,20 @@ class ArtifactSourceGuard:
             if outcome is SourceOutcome.FAILURE:
                 result = advanced._trip(now_ms, advanced.policy.failure_threshold)
             else:
-                result = replace(
-                    advanced,
+                result = advanced._copy(
                     circuit_state=SourceCircuitState.CLOSED,
                     consecutive_failures=0,
                     opened_at_ms=None,
                     generation=_next_generation(advanced.generation),
                     outstanding=(),
                 )
-        elif advanced.circuit_state is SourceCircuitState.CLOSED:
-            if outcome is SourceOutcome.SUCCESS:
-                result = replace(advanced, consecutive_failures=0, outstanding=remaining)
-            else:
-                failures = advanced.consecutive_failures + 1
-                result = (
-                    advanced._trip(now_ms, failures)
-                    if failures >= advanced.policy.failure_threshold
-                    else replace(advanced, consecutive_failures=failures, outstanding=remaining)
-                )
+        elif outcome is SourceOutcome.SUCCESS:
+            result = advanced._copy(consecutive_failures=0, outstanding=remaining)
         else:
-            result = self
+            failures = advanced.consecutive_failures + 1
+            result = (
+                advanced._trip(now_ms, failures)
+                if failures >= advanced.policy.failure_threshold
+                else advanced._copy(consecutive_failures=failures, outstanding=remaining)
+            )
         return result

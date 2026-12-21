@@ -79,6 +79,7 @@ def test_values_and_validation() -> None:
     for values in invalid_permits:
         _no(lambda values=values: cast(Any, g.SourcePermit)(*values))
     state = _g()
+    _no(lambda: replace(state, circuit_state=S.OPEN, opened_at_ms=None))
     assert g.SourceDecision(state, permit=permit).permit is permit
     assert g.SourceDecision(state, denial=R.RATE_LIMITED, retry_after_ms=1)
     assert g.SourceDecision(state, denial=R.PROBE_IN_FLIGHT)
@@ -117,7 +118,8 @@ def test_bucket_circuit_and_record_edges() -> None:
     assert full.permit is not None and full.next_guard.tokens_milli == TOKEN
     other = g.ArtifactSourceGuard.open(_c("other"), "source-1", policy)
     assert other.acquire(0).next_guard.tokens_milli == TOKEN
-    _no(lambda: replace(second.next_guard, now_ms=1).acquire(0))
+    future = second.next_guard.acquire(1)
+    _no(lambda: future.next_guard.acquire(0))
     # fmt: off
     invalid_records = ((object(), OUT.SUCCESS, 0),
         (g.SourcePermit(_c("other"), "source-1", 0, 0), OUT.SUCCESS, 0),
@@ -125,22 +127,13 @@ def test_bucket_circuit_and_record_edges() -> None:
     # fmt: on
     for values in invalid_records:
         _no(lambda values=values: cast(Any, second.next_guard.record)(*values))
-    _no(
-        lambda: replace(state, now_ms=0).record(
-            g.SourcePermit(_c(), "source-2", 0, 0), OUT.SUCCESS, 0
-        )
-    )
-    _no(
-        lambda: replace(state, now_ms=0).record(
-            g.SourcePermit(_c(), "source-1", 0, 2), OUT.SUCCESS, 1
-        )
-    )
-    below = replace(second.next_guard, consecutive_failures=1).record(a, OUT.FAILURE, 0)
-    assert (below.circuit_state, below.generation, below.outstanding) == (S.OPEN, 1, ())
-    assert below.record(b, OUT.SUCCESS, 9) is below
+    _no(lambda: state.record(g.SourcePermit(_c(), "source-2", 0, 0), OUT.SUCCESS, 0))
+    _no(lambda: state.record(g.SourcePermit(_c(), "source-1", 0, 2), OUT.SUCCESS, 1))
+    below = second.next_guard.record(a, OUT.FAILURE, 0)
+    assert (below.circuit_state, below.consecutive_failures) == (S.CLOSED, 1)
     reset = second.next_guard.record(a, OUT.SUCCESS, 0)
     assert (reset.consecutive_failures, reset.outstanding) == (0, (b,))
-    opened = second.next_guard.record(a, OUT.FAILURE, 0).record(b, OUT.FAILURE, 0)
+    opened = below.record(b, OUT.FAILURE, 0)
     assert (opened.circuit_state, opened.generation) == (S.OPEN, 1)
     assert opened.record(a, OUT.FAILURE, 1) is opened
     cool = opened.acquire(5)
@@ -155,5 +148,3 @@ def test_bucket_circuit_and_record_edges() -> None:
     assert again.permit is not None
     closed = again.next_guard.record(again.permit, OUT.SUCCESS, 2 * TOKEN)
     assert closed.circuit_state is S.CLOSED and closed.generation == failed.generation + 2
-    malformed = replace(opened, outstanding=(a,))
-    assert malformed.record(a, OUT.SUCCESS, 0) is malformed
