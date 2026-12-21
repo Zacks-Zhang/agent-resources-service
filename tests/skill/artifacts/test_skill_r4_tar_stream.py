@@ -240,7 +240,7 @@ def damaged_streams(state: dict[str, Any]) -> None:
     damaged = (
         _header("SKILL.md", options={"size": 1}, checksum_delta=1) + b"x",
         _header("SKILL.md", options={"size": 2048}) + b"x" * 600,
-        _tar(_member("SKILL.md", b"x"), tail=b"junk"),
+        _tar(_member("note.txt", b"x"), tail=b"junk"),
         _tar(bytes(padding)),
         _tar(_member("SKILL.md", b"x", mode=0o040755)),
         _tar(_member("directory/", b"x", kind=b"5", mode=0o755)),
@@ -251,7 +251,7 @@ def damaged_streams(state: dict[str, Any]) -> None:
         _tar(_member(b"\xff", b"x")),
         _tar(_member("bad-magic", b"x", magic=b"broken")),
         ZERO_BLOCK + _member("after-zero", b"x") + ZERO_BLOCK * 2,
-        _tar(_member("SKILL.md", b"x"), tail=b"x" * _BLOCK),
+        _tar(_member("note.txt", b"x"), tail=b"x" * _BLOCK),
     )
     state["extensions"] = extensions
     state["damaged"] = damaged
@@ -400,6 +400,8 @@ def content_results(state: dict[str, Any]) -> None:
 
 
 def test_invalid_arguments_and_no_external_io_or_tar_library() -> None:
+    empty = scan_tar_stream(SUBJECT, _CountingStream(_tar()))
+    assert [finding.code for finding in empty.findings] == [scan_codes.CODE_ENTRYPOINT_MISSING]
     stream = _CountingStream(_tar())
     with pytest.raises(ValueError):
         scan_tar_stream("invalid", stream)

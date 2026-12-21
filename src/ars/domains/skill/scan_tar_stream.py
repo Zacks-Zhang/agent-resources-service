@@ -30,6 +30,11 @@ class _Reject(Exception):
         self.path = path
 
 
+class _ContentFailure(Exception):
+    def __init__(self, findings: tuple[ScanFinding, ...]) -> None:
+        self.findings = findings
+
+
 @dataclass(frozen=True, slots=True)
 class _Member:
     kind: str
@@ -165,9 +170,11 @@ def _role(path: str, mode: int) -> SkillFileRole:
 
 
 class _Archive:
-    def __init__(self, limits: ScanLimits) -> None:
+    def __init__(self, subject_digest: str, limits: ScanLimits) -> None:
+        self.subject_digest = subject_digest
         self.limits = limits
-        self.documents: list[ScanDocument] = []
+        self.logical_total = 0
+        self.entrypoint_present = False
         self.seen: dict[str, str] = {}
         self.files: set[str] = set()
         self.parents: set[str] = set()
@@ -194,11 +201,28 @@ class _Archive:
         self.seen[key] = path
         self.parents.update(ancestors)
 
+    def check_logical(self, size: int) -> None:
+        if self.logical_total + size > self.limits.max_total_bytes:
+            raise _Reject(scan_codes.CODE_TOTAL_TOO_LARGE)
+
     def file(self, path: str, content: bytes, mode: int, *, hardlink: bool = False) -> None:
         key, ancestors = self.begin(path)
         digest = "sha256:" + hashlib.sha256(content).hexdigest()
         file = SkillFile(path, digest, len(content), _role(path, mode))
-        self.documents.append(ScanDocument(file, content))
+        result = scan_documents(
+            self.subject_digest,
+            (ScanDocument(file, content),),
+            limits=self.limits,
+        )
+        findings = tuple(
+            finding
+            for finding in result.findings
+            if finding.code != scan_codes.CODE_ENTRYPOINT_MISSING
+        )
+        if findings:
+            raise _ContentFailure(findings)
+        self.logical_total += len(content)
+        self.entrypoint_present = self.entrypoint_present or path == "SKILL.md"
         self.seen[key] = path
         self.files.add(key)
         self.parents.update(ancestors)
@@ -214,12 +238,15 @@ def _consume(archive: _Archive, reader: _Reader, member: _Member) -> None:
         archive.begin(member.path)
         if member.link not in archive.regular:
             raise _Reject(scan_codes.CODE_ARCHIVE_INVALID)
-        archive.file(member.path, archive.regular[member.link], member.mode, hardlink=True)
+        content = archive.regular[member.link]
+        archive.check_logical(len(content))
+        archive.file(member.path, content, member.mode, hardlink=True)
         return
     if member.size > archive.limits.max_file_bytes:
         archive.begin(member.path)
         raise _Reject(scan_codes.CODE_FILE_TOO_LARGE, member.path)
     archive.begin(member.path)
+    archive.check_logical(member.size)
     content = bytearray()
     remaining = member.size
     while remaining:
@@ -233,8 +260,8 @@ def _consume(archive: _Archive, reader: _Reader, member: _Member) -> None:
     archive.file(member.path, bytes(content), member.mode)
 
 
-def _parse_archive(reader: _Reader, limits: ScanLimits) -> tuple[ScanDocument, ...]:
-    archive = _Archive(limits)
+def _parse_archive(reader: _Reader, subject_digest: str, limits: ScanLimits) -> None:
+    archive = _Archive(subject_digest, limits)
     ended = 0
     while ended < _END_BLOCKS:
         block = reader.read_exact(_BLOCK)
@@ -248,7 +275,9 @@ def _parse_archive(reader: _Reader, limits: ScanLimits) -> tuple[ScanDocument, .
     while True:
         block = reader.read_exact(_BLOCK, eof_ok=True)
         if block is None:
-            return tuple(archive.documents)
+            if not archive.entrypoint_present:
+                raise _ContentFailure((ScanFinding(scan_codes.CODE_ENTRYPOINT_MISSING),))
+            return
         if block != _ZERO:
             raise _Reject(scan_codes.CODE_ARCHIVE_INVALID)
 
@@ -265,14 +294,11 @@ def scan_tar_stream(
     if not callable(getattr(stream, "read", None)):
         raise TypeError("stream must provide read")
     try:
-        documents = _parse_archive(_Reader(stream, limits.max_total_bytes), limits)
+        _parse_archive(_Reader(stream, limits.max_total_bytes), subject_digest, limits)
     except _Reject as rejected:
         return ScanResult.failed(
             subject_digest, findings=(ScanFinding(rejected.code, path=rejected.path),)
         )
-    semantic_limits = ScanLimits(
-        max(1, len(documents)),
-        max(1, max((len(document.content) for document in documents), default=0)),
-        max(1, sum(len(document.content) for document in documents)),
-    )
-    return scan_documents(subject_digest, documents, limits=semantic_limits)
+    except _ContentFailure as failed:
+        return ScanResult.failed(subject_digest, findings=failed.findings)
+    return ScanResult.passed(subject_digest)
