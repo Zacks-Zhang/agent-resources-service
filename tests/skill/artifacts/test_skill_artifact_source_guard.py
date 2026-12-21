@@ -75,7 +75,6 @@ def test_values_and_validation() -> None:
         (_c(), "source-1", -1, 0), (_c(), "source-1", True, 0),
         (_c(), "source-1", MAX + 1, 0), (_c(), "source-1", 0, -1),
         (_c(), "source-1", 0, True), (_c(), "source-1", 0, MAX + 1))
-    # fmt: on
     for values in invalid_permits:
         _no(lambda values=values: cast(Any, g.SourcePermit)(*values))
     state = _g()
@@ -83,21 +82,18 @@ def test_values_and_validation() -> None:
     assert g.SourceDecision(state, permit=permit).permit is permit
     assert g.SourceDecision(state, denial=R.RATE_LIMITED, retry_after_ms=1)
     assert g.SourceDecision(state, denial=R.PROBE_IN_FLIGHT)
-    # fmt: off
     invalid_decisions = ({}, {"permit": permit, "denial": R.RATE_LIMITED},
         {"permit": permit, "retry_after_ms": 0}, {"denial": R.CIRCUIT_OPEN, "retry_after_ms": 0})
-    # fmt: on
     for kwargs in invalid_decisions:
         _no(lambda kwargs=kwargs: cast(Any, g.SourceDecision)(state, **kwargs))
-    # fmt: off
     invalid_open = ((object(), "source-1", _p(), 0), (_c(), "bad id", _p(), 0),
         (_c(), "source-1", object(), 0), (_c(), "source-1", _p(), -1),
         (_c(), "source-1", _p(), True), (_c(), "source-1", _p(), MAX + 1))
-    # fmt: on
     for args in invalid_open:
         _no(lambda args=args: cast(Any, g.ArtifactSourceGuard.open)(*args))
 
 
+# fmt: off
 def test_bucket_circuit_and_record_edges() -> None:
     policy = _p(burst=2, failure_threshold=2)
     state = _g(policy=policy)
@@ -120,11 +116,9 @@ def test_bucket_circuit_and_record_edges() -> None:
     assert other.acquire(0).next_guard.tokens_milli == TOKEN
     future = second.next_guard.acquire(1)
     _no(lambda: future.next_guard.acquire(0))
-    # fmt: off
     invalid_records = ((object(), OUT.SUCCESS, 0),
         (g.SourcePermit(_c("other"), "source-1", 0, 0), OUT.SUCCESS, 0),
         (a, OUT.SUCCESS, -1), (a, cast(Any, "success"), 0))
-    # fmt: on
     for values in invalid_records:
         _no(lambda values=values: cast(Any, second.next_guard.record)(*values))
     _no(lambda: state.record(g.SourcePermit(_c(), "source-2", 0, 0), OUT.SUCCESS, 0))

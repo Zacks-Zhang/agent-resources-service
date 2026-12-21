@@ -21,6 +21,7 @@ scenarios("../../../features/skill/event_models.feature")
 DA, DB = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 AT, TRACE = datetime(2026, 12, 22, 3, tzinfo=UTC), "1" * 32
 ET, SC, ST = e.SkillEventType, e.SkillSourceChange, ScanState
+SP, VP, R = e.SkillSourceChangedPayload, e.SkillVersionCreatedPayload, e.SkillArtifactRevokedPayload
 
 
 def _c(caller: str = "caller") -> CallerScope:
@@ -33,14 +34,12 @@ EVENT_ARGS: dict[str, Any] = {"caller": _c(), "aggregate_id": "source-1",
     "event_type": ET.SOURCE_CHANGED,
     "occurred_at": AT, "event_id": "event-1", "trace_id": TRACE, "payload": PAYLOAD}
 ENV: dict[str, Any] = {"event_id": "e", "trace_id": TRACE, "occurred_at": AT}
-# fmt: on
 
 
-def _source(caller: CallerScope | None = None) -> SkillSource:
-    return SkillSource(caller or _c(), "source-1", "git", "namespace-1", revision=2)
+def _source(caller: CallerScope | None = None, revision: int = 2) -> SkillSource:
+    return SkillSource(caller or _c(), "source-1", "git", "namespace-1", revision=revision)
 
 
-# fmt: off
 def _version(caller: CallerScope | None = None) -> SkillVersion:
     file = SkillFile("SKILL.md", DA, 3, SkillFileRole.INSTRUCTIONS)
     manifest, entry = {"name": "demo"}, "SKILL.md"
@@ -50,8 +49,8 @@ def _version(caller: CallerScope | None = None) -> SkillVersion:
         digest, "rev-1", ST.PASSED)
 
 
-def _source_event(caller: CallerScope | None = None) -> e.SkillEvent:
-    return e.SkillEvent.source_changed(caller or _c(), _source(caller), SC.SYNCED,
+def _source_event(caller: CallerScope | None = None, revision: int = 2) -> e.SkillEvent:
+    return e.SkillEvent.source_changed(caller or _c(), _source(caller, revision), SC.SYNCED,
         event_id="event-1", trace_id=TRACE, occurred_at=AT)
 
 
@@ -60,11 +59,11 @@ def _version_event(caller: CallerScope | None = None) -> e.SkillEvent:
         event_id="event-2", trace_id=TRACE, occurred_at=AT)
 
 
-def _revoked(caller: CallerScope | None = None) -> e.SkillEvent:
+def _revoked(caller: CallerScope | None = None, *, reason: str = "compromised",
+        evidence_ref: str = "audit://1") -> e.SkillEvent:
     return e.SkillEvent.artifact_revoked(caller or _c(), "artifact-1", "revocation-1", DB,
-        reason="compromised", evidence_ref="audit://1", event_id="event-3",
+        reason=reason, evidence_ref=evidence_ref, event_id="event-3",
         trace_id=TRACE, occurred_at=AT)
-# fmt: on
 
 
 def _event(**changes: object) -> e.SkillEvent:
@@ -90,19 +89,13 @@ def build(event: e.SkillEvent) -> EventDraft:
 def assert_build(event: e.SkillEvent, draft: EventDraft) -> None:
     assert draft.aggregate == Aggregate("skill", "tenant", "caller", "source-1")
     assert (draft.event_type, draft.schema_version, draft.trace_id) == (
-        "skill.source.changed",
-        "1.0.0",
-        TRACE,
-    )
+        "skill.source.changed", "1.0.0", TRACE)
     assert draft.payload_hash == event.payload_hash == "sha256:" + sha256_digest(draft.payload)
 
 
 def test_payload_and_event_validation() -> None:
     assert [v.value for v in ET] == [
-        "skill.source.changed",
-        "skill.version.created",
-        "skill.artifact.revoked",
-    ]
+        "skill.source.changed", "skill.version.created", "skill.artifact.revoked"]
     assert [v.value for v in SC] == ["created", "updated", "synced", "revoked"]
     source = e.SkillSourceChangedPayload("source-1", 2, False, SC.CREATED)
     version = e.SkillVersionCreatedPayload("skill-1", "version-1", DA, ST.FAILED)
@@ -110,7 +103,6 @@ def test_payload_and_event_validation() -> None:
     for value, field in ((source, "revision"), (version, "scan_state"), (revoked, "reason")):
         with pytest.raises(FrozenInstanceError):
             setattr(value, field, "changed")
-    # fmt: off
     invalid_source = (("bad id", 2, True, SC.CREATED), ("source-1", 0, True, SC.CREATED),
         ("source-1", 2, 1, SC.CREATED), ("source-1", 2, True, "created"))
     invalid_version = (("bad id", "version-1", DA, ST.PASSED),
@@ -124,13 +116,9 @@ def test_payload_and_event_validation() -> None:
         {"occurred_at": AT.replace(tzinfo=None)}, {"event_id": "bad id"},
         {"trace_id": "0" * 32}, {"trace_id": "A" * 32}, {"trace_id": 1},
         {"event_type": ET.VERSION_CREATED})
-    # fmt: on
-    for values in invalid_source:
-        _no(lambda values=values: cast(Any, e.SkillSourceChangedPayload)(*values))
-    for values in invalid_version:
-        _no(lambda values=values: cast(Any, e.SkillVersionCreatedPayload)(*values))
-    for values in invalid_revoked:
-        _no(lambda values=values: cast(Any, e.SkillArtifactRevokedPayload)(*values))
+    for cls, cases in ((SP, invalid_source), (VP, invalid_version), (R, invalid_revoked)):
+        for values in cases:
+            _no(lambda cls=cls, values=values: cast(Any, cls)(*values))
     raw = {"source_id": "source-1", "revision": 2, "enabled": True, "change": "updated"}
     assert _event().payload_hash == "sha256:" + sha256_digest(raw)
     for changes in invalid_event:
@@ -161,3 +149,23 @@ def test_factories_and_cross_caller_boundaries() -> None:
         lambda: e.SkillEvent.version_created(caller, _version(_c("other")), **ENV),
     ):
         _no(maker)
+
+
+def test_invalid_events_fail_at_construction_not_hash_or_draft() -> None:
+    caller = _c()
+    cases = {
+        "revision_payload": lambda: e.SkillEvent(caller, "source-1", ET.SOURCE_CHANGED,
+            AT, "e", TRACE, e.SkillSourceChangedPayload("source-1", 10**400, True, SC.CREATED)),
+        "revision_factory": lambda: _source_event(caller, 9007199254740993),
+        "reason_surrogate": lambda: _revoked(caller, reason="bad\ud800"),
+        "evidence_surrogate": lambda: _revoked(caller, evidence_ref="bad\udfff")}
+    for name, make_event in cases.items():
+        try:
+            event = make_event()
+        except ValueError:
+            continue
+        with pytest.raises(ValueError):
+            _ = event.payload_hash
+        with pytest.raises(ValueError):
+            _ = event.to_kernel_draft(caller)
+        raise AssertionError(f"{name}: constructed; hash/draft failed late")

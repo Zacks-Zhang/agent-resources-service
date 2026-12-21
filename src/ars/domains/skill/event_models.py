@@ -5,7 +5,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import ClassVar
 
-from ars.contracts.canonicalization import sha256_digest
+from ars.contracts.canonicalization import canonical_bytes, sha256_digest
 from ars.kernel.events.models import TRACE_ID, Aggregate, EventDraft
 
 from .artifact_models import SkillSource, SkillVersion
@@ -66,6 +66,7 @@ class SkillSourceChangedPayload:
     def __post_init__(self) -> None:
         ensure_identifier(self.source_id, "source_id")
         ensure_positive(self.revision, "revision")
+        canonical_bytes(self.revision)
         if type(self.enabled) is not bool:
             raise TypeError("enabled must be a boolean")
         if not isinstance(self.change, SkillSourceChange):
@@ -102,17 +103,16 @@ class SkillArtifactRevokedPayload:
         ensure_digest(self.artifact_digest, "artifact_digest")
         ensure_text(self.reason, "reason", limit=1024)
         ensure_text(self.evidence_ref, "evidence_ref", limit=2048)
+        canonical_bytes([self.reason, self.evidence_ref])
 
 
 Payload = SkillSourceChangedPayload | SkillVersionCreatedPayload | SkillArtifactRevokedPayload
 _IDS = {SkillSourceChangedPayload: "source_id", SkillVersionCreatedPayload: "skill_id"}
-# fmt: off
-_PAYLOADS: dict[SkillEventType, type[Payload]] = {
-    SkillEventType.SOURCE_CHANGED: SkillSourceChangedPayload,
-    SkillEventType.VERSION_CREATED: SkillVersionCreatedPayload,
-    SkillEventType.ARTIFACT_REVOKED: SkillArtifactRevokedPayload,
+_PAYLOADS: dict[type[Payload], str] = {
+    SkillSourceChangedPayload: "skill.source.changed",
+    SkillVersionCreatedPayload: "skill.version.created",
+    SkillArtifactRevokedPayload: "skill.artifact.revoked",
 }
-# fmt: on
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,7 +131,7 @@ class SkillEvent:
         ensure_identifier(self.aggregate_id, "aggregate_id")
         if not isinstance(self.event_type, SkillEventType):
             raise TypeError("event_type must be a SkillEventType")
-        if type(self.payload) is not _PAYLOADS[self.event_type]:
+        if _PAYLOADS.get(type(self.payload)) != self.event_type.value:
             raise TypeError("payload must match event_type")
         key = _IDS.get(type(self.payload))
         if key is not None and getattr(self.payload, key) != self.aggregate_id:
