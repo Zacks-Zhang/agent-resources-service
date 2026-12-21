@@ -8,6 +8,11 @@ Feature: Bounded streaming Skill TAR scanning
     When each archive is scanned repeatedly
     Then each scan passes with the same stable result digest
 
+  Scenario: Safe hardlinks share the caller logical byte budget
+    Given an archive whose hardlinks fit physical input but exceed the logical total budget
+    When the logical budget scan reaches an aliasing member
+    Then total_too_large is returned before consuming later members
+
   Scenario: Streaming budgets stop before consuming later members
     Given counting streams that cross each TAR resource budget
     When the bounded TAR scans encounter each budget
@@ -23,7 +28,7 @@ Feature: Bounded streaming Skill TAR scanning
     When each unsafe archive is scanned
     Then zip_slip, duplicate_path, or archive_invalid is returned at the structural boundary
 
-  Scenario: S03 content semantics remain stable
-    Given a TAR archive containing invalid UTF-8, hidden executables, and malicious frontmatter
-    When the archive is scanned in different member orders
-    Then the same ordered findings and digest are returned
+  Scenario: Deterministic S03 failures stop the stream immediately
+    Given a TAR stream whose first member violates S03 content rules and has later members
+    When the archive is scanned repeatedly
+    Then the same ordered content findings and digest are returned after only the first member
