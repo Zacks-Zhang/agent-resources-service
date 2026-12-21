@@ -17,7 +17,10 @@ MAX_FRONTMATTER_FIELDS = 64
 MAX_FRONTMATTER_VALUE_CHARS = 1024
 _ACTIVE_YAML = frozenset("&*!|>#@%`,]}")
 _YAML_KEY_FORBIDDEN = frozenset(":\"'#[]{}&*!|>%@`,")
-_IMPLICIT = "|~|null|true|false|yes|no|on|off|.nan|.inf|+.nan|-.nan|+.inf|-.inf|"
+_IMPLICIT = frozenset(
+    ("~", "null", "true", "false", "yes", "no", "on", "off", ".nan", ".inf")
+    + ("+.nan", "-.nan", "+.inf", "-.inf")
+)
 _AMBIGUOUS = re.compile(
     r"[-+]?(?:\d[\d_]*(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
     r"|\d{4}-\d{2}-\d{2}(?:[Tt ].*)?"
@@ -150,7 +153,7 @@ def _plain(raw: str) -> str:
 
 
 def _ambiguous(raw: str) -> bool:
-    return f"|{raw.lower()}|" in _IMPLICIT or _AMBIGUOUS.fullmatch(raw) is not None
+    return raw.lower() in _IMPLICIT or _AMBIGUOUS.fullmatch(raw) is not None
 
 
 def _scalar(raw: str) -> str:

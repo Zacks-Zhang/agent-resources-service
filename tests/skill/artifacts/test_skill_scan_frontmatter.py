@@ -161,10 +161,22 @@ def test_frontmatter_enforces_budgets_and_safe_plain_forms() -> None:
     assert len(source.encode()) <= fm.MAX_FRONTMATTER_BYTES < error.details["actual"]
     body = "x" * (fm.MAX_FRONTMATTER_BYTES * 2)
     assert fm.normalize_frontmatter(f"---\nname: demo\n---\n{body}").body == body
-    for accepted in ("-foo", "?foo", "https://example.test/a", "Bash(git:*)"):
+    for accepted in (
+        "-foo",
+        "?foo",
+        "https://example.test/a",
+        "Bash(git:*)",
+    ):
         document = fm.normalize_frontmatter(f"---\nvalue: {accepted}\n---\n")
         assert document.fields["value"] == accepted
         assert fm.normalize_frontmatter(document.render()) == document
+
+
+@pytest.mark.parametrize("value", ("yes|no", "true|false", "no|on"))
+def test_plain_scalar_does_not_treat_substrings_as_implicit_types(value: str) -> None:
+    document = fm.normalize_frontmatter(f"---\nvalue: {value}\n---\n")
+    assert document.fields["value"] == value
+    assert fm.normalize_frontmatter(document.render()) == document
 
 
 @pytest.mark.parametrize("value", ("%foo", "-", "?"))
