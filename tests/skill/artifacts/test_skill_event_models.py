@@ -135,6 +135,8 @@ def test_payload_and_event_validation() -> None:
     assert _event().payload_hash == "sha256:" + sha256_digest(raw)
     for changes in invalid_event:
         _no(lambda changes=changes: _event(**changes))
+    _no(lambda: _event(aggregate_id="source-other"))
+    _no(lambda: e.SkillEvent(_c(), "skill-other", ET.VERSION_CREATED, AT, "e", TRACE, version))
     _no(lambda: ET("skill.unknown"))
     _no(lambda: _event().to_kernel_draft(cast(Any, "caller")))
 

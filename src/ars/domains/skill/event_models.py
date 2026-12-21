@@ -105,6 +105,7 @@ class SkillArtifactRevokedPayload:
 
 
 Payload = SkillSourceChangedPayload | SkillVersionCreatedPayload | SkillArtifactRevokedPayload
+_IDS = {SkillSourceChangedPayload: "source_id", SkillVersionCreatedPayload: "skill_id"}
 # fmt: off
 _PAYLOADS: dict[SkillEventType, type[Payload]] = {
     SkillEventType.SOURCE_CHANGED: SkillSourceChangedPayload,
@@ -132,6 +133,9 @@ class SkillEvent:
             raise TypeError("event_type must be a SkillEventType")
         if type(self.payload) is not _PAYLOADS[self.event_type]:
             raise TypeError("payload must match event_type")
+        key = _IDS.get(type(self.payload))
+        if key is not None and getattr(self.payload, key) != self.aggregate_id:
+            raise ValueError("payload identifier must match aggregate_id")
         ensure_aware(self.occurred_at, "occurred_at")
         ensure_identifier(self.event_id, "event_id")
         _trace_id(self.trace_id)
