@@ -4,6 +4,7 @@
 
 ### 变更
 
+- AI PR Review 显式启用 PR-Agent v0.50.0 原生、有界的 length 同模型重试：`config.retry_same_model_on_length=true` 让空 content 且 `finish_reason=length` 的响应获得初始 1 次加至多 1 次同模型重试，`config.num_retries=4` 将 provider 拒绝请求限制为初始 1 次加至多 4 次重试；timeout 仍不启用同模型重试，fallback 保持为空，重试耗尽后仍可 fail closed，且不触发 GitHub 自动 rerun 或改变模型、输出 cap、reasoning、审批、finding 与 verdict 语义。移除 `retry_same_model_on_length` 可恢复原行为；`num_retries` 显式固定原镜像默认值以防漂移。
 - AI PR Review 启用受控 OpenAI force-streaming：设置 `litellm.custom_llm_provider=openai` 与 `litellm.force_streaming_custom_llm_provider=openai`，并以现有 `OPENAI__API_BASE` 运行时值经 `toJSON` 构造单元素 `litellm.force_streaming_api_base_substrings` 列表；命中请求发送 `stream=true` 与 `stream_options.include_usage=true`，不改变模型、64000 输出 cap、fallback、审批或 finding/verdict 语义。空 content 与 `finish_reason=length` 仍 fail closed；配置由固定镜像本地 mock 验证，移除三项配置可回退，换模型或端点须重验。真实 provider 由合并后下一次真实 AI Review 验证，失败即停。
 - AI PR Review 的默认超时预算提高：`review` job 由 60 分钟提高到 90 分钟，单次模型请求由 1800 秒提高到 3600 秒；保留 `AI_REVIEW_TIMEOUT_MINUTES` 与 `AI_REVIEW_MODEL_TIMEOUT_SECONDS` 覆盖，其他模型、fallback、触发、权限、审批与 finding/verdict 语义不变。
 - AI PR Review 增加受控输出 token 预算：`config.max_output_tokens` 默认 64000，可由仓库变量 `AI_REVIEW_MAX_OUTPUT_TOKENS` 覆盖，用于修复 reasoning 与可见回答共用输出预算时 provider 返回空 content、`finish_reason=length` 的截断根因；当前 `gpt-6-astra` 支持 1..128000 output tokens（含 reasoning），文档同步配置范围、输入预算区分、timeout 边界与换模型复核要求。
