@@ -6,9 +6,9 @@ import re
 import secrets
 import threading
 import weakref
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Any, NoReturn, cast
+from typing import NoReturn, cast
 
 from ars.contracts.canonicalization import canonical_bytes
 
@@ -74,11 +74,11 @@ class VerificationProof:
 
     @property
     def target(self) -> EvidenceVerificationTarget:
-        return cast(EvidenceVerificationTarget, self._target)
+        return _snapshot_target(self._target)
 
     @property
     def evidence(self) -> PublishEvidence:
-        return cast(PublishEvidence, self._evidence)
+        return _snapshot_publish_evidence(self._evidence)
 
     @property
     def issued_at(self) -> datetime:
@@ -115,36 +115,18 @@ class VerificationProof:
 
 def _new_proof(state: _ProofState) -> VerificationProof:
     proof = object.__new__(VerificationProof)
-    object.__setattr__(proof, "_proof_id", state.proof_id)
-    object.__setattr__(proof, "_target", state.target)
-    object.__setattr__(proof, "_evidence", state.evidence)
-    object.__setattr__(proof, "_issued_at", state.issued_at)
-    object.__setattr__(proof, "_signature", state.signature)
+    for name in VerificationProof.__slots__:
+        object.__setattr__(proof, name, getattr(state, name[1:]))
     return proof
 
 
-def _sign(
-    secret: bytes,
-    proof_id: str,
-    target: EvidenceVerificationTarget,
-    evidence: PublishEvidence,
-    issued_at: datetime,
-) -> str:
-    issued = issued_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
+def _sign(secret: bytes, state: _ProofState) -> str:
+    issued = state.issued_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
     claims = {
         "proof_version": 1,
-        "proof_id": proof_id,
-        "target": {
-            "scope": {
-                "tenant_id": target.scope.tenant_id,
-                "caller_id": target.scope.caller_id,
-            },
-            "skill_id": target.skill_id,
-            "version_id": target.version_id,
-            "content_digest": target.content_digest,
-            "lock_reference": target.lock_reference,
-        },
-        "evidence": evidence.to_mapping(),
+        "proof_id": state.proof_id,
+        "target": asdict(state.target),
+        "evidence": state.evidence.to_mapping(),
         "issued_at": issued,
     }
     message = _DOMAIN + canonical_bytes(claims)
@@ -170,9 +152,15 @@ def _read_state(proof: VerificationProof) -> _ProofState:
 _CapabilityRecord = tuple[VerificationProof, _ProofState]
 
 
-_CAPABILITIES: Any = weakref.WeakKeyDictionary()
-_CONSUMED: Any = weakref.WeakSet()
-_CAPABILITY_LOCK = threading.Lock()
+_CAPABILITIES: dict[int, _CapabilityRecord] = {}
+_CONSUMED: set[int] = set()
+_CAPABILITY_LOCK = threading.RLock()
+
+
+def _forget(key: int) -> None:
+    with _CAPABILITY_LOCK:
+        _CAPABILITIES.pop(key, None)
+        _CONSUMED.discard(key)
 
 
 class VerifiedEvidence:
@@ -187,32 +175,23 @@ class VerifiedEvidence:
     def __delattr__(self, name: str) -> NoReturn:
         raise AttributeError("VerifiedEvidence is immutable")
 
-    def _record(self) -> _CapabilityRecord:
-        with _CAPABILITY_LOCK:
-            return cast(_CapabilityRecord, _CAPABILITIES.get(self))
-
-    @property
-    def proof_id(self) -> str:
-        return self._record()[1].proof_id
-
-    @property
-    def target(self) -> EvidenceVerificationTarget:
-        return _snapshot_target(self._record()[1].target)
-
     def consume(
         self,
         *,
         proof: VerificationProof,
         target: EvidenceVerificationTarget,
     ) -> PublishEvidence:
+        if type(self) is not VerifiedEvidence:
+            _reject()
         if type(proof) is not VerificationProof:
             raise TypeError("proof must be a VerificationProof")
         if type(target) is not EvidenceVerificationTarget:
             raise TypeError("target must be an EvidenceVerificationTarget")
         requested = _snapshot_target(target)
         with _CAPABILITY_LOCK:
-            record = _CAPABILITIES.get(self)
-            if record is None or self in _CONSUMED:
+            key = id(self)
+            record = _CAPABILITIES.get(key)
+            if record is None or key in _CONSUMED:
                 _reject()
             if proof is not record[0]:
                 _reject()
@@ -220,14 +199,16 @@ class VerifiedEvidence:
             if current != record[1] or requested != record[1].target:
                 _reject()
             evidence = _snapshot_publish_evidence(record[1].evidence)
-            _CONSUMED.add(self)
+            _CONSUMED.add(key)
         return evidence
 
 
 def _issue_capability(proof: VerificationProof, state: _ProofState) -> VerifiedEvidence:
     capability = object.__new__(VerifiedEvidence)
+    key = id(capability)
     with _CAPABILITY_LOCK:
-        _CAPABILITIES[capability] = (proof, state)
+        weakref.finalize(capability, _forget, key)
+        _CAPABILITIES[key] = (proof, state)
     return capability
 
 
@@ -252,7 +233,8 @@ class VerificationAuthority:
             target=target, references=references
         )
         proof_id = "proof-" + secrets.token_hex(16)
-        signature = _sign(self._secret, proof_id, target, evidence, issued_at)
+        unsigned = _ProofState(proof_id, target, evidence, issued_at, "")
+        signature = _sign(self._secret, unsigned)
         return _new_proof(_ProofState(proof_id, target, evidence, issued_at, signature))
 
     def verify(
@@ -269,13 +251,7 @@ class VerificationAuthority:
         state = _read_state(proof)
         if state.target != requested:
             _reject()
-        expected = _sign(
-            self._secret,
-            state.proof_id,
-            state.target,
-            state.evidence,
-            state.issued_at,
-        )
+        expected = _sign(self._secret, state)
         if not hmac.compare_digest(expected, state.signature):
             _reject()
         return _issue_capability(proof, state)

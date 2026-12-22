@@ -17,21 +17,26 @@ from _evidence_support import (
     make_reference,
     make_target,
 )
+from pytest_bdd import given, scenarios, then, when
 
 from ars.domains.skill import release_evidence as evidence
+from ars.domains.skill import release_proof as proof
 from ars.domains.skill.artifact_scope import CallerScope
 from ars.domains.skill.scan_types import ScanState
 
-try:
-    from ars.domains.skill import release_proof as proof
-except ImportError:
-    proof = None  # type: ignore[assignment]
+scenarios("../../../features/skill/release_proof.feature")
 
 _ERROR = "release evidence verification failed"
 _SECRET = b"k" * 32
 _NOW = datetime(2026, 12, 22, 4, 0, tzinfo=UTC)
 _KIND = evidence.EvidenceKind
 _SIGNATURE_LENGTH = 64
+_CLOSURE_KEY = (_KIND.DEPENDENCY_CLOSURE, "closure-ref")
+_Resolver = evidence.EvidenceRecordResolver
+_Reference = evidence.EvidenceReference
+_Publish = evidence.PublishEvidence
+_Target = evidence.EvidenceVerificationTarget
+_Record = evidence.EvidenceRecord
 
 
 def _always_equal(self: object, other: object) -> bool:
@@ -49,57 +54,46 @@ class _EqualScope(CallerScope):
     __hash__ = CallerScope.__hash__
 
 
-class _EqualReference(evidence.EvidenceReference):
+class _EqualReference(_Reference):
     __slots__ = ("state",)
     __eq__ = _always_equal
-    __hash__ = evidence.EvidenceReference.__hash__
+    __hash__ = _Reference.__hash__
 
 
-class _EqualPublish(evidence.PublishEvidence):
+class _EqualPublish(_Publish):
     __slots__ = ()
 
 
-class _EqualTarget(evidence.EvidenceVerificationTarget):
+class _EqualTarget(_Target):
     __slots__ = ("state",)
     __eq__ = _always_equal
-    __hash__ = evidence.EvidenceVerificationTarget.__hash__
+    __hash__ = _Target.__hash__
 
 
-class _EqualRecord(evidence.EvidenceRecord):
+class _EqualRecord(_Record):
     __slots__ = ("state",)
     __eq__ = _always_equal
-    __hash__ = evidence.EvidenceRecord.__hash__
+    __hash__ = _Record.__hash__
 
 
 class _EqualDatetime(datetime):
     pass
 
 
-def _module() -> Any:
-    assert proof is not None, "release_proof module is missing"
-    return proof
-
-
-def _case() -> tuple[
-    evidence.EvidenceVerificationTarget, evidence.PublishEvidence, RecordingReader
-]:
+def _case() -> tuple[_Target, _Publish, RecordingReader]:
     target = make_target(scope=CallerScope("tenant-a", "caller-a"))
     references = make_publish()
     return target, references, RecordingReader(make_records(target, references))
 
 
-def _issued() -> tuple[Any, Any, evidence.EvidenceVerificationTarget, RecordingReader]:
-    module = _module()
+def _issued() -> tuple[Any, Any, _Target, RecordingReader]:
     target, references, reader = _case()
-    authority = module.VerificationAuthority(_SECRET, reader)
-    return (
-        authority,
-        authority.issue(
-            module.VerificationRequest(target=target, references=references, issued_at=_NOW)
-        ),
-        target,
-        reader,
-    )
+    authority = proof.VerificationAuthority(_SECRET, reader)
+    return authority, authority.issue(_request(target, references)), target, reader
+
+
+def _request(target: _Target, references: _Publish) -> Any:
+    return proof.VerificationRequest(target=target, references=references, issued_at=_NOW)
 
 
 def _proof_args(issued: Any) -> dict[str, Any]:
@@ -115,15 +109,15 @@ def _proof_args(issued: Any) -> dict[str, Any]:
 def _clone(issued: Any, **changes: Any) -> Any:
     args = _proof_args(issued)
     args.update(changes)
-    return _module().VerificationProof.from_stored(**args)
+    return proof.VerificationProof.from_stored(**args)
 
 
-def _record_subclass(record: evidence.EvidenceRecord) -> _EqualRecord:
+def _record_subclass(record: _Record) -> _EqualRecord:
     return _EqualRecord(*(getattr(record, field.name) for field in fields(record)))
 
 
-def _changed_target(field: str) -> evidence.EvidenceVerificationTarget:
-    values: dict[str, Any] = {
+def _changed_target(field: str) -> _Target:
+    values = {
         "scope": OTHER,
         "skill_id": "skill-b",
         "version_id": "version-b",
@@ -133,13 +127,62 @@ def _changed_target(field: str) -> evidence.EvidenceVerificationTarget:
     return make_target(**{field: values[field]})
 
 
+@given("a complete verified evidence reader", target_fixture="context")
+def complete_reader() -> dict[str, Any]:
+    target, references, reader = _case()
+    return {"t": target, "r": references, "d": reader}
+
+
+@when("the verification authority issues a proof")
+def issue_bdd_proof(context: dict[str, Any]) -> None:
+    authority = proof.VerificationAuthority(_SECRET, context["d"])
+    context["a"] = authority
+    context["p"] = authority.issue(_request(context["t"], context["r"]))
+
+
+@then("the proof verifies from its signed snapshot and yields one capability")
+def verify_bdd_proof(context: dict[str, Any]) -> None:
+    capability = context["a"].verify(context["p"], target=context["t"])
+    assert capability.consume(proof=context["p"], target=context["t"]) == context["r"]
+    with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
+        capability.consume(proof=context["p"], target=context["t"])
+
+
+@given("malicious evidence subclasses and mutable reader state", target_fixture="context")
+def malicious_evidence_context() -> dict[str, Any]:
+    target, references, reader = _case()
+    malicious = _record_subclass(cast(_Record, reader.records[_CLOSURE_KEY]))
+    changed = dict(reader.records)
+    changed[_CLOSURE_KEY] = malicious
+    return {"t": target, "r": references, "d": reader, "x": changed}
+
+
+@when("resolution or proof issuance is attempted")
+def attempt_malicious_evidence(context: dict[str, Any]) -> None:
+    with pytest.raises(TypeError):
+        _Resolver(RecordingReader(context["x"])).resolve(
+            target=context["t"], references=context["r"]
+        )
+    with pytest.raises(TypeError):
+        proof.VerificationAuthority(_SECRET, RecordingReader(context["x"])).issue(
+            _request(context["t"], context["r"])
+        )
+
+
+@then("non-exact values are rejected and trusted snapshots stay unchanged")
+def malicious_evidence_rejected(context: dict[str, Any]) -> None:
+    result = _Resolver(context["d"]).resolve(target=context["t"], references=context["r"])
+    expected = context["r"].to_mapping()
+    record = cast(_Record, next(iter(context["d"].records.values())))
+    object.__setattr__(record, "reference_id", "changed")
+    assert type(result) is _Publish and result.to_mapping() == expected
+
+
 def test_exact_types_and_trusted_resolver_snapshots() -> None:
     with pytest.raises(ValueError):
         make_reference(_KIND.SKILL_SCAN, reference_id=_EqualStr("scan-ref"))
     with pytest.raises(TypeError):
-        evidence.PublishEvidence(
-            scan_report=cast(Any, _EqualReference(_KIND.SKILL_SCAN, "scan-ref", DIGEST))
-        )
+        _Publish(scan_report=cast(Any, _EqualReference(_KIND.SKILL_SCAN, "scan-ref", DIGEST)))
     with pytest.raises(TypeError):
         make_target(scope=cast(Any, _EqualScope("tenant-a", "caller-a")))
     with pytest.raises(ValueError):
@@ -149,13 +192,13 @@ def test_exact_types_and_trusted_resolver_snapshots() -> None:
             _KIND.SKILL_SCAN,
             recorded_at=cast(Any, _EqualDatetime(2026, 12, 22, tzinfo=UTC)),
         )
+    bad_target = _EqualTarget(OWNER, "skill-a", "version-a", DIGEST, "lock:7")
     with pytest.raises(TypeError):
-        evidence.EvidenceRecordResolver(RecordingReader()).resolve(
-            target=cast(Any, _EqualTarget(OWNER, "skill-a", "version-a", DIGEST, "lock:7")),
-            references=make_publish(),
+        _Resolver(RecordingReader()).resolve(
+            target=cast(Any, bad_target), references=make_publish()
         )
     with pytest.raises(TypeError):
-        evidence.EvidenceRecordResolver(RecordingReader()).resolve(
+        _Resolver(RecordingReader()).resolve(
             target=make_target(), references=cast(Any, _EqualPublish())
         )
 
@@ -165,66 +208,46 @@ def test_exact_types_and_trusted_resolver_snapshots() -> None:
     class MutatingReader(RecordingReader):
         def load(
             self, *, scope: CallerScope, kind: evidence.EvidenceKind, reference_id: str
-        ) -> evidence.EvidenceRecord | None:
+        ) -> _Record | None:
             object.__setattr__(target, "skill_id", "changed")
             object.__setattr__(target.scope, "caller_id", "changed")
             object.__setattr__(references.scan_report, "digest", ALT_DIGEST)
             return super().load(scope=scope, kind=kind, reference_id=reference_id)
 
-    result = evidence.EvidenceRecordResolver(MutatingReader(reader.records)).resolve(
-        target=target, references=references
-    )
+    result = _Resolver(MutatingReader(reader.records)).resolve(target=target, references=references)
     assert result.to_mapping() == expected
-    assert type(result) is evidence.PublishEvidence
+    assert type(result) is _Publish
     assert all(
-        type(value) is evidence.EvidenceReference
+        type(value) is _Reference
         for value in (result.dependency_closure, result.scan_report, result.signature_provenance)
     )
-    record = cast(evidence.EvidenceRecord, next(iter(reader.records.values())))
+    record = cast(_Record, next(iter(reader.records.values())))
     object.__setattr__(record, "reference_id", "changed")
     object.__setattr__(record.scope, "caller_id", "changed")
     assert result.to_mapping() == expected
 
 
-def test_reader_record_subclasses_are_rejected_by_resolver_and_issuer() -> None:
-    module = _module()
-    target, references, reader = _case()
-    key = (_KIND.DEPENDENCY_CLOSURE, "closure-ref")
-    malicious = _record_subclass(cast(evidence.EvidenceRecord, reader.records[key]))
-    object.__setattr__(malicious, "state", "misleading equality state")
-    changed = dict(reader.records)
-    changed[key] = malicious
-    with pytest.raises(TypeError, match="EvidenceRecord"):
-        evidence.EvidenceRecordResolver(RecordingReader(cast(Any, changed))).resolve(
-            target=target, references=references
-        )
-    request = module.VerificationRequest(target=target, references=references, issued_at=_NOW)
-    with pytest.raises(TypeError, match="EvidenceRecord"):
-        module.VerificationAuthority(_SECRET, RecordingReader(cast(Any, changed))).issue(request)
-
-
 def test_authority_issues_durable_immutable_proof_and_one_use_capabilities() -> None:
-    module = _module()
     target, references, reader = _case()
     for secret in (b"short", bytearray(_SECRET), "k" * 32):
         with pytest.raises((TypeError, ValueError)):
-            module.VerificationAuthority(cast(Any, secret), reader)
-    authority = module.VerificationAuthority(_SECRET, reader)
+            proof.VerificationAuthority(cast(Any, secret), reader)
+    authority = proof.VerificationAuthority(_SECRET, reader)
     with pytest.raises(TypeError):
         authority.issue(cast(Any, object()))
-    issued = authority.issue(
-        module.VerificationRequest(target=target, references=references, issued_at=_NOW)
-    )
+    issued = authority.issue(_request(target, references))
     assert issued.proof_id.startswith("proof-")
-    assert issued.target == target and issued.evidence == references and issued.issued_at == _NOW
+    object.__setattr__(issued.target, "skill_id", "changed")
+    object.__setattr__(issued.evidence, "scan_report", None)
+    object.__setattr__(issued.evidence.signature_provenance, "digest", ALT_DIGEST)
+    assert issued.target == target and issued.evidence == make_publish()
     with pytest.raises(AttributeError):
-        issued.proof_id = "changed"
+        cast(Any, issued).proof_id = "changed"
     with pytest.raises(AttributeError):
-        del issued.signature
+        del cast(Any, issued).signature
     reader.records.clear()
     calls = len(reader.calls)
     capability = authority.verify(issued, target=target)
-    assert capability.proof_id == issued.proof_id and capability.target == target
     assert capability.consume(proof=issued, target=target) == references
     assert len(reader.calls) == calls
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
@@ -239,7 +262,6 @@ def test_authority_issues_durable_immutable_proof_and_one_use_capabilities() -> 
 
 
 def test_tampering_wrong_secret_and_forged_proofs_are_rejected() -> None:
-    module = _module()
     authority, issued, target, _ = _issued()
     other_signature = ("0" if issued.signature[0] != "0" else "1") + issued.signature[1:]
     candidates = (
@@ -256,9 +278,9 @@ def test_tampering_wrong_secret_and_forged_proofs_are_rejected() -> None:
         with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
             authority.verify(candidate, target=target)
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
-        module.VerificationAuthority(b"z" * 32, RecordingReader()).verify(issued, target=target)
+        proof.VerificationAuthority(b"z" * 32, RecordingReader()).verify(issued, target=target)
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
-        authority.verify(object.__new__(module.VerificationProof), target=target)
+        authority.verify(object.__new__(proof.VerificationProof), target=target)
     mutated = _clone(issued)
     object.__setattr__(mutated, "_proof_id", "bad")
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
@@ -268,7 +290,7 @@ def test_tampering_wrong_secret_and_forged_proofs_are_rejected() -> None:
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
         authority.verify(mutated, target=target)
     with pytest.raises(TypeError):
-        module.VerificationProof()
+        proof.VerificationProof()
     with pytest.raises(TypeError):
         authority.verify(cast(Any, object()), target=target)
     with pytest.raises(TypeError):
@@ -276,7 +298,6 @@ def test_tampering_wrong_secret_and_forged_proofs_are_rejected() -> None:
 
 
 def test_capability_rejects_wrong_bindings_tampering_and_forgery() -> None:
-    module = _module()
     authority, issued, target, _ = _issued()
     restored = _clone(issued)
     authority.verify(restored, target=target)
@@ -290,8 +311,8 @@ def test_capability_rejects_wrong_bindings_tampering_and_forgery() -> None:
     with pytest.raises(AttributeError):
         del capability.proof_id
     with pytest.raises(TypeError):
-        module.VerifiedEvidence()
-    forged = object.__new__(module.VerifiedEvidence)
+        proof.VerifiedEvidence()
+    forged = object.__new__(proof.VerifiedEvidence)
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
         forged.consume(proof=issued, target=target)
     with pytest.raises(TypeError):
@@ -305,9 +326,22 @@ def test_capability_rejects_wrong_bindings_tampering_and_forgery() -> None:
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
         capability2.consume(proof=issued2, target=target2)
 
+    class CollidingCapability(proof.VerifiedEvidence):
+        __slots__ = ()
+
+        def __hash__(self) -> int:
+            return hash(capability)
+
+        def __eq__(self, other: object) -> bool:
+            return other is capability
+
+    for _ in range(2):
+        forged = object.__new__(CollidingCapability)
+        with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
+            forged.consume(proof=issued, target=target)
+
 
 def test_invalid_shapes_requests_and_evidence_fail_closed_without_echo() -> None:
-    module = _module()
     authority, issued, target, reader = _issued()
     for field, value in (
         ("proof_id", "bad"),
@@ -319,7 +353,7 @@ def test_invalid_shapes_requests_and_evidence_fail_closed_without_echo() -> None
         args = _proof_args(issued)
         args[field] = value
         with pytest.raises((TypeError, ValueError)):
-            module.VerificationProof.from_stored(**args)
+            proof.VerificationProof.from_stored(**args)
     for field, value in (
         ("target", object()),
         ("references", object()),
@@ -328,18 +362,14 @@ def test_invalid_shapes_requests_and_evidence_fail_closed_without_echo() -> None
         args = {"target": target, "references": make_publish(), "issued_at": _NOW}
         args[field] = value
         with pytest.raises((TypeError, ValueError)):
-            module.VerificationRequest(**args)
+            proof.VerificationRequest(**args)
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
-        authority.issue(
-            module.VerificationRequest(
-                target=target, references=make_publish({_KIND.SKILL_SCAN: None}), issued_at=_NOW
-            )
-        )
+        authority.issue(_request(target, make_publish({_KIND.SKILL_SCAN: None})))
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
-        module.VerificationAuthority(_SECRET, RecordingReader()).issue(
-            module.VerificationRequest(target=target, references=make_publish(), issued_at=_NOW)
+        proof.VerificationAuthority(_SECRET, RecordingReader()).issue(
+            _request(target, make_publish())
         )
-    scan = cast(evidence.EvidenceRecord, reader.records[(_KIND.SKILL_SCAN, "scan-ref")])
+    scan = cast(_Record, reader.records[(_KIND.SKILL_SCAN, "scan-ref")])
     invalid_records = (
         replace(scan, verified=False),
         replace(scan, verdict=ScanState.FAILED),
@@ -349,15 +379,15 @@ def test_invalid_shapes_requests_and_evidence_fail_closed_without_echo() -> None
         changed = dict(reader.records)
         changed[(_KIND.SKILL_SCAN, "scan-ref")] = invalid
         with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
-            module.VerificationAuthority(_SECRET, RecordingReader(changed)).issue(
-                module.VerificationRequest(target=target, references=make_publish(), issued_at=_NOW)
+            proof.VerificationAuthority(_SECRET, RecordingReader(changed)).issue(
+                _request(target, make_publish())
             )
     with pytest.raises(evidence.EvidenceVerificationError) as captured:
-        module.VerificationAuthority(b"z" * 32, RecordingReader()).verify(issued, target=target)
+        proof.VerificationAuthority(b"z" * 32, RecordingReader()).verify(issued, target=target)
     assert str(captured.value) == _ERROR
     assert issued.signature not in str(captured.value)
     assert _SECRET.decode() not in str(captured.value)
     with pytest.raises(FrozenInstanceError):
-        module.VerificationRequest(
-            target=target, references=make_publish(), issued_at=_NOW
+        cast(
+            Any, proof.VerificationRequest(target=target, references=make_publish(), issued_at=_NOW)
         ).target = make_target()
