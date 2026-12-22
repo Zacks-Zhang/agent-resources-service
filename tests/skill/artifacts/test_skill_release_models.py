@@ -8,6 +8,7 @@ from _evidence_support import (
     RecordingReader,
     make_publish,
     make_records,
+    make_reference,
     make_target,
 )
 from pytest_bdd import given, scenarios, then, when
@@ -315,7 +316,7 @@ def test_identity_validation_wrong_types_and_returned_snapshots() -> None:
 
 def test_forged_exact_tokens_class_swap_and_restored_proof_boundaries() -> None:
     target = make_target()
-    authority, durable, capability, scanning, verified, _ = _verified(target)
+    authority, durable, capability, scanning, verified, references = _verified(target)
     actions = (
         lambda: object.__new__(release.ResolvingRelease).begin_scanning(),
         lambda: object.__new__(release.ScanningRelease).verify(
@@ -329,9 +330,6 @@ def test_forged_exact_tokens_class_swap_and_restored_proof_boundaries() -> None:
         with pytest.raises(release.ReleaseStateError, match=_ERROR):
             action()
 
-    object.__setattr__(verified, "__class__", release.PublishedRelease)
-    with pytest.raises(release.ReleaseStateError, match=_ERROR):
-        _ = verified.status
     with pytest.raises(release.ReleaseStateError, match=_ERROR):
         release.ResolvingRelease.begin_scanning(cast(Any, _scanning(target)))
 
@@ -350,10 +348,27 @@ def test_forged_exact_tokens_class_swap_and_restored_proof_boundaries() -> None:
         is release.ReleaseState.VERIFIED
     )
 
-    tampered_authority, tampered_proof, _, _, tampered_verified, _ = _verified(target)
-    object.__setattr__(tampered_proof, "_signature", "0" * 64)
-    with pytest.raises(evidence.EvidenceVerificationError):
-        tampered_verified.publish(authority=tampered_authority)
+    second_references = make_publish(
+        {
+            evidence.EvidenceKind.SKILL_SCAN: make_reference(
+                evidence.EvidenceKind.SKILL_SCAN, digest=ALT_DIGEST
+            )
+        }
+    )
+    second_authority = _Authority(_SECRET, RecordingReader(make_records(target, second_references)))
+    second_proof = second_authority.issue(
+        proof.VerificationRequest(target=target, references=second_references, issued_at=_NOW)
+    )
+    original_proof_id = durable.proof_id
+    for name in ("_proof_id", "_target", "_evidence", "_issued_at", "_signature"):
+        object.__setattr__(durable, name, getattr(second_proof, name))
+    published = verified.publish(authority=authority)
+    assert published.proof_id == original_proof_id
+    assert published.evidence.to_mapping() == references.to_mapping()
+
+    object.__setattr__(verified, "__class__", release.PublishedRelease)
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        _ = verified.status
 
 
 def test_deprecation_snapshot_and_rollback_fresh_capability() -> None:

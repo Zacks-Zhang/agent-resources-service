@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import weakref
 from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import StrEnum
 from typing import NoReturn, cast
 
@@ -86,11 +87,29 @@ def _snapshot_evidence(value: PublishEvidence) -> PublishEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class _ProofSnapshot:
+    proof_id: str
+    target: EvidenceVerificationTarget
+    evidence: PublishEvidence
+    issued_at: datetime
+    signature: str
+
+    def restore(self) -> VerificationProof:
+        return VerificationProof.from_stored(
+            proof_id=self.proof_id,
+            target=self.target,
+            evidence=_snapshot_evidence(self.evidence),
+            issued_at=self.issued_at,
+            signature=self.signature,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class _ReleaseRecord:
     stage_type: type[_Stage]
     status: ReleaseState
     identity: ReleaseIdentity
-    proof: VerificationProof | None = None
+    proof: _ProofSnapshot | None = None
     evidence: PublishEvidence | None = None
     proof_id: str | None = None
 
@@ -209,15 +228,22 @@ class ScanningRelease(_Stage, internal=True):
             raise TypeError("proof must be a VerificationProof")
         if type(capability) is not VerifiedEvidence:
             raise TypeError("capability must be a VerifiedEvidence")
+        proof_snapshot = _ProofSnapshot(
+            proof.proof_id,
+            proof.target,
+            _snapshot_evidence(proof.evidence),
+            proof.issued_at,
+            proof.signature,
+        )
         target = record.identity.target
         evidence = _snapshot_evidence(capability.consume(proof=proof, target=target))
         verified = _ReleaseRecord(
             VerifiedRelease,
             ReleaseState.VERIFIED,
             _snapshot_identity(record.identity),
-            proof,
+            proof_snapshot,
             evidence,
-            proof.proof_id,
+            proof_snapshot.proof_id,
         )
         return _register(VerifiedRelease, verified)
 
@@ -237,7 +263,7 @@ class VerifiedRelease(_Stage, internal=True):
         record = _require(self, VerifiedRelease)
         if type(authority) is not VerificationAuthority:
             raise TypeError("authority must be a VerificationAuthority")
-        proof = cast(VerificationProof, record.proof)
+        proof = cast(_ProofSnapshot, record.proof).restore()
         target = record.identity.target
         capability = authority.verify(proof, target=target)
         evidence = _snapshot_evidence(capability.consume(proof=proof, target=target))
