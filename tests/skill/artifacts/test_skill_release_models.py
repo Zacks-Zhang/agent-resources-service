@@ -1,3 +1,5 @@
+import gc
+import weakref
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -35,6 +37,10 @@ def _trusted(secret: bytes, reader: RecordingReader) -> proof.VerificationAuthor
     return proof._create_verification_authority(secret, reader)
 
 
+def _request(target: _Target, references: evidence.PublishEvidence) -> proof.VerificationRequest:
+    return proof.VerificationRequest(target=target, references=references, issued_at=_NOW)
+
+
 def _identity(target: _Target) -> _Identity:
     return _Identity(
         target.scope,
@@ -51,9 +57,7 @@ def _case() -> tuple[Any, ...]:
     reader = RecordingReader(make_records(target, references))
     authority = _trusted(_SECRET, reader)
     lifecycle = release.ReleaseLifecycle(authority)
-    durable = authority.issue(
-        proof.VerificationRequest(target=target, references=references, issued_at=_NOW)
-    )
+    durable = authority.issue(_request(target, references))
     return target, references, reader, authority, lifecycle, durable
 
 
@@ -167,12 +171,8 @@ def cross_bound_and_unregistered(context: dict[str, Any]) -> None:
     references = context["references"]
     other = make_target(lock_reference="lock:8")
     other_reader = RecordingReader(make_records(other, references))
-    other_proof = _trusted(_SECRET, other_reader).issue(
-        proof.VerificationRequest(target=other, references=references, issued_at=_NOW)
-    )
-    wrong_proof = _trusted(b"z" * 32, context["reader"]).issue(
-        proof.VerificationRequest(target=target, references=references, issued_at=_NOW)
-    )
+    other_proof = _trusted(_SECRET, other_reader).issue(_request(other, references))
+    wrong_proof = _trusted(b"z" * 32, context["reader"]).issue(_request(target, references))
     forged_lifecycle = release.ReleaseLifecycle(object.__new__(proof.VerificationAuthority))
     candidates = (
         (_scanning(context["lifecycle"], identity), other_proof),
@@ -206,7 +206,7 @@ def rollback_old_proof(context: dict[str, Any]) -> None:
     rollback = published.rollback()
     old_snapshot = authority.verify(durable, target=target).consume(proof=durable, target=target)
     reader.records.clear()
-    request = proof.VerificationRequest(target=target, references=references, issued_at=_NOW)
+    request = _request(target, references)
     with pytest.raises(evidence.EvidenceVerificationError):
         authority.issue(request)
     re_scanning = rollback.begin_resolving().begin_scanning()
@@ -247,9 +247,7 @@ def second_lifecycle_replay(context: dict[str, Any]) -> None:
     scanning = _scanning(second, context["identity"])
     with pytest.raises(release.ReleaseStateError, match=_ERROR):
         scanning.verify(proof=durable)
-    fresh = authority.issue(
-        proof.VerificationRequest(target=target, references=context["references"], issued_at=_NOW)
-    )
+    fresh = authority.issue(_request(target, context["references"]))
     second_verified = scanning.verify(proof=fresh)
     context.update(
         first_published=first_published,
@@ -278,9 +276,7 @@ def second_lifecycle_retires_old_proof(context: dict[str, Any]) -> None:
 def stale_verified_after_rollback(context: dict[str, Any]) -> None:
     authority = context["authority"]
     stale = _scanning(context["lifecycle"], context["identity"]).verify(proof=context["proof"])
-    request = proof.VerificationRequest(
-        target=context["target"], references=context["references"], issued_at=_NOW
-    )
+    request = _request(context["target"], context["references"])
     published = (
         _scanning(context["lifecycle"], context["identity"])
         .verify(proof=authority.issue(request))
@@ -389,3 +385,39 @@ def test_identity_validation_and_forged_state_boundaries() -> None:
     object.__setattr__(verified, "__class__", release.PublishedRelease)
     with pytest.raises(release.ReleaseStateError, match=_ERROR):
         _ = verified.status
+
+
+def test_same_secret_authorities_share_retired_proofs() -> None:
+    target, references, reader, authority, lifecycle, durable = _case()
+    identity = _identity(target)
+    peer_scan = _scanning(release.ReleaseLifecycle(_trusted(_SECRET, reader)), identity)
+    stale = peer_scan.verify(proof=durable)
+    other = authority.issue(_request(target, references))
+    _scanning(lifecycle, identity).verify(proof=other).publish().rollback()
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        stale.publish()
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        peer_scan.verify(proof=durable)
+    fresh = _trusted(_SECRET, reader).issue(_request(target, references))
+    assert peer_scan.verify(proof=fresh).publish().proof_id == fresh.proof_id
+    foreign = _trusted(b"z" * 32, reader)
+    foreign_scan = _scanning(release.ReleaseLifecycle(foreign), identity)
+    with pytest.raises(evidence.EvidenceVerificationError):
+        foreign_scan.verify(proof=durable)
+    foreign_fresh = foreign.issue(_request(target, references))
+    assert foreign_scan.verify(proof=foreign_fresh).proof_id == foreign_fresh.proof_id
+
+
+def test_signing_domain_survives_authority_gc() -> None:
+    target, references, reader, authority, lifecycle, durable = _case()
+    identity = _identity(target)
+    ref = weakref.ref(authority)
+    _scanning(lifecycle, identity).verify(proof=durable).publish().rollback()
+    del authority, lifecycle
+    gc.collect()
+    assert ref() is None
+    scanning = _scanning(release.ReleaseLifecycle(_trusted(_SECRET, reader)), identity)
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        scanning.verify(proof=durable)
+    fresh = _trusted(_SECRET, reader).issue(_request(target, references))
+    assert scanning.verify(proof=fresh).publish().proof_id == fresh.proof_id

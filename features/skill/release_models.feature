@@ -1,4 +1,4 @@
-Feature: Enforce the release lifecycle with fixed trusted verification
+Feature: Enforce the release lifecycle within one signing-key trust domain
   The guarantee covers ordinary callers of the public API. Under user decision A,
   same-process code execution, private-symbol introspection/imports, global rewrites, and monkeypatching are out of scope; R-003 is not claimed.
   Scenario: A lifecycle advances with fixed trusted authority

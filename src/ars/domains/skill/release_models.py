@@ -1,11 +1,10 @@
-"""Skill release state machine bound to one trusted verification authority.
+"""Skill release state machine bound to one stable signing-key trust domain.
 
-Lifecycle wrappers for the same authority share retired proof ids. Successful
-verification retires a proof across rollback, which requires a fresh proof;
-deprecation retains the published evidence snapshot. The guarantee covers
-ordinary callers of the public API. Under user decision A, arbitrary code
-execution in the same process, private-symbol introspection or imports, global
-rewrites, and monkeypatching are explicitly out of scope; R-003 is not claimed.
+Parallel or rebuilt authorities sharing one signing secret share retired proof ids
+and rollback generations. Matching uses signed proofs, never plaintext secrets.
+Rollback requires a fresh proof; deprecation retains evidence. Ordinary public
+API callers are covered; under user decision A, same-process code, private
+symbols, global rewrites and monkeypatching are out of scope; R-003 is not claimed.
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ from enum import StrEnum
 from typing import NoReturn, cast
 
 from .artifact_scope import CallerScope, ensure_digest, ensure_identifier, ensure_nonempty
-from .release_evidence import EvidenceVerificationTarget, PublishEvidence
+from .release_evidence import EvidenceVerificationError, EvidenceVerificationTarget, PublishEvidence
 from .release_proof import VerificationAuthority, VerificationProof, VerifiedSnapshot
 
 _ERROR = "release state transition failed"
@@ -71,11 +70,7 @@ class ReleaseIdentity:
     @property
     def target(self) -> EvidenceVerificationTarget:
         return EvidenceVerificationTarget(
-            scope=self.scope,
-            skill_id=self.skill_id,
-            version_id=self.version_id,
-            content_digest=self.content_digest,
-            lock_reference=self.lock_reference,
+            self.scope, self.skill_id, self.version_id, self.content_digest, self.lock_reference
         )
 
 
@@ -85,10 +80,6 @@ def _snapshot_identity(value: object) -> ReleaseIdentity:
     return ReleaseIdentity(
         value.scope, value.skill_id, value.version_id, value.content_digest, value.lock_reference
     )
-
-
-def _snapshot_evidence(value: PublishEvidence) -> PublishEvidence:
-    return PublishEvidence(value.dependency_closure, value.scan_report, value.signature_provenance)
 
 
 def _snapshot_view(value: VerifiedSnapshot) -> VerifiedSnapshot:
@@ -108,15 +99,19 @@ class _ReleaseRecord:
 
 
 @dataclass(slots=True)
-class _LifecycleState:
+class _TrustDomain:
+    probe: VerifiedSnapshot
     used: set[str]
     published: set[str]
     rollbacks: dict[ReleaseIdentity, int]
 
 
 _RELEASES: dict[int, _ReleaseRecord] = {}
-_LIFECYCLES: dict[int, tuple[VerificationAuthority, _LifecycleState]] = {}
-_AUTHORITY_STATES: dict[int, _LifecycleState] = {}
+_LIFECYCLES: dict[int, VerificationAuthority] = {}
+_AUTHORITY_STATES: weakref.WeakKeyDictionary[VerificationAuthority, _TrustDomain] = (
+    weakref.WeakKeyDictionary()
+)
+_DOMAINS: list[_TrustDomain] = []
 _LOCK = threading.RLock()
 
 
@@ -166,21 +161,42 @@ def _require[T: "_Stage"](value: object, expected: type[T]) -> _ReleaseRecord:
     return _record(value)
 
 
-def _lifecycle(value: object) -> tuple[VerificationAuthority, _LifecycleState]:
-    if type(value) is not ReleaseLifecycle:
-        raise ReleaseStateError(_ERROR)
+def _lifecycle(value: object) -> VerificationAuthority:
     with _LOCK:
-        record = _LIFECYCLES.get(id(value))
-    if record is None:
+        authority = _LIFECYCLES.get(id(value)) if type(value) is ReleaseLifecycle else None
+    if authority is None:
         raise ReleaseStateError(_ERROR)
-    return record
+    return authority
+
+
+def _domain(authority: VerificationAuthority) -> _TrustDomain | None:
+    with _LOCK:
+        domain = _AUTHORITY_STATES.get(authority)
+        if domain is not None:
+            return domain
+        for domain in _DOMAINS:
+            try:
+                authority.verify(domain.probe.proof, target=domain.probe.target)
+            except EvidenceVerificationError:
+                continue
+            _AUTHORITY_STATES[authority] = domain
+            return domain
+    return None
+
+
+def _new_domain(authority: VerificationAuthority, snapshot: VerifiedSnapshot) -> _TrustDomain:
+    domain = _TrustDomain(snapshot, set(), set(), {})
+    _DOMAINS.append(domain)
+    _AUTHORITY_STATES[authority] = domain
+    return domain
 
 
 def _rollback(record: _ReleaseRecord) -> DraftRelease:
-    _, state = _lifecycle(record.lifecycle)
+    authority = _lifecycle(record.lifecycle)
+    domain = cast(_TrustDomain, _domain(authority))
     with _LOCK:
-        generation = state.rollbacks.get(record.identity, 0) + 1
-        state.rollbacks[record.identity] = generation
+        generation = domain.rollbacks.get(record.identity, 0) + 1
+        domain.rollbacks[record.identity] = generation
         return _next_stage(record, DraftRelease, ReleaseState.DRAFT, generation=generation)
 
 
@@ -223,7 +239,7 @@ class _EvidencedStage(_Stage):
 
     @property
     def evidence(self) -> PublishEvidence:
-        return _snapshot_evidence(self.snapshot.evidence)
+        return self.snapshot.evidence
 
     @property
     def proof_id(self) -> str:
@@ -237,17 +253,11 @@ class ReleaseLifecycle:
         if type(authority) is not VerificationAuthority:
             raise TypeError("authority must be a VerificationAuthority")
         key = id(self)
-        authority_key = id(authority)
         with _LOCK:
             if key in _LIFECYCLES:
                 raise ReleaseStateError(_ERROR)
-            state = _AUTHORITY_STATES.get(authority_key)
-            if state is None:
-                state = _LifecycleState(set(), set(), {})
-                _AUTHORITY_STATES[authority_key] = state
-                weakref.finalize(authority, _forget, _AUTHORITY_STATES, authority_key)
             weakref.finalize(self, _forget, _LIFECYCLES, key)
-            _LIFECYCLES[key] = (authority, state)
+            _LIFECYCLES[key] = authority
 
     def __setattr__(self, name: str, value: object) -> NoReturn:
         raise AttributeError("ReleaseLifecycle is immutable")
@@ -284,15 +294,16 @@ class ScanningRelease(_Stage):
         record = _require(self, ScanningRelease)
         if type(proof) is not VerificationProof:
             raise TypeError("proof must be a VerificationProof")
-        authority, state = _lifecycle(record.lifecycle)
+        authority = _lifecycle(record.lifecycle)
         target = record.identity.target
         with _LOCK:
             capability = authority.verify(proof, target=target)
             snapshot = capability.consume(proof=proof, target=target)
-            if snapshot.proof_id in state.used:
+            domain = _domain(authority) or _new_domain(authority, snapshot)
+            if snapshot.proof_id in domain.used:
                 raise ReleaseStateError(_ERROR)
-            state.used.add(snapshot.proof_id)
-            generation = state.rollbacks.get(record.identity, 0)
+            domain.used.add(snapshot.proof_id)
+            generation = domain.rollbacks.get(record.identity, 0)
             return _next_stage(record, VerifiedRelease, ReleaseState.VERIFIED, snapshot, generation)
 
 
@@ -302,17 +313,18 @@ class VerifiedRelease(_EvidencedStage):
     def publish(self) -> PublishedRelease:
         record = _require(self, VerifiedRelease)
         stored = cast(VerifiedSnapshot, record.snapshot)
-        authority, state = _lifecycle(record.lifecycle)
+        authority = _lifecycle(record.lifecycle)
+        domain = cast(_TrustDomain, _domain(authority))
         target = stored.target
         with _LOCK:
-            if record.generation != state.rollbacks.get(record.identity, 0):
+            if record.generation != domain.rollbacks.get(record.identity, 0):
                 raise ReleaseStateError(_ERROR)
-            if stored.proof_id in state.published:
+            if stored.proof_id in domain.published:
                 raise ReleaseStateError(_ERROR)
             proof = stored.proof
             capability = authority.verify(proof, target=target)
             snapshot = capability.consume(proof=proof, target=target)
-            state.published.add(stored.proof_id)
+            domain.published.add(stored.proof_id)
             return _next_stage(record, PublishedRelease, ReleaseState.PUBLISHED, snapshot)
 
 
