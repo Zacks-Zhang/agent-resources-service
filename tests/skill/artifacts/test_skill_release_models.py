@@ -274,6 +274,42 @@ def second_lifecycle_retires_old_proof(context: dict[str, Any]) -> None:
     assert context["second_published"].proof_id == context["second_fresh"].proof_id
 
 
+@when("another branch rolls back after an earlier branch was verified")
+def stale_verified_after_rollback(context: dict[str, Any]) -> None:
+    authority = context["authority"]
+    stale = _scanning(context["lifecycle"], context["identity"]).verify(proof=context["proof"])
+    request = proof.VerificationRequest(
+        target=context["target"], references=context["references"], issued_at=_NOW
+    )
+    published = (
+        _scanning(context["lifecycle"], context["identity"])
+        .verify(proof=authority.issue(request))
+        .publish()
+    )
+    rollback = published.rollback()
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        stale.publish()
+    re_scanning = rollback.begin_resolving().begin_scanning()
+    fresh = authority.issue(request)
+    context.update(
+        stale=stale,
+        published=published,
+        rollback=rollback,
+        fresh=fresh,
+        fresh_verified=re_scanning.verify(proof=fresh),
+    )
+
+
+@then("the stale verified branch is rejected and a post-rollback fresh proof advances")
+def stale_verified_rejected(context: dict[str, Any]) -> None:
+    assert context["stale"].status is release.ReleaseState.VERIFIED
+    assert context["published"].status is release.ReleaseState.PUBLISHED
+    assert context["rollback"].status is release.ReleaseState.DRAFT
+    assert context["fresh"].proof_id != context["proof"].proof_id
+    assert context["fresh_verified"].status is release.ReleaseState.VERIFIED
+    assert context["fresh_verified"].publish().proof_id == context["fresh"].proof_id
+
+
 @when("the published release is deprecated and rolled back")
 def deprecate_and_rollback(context: dict[str, Any]) -> None:
     scanning = _scanning(context["lifecycle"], context["identity"])

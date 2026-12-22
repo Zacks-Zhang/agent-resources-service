@@ -21,6 +21,10 @@ Feature: Enforce the release lifecycle with fixed trusted verification
     Given a trusted release lifecycle and proof
     When a second lifecycle for the same authority scans the retired proof
     Then only a fresh issued proof advances the second lifecycle
+  Scenario: Rollback invalidates verified branches from the prior generation
+    Given a trusted release lifecycle and proof
+    When another branch rolls back after an earlier branch was verified
+    Then the stale verified branch is rejected and a post-rollback fresh proof advances
   Scenario: Deprecation preserves history and rollback creates a new draft
     Given a trusted release lifecycle and proof
     When the published release is deprecated and rolled back

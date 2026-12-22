@@ -104,12 +104,14 @@ class _ReleaseRecord:
     identity: ReleaseIdentity
     lifecycle: ReleaseLifecycle
     snapshot: VerifiedSnapshot | None = None
+    generation: int = 0
 
 
 @dataclass(slots=True)
 class _LifecycleState:
     used: set[str]
     published: set[str]
+    rollbacks: dict[ReleaseIdentity, int]
 
 
 _RELEASES: dict[int, _ReleaseRecord] = {}
@@ -137,9 +139,15 @@ def _next_stage[T: "_Stage"](
     stage_type: type[T],
     status: ReleaseState,
     snapshot: VerifiedSnapshot | None = None,
+    generation: int | None = None,
 ) -> T:
     next_record = _ReleaseRecord(
-        stage_type, status, _snapshot_identity(record.identity), record.lifecycle, snapshot
+        stage_type,
+        status,
+        _snapshot_identity(record.identity),
+        record.lifecycle,
+        snapshot,
+        record.generation if generation is None else generation,
     )
     return _register(stage_type, next_record)
 
@@ -166,6 +174,14 @@ def _lifecycle(value: object) -> tuple[VerificationAuthority, _LifecycleState]:
     if record is None:
         raise ReleaseStateError(_ERROR)
     return record
+
+
+def _rollback(record: _ReleaseRecord) -> DraftRelease:
+    _, state = _lifecycle(record.lifecycle)
+    with _LOCK:
+        generation = state.rollbacks.get(record.identity, 0) + 1
+        state.rollbacks[record.identity] = generation
+        return _next_stage(record, DraftRelease, ReleaseState.DRAFT, generation=generation)
 
 
 class _Stage:
@@ -227,7 +243,7 @@ class ReleaseLifecycle:
                 raise ReleaseStateError(_ERROR)
             state = _AUTHORITY_STATES.get(authority_key)
             if state is None:
-                state = _LifecycleState(set(), set())
+                state = _LifecycleState(set(), set(), {})
                 _AUTHORITY_STATES[authority_key] = state
                 weakref.finalize(authority, _forget, _AUTHORITY_STATES, authority_key)
             weakref.finalize(self, _forget, _LIFECYCLES, key)
@@ -276,7 +292,8 @@ class ScanningRelease(_Stage):
             if snapshot.proof_id in state.used:
                 raise ReleaseStateError(_ERROR)
             state.used.add(snapshot.proof_id)
-            return _next_stage(record, VerifiedRelease, ReleaseState.VERIFIED, snapshot)
+            generation = state.rollbacks.get(record.identity, 0)
+            return _next_stage(record, VerifiedRelease, ReleaseState.VERIFIED, snapshot, generation)
 
 
 class VerifiedRelease(_EvidencedStage):
@@ -288,6 +305,8 @@ class VerifiedRelease(_EvidencedStage):
         authority, state = _lifecycle(record.lifecycle)
         target = stored.target
         with _LOCK:
+            if record.generation != state.rollbacks.get(record.identity, 0):
+                raise ReleaseStateError(_ERROR)
             if stored.proof_id in state.published:
                 raise ReleaseStateError(_ERROR)
             proof = stored.proof
@@ -305,11 +324,11 @@ class PublishedRelease(_EvidencedStage):
         return _next_stage(record, DeprecatedRelease, ReleaseState.DEPRECATED, record.snapshot)
 
     def rollback(self) -> DraftRelease:
-        return _next_stage(_require(self, PublishedRelease), DraftRelease, ReleaseState.DRAFT)
+        return _rollback(_require(self, PublishedRelease))
 
 
 class DeprecatedRelease(_EvidencedStage):
     __slots__ = ()
 
     def rollback(self) -> DraftRelease:
-        return _next_stage(_require(self, DeprecatedRelease), DraftRelease, ReleaseState.DRAFT)
+        return _rollback(_require(self, DeprecatedRelease))
