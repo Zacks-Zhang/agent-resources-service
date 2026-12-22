@@ -1,15 +1,26 @@
+"""Skill release state machine bound to one trusted verification lifecycle.
+
+The guarantee covers ordinary callers of the public API. Under user decision A,
+arbitrary same-process code execution, module/private-symbol introspection or
+imports, global rewrites, and monkeypatching are explicitly out of scope; R-003
+is not claimed.
+"""
+
 from __future__ import annotations
 
 import threading
 import weakref
-from dataclasses import dataclass, replace
-from datetime import datetime
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import NoReturn, cast
 
 from .artifact_scope import CallerScope, ensure_digest, ensure_identifier, ensure_nonempty
 from .release_evidence import EvidenceVerificationTarget, PublishEvidence
-from .release_proof import VerificationAuthority, VerificationProof, VerifiedEvidence
+from .release_proof import (
+    VerificationAuthority,
+    VerificationProof,
+    VerifiedSnapshot,
+)
 
 _ERROR = "release state transition failed"
 
@@ -74,34 +85,18 @@ def _snapshot_identity(value: object) -> ReleaseIdentity:
     if type(value) is not ReleaseIdentity:
         raise TypeError("identity must be a ReleaseIdentity")
     return ReleaseIdentity(
-        scope=value.scope,
-        skill_id=value.skill_id,
-        version_id=value.version_id,
-        content_digest=value.content_digest,
-        lock_reference=value.lock_reference,
+        value.scope, value.skill_id, value.version_id, value.content_digest, value.lock_reference
     )
 
 
 def _snapshot_evidence(value: PublishEvidence) -> PublishEvidence:
-    return replace(value)
+    return PublishEvidence(value.dependency_closure, value.scan_report, value.signature_provenance)
 
 
-@dataclass(frozen=True, slots=True)
-class _ProofSnapshot:
-    proof_id: str
-    identity: ReleaseIdentity
-    evidence: PublishEvidence
-    issued_at: datetime
-    signature: str
-
-    def restore(self) -> VerificationProof:
-        return VerificationProof.from_stored(
-            proof_id=self.proof_id,
-            target=self.identity.target,
-            evidence=_snapshot_evidence(self.evidence),
-            issued_at=self.issued_at,
-            signature=self.signature,
-        )
+def _snapshot_view(value: VerifiedSnapshot) -> VerifiedSnapshot:
+    return VerifiedSnapshot(
+        value.proof_id, value.target, value.evidence, value.issued_at, value.signature
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,31 +104,55 @@ class _ReleaseRecord:
     stage_type: type[_Stage]
     status: ReleaseState
     identity: ReleaseIdentity
-    proof: _ProofSnapshot | None = None
-    evidence: PublishEvidence | None = None
-    proof_id: str | None = None
+    lifecycle: ReleaseLifecycle
+    snapshot: VerifiedSnapshot | None = None
+
+
+@dataclass(slots=True)
+class _LifecycleState:
+    authority: VerificationAuthority
+    used: set[str]
+    published: set[str]
 
 
 _RELEASES: dict[int, _ReleaseRecord] = {}
-_RELEASE_LOCK = threading.RLock()
+_LIFECYCLES: dict[int, _LifecycleState] = {}
+_LOCK = threading.RLock()
 
 
-def _forget(key: int) -> None:
-    with _RELEASE_LOCK:
+def _forget_release(key: int) -> None:
+    with _LOCK:
         _RELEASES.pop(key, None)
+
+
+def _forget_lifecycle(key: int) -> None:
+    with _LOCK:
+        _LIFECYCLES.pop(key, None)
 
 
 def _register[T: "_Stage"](stage_type: type[T], record: _ReleaseRecord) -> T:
     stage = object.__new__(stage_type)
     key = id(stage)
-    with _RELEASE_LOCK:
-        weakref.finalize(stage, _forget, key)
+    with _LOCK:
+        weakref.finalize(stage, _forget_release, key)
         _RELEASES[key] = record
     return stage
 
 
+def _next_stage[T: "_Stage"](
+    record: _ReleaseRecord,
+    stage_type: type[T],
+    status: ReleaseState,
+    snapshot: VerifiedSnapshot | None = None,
+) -> T:
+    next_record = _ReleaseRecord(
+        stage_type, status, _snapshot_identity(record.identity), record.lifecycle, snapshot
+    )
+    return _register(stage_type, next_record)
+
+
 def _record(value: object) -> _ReleaseRecord:
-    with _RELEASE_LOCK:
+    with _LOCK:
         record = _RELEASES.get(id(value))
     if record is None or type(value) is not record.stage_type:
         raise ReleaseStateError(_ERROR)
@@ -144,6 +163,16 @@ def _require[T: "_Stage"](value: object, expected: type[T]) -> _ReleaseRecord:
     if type(value) is not expected:
         raise ReleaseStateError(_ERROR)
     return _record(value)
+
+
+def _lifecycle_state(value: object) -> _LifecycleState:
+    if type(value) is not ReleaseLifecycle:
+        raise ReleaseStateError(_ERROR)
+    with _LOCK:
+        state = _LIFECYCLES.get(id(value))
+    if state is None:
+        raise ReleaseStateError(_ERROR)
+    return state
 
 
 class _Stage:
@@ -176,140 +205,112 @@ class _Stage:
         return _record(self).status
 
 
-@dataclass(frozen=True, slots=True)
-class DraftRelease:
-    identity: ReleaseIdentity
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "identity", _snapshot_identity(self.identity))
+class _EvidencedStage(_Stage):
+    __slots__ = ()
 
     @property
-    def status(self) -> ReleaseState:
-        return ReleaseState.DRAFT
+    def snapshot(self) -> VerifiedSnapshot:
+        return _snapshot_view(cast(VerifiedSnapshot, _record(self).snapshot))
 
     @property
-    def target(self) -> EvidenceVerificationTarget:
-        return self.identity.target
+    def evidence(self) -> PublishEvidence:
+        return _snapshot_evidence(self.snapshot.evidence)
+
+    @property
+    def proof_id(self) -> str:
+        return self.snapshot.proof_id
+
+
+class ReleaseLifecycle:
+    __slots__ = ("__weakref__",)
+
+    def __init__(self, authority: VerificationAuthority) -> None:
+        if type(authority) is not VerificationAuthority:
+            raise TypeError("authority must be a VerificationAuthority")
+        key = id(self)
+        with _LOCK:
+            if key in _LIFECYCLES:
+                raise ReleaseStateError(_ERROR)
+            weakref.finalize(self, _forget_lifecycle, key)
+            _LIFECYCLES[key] = _LifecycleState(authority, set(), set())
+
+    def __setattr__(self, name: str, value: object) -> NoReturn:
+        raise AttributeError("ReleaseLifecycle is immutable")
+
+    def __delattr__(self, name: str) -> NoReturn:
+        raise AttributeError("ReleaseLifecycle is immutable")
+
+    def start(self, identity: ReleaseIdentity) -> DraftRelease:
+        _lifecycle_state(self)
+        record = _ReleaseRecord(
+            DraftRelease, ReleaseState.DRAFT, _snapshot_identity(identity), self
+        )
+        return _register(DraftRelease, record)
+
+
+class DraftRelease(_Stage):
+    __slots__ = ()
 
     def begin_resolving(self) -> ResolvingRelease:
-        record = _ReleaseRecord(
-            ResolvingRelease, ReleaseState.RESOLVING, _snapshot_identity(self.identity)
-        )
-        return _register(ResolvingRelease, record)
+        return _next_stage(_require(self, DraftRelease), ResolvingRelease, ReleaseState.RESOLVING)
 
 
 class ResolvingRelease(_Stage):
     __slots__ = ()
 
     def begin_scanning(self) -> ScanningRelease:
-        record = _require(self, ResolvingRelease)
-        next_record = _ReleaseRecord(
-            ScanningRelease, ReleaseState.SCANNING, _snapshot_identity(record.identity)
-        )
-        return _register(ScanningRelease, next_record)
+        return _next_stage(_require(self, ResolvingRelease), ScanningRelease, ReleaseState.SCANNING)
 
 
 class ScanningRelease(_Stage):
     __slots__ = ()
 
-    def verify(
-        self,
-        *,
-        proof: VerificationProof,
-        capability: VerifiedEvidence,
-    ) -> VerifiedRelease:
+    def verify(self, *, proof: VerificationProof) -> VerifiedRelease:
         record = _require(self, ScanningRelease)
         if type(proof) is not VerificationProof:
             raise TypeError("proof must be a VerificationProof")
-        if type(capability) is not VerifiedEvidence:
-            raise TypeError("capability must be a VerifiedEvidence")
-        proof_snapshot = _ProofSnapshot(
-            proof.proof_id,
-            _snapshot_identity(record.identity),
-            _snapshot_evidence(proof.evidence),
-            proof.issued_at,
-            proof.signature,
-        )
-        target = proof_snapshot.identity.target
-        evidence = _snapshot_evidence(capability.consume(proof=proof, target=target))
-        verified = _ReleaseRecord(
-            VerifiedRelease,
-            ReleaseState.VERIFIED,
-            _snapshot_identity(record.identity),
-            proof_snapshot,
-            evidence,
-            proof_snapshot.proof_id,
-        )
-        return _register(VerifiedRelease, verified)
-
-
-class VerifiedRelease(_Stage):
-    __slots__ = ()
-
-    @property
-    def evidence(self) -> PublishEvidence:
-        return _snapshot_evidence(cast(PublishEvidence, _require(self, VerifiedRelease).evidence))
-
-    @property
-    def proof_id(self) -> str:
-        return cast(str, _require(self, VerifiedRelease).proof_id)
-
-    def publish(self, *, authority: VerificationAuthority) -> PublishedRelease:
-        record = _require(self, VerifiedRelease)
-        if type(authority) is not VerificationAuthority:
-            raise TypeError("authority must be a VerificationAuthority")
-        proof = cast(_ProofSnapshot, record.proof).restore()
+        state = _lifecycle_state(record.lifecycle)
         target = record.identity.target
-        capability = authority.verify(proof, target=target)
-        evidence = _snapshot_evidence(capability.consume(proof=proof, target=target))
-        published = _ReleaseRecord(
-            PublishedRelease,
-            ReleaseState.PUBLISHED,
-            _snapshot_identity(record.identity),
-            evidence=evidence,
-            proof_id=cast(str, record.proof_id),
-        )
-        return _register(PublishedRelease, published)
+        with _LOCK:
+            capability = state.authority.verify(proof, target=target)
+            snapshot = capability.consume(proof=proof, target=target)
+            if snapshot.proof_id in state.used:
+                raise ReleaseStateError(_ERROR)
+            state.used.add(snapshot.proof_id)
+            return _next_stage(record, VerifiedRelease, ReleaseState.VERIFIED, snapshot)
 
 
-class PublishedRelease(_Stage):
+class VerifiedRelease(_EvidencedStage):
     __slots__ = ()
 
-    @property
-    def evidence(self) -> PublishEvidence:
-        return _snapshot_evidence(cast(PublishEvidence, _require(self, PublishedRelease).evidence))
+    def publish(self) -> PublishedRelease:
+        record = _require(self, VerifiedRelease)
+        stored = cast(VerifiedSnapshot, record.snapshot)
+        state = _lifecycle_state(record.lifecycle)
+        target = stored.target
+        with _LOCK:
+            if stored.proof_id in state.published:
+                raise ReleaseStateError(_ERROR)
+            proof = stored.proof
+            capability = state.authority.verify(proof, target=target)
+            snapshot = capability.consume(proof=proof, target=target)
+            state.published.add(stored.proof_id)
+            return _next_stage(record, PublishedRelease, ReleaseState.PUBLISHED, snapshot)
 
-    @property
-    def proof_id(self) -> str:
-        return cast(str, _require(self, PublishedRelease).proof_id)
+
+class PublishedRelease(_EvidencedStage):
+    __slots__ = ()
 
     def deprecate(self) -> DeprecatedRelease:
         record = _require(self, PublishedRelease)
-        deprecated = _ReleaseRecord(
-            DeprecatedRelease,
-            ReleaseState.DEPRECATED,
-            _snapshot_identity(record.identity),
-            evidence=_snapshot_evidence(cast(PublishEvidence, record.evidence)),
-            proof_id=cast(str, record.proof_id),
-        )
-        return _register(DeprecatedRelease, deprecated)
+        return _next_stage(record, DeprecatedRelease, ReleaseState.DEPRECATED, record.snapshot)
 
     def rollback(self) -> DraftRelease:
-        record = _require(self, PublishedRelease)
-        return DraftRelease(_snapshot_identity(record.identity))
+        return _next_stage(_require(self, PublishedRelease), DraftRelease, ReleaseState.DRAFT)
 
 
-class DeprecatedRelease(_Stage):
+class DeprecatedRelease(_EvidencedStage):
     __slots__ = ()
 
-    @property
-    def evidence(self) -> PublishEvidence:
-        return _snapshot_evidence(cast(PublishEvidence, _require(self, DeprecatedRelease).evidence))
-
-    @property
-    def proof_id(self) -> str:
-        return cast(str, _require(self, DeprecatedRelease).proof_id)
-
     def rollback(self) -> DraftRelease:
-        record = _require(self, DeprecatedRelease)
-        return DraftRelease(_snapshot_identity(record.identity))
+        return _next_stage(_require(self, DeprecatedRelease), DraftRelease, ReleaseState.DRAFT)

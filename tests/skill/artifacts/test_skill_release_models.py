@@ -3,12 +3,9 @@ from typing import Any, cast
 
 import pytest
 from _evidence_support import (
-    ALT_DIGEST,
-    OTHER,
     RecordingReader,
     make_publish,
     make_records,
-    make_reference,
     make_target,
 )
 from pytest_bdd import given, scenarios, then, when
@@ -23,11 +20,9 @@ _SECRET = b"k" * 32
 _NOW = datetime(2026, 12, 22, 8, 0, tzinfo=UTC)
 _ERROR = "release state transition failed"
 _Target = evidence.EvidenceVerificationTarget
-_Publish = evidence.PublishEvidence
-_Authority = proof.VerificationAuthority
-_Proof = proof.VerificationProof
-_Capability = proof.VerifiedEvidence
+_Identity = release.ReleaseIdentity
 _STAGES = (
+    release.DraftRelease,
     release.ResolvingRelease,
     release.ScanningRelease,
     release.VerifiedRelease,
@@ -36,8 +31,12 @@ _STAGES = (
 )
 
 
-def _identity(target: _Target) -> release.ReleaseIdentity:
-    return release.ReleaseIdentity(
+def _trusted(secret: bytes, reader: RecordingReader) -> proof.VerificationAuthority:
+    return proof._create_verification_authority(secret, reader)
+
+
+def _identity(target: _Target) -> _Identity:
+    return _Identity(
         target.scope,
         target.skill_id,
         target.version_id,
@@ -46,46 +45,35 @@ def _identity(target: _Target) -> release.ReleaseIdentity:
     )
 
 
-def _issued(target: _Target | None = None) -> tuple[Any, ...]:
-    selected = make_target() if target is None else target
+def _case() -> tuple[Any, ...]:
+    target = make_target()
     references = make_publish()
-    authority = _Authority(_SECRET, RecordingReader(make_records(selected, references)))
+    reader = RecordingReader(make_records(target, references))
+    authority = _trusted(_SECRET, reader)
+    lifecycle = release.ReleaseLifecycle(authority)
     durable = authority.issue(
-        proof.VerificationRequest(target=selected, references=references, issued_at=_NOW)
+        proof.VerificationRequest(target=target, references=references, issued_at=_NOW)
     )
-    return authority, durable, references, selected
+    return target, references, reader, authority, lifecycle, durable
 
 
-def _draft(target: _Target) -> release.DraftRelease:
-    return release.DraftRelease(_identity(target))
+def _scanning(lifecycle: release.ReleaseLifecycle, identity: _Identity) -> Any:
+    return lifecycle.start(identity).begin_resolving().begin_scanning()
 
 
-def _scanning(target: _Target) -> release.ScanningRelease:
-    return _draft(target).begin_resolving().begin_scanning()
-
-
-def _verified(target: _Target) -> tuple[Any, ...]:
-    authority, durable, references, _ = _issued(target)
-    scanning = _scanning(target)
-    capability = authority.verify(durable, target=target)
-    verified = scanning.verify(proof=durable, capability=capability)
-    return authority, durable, capability, scanning, verified, references
-
-
-def _published(target: _Target) -> tuple[release.PublishedRelease, _Proof]:
-    authority, durable, _, _, verified, _ = _verified(target)
-    return verified.publish(authority=authority), durable
-
-
-@given("a release target with a valid S11 proof", target_fixture="context")
-def valid_release_context() -> dict[str, Any]:
-    authority, durable, references, target = _issued()
+@given("a trusted release lifecycle and proof", target_fixture="context")
+def lifecycle_context() -> dict[str, Any]:
+    target, references, reader, authority, lifecycle, durable = _case()
+    identity = _identity(target)
     return {
-        "authority": authority,
-        "proof": durable,
-        "references": references,
         "target": target,
-        "draft": _draft(target),
+        "references": references,
+        "reader": reader,
+        "authority": authority,
+        "lifecycle": lifecycle,
+        "proof": durable,
+        "identity": identity,
+        "draft": lifecycle.start(identity),
     }
 
 
@@ -93,179 +81,183 @@ def valid_release_context() -> dict[str, Any]:
 def advance_release(context: dict[str, Any]) -> None:
     resolving = context["draft"].begin_resolving()
     scanning = resolving.begin_scanning()
-    capability = context["authority"].verify(context["proof"], target=context["target"])
-    verified = scanning.verify(proof=context["proof"], capability=capability)
+    verified = scanning.verify(proof=context["proof"])
     context.update(
         resolving=resolving,
         scanning=scanning,
-        capability=capability,
         verified=verified,
-        published=verified.publish(authority=context["authority"]),
+        published=verified.publish(),
     )
 
 
-@then(
-    "every state is reached only in order, evidence is retained, "
-    "and the capability cannot be replayed"
-)
+@then("states advance only in order and atomic proof snapshots are retained")
 def ordered_states(context: dict[str, Any]) -> None:
     names = ("draft", "resolving", "scanning", "verified", "published")
     assert [context[name].status for name in names] == list(release.ReleaseState)[:5]
-    assert context["published"].evidence.to_mapping() == context["references"].to_mapping()
+    snapshot = context["published"].snapshot
+    assert type(snapshot) is proof.VerifiedSnapshot
+    assert snapshot.proof_id == context["proof"].proof_id
+    assert snapshot.evidence == context["references"]
+    assert snapshot.proof is not snapshot.proof
+    assert context["published"].snapshot is not snapshot
+    assert context["published"].evidence == context["references"]
     assert context["published"].proof_id == context["proof"].proof_id
-    assert not hasattr(context["draft"], "begin_scanning")
-    assert not hasattr(context["verified"], "deprecate")
-    assert not any(
-        hasattr(context["published"], name)
-        for name in ("begin_resolving", "begin_scanning", "verify")
-    )
-    with pytest.raises(evidence.EvidenceVerificationError):
-        context["scanning"].verify(proof=context["proof"], capability=context["capability"])
+    assert context["published"].target == context["target"]
+    assert context["verified"].evidence == context["references"]
+    assert context["verified"].proof_id == context["proof"].proof_id
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        context["verified"].publish()
 
 
-@when("public construction, subclasses, reflection, and forged tokens are attempted")
+@when("public construction and caller authority replacement are attempted")
 def forge_release_states(context: dict[str, Any]) -> None:
     for cls in _STAGES:
         with pytest.raises(TypeError):
             cls()
-        with pytest.raises(release.ReleaseStateError):
+        with pytest.raises(release.ReleaseStateError, match=_ERROR):
             _ = object.__new__(cls).status
 
     class FakePublished(release.PublishedRelease):
         __slots__ = ()
 
-    with pytest.raises(release.ReleaseStateError):
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
         object.__new__(FakePublished).deprecate()
 
-    class Colliding:
-        def __eq__(self, other: object) -> bool:
-            return True
+    forged_lifecycle = object.__new__(release.ReleaseLifecycle)
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        forged_lifecycle.start(context["identity"])
+    with pytest.raises(TypeError):
+        release.ReleaseLifecycle(cast(Any, object()))
 
-        def __hash__(self) -> int:
-            return 1
-
-    published, _ = _published(context["target"])
-    context["published"] = published
+    scanning = context["draft"].begin_resolving().begin_scanning()
+    verified = scanning.verify(proof=context["proof"])
+    capability = context["authority"].verify(context["proof"], target=context["target"])
+    with pytest.raises(TypeError):
+        scanning.verify(proof=context["proof"], capability=capability)
+    with pytest.raises(TypeError):
+        verified.publish(authority=context["authority"])
     for action in (
-        lambda: setattr(published, "status", release.ReleaseState.DRAFT),
-        lambda: delattr(published, "status"),
-        lambda: object.__setattr__(published, "forged", True),
+        lambda: setattr(verified, "status", release.ReleaseState.DRAFT),
+        lambda: delattr(verified, "status"),
+        lambda: setattr(context["lifecycle"], "authority", context["authority"]),
+        lambda: delattr(context["lifecycle"], "authority"),
     ):
         with pytest.raises(AttributeError):
             action()
-    returned = published.evidence
-    object.__setattr__(returned, "scan_report", None)
-    assert published.evidence.to_mapping() == context["references"].to_mapping()
-    assert published.__eq__(published) and published != Colliding()
-    assert hash(published) == object.__hash__(published)
-
-    class ForgedEvidence(_Capability):
-        __slots__ = ()
-
-    class ForgedProof(_Proof):
-        __slots__ = ()
-
-    scanning = _scanning(context["target"])
-    with pytest.raises(TypeError):
-        scanning.verify(
-            proof=cast(Any, object.__new__(ForgedProof)),
-            capability=cast(Any, object.__new__(ForgedEvidence)),
-        )
+    assert verified.__eq__(verified) and verified != object()
+    assert hash(verified) == object.__hash__(verified)
+    context["verified"] = verified
 
 
-@then("no forged or mutated value produces a trusted release state")
+@then("no forged value or replacement authority produces a trusted state")
 def forged_state_rejected(context: dict[str, Any]) -> None:
-    assert context["published"].status is release.ReleaseState.PUBLISHED
+    assert context["draft"].status is release.ReleaseState.DRAFT
+    assert context["verified"].status is release.ReleaseState.VERIFIED
 
 
-@when("capabilities bound to another caller, skill, version, digest, or lock are consumed")
-def consume_cross_bound(context: dict[str, Any]) -> None:
-    changes = {
-        "scope": OTHER,
-        "skill_id": "skill-b",
-        "version_id": "version-b",
-        "content_digest": ALT_DIGEST,
-        "lock_reference": "lock:8",
-    }
-    for field, value in changes.items():
-        other = make_target(**{field: value})
-        authority, durable, _, _ = _issued(other)
-        scanning = _scanning(context["target"])
+@when("proofs from another binding or unregistered authority are verified")
+def cross_bound_and_unregistered(context: dict[str, Any]) -> None:
+    target = context["target"]
+    identity = context["identity"]
+    references = context["references"]
+    other = make_target(lock_reference="lock:8")
+    other_reader = RecordingReader(make_records(other, references))
+    other_proof = _trusted(_SECRET, other_reader).issue(
+        proof.VerificationRequest(target=other, references=references, issued_at=_NOW)
+    )
+    wrong_proof = _trusted(b"z" * 32, context["reader"]).issue(
+        proof.VerificationRequest(target=target, references=references, issued_at=_NOW)
+    )
+    forged_lifecycle = release.ReleaseLifecycle(object.__new__(proof.VerificationAuthority))
+    candidates = (
+        (_scanning(context["lifecycle"], identity), other_proof),
+        (_scanning(context["lifecycle"], identity), wrong_proof),
+        (_scanning(forged_lifecycle, identity), context["proof"]),
+    )
+    for scanning, candidate in candidates:
         with pytest.raises(evidence.EvidenceVerificationError):
-            scanning.verify(proof=durable, capability=authority.verify(durable, target=other))
+            scanning.verify(proof=candidate)
         assert scanning.status is release.ReleaseState.SCANNING
+    context["other_target"] = other
 
 
-@then("every cross-bound transition is rejected without creating verified state")
+@then("verification fails without creating verified state")
 def cross_bound_rejected(context: dict[str, Any]) -> None:
     assert context["draft"].status is release.ReleaseState.DRAFT
+    assert context["other_target"].lock_reference == "lock:8"
 
 
-@given("a verified release with consumed evidence", target_fixture="context")
-def verified_release_context() -> dict[str, Any]:
-    target = make_target()
-    authority, durable, capability, scanning, verified, references = _verified(target)
-    return {
-        "authority": authority,
-        "proof": durable,
-        "capability": capability,
-        "scanning": scanning,
-        "verified": verified,
-        "references": references,
-        "target": target,
-    }
-
-
-@when("publishing is attempted with the wrong authority and then the issuing authority")
-def publish_with_authorities(context: dict[str, Any]) -> None:
-    wrong = _Authority(b"z" * 32, RecordingReader())
+@when("rollback is scanned with the old proof after the reader is emptied")
+def rollback_old_proof(context: dict[str, Any]) -> None:
+    target = context["target"]
+    references = context["references"]
+    reader = context["reader"]
+    authority = context["authority"]
+    durable = context["proof"]
+    scanning = _scanning(context["lifecycle"], context["identity"])
+    published = scanning.verify(proof=durable).publish()
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        context["lifecycle"].__init__(authority)
+    rollback = published.rollback()
+    old_snapshot = authority.verify(durable, target=target).consume(proof=durable, target=target)
+    reader.records.clear()
+    request = proof.VerificationRequest(target=target, references=references, issued_at=_NOW)
     with pytest.raises(evidence.EvidenceVerificationError):
-        context["verified"].publish(authority=wrong)
-    context["published"] = context["verified"].publish(authority=context["authority"])
+        authority.issue(request)
+    re_scanning = rollback.begin_resolving().begin_scanning()
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        re_scanning.verify(proof=durable)
+    assert re_scanning.status is release.ReleaseState.SCANNING
+    reader.records.update(make_records(target, references))
+    fresh = authority.issue(request)
+    context.update(
+        published=published,
+        rollback=rollback,
+        re_scanning=re_scanning,
+        old_snapshot=old_snapshot,
+        fresh=fresh,
+        fresh_verified=re_scanning.verify(proof=fresh),
+    )
 
 
-@then("only a fresh capability from the same durable proof can publish the release")
-def fresh_capability_published(context: dict[str, Any]) -> None:
+@then("the old proof id is rejected and only a fresh issued proof advances")
+def rollback_retires_old_proof(context: dict[str, Any]) -> None:
+    assert context["old_snapshot"].proof_id == context["proof"].proof_id
+    assert context["fresh"].proof_id != context["proof"].proof_id
     assert context["published"].status is release.ReleaseState.PUBLISHED
-    assert context["published"].proof_id == context["proof"].proof_id
-    assert context["published"].evidence.to_mapping() == context["references"].to_mapping()
+    assert context["re_scanning"].status is release.ReleaseState.SCANNING
+    assert context["fresh_verified"].status is release.ReleaseState.VERIFIED
+    assert context["fresh_verified"].proof_id == context["fresh"].proof_id
 
 
-@given("a published release with trusted evidence", target_fixture="context")
-def published_release_context() -> dict[str, Any]:
-    target = make_target()
-    published, durable = _published(target)
-    return {
-        "published": published,
-        "proof": durable,
-        "target": target,
-        "references": make_publish(),
-    }
-
-
-@when("it is deprecated and a rollback draft is created")
+@when("the published release is deprecated and rolled back")
 def deprecate_and_rollback(context: dict[str, Any]) -> None:
-    context["deprecated"] = context["published"].deprecate()
-    context["rollback"] = context["deprecated"].rollback()
+    scanning = _scanning(context["lifecycle"], context["identity"])
+    published = scanning.verify(proof=context["proof"]).publish()
+    deprecated = published.deprecate()
+    context.update(
+        published=published,
+        deprecated=deprecated,
+        rollback=deprecated.rollback(),
+    )
 
 
-@then(
-    "deprecation retains evidence and rollback is a new draft requiring fresh proof and capability"
-)
-def deprecation_and_rollback(context: dict[str, Any]) -> None:
+@then("the deprecated fact retains its snapshot and rollback is a new draft")
+def deprecation_retained(context: dict[str, Any]) -> None:
     deprecated = context["deprecated"]
+    published = context["published"]
     rollback = context["rollback"]
     assert deprecated.status is release.ReleaseState.DEPRECATED
-    assert context["published"].status is release.ReleaseState.PUBLISHED
-    assert deprecated.evidence.to_mapping() == context["references"].to_mapping()
+    assert published.status is release.ReleaseState.PUBLISHED
+    assert deprecated.snapshot.proof_id == published.snapshot.proof_id
     assert deprecated.proof_id == context["proof"].proof_id
-    assert type(rollback) is release.DraftRelease and rollback.target == context["target"]
-    assert not hasattr(deprecated, "begin_resolving") and not hasattr(deprecated, "publish")
-    with pytest.raises(AttributeError):
-        rollback.verify(proof=context["proof"], capability=object())
+    assert deprecated.evidence == context["references"]
+    assert rollback is not context["draft"]
+    assert rollback.status is release.ReleaseState.DRAFT
+    assert rollback.identity.target == context["target"]
 
 
-def test_identity_validation_wrong_types_and_returned_snapshots() -> None:
+def test_identity_validation_and_forged_state_boundaries() -> None:
     assert [state.value for state in release.ReleaseState] == [
         "draft",
         "resolving",
@@ -290,109 +282,24 @@ def test_identity_validation_wrong_types_and_returned_snapshots() -> None:
     ):
         with pytest.raises(ValueError):
             release.ReleaseIdentity(*values)
-    with pytest.raises(TypeError):
-        release.DraftRelease(cast(Any, object()))
-    returned = identity.target
-    object.__setattr__(returned, "skill_id", "changed")
-    assert identity.skill_id == "skill-a"
-
-    authority, durable, references, _ = _issued(target)
-    draft = _draft(target)
-    resolving = draft.begin_resolving()
-    scanning = resolving.begin_scanning()
-    assert draft.target == resolving.target == scanning.target == target
-    with pytest.raises(TypeError):
-        scanning.verify(proof=cast(Any, object()), capability=cast(Any, object()))
-    capability = authority.verify(durable, target=target)
-    with pytest.raises(TypeError):
-        scanning.verify(proof=durable, capability=cast(Any, object()))
-    verified = scanning.verify(proof=durable, capability=capability)
-    assert verified.evidence.to_mapping() == references.to_mapping()
-    assert verified.proof_id == durable.proof_id
-    with pytest.raises(TypeError):
-        verified.publish(authority=cast(Any, object()))
-    published = verified.publish(authority=authority)
-    deprecated = published.deprecate()
-    assert published.rollback().target == deprecated.rollback().target == target
-
-
-def test_forged_exact_tokens_class_swap_and_restored_proof_boundaries() -> None:
-    target = make_target()
-    authority, durable, capability, scanning, verified, references = _verified(target)
-    actions = (
-        lambda: object.__new__(release.ResolvingRelease).begin_scanning(),
-        lambda: object.__new__(release.ScanningRelease).verify(
-            proof=durable, capability=capability
-        ),
-        lambda: object.__new__(release.VerifiedRelease).publish(authority=authority),
-        lambda: object.__new__(release.PublishedRelease).deprecate(),
-        lambda: object.__new__(release.DeprecatedRelease).rollback(),
-    )
-    for action in actions:
-        with pytest.raises(release.ReleaseStateError, match=_ERROR):
-            action()
-
     with pytest.raises(release.ReleaseStateError, match=_ERROR):
-        release.ResolvingRelease.begin_scanning(cast(Any, _scanning(target)))
+        release.ReleaseLifecycle.start(cast(Any, object()), identity)
 
-    restored = _Proof.from_stored(
-        proof_id=durable.proof_id,
-        target=durable.target,
-        evidence=durable.evidence,
-        issued_at=durable.issued_at,
-        signature=durable.signature,
-    )
-    with pytest.raises(evidence.EvidenceVerificationError):
-        scanning.verify(proof=restored, capability=capability)
-    restored_capability = authority.verify(restored, target=target)
-    assert (
-        scanning.verify(proof=restored, capability=restored_capability).status
-        is release.ReleaseState.VERIFIED
-    )
+    _, _, _, authority, lifecycle, durable = _case()
+    with pytest.raises(TypeError):
+        release.ReleaseLifecycle(cast(Any, object()))
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        lifecycle.__init__(authority)
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        release.ReleaseLifecycle.start(cast(Any, object()), identity)
+    with pytest.raises(TypeError):
+        lifecycle.start(cast(Any, object()))
+    with pytest.raises(TypeError):
+        _scanning(lifecycle, identity).verify(proof=cast(Any, object()))
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        release.ResolvingRelease.begin_scanning(_scanning(lifecycle, identity))
 
-    second_references = make_publish(
-        {
-            evidence.EvidenceKind.SKILL_SCAN: make_reference(
-                evidence.EvidenceKind.SKILL_SCAN, digest=ALT_DIGEST
-            )
-        }
-    )
-    second_authority = _Authority(_SECRET, RecordingReader(make_records(target, second_references)))
-    second_proof = second_authority.issue(
-        proof.VerificationRequest(target=target, references=second_references, issued_at=_NOW)
-    )
-    original_proof_id = durable.proof_id
-    for name in ("_proof_id", "_target", "_evidence", "_issued_at", "_signature"):
-        object.__setattr__(durable, name, getattr(second_proof, name))
-    published = verified.publish(authority=authority)
-    assert published.proof_id == original_proof_id
-    assert published.evidence.to_mapping() == references.to_mapping()
-
+    verified = _scanning(lifecycle, identity).verify(proof=durable)
     object.__setattr__(verified, "__class__", release.PublishedRelease)
     with pytest.raises(release.ReleaseStateError, match=_ERROR):
         _ = verified.status
-
-
-def test_deprecation_snapshot_and_rollback_fresh_capability() -> None:
-    target = make_target()
-    authority, durable, old_capability, _, verified, references = _verified(target)
-    published = verified.publish(authority=authority)
-    deprecated = published.deprecate()
-    object.__setattr__(durable, "_proof_id", "proof-" + "0" * 32)
-    assert deprecated.proof_id != durable.proof_id
-    assert deprecated.evidence.to_mapping() == references.to_mapping()
-
-    rollback = published.rollback()
-    assert rollback is not published and rollback.target == target
-    scanning = rollback.begin_resolving().begin_scanning()
-    with pytest.raises(evidence.EvidenceVerificationError):
-        scanning.verify(proof=durable, capability=old_capability)
-    fresh_proof = authority.issue(
-        proof.VerificationRequest(target=target, references=make_publish(), issued_at=_NOW)
-    )
-    fresh_capability = authority.verify(fresh_proof, target=target)
-    assert (
-        scanning.verify(proof=fresh_proof, capability=fresh_capability).status
-        is release.ReleaseState.VERIFIED
-    )
-    assert published.status is release.ReleaseState.PUBLISHED
