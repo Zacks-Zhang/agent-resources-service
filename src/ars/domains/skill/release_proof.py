@@ -1,3 +1,10 @@
+"""Durable release evidence proofs and one-use verification capabilities.
+
+This boundary covers ordinary callers of the public API. Under user decision A,
+arbitrary same-process code execution, module/private-symbol introspection or
+imports, global rewrites, and monkeypatching are explicitly out of scope.
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -23,7 +30,13 @@ from .release_evidence import (
     _snapshot_target,
 )
 
-__all__ = ["VerificationRequest", "VerificationAuthority", "VerificationProof", "VerifiedEvidence"]
+__all__ = [
+    "VerificationRequest",
+    "VerificationAuthority",
+    "VerificationProof",
+    "VerifiedEvidence",
+    "VerifiedSnapshot",
+]
 
 _ERROR = "release evidence verification failed"
 _DOMAIN = b"ars.skill.release-proof.v1\x00"
@@ -149,18 +162,55 @@ def _read_state(proof: VerificationProof) -> _ProofState:
     return _ProofState(proof_id, target, evidence, issued_at, signature)
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedSnapshot:
+    """Immutable proof and evidence data returned by capability consumption."""
+
+    proof_id: str
+    target: EvidenceVerificationTarget
+    evidence: PublishEvidence
+    issued_at: datetime
+    signature: str
+
+    def __post_init__(self) -> None:
+        if type(self.proof_id) is not str or _PROOF_ID.fullmatch(self.proof_id) is None:
+            raise ValueError("proof_id has an invalid format")
+        if type(self.signature) is not str or _SIGNATURE.fullmatch(self.signature) is None:
+            raise ValueError("signature has an invalid format")
+        object.__setattr__(self, "target", _snapshot_target(self.target))
+        object.__setattr__(self, "evidence", _snapshot_publish_evidence(self.evidence))
+        object.__setattr__(self, "issued_at", _snapshot_datetime(self.issued_at, "issued_at"))
+
+    @property
+    def proof(self) -> VerificationProof:
+        return VerificationProof.from_stored(
+            proof_id=self.proof_id,
+            target=self.target,
+            evidence=self.evidence,
+            issued_at=self.issued_at,
+            signature=self.signature,
+        )
+
+
 _CapabilityRecord = tuple[VerificationProof, _ProofState]
+_AuthorityRecord = tuple[bytes, EvidenceRecordReader]
 
 
 _CAPABILITIES: dict[int, _CapabilityRecord] = {}
 _CONSUMED: set[int] = set()
-_CAPABILITY_LOCK = threading.RLock()
+_AUTHORITIES: dict[int, _AuthorityRecord] = {}
+_STATE_LOCK = threading.RLock()
 
 
 def _forget(key: int) -> None:
-    with _CAPABILITY_LOCK:
+    with _STATE_LOCK:
         _CAPABILITIES.pop(key, None)
         _CONSUMED.discard(key)
+
+
+def _forget_authority(key: int) -> None:
+    with _STATE_LOCK:
+        _AUTHORITIES.pop(key, None)
 
 
 class VerifiedEvidence:
@@ -180,7 +230,7 @@ class VerifiedEvidence:
         *,
         proof: VerificationProof,
         target: EvidenceVerificationTarget,
-    ) -> PublishEvidence:
+    ) -> VerifiedSnapshot:
         if type(self) is not VerifiedEvidence:
             _reject()
         if type(proof) is not VerificationProof:
@@ -188,7 +238,7 @@ class VerifiedEvidence:
         if type(target) is not EvidenceVerificationTarget:
             raise TypeError("target must be an EvidenceVerificationTarget")
         requested = _snapshot_target(target)
-        with _CAPABILITY_LOCK:
+        with _STATE_LOCK:
             key = id(self)
             record = _CAPABILITIES.get(key)
             if record is None or key in _CONSUMED:
@@ -198,43 +248,60 @@ class VerifiedEvidence:
             current = _read_state(proof)
             if current != record[1] or requested != record[1].target:
                 _reject()
-            evidence = _snapshot_publish_evidence(record[1].evidence)
+            state = record[1]
+            snapshot = VerifiedSnapshot(
+                state.proof_id,
+                state.target,
+                state.evidence,
+                state.issued_at,
+                state.signature,
+            )
             _CONSUMED.add(key)
-        return evidence
+        return snapshot
 
 
 def _issue_capability(proof: VerificationProof, state: _ProofState) -> VerifiedEvidence:
     capability = object.__new__(VerifiedEvidence)
     key = id(capability)
-    with _CAPABILITY_LOCK:
+    with _STATE_LOCK:
         weakref.finalize(capability, _forget, key)
         _CAPABILITIES[key] = (proof, state)
     return capability
 
 
-class VerificationAuthority:
-    __slots__ = ("_secret", "_reader")
+def _authority_state(value: object) -> _AuthorityRecord:
+    if type(value) is not VerificationAuthority:
+        raise TypeError("authority must be a VerificationAuthority")
+    with _STATE_LOCK:
+        record = _AUTHORITIES.get(id(value))
+    if record is None:
+        _reject()
+    return record
 
-    def __init__(self, secret: bytes, reader: EvidenceRecordReader) -> None:
-        if type(secret) is not bytes:
-            raise TypeError("secret must be exact bytes")
-        if len(secret) < hashlib.sha256().digest_size:
-            raise ValueError("secret must contain at least 32 bytes")
-        object.__setattr__(self, "_secret", secret)
-        object.__setattr__(self, "_reader", reader)
+
+class VerificationAuthority:
+    __slots__ = ("__weakref__",)
+
+    def __new__(cls, *args: object, **kwargs: object) -> NoReturn:
+        raise TypeError("VerificationAuthority cannot be constructed publicly")
+
+    def __setattr__(self, name: str, value: object) -> NoReturn:
+        raise AttributeError("VerificationAuthority is immutable")
+
+    def __delattr__(self, name: str) -> NoReturn:
+        raise AttributeError("VerificationAuthority is immutable")
 
     def issue(self, request: VerificationRequest) -> VerificationProof:
+        secret, reader = _authority_state(self)
         if type(request) is not VerificationRequest:
             raise TypeError("request must be a VerificationRequest")
         target = _snapshot_target(request.target)
         references = _snapshot_publish_evidence(request.references)
         issued_at = _snapshot_datetime(request.issued_at, "issued_at")
-        evidence = EvidenceRecordResolver(self._reader).resolve(
-            target=target, references=references
-        )
+        evidence = EvidenceRecordResolver(reader).resolve(target=target, references=references)
         proof_id = "proof-" + secrets.token_hex(16)
         unsigned = _ProofState(proof_id, target, evidence, issued_at, "")
-        signature = _sign(self._secret, unsigned)
+        signature = _sign(secret, unsigned)
         return _new_proof(_ProofState(proof_id, target, evidence, issued_at, signature))
 
     def verify(
@@ -243,6 +310,7 @@ class VerificationAuthority:
         *,
         target: EvidenceVerificationTarget,
     ) -> VerifiedEvidence:
+        secret, _ = _authority_state(self)
         if type(proof) is not VerificationProof:
             raise TypeError("proof must be a VerificationProof")
         if type(target) is not EvidenceVerificationTarget:
@@ -251,7 +319,22 @@ class VerificationAuthority:
         state = _read_state(proof)
         if state.target != requested:
             _reject()
-        expected = _sign(self._secret, state)
+        expected = _sign(secret, state)
         if not hmac.compare_digest(expected, state.signature):
             _reject()
         return _issue_capability(proof, state)
+
+
+def _create_verification_authority(
+    secret: bytes, reader: EvidenceRecordReader
+) -> VerificationAuthority:
+    if type(secret) is not bytes:
+        raise TypeError("secret must be exact bytes")
+    if len(secret) < hashlib.sha256().digest_size:
+        raise ValueError("secret must contain at least 32 bytes")
+    authority = object.__new__(VerificationAuthority)
+    key = id(authority)
+    with _STATE_LOCK:
+        weakref.finalize(authority, _forget_authority, key)
+        _AUTHORITIES[key] = (secret, reader)
+    return authority
