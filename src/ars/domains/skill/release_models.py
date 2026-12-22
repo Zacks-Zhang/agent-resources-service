@@ -146,28 +146,7 @@ def _require[T: "_Stage"](value: object, expected: type[T]) -> _ReleaseRecord:
     return _record(value)
 
 
-_SEALED_BASES: set[type] = set()
-
-
-class _ReleaseMeta(type):
-    def __new__(
-        mcls,
-        name: str,
-        bases: tuple[type, ...],
-        namespace: dict[str, object],
-        *,
-        sealed: bool = False,
-        **kwargs: object,
-    ) -> _ReleaseMeta:
-        if any(base in _SEALED_BASES for base in bases):
-            raise TypeError("release states cannot be subclassed")
-        stage = super().__new__(mcls, name, bases, namespace)
-        if sealed:
-            _SEALED_BASES.add(stage)
-        return stage
-
-
-class _Stage(metaclass=_ReleaseMeta):
+class _Stage:
     __slots__ = ("__weakref__",)
 
     def __new__(cls, *args: object, **kwargs: object) -> NoReturn:
@@ -219,8 +198,11 @@ class DraftRelease:
         return _register(ResolvingRelease, record)
 
 
-class ResolvingRelease(_Stage, sealed=True):
+class ResolvingRelease(_Stage):
     __slots__ = ()
+
+    def __init_subclass__(cls, **kwargs: object) -> NoReturn:
+        raise TypeError("release states cannot be subclassed")
 
     def begin_scanning(self) -> ScanningRelease:
         record = _require(self, ResolvingRelease)
@@ -230,8 +212,11 @@ class ResolvingRelease(_Stage, sealed=True):
         return _register(ScanningRelease, next_record)
 
 
-class ScanningRelease(_Stage, sealed=True):
+class ScanningRelease(_Stage):
     __slots__ = ()
+
+    def __init_subclass__(cls, **kwargs: object) -> NoReturn:
+        raise TypeError("release states cannot be subclassed")
 
     def verify(
         self,
@@ -264,8 +249,11 @@ class ScanningRelease(_Stage, sealed=True):
         return _register(VerifiedRelease, verified)
 
 
-class VerifiedRelease(_Stage, sealed=True):
+class VerifiedRelease(_Stage):
     __slots__ = ()
+
+    def __init_subclass__(cls, **kwargs: object) -> NoReturn:
+        raise TypeError("release states cannot be subclassed")
 
     @property
     def evidence(self) -> PublishEvidence:
@@ -293,8 +281,11 @@ class VerifiedRelease(_Stage, sealed=True):
         return _register(PublishedRelease, published)
 
 
-class PublishedRelease(_Stage, sealed=True):
+class PublishedRelease(_Stage):
     __slots__ = ()
+
+    def __init_subclass__(cls, **kwargs: object) -> NoReturn:
+        raise TypeError("release states cannot be subclassed")
 
     @property
     def evidence(self) -> PublishEvidence:
@@ -320,8 +311,11 @@ class PublishedRelease(_Stage, sealed=True):
         return DraftRelease(_snapshot_identity(record.identity))
 
 
-class DeprecatedRelease(_Stage, sealed=True):
+class DeprecatedRelease(_Stage):
     __slots__ = ()
+
+    def __init_subclass__(cls, **kwargs: object) -> NoReturn:
+        raise TypeError("release states cannot be subclassed")
 
     @property
     def evidence(self) -> PublishEvidence:
