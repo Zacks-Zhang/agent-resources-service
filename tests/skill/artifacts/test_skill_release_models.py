@@ -140,6 +140,16 @@ def forge_release_states(context: dict[str, Any]) -> None:
         class InternalPublished(release.PublishedRelease, internal=True):
             __slots__ = ()
 
+    original_name = release.PublishedRelease.__name__
+    release.PublishedRelease.__name__ = "ChangedPublishedRelease"
+    try:
+        with pytest.raises(TypeError):
+
+            class RenamedPublished(release.PublishedRelease):
+                __slots__ = ()
+    finally:
+        release.PublishedRelease.__name__ = original_name
+
     class Colliding:
         def __eq__(self, other: object) -> bool:
             return True

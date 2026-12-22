@@ -89,7 +89,7 @@ def _snapshot_evidence(value: PublishEvidence) -> PublishEvidence:
 @dataclass(frozen=True, slots=True)
 class _ProofSnapshot:
     proof_id: str
-    target: EvidenceVerificationTarget
+    identity: ReleaseIdentity
     evidence: PublishEvidence
     issued_at: datetime
     signature: str
@@ -97,7 +97,7 @@ class _ProofSnapshot:
     def restore(self) -> VerificationProof:
         return VerificationProof.from_stored(
             proof_id=self.proof_id,
-            target=self.target,
+            target=self.identity.target,
             evidence=_snapshot_evidence(self.evidence),
             issued_at=self.issued_at,
             signature=self.signature,
@@ -146,15 +146,7 @@ def _require[T: "_Stage"](value: object, expected: type[T]) -> _ReleaseRecord:
     return _record(value)
 
 
-_SEALED_BASES = frozenset(
-    [
-        "ResolvingRelease",
-        "ScanningRelease",
-        "VerifiedRelease",
-        "PublishedRelease",
-        "DeprecatedRelease",
-    ]
-)
+_SEALED_BASES: set[type] = set()
 
 
 class _ReleaseMeta(type):
@@ -163,11 +155,16 @@ class _ReleaseMeta(type):
         name: str,
         bases: tuple[type, ...],
         namespace: dict[str, object],
+        *,
+        sealed: bool = False,
         **kwargs: object,
     ) -> _ReleaseMeta:
-        if any(base.__module__ == __name__ and base.__name__ in _SEALED_BASES for base in bases):
+        if any(base in _SEALED_BASES for base in bases):
             raise TypeError("release states cannot be subclassed")
-        return super().__new__(mcls, name, bases, namespace)
+        stage = super().__new__(mcls, name, bases, namespace)
+        if sealed:
+            _SEALED_BASES.add(stage)
+        return stage
 
 
 class _Stage(metaclass=_ReleaseMeta):
@@ -222,7 +219,7 @@ class DraftRelease:
         return _register(ResolvingRelease, record)
 
 
-class ResolvingRelease(_Stage):
+class ResolvingRelease(_Stage, sealed=True):
     __slots__ = ()
 
     def begin_scanning(self) -> ScanningRelease:
@@ -233,7 +230,7 @@ class ResolvingRelease(_Stage):
         return _register(ScanningRelease, next_record)
 
 
-class ScanningRelease(_Stage):
+class ScanningRelease(_Stage, sealed=True):
     __slots__ = ()
 
     def verify(
@@ -249,12 +246,12 @@ class ScanningRelease(_Stage):
             raise TypeError("capability must be a VerifiedEvidence")
         proof_snapshot = _ProofSnapshot(
             proof.proof_id,
-            proof.target,
+            _snapshot_identity(record.identity),
             _snapshot_evidence(proof.evidence),
             proof.issued_at,
             proof.signature,
         )
-        target = record.identity.target
+        target = proof_snapshot.identity.target
         evidence = _snapshot_evidence(capability.consume(proof=proof, target=target))
         verified = _ReleaseRecord(
             VerifiedRelease,
@@ -267,7 +264,7 @@ class ScanningRelease(_Stage):
         return _register(VerifiedRelease, verified)
 
 
-class VerifiedRelease(_Stage):
+class VerifiedRelease(_Stage, sealed=True):
     __slots__ = ()
 
     @property
@@ -296,7 +293,7 @@ class VerifiedRelease(_Stage):
         return _register(PublishedRelease, published)
 
 
-class PublishedRelease(_Stage):
+class PublishedRelease(_Stage, sealed=True):
     __slots__ = ()
 
     @property
@@ -323,7 +320,7 @@ class PublishedRelease(_Stage):
         return DraftRelease(_snapshot_identity(record.identity))
 
 
-class DeprecatedRelease(_Stage):
+class DeprecatedRelease(_Stage, sealed=True):
     __slots__ = ()
 
     @property
