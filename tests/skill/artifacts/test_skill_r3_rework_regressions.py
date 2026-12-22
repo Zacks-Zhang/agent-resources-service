@@ -310,28 +310,43 @@ def test_same_secret_authorities_share_retirement_across_gc_and_rebuild() -> Non
         stale_verified.publish()
 
     peer = _trusted(secret, reader)
-    peer_scanning = _scanning(release.ReleaseLifecycle(peer), identity)
+    peer_lifecycle = release.ReleaseLifecycle(peer)
+    peer_scanning = _scanning(peer_lifecycle, identity)
     for retired in (first, second):
         with pytest.raises(release.ReleaseStateError):
             peer_scanning.verify(proof=retired)
 
     authority_ref = weakref.ref(authority)
-    del authority, lifecycle, second_scanning, stale_verified, published, rollback
+    peer_ref = weakref.ref(peer)
+    del (
+        authority,
+        lifecycle,
+        second_scanning,
+        stale_verified,
+        published,
+        rollback,
+        peer,
+        peer_lifecycle,
+        peer_scanning,
+    )
     gc.collect()
     assert authority_ref() is None
+    assert peer_ref() is None
 
     rebuilt = _trusted(secret, reader)
     rebuilt_scanning = _scanning(release.ReleaseLifecycle(rebuilt), identity)
-    with pytest.raises(release.ReleaseStateError):
-        rebuilt_scanning.verify(proof=first)
+    for retired in (first, second):
+        with pytest.raises(release.ReleaseStateError):
+            rebuilt_scanning.verify(proof=retired)
+        assert rebuilt_scanning.status is release.ReleaseState.SCANNING
 
     fresh = rebuilt.issue(_request(target, references))
     verified = rebuilt_scanning.verify(proof=fresh)
     assert verified.publish().proof_id == fresh.proof_id
 
     foreign = _trusted(_secret(6), reader)
-    with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
-        foreign.verify(first, target=target)
+    for retired in (first, second):
+        _assert_rejected(foreign, retired, target, _secret(6), retired.signature)
 
 
 def test_release_stage_exposes_only_immutable_defensive_snapshots() -> None:
