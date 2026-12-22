@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import FrozenInstanceError, fields, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -86,9 +87,19 @@ def _case() -> tuple[_Target, _Publish, RecordingReader]:
     return target, references, RecordingReader(make_records(target, references))
 
 
+def _trusted_authority(secret: bytes, reader: Any) -> Any:
+    return proof._create_verification_authority(secret, reader)
+
+
+def _mutate_proof_id(value: Any, stop: threading.Event, original: str, fake: str) -> None:
+    while not stop.is_set():
+        current = value._proof_id
+        object.__setattr__(value, "_proof_id", fake if current == original else original)
+
+
 def _issued() -> tuple[Any, Any, _Target, RecordingReader]:
     target, references, reader = _case()
-    authority = proof.VerificationAuthority(_SECRET, reader)
+    authority = _trusted_authority(_SECRET, reader)
     return authority, authority.issue(_request(target, references)), target, reader
 
 
@@ -135,7 +146,7 @@ def complete_reader() -> dict[str, Any]:
 
 @when("the verification authority issues a proof")
 def issue_bdd_proof(context: dict[str, Any]) -> None:
-    authority = proof.VerificationAuthority(_SECRET, context["d"])
+    authority = _trusted_authority(_SECRET, context["d"])
     context["a"] = authority
     context["p"] = authority.issue(_request(context["t"], context["r"]))
 
@@ -143,7 +154,10 @@ def issue_bdd_proof(context: dict[str, Any]) -> None:
 @then("the proof verifies from its signed snapshot and yields one capability")
 def verify_bdd_proof(context: dict[str, Any]) -> None:
     capability = context["a"].verify(context["p"], target=context["t"])
-    assert capability.consume(proof=context["p"], target=context["t"]) == context["r"]
+    snapshot = capability.consume(proof=context["p"], target=context["t"])
+    assert type(snapshot) is proof.VerifiedSnapshot
+    assert snapshot.proof_id == context["p"].proof_id
+    assert snapshot.evidence == context["r"]
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
         capability.consume(proof=context["p"], target=context["t"])
 
@@ -164,7 +178,7 @@ def attempt_malicious_evidence(context: dict[str, Any]) -> None:
             target=context["t"], references=context["r"]
         )
     with pytest.raises(TypeError):
-        proof.VerificationAuthority(_SECRET, RecordingReader(context["x"])).issue(
+        _trusted_authority(_SECRET, RecordingReader(context["x"])).issue(
             _request(context["t"], context["r"])
         )
 
@@ -176,6 +190,101 @@ def malicious_evidence_rejected(context: dict[str, Any]) -> None:
     record = cast(_Record, next(iter(context["d"].records.values())))
     object.__setattr__(record, "reference_id", "changed")
     assert type(result) is _Publish and result.to_mapping() == expected
+
+
+@when("ordinary public authority construction is attempted")
+def public_authority_construction(context: dict[str, Any]) -> None:
+    with pytest.raises(TypeError):
+        proof.VerificationAuthority(_SECRET, context["d"])
+
+
+@then("public and unregistered authority instances are rejected")
+def authority_forgery_rejected(context: dict[str, Any]) -> None:
+    forged = object.__new__(proof.VerificationAuthority)
+    with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
+        forged.issue(_request(context["t"], context["r"]))
+    with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
+        forged.verify(object.__new__(proof.VerificationProof), target=context["t"])
+
+
+@when("a capability is consumed through the public API")
+def consume_capability(context: dict[str, Any]) -> None:
+    authority = _trusted_authority(_SECRET, context["d"])
+    issued = authority.issue(_request(context["t"], context["r"]))
+    capability = authority.verify(issued, target=context["t"])
+    context.update(
+        capability=capability,
+        issued=issued,
+        snapshot=capability.consume(proof=issued, target=context["t"]),
+    )
+
+
+@then("the returned immutable snapshot carries the authenticated proof and evidence")
+def atomic_snapshot(context: dict[str, Any]) -> None:
+    snapshot = context["snapshot"]
+    assert type(snapshot) is proof.VerifiedSnapshot
+    assert snapshot.proof_id == context["issued"].proof_id
+    assert snapshot.evidence == context["r"]
+    assert snapshot.proof.signature == context["issued"].signature
+
+
+@then("replaying the capability is rejected")
+def capability_replay_rejected(context: dict[str, Any]) -> None:
+    with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
+        context["capability"].consume(proof=context["issued"], target=context["t"])
+
+
+def test_public_authority_constructor_is_closed() -> None:
+    target, references, reader = _case()
+    with pytest.raises(TypeError):
+        proof.VerificationAuthority(_SECRET, reader)
+    with pytest.raises(TypeError):
+        proof.VerificationAuthority.issue(cast(Any, object()), _request(target, references))
+    forged = object.__new__(proof.VerificationAuthority)
+    with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
+        forged.issue(_request(target, references))
+    with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
+        forged.verify(object.__new__(proof.VerificationProof), target=target)
+
+
+def test_capability_consume_returns_atomic_snapshot() -> None:
+    authority, issued, target, _ = _issued()
+    capability = authority.verify(issued, target=target)
+    original_id = issued.proof_id
+    snapshot = capability.consume(proof=issued, target=target)
+    assert type(snapshot) is proof.VerifiedSnapshot
+    assert snapshot.proof_id == original_id
+    assert snapshot.target == target
+    assert snapshot.evidence == issued.evidence
+    assert snapshot.proof.proof_id == original_id
+    object.__setattr__(issued, "_proof_id", "proof-" + "f" * 32)
+    assert snapshot.proof_id == snapshot.proof.proof_id == original_id
+    with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
+        capability.consume(proof=issued, target=target)
+
+
+def test_consume_snapshot_never_mixes_proof_fields_during_mutation() -> None:
+    authority, issued, target, _ = _issued()
+    original_id = issued.proof_id
+    fake_id = "proof-" + "f" * 32
+    for _ in range(100):
+        capability = authority.verify(issued, target=target)
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=_mutate_proof_id, args=(issued, stop, original_id, fake_id)
+        )
+        thread.start()
+        try:
+            try:
+                snapshot = capability.consume(proof=issued, target=target)
+            except evidence.EvidenceVerificationError:
+                continue
+            assert snapshot.proof_id == original_id
+            assert snapshot.evidence == make_publish()
+        finally:
+            stop.set()
+            thread.join()
+            object.__setattr__(issued, "_proof_id", original_id)
 
 
 def test_exact_types_and_trusted_resolver_snapshots() -> None:
@@ -231,8 +340,12 @@ def test_authority_issues_durable_immutable_proof_and_one_use_capabilities() -> 
     target, references, reader = _case()
     for secret in (b"short", bytearray(_SECRET), "k" * 32):
         with pytest.raises((TypeError, ValueError)):
-            proof.VerificationAuthority(cast(Any, secret), reader)
-    authority = proof.VerificationAuthority(_SECRET, reader)
+            _trusted_authority(cast(Any, secret), reader)
+    authority = _trusted_authority(_SECRET, reader)
+    with pytest.raises(AttributeError):
+        authority.secret = b"changed"
+    with pytest.raises(AttributeError):
+        del authority.secret
     with pytest.raises(TypeError):
         authority.issue(cast(Any, object()))
     issued = authority.issue(_request(target, references))
@@ -242,13 +355,15 @@ def test_authority_issues_durable_immutable_proof_and_one_use_capabilities() -> 
     object.__setattr__(issued.evidence.signature_provenance, "digest", ALT_DIGEST)
     assert issued.target == target and issued.evidence == make_publish()
     with pytest.raises(AttributeError):
-        cast(Any, issued).proof_id = "changed"
+        issued.proof_id = "changed"
     with pytest.raises(AttributeError):
-        del cast(Any, issued).signature
+        del issued.signature
     reader.records.clear()
     calls = len(reader.calls)
     capability = authority.verify(issued, target=target)
-    assert capability.consume(proof=issued, target=target) == references
+    snapshot = capability.consume(proof=issued, target=target)
+    assert snapshot.evidence == references
+    assert snapshot.proof.proof_id == issued.proof_id
     assert len(reader.calls) == calls
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
         capability.consume(proof=issued, target=target)
@@ -256,7 +371,7 @@ def test_authority_issues_durable_immutable_proof_and_one_use_capabilities() -> 
     restored = _clone(issued)
     second = authority.verify(restored, target=target)
     assert second is not capability
-    assert second.consume(proof=restored, target=target) == references
+    assert second.consume(proof=restored, target=target).evidence == references
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
         second.consume(proof=restored, target=target)
 
@@ -278,7 +393,7 @@ def test_tampering_wrong_secret_and_forged_proofs_are_rejected() -> None:
         with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
             authority.verify(candidate, target=target)
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
-        proof.VerificationAuthority(b"z" * 32, RecordingReader()).verify(issued, target=target)
+        _trusted_authority(b"z" * 32, RecordingReader()).verify(issued, target=target)
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
         authority.verify(object.__new__(proof.VerificationProof), target=target)
     mutated = _clone(issued)
@@ -363,12 +478,27 @@ def test_invalid_shapes_requests_and_evidence_fail_closed_without_echo() -> None
         args[field] = value
         with pytest.raises((TypeError, ValueError)):
             proof.VerificationRequest(**args)
+    snapshot_args = {
+        "proof_id": issued.proof_id,
+        "target": target,
+        "evidence": make_publish(),
+        "issued_at": _NOW,
+        "signature": issued.signature,
+    }
+    for field, value in (
+        ("proof_id", "bad"),
+        ("signature", "bad"),
+        ("issued_at", datetime(2026, 12, 22)),
+        ("target", object()),
+        ("evidence", object()),
+    ):
+        args = snapshot_args | {field: value}
+        with pytest.raises((TypeError, ValueError)):
+            cast(Any, proof.VerifiedSnapshot)(**args)
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
         authority.issue(_request(target, make_publish({_KIND.SKILL_SCAN: None})))
     with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
-        proof.VerificationAuthority(_SECRET, RecordingReader()).issue(
-            _request(target, make_publish())
-        )
+        _trusted_authority(_SECRET, RecordingReader()).issue(_request(target, make_publish()))
     scan = cast(_Record, reader.records[(_KIND.SKILL_SCAN, "scan-ref")])
     invalid_records = (
         replace(scan, verified=False),
@@ -379,11 +509,11 @@ def test_invalid_shapes_requests_and_evidence_fail_closed_without_echo() -> None
         changed = dict(reader.records)
         changed[(_KIND.SKILL_SCAN, "scan-ref")] = invalid
         with pytest.raises(evidence.EvidenceVerificationError, match=_ERROR):
-            proof.VerificationAuthority(_SECRET, RecordingReader(changed)).issue(
+            _trusted_authority(_SECRET, RecordingReader(changed)).issue(
                 _request(target, make_publish())
             )
     with pytest.raises(evidence.EvidenceVerificationError) as captured:
-        proof.VerificationAuthority(b"z" * 32, RecordingReader()).verify(issued, target=target)
+        _trusted_authority(b"z" * 32, RecordingReader()).verify(issued, target=target)
     assert str(captured.value) == _ERROR
     assert issued.signature not in str(captured.value)
     assert _SECRET.decode() not in str(captured.value)
