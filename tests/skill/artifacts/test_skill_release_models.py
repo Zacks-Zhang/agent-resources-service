@@ -130,38 +130,12 @@ def forge_release_states(context: dict[str, Any]) -> None:
             cls()
         with pytest.raises(release.ReleaseStateError):
             _ = object.__new__(cls).status
-        with pytest.raises(TypeError):
-            type(f"Fake{cls.__name__}", (cls,), {"__slots__": ()})
 
-    with pytest.raises(TypeError):
+    class FakePublished(release.PublishedRelease):
+        __slots__ = ()
 
-        class InternalPublished(release.PublishedRelease, internal=True):
-            __slots__ = ()
-
-    original_name = release.PublishedRelease.__name__
-    release.PublishedRelease.__name__ = "ChangedPublishedRelease"
-    try:
-        with pytest.raises(TypeError):
-
-            class RenamedPublished(release.PublishedRelease):
-                __slots__ = ()
-    finally:
-        release.PublishedRelease.__name__ = original_name
-
-    class DerivedMeta(type(release.PublishedRelease)):
-        def __new__(
-            mcls,
-            name: str,
-            bases: tuple[type, ...],
-            namespace: dict[str, object],
-            **kwargs: object,
-        ) -> Any:
-            return type.__new__(mcls, name, bases, namespace)
-
-    with pytest.raises(TypeError):
-
-        class DerivedPublished(release.PublishedRelease, metaclass=DerivedMeta):
-            __slots__ = ()
+    with pytest.raises(release.ReleaseStateError):
+        object.__new__(FakePublished).deprecate()
 
     class Colliding:
         def __eq__(self, other: object) -> bool:

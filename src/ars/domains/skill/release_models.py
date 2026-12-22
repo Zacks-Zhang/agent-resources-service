@@ -201,9 +201,6 @@ class DraftRelease:
 class ResolvingRelease(_Stage):
     __slots__ = ()
 
-    def __init_subclass__(cls, **kwargs: object) -> NoReturn:
-        raise TypeError("release states cannot be subclassed")
-
     def begin_scanning(self) -> ScanningRelease:
         record = _require(self, ResolvingRelease)
         next_record = _ReleaseRecord(
@@ -214,9 +211,6 @@ class ResolvingRelease(_Stage):
 
 class ScanningRelease(_Stage):
     __slots__ = ()
-
-    def __init_subclass__(cls, **kwargs: object) -> NoReturn:
-        raise TypeError("release states cannot be subclassed")
 
     def verify(
         self,
@@ -252,9 +246,6 @@ class ScanningRelease(_Stage):
 class VerifiedRelease(_Stage):
     __slots__ = ()
 
-    def __init_subclass__(cls, **kwargs: object) -> NoReturn:
-        raise TypeError("release states cannot be subclassed")
-
     @property
     def evidence(self) -> PublishEvidence:
         return _snapshot_evidence(cast(PublishEvidence, _require(self, VerifiedRelease).evidence))
@@ -284,9 +275,6 @@ class VerifiedRelease(_Stage):
 class PublishedRelease(_Stage):
     __slots__ = ()
 
-    def __init_subclass__(cls, **kwargs: object) -> NoReturn:
-        raise TypeError("release states cannot be subclassed")
-
     @property
     def evidence(self) -> PublishEvidence:
         return _snapshot_evidence(cast(PublishEvidence, _require(self, PublishedRelease).evidence))
@@ -313,9 +301,6 @@ class PublishedRelease(_Stage):
 
 class DeprecatedRelease(_Stage):
     __slots__ = ()
-
-    def __init_subclass__(cls, **kwargs: object) -> NoReturn:
-        raise TypeError("release states cannot be subclassed")
 
     @property
     def evidence(self) -> PublishEvidence:
