@@ -146,13 +146,32 @@ def _require[T: "_Stage"](value: object, expected: type[T]) -> _ReleaseRecord:
     return _record(value)
 
 
-class _Stage:
-    __slots__ = ("__weakref__",)
+_SEALED_BASES = frozenset(
+    [
+        "ResolvingRelease",
+        "ScanningRelease",
+        "VerifiedRelease",
+        "PublishedRelease",
+        "DeprecatedRelease",
+    ]
+)
 
-    def __init_subclass__(cls, *, internal: bool = False) -> None:
-        if not internal:
+
+class _ReleaseMeta(type):
+    def __new__(
+        mcls,
+        name: str,
+        bases: tuple[type, ...],
+        namespace: dict[str, object],
+        **kwargs: object,
+    ) -> _ReleaseMeta:
+        if any(base.__module__ == __name__ and base.__name__ in _SEALED_BASES for base in bases):
             raise TypeError("release states cannot be subclassed")
-        super().__init_subclass__()
+        return super().__new__(mcls, name, bases, namespace)
+
+
+class _Stage(metaclass=_ReleaseMeta):
+    __slots__ = ("__weakref__",)
 
     def __new__(cls, *args: object, **kwargs: object) -> NoReturn:
         raise TypeError("release states cannot be constructed publicly")
@@ -203,7 +222,7 @@ class DraftRelease:
         return _register(ResolvingRelease, record)
 
 
-class ResolvingRelease(_Stage, internal=True):
+class ResolvingRelease(_Stage):
     __slots__ = ()
 
     def begin_scanning(self) -> ScanningRelease:
@@ -214,7 +233,7 @@ class ResolvingRelease(_Stage, internal=True):
         return _register(ScanningRelease, next_record)
 
 
-class ScanningRelease(_Stage, internal=True):
+class ScanningRelease(_Stage):
     __slots__ = ()
 
     def verify(
@@ -248,7 +267,7 @@ class ScanningRelease(_Stage, internal=True):
         return _register(VerifiedRelease, verified)
 
 
-class VerifiedRelease(_Stage, internal=True):
+class VerifiedRelease(_Stage):
     __slots__ = ()
 
     @property
@@ -277,7 +296,7 @@ class VerifiedRelease(_Stage, internal=True):
         return _register(PublishedRelease, published)
 
 
-class PublishedRelease(_Stage, internal=True):
+class PublishedRelease(_Stage):
     __slots__ = ()
 
     @property
@@ -304,7 +323,7 @@ class PublishedRelease(_Stage, internal=True):
         return DraftRelease(_snapshot_identity(record.identity))
 
 
-class DeprecatedRelease(_Stage, internal=True):
+class DeprecatedRelease(_Stage):
     __slots__ = ()
 
     @property

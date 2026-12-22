@@ -135,6 +135,11 @@ def forge_release_states(context: dict[str, Any]) -> None:
         class FakePublished(release.PublishedRelease):
             __slots__ = ()
 
+    with pytest.raises(TypeError):
+
+        class InternalPublished(release.PublishedRelease, internal=True):
+            __slots__ = ()
+
     class Colliding:
         def __eq__(self, other: object) -> bool:
             return True
