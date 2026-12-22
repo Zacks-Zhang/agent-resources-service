@@ -1,9 +1,11 @@
-"""Skill release state machine bound to one trusted verification lifecycle.
+"""Skill release state machine bound to one trusted verification authority.
 
-The guarantee covers ordinary callers of the public API. Under user decision A,
-arbitrary same-process code execution, module/private-symbol introspection or
-imports, global rewrites, and monkeypatching are explicitly out of scope; R-003
-is not claimed.
+Lifecycle wrappers for the same authority share retired proof ids. Successful
+verification retires a proof across rollback, which requires a fresh proof;
+deprecation retains the published evidence snapshot. The guarantee covers
+ordinary callers of the public API. Under user decision A, arbitrary code
+execution in the same process, private-symbol introspection or imports, global
+rewrites, and monkeypatching are explicitly out of scope; R-003 is not claimed.
 """
 
 from __future__ import annotations
@@ -16,11 +18,7 @@ from typing import NoReturn, cast
 
 from .artifact_scope import CallerScope, ensure_digest, ensure_identifier, ensure_nonempty
 from .release_evidence import EvidenceVerificationTarget, PublishEvidence
-from .release_proof import (
-    VerificationAuthority,
-    VerificationProof,
-    VerifiedSnapshot,
-)
+from .release_proof import VerificationAuthority, VerificationProof, VerifiedSnapshot
 
 _ERROR = "release state transition failed"
 
@@ -110,31 +108,26 @@ class _ReleaseRecord:
 
 @dataclass(slots=True)
 class _LifecycleState:
-    authority: VerificationAuthority
     used: set[str]
     published: set[str]
 
 
 _RELEASES: dict[int, _ReleaseRecord] = {}
-_LIFECYCLES: dict[int, _LifecycleState] = {}
+_LIFECYCLES: dict[int, tuple[VerificationAuthority, _LifecycleState]] = {}
+_AUTHORITY_STATES: dict[int, _LifecycleState] = {}
 _LOCK = threading.RLock()
 
 
-def _forget_release(key: int) -> None:
+def _forget[T](registry: dict[int, T], key: int) -> None:
     with _LOCK:
-        _RELEASES.pop(key, None)
-
-
-def _forget_lifecycle(key: int) -> None:
-    with _LOCK:
-        _LIFECYCLES.pop(key, None)
+        registry.pop(key, None)
 
 
 def _register[T: "_Stage"](stage_type: type[T], record: _ReleaseRecord) -> T:
     stage = object.__new__(stage_type)
     key = id(stage)
     with _LOCK:
-        weakref.finalize(stage, _forget_release, key)
+        weakref.finalize(stage, _forget, _RELEASES, key)
         _RELEASES[key] = record
     return stage
 
@@ -165,14 +158,14 @@ def _require[T: "_Stage"](value: object, expected: type[T]) -> _ReleaseRecord:
     return _record(value)
 
 
-def _lifecycle_state(value: object) -> _LifecycleState:
+def _lifecycle(value: object) -> tuple[VerificationAuthority, _LifecycleState]:
     if type(value) is not ReleaseLifecycle:
         raise ReleaseStateError(_ERROR)
     with _LOCK:
-        state = _LIFECYCLES.get(id(value))
-    if state is None:
+        record = _LIFECYCLES.get(id(value))
+    if record is None:
         raise ReleaseStateError(_ERROR)
-    return state
+    return record
 
 
 class _Stage:
@@ -228,11 +221,17 @@ class ReleaseLifecycle:
         if type(authority) is not VerificationAuthority:
             raise TypeError("authority must be a VerificationAuthority")
         key = id(self)
+        authority_key = id(authority)
         with _LOCK:
             if key in _LIFECYCLES:
                 raise ReleaseStateError(_ERROR)
-            weakref.finalize(self, _forget_lifecycle, key)
-            _LIFECYCLES[key] = _LifecycleState(authority, set(), set())
+            state = _AUTHORITY_STATES.get(authority_key)
+            if state is None:
+                state = _LifecycleState(set(), set())
+                _AUTHORITY_STATES[authority_key] = state
+                weakref.finalize(authority, _forget, _AUTHORITY_STATES, authority_key)
+            weakref.finalize(self, _forget, _LIFECYCLES, key)
+            _LIFECYCLES[key] = (authority, state)
 
     def __setattr__(self, name: str, value: object) -> NoReturn:
         raise AttributeError("ReleaseLifecycle is immutable")
@@ -241,7 +240,7 @@ class ReleaseLifecycle:
         raise AttributeError("ReleaseLifecycle is immutable")
 
     def start(self, identity: ReleaseIdentity) -> DraftRelease:
-        _lifecycle_state(self)
+        _lifecycle(self)
         record = _ReleaseRecord(
             DraftRelease, ReleaseState.DRAFT, _snapshot_identity(identity), self
         )
@@ -269,10 +268,10 @@ class ScanningRelease(_Stage):
         record = _require(self, ScanningRelease)
         if type(proof) is not VerificationProof:
             raise TypeError("proof must be a VerificationProof")
-        state = _lifecycle_state(record.lifecycle)
+        authority, state = _lifecycle(record.lifecycle)
         target = record.identity.target
         with _LOCK:
-            capability = state.authority.verify(proof, target=target)
+            capability = authority.verify(proof, target=target)
             snapshot = capability.consume(proof=proof, target=target)
             if snapshot.proof_id in state.used:
                 raise ReleaseStateError(_ERROR)
@@ -286,13 +285,13 @@ class VerifiedRelease(_EvidencedStage):
     def publish(self) -> PublishedRelease:
         record = _require(self, VerifiedRelease)
         stored = cast(VerifiedSnapshot, record.snapshot)
-        state = _lifecycle_state(record.lifecycle)
+        authority, state = _lifecycle(record.lifecycle)
         target = stored.target
         with _LOCK:
             if stored.proof_id in state.published:
                 raise ReleaseStateError(_ERROR)
             proof = stored.proof
-            capability = state.authority.verify(proof, target=target)
+            capability = authority.verify(proof, target=target)
             snapshot = capability.consume(proof=proof, target=target)
             state.published.add(stored.proof_id)
             return _next_stage(record, PublishedRelease, ReleaseState.PUBLISHED, snapshot)

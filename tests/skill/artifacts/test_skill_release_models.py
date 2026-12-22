@@ -82,10 +82,13 @@ def advance_release(context: dict[str, Any]) -> None:
     resolving = context["draft"].begin_resolving()
     scanning = resolving.begin_scanning()
     verified = scanning.verify(proof=context["proof"])
+    exposed = verified.snapshot
+    object.__setattr__(exposed, "proof_id", "proof-" + "0" * 32)
     context.update(
         resolving=resolving,
         scanning=scanning,
         verified=verified,
+        exposed=exposed,
         published=verified.publish(),
     )
 
@@ -99,6 +102,8 @@ def ordered_states(context: dict[str, Any]) -> None:
     assert snapshot.proof_id == context["proof"].proof_id
     assert snapshot.evidence == context["references"]
     assert snapshot.proof is not snapshot.proof
+    assert snapshot is not context["exposed"]
+    assert snapshot.proof_id != context["exposed"].proof_id
     assert context["published"].snapshot is not snapshot
     assert context["published"].evidence == context["references"]
     assert context["published"].proof_id == context["proof"].proof_id
@@ -230,15 +235,59 @@ def rollback_retires_old_proof(context: dict[str, Any]) -> None:
     assert context["fresh_verified"].proof_id == context["fresh"].proof_id
 
 
+@when("a second lifecycle for the same authority scans the retired proof")
+def second_lifecycle_replay(context: dict[str, Any]) -> None:
+    target = context["target"]
+    authority = context["authority"]
+    durable = context["proof"]
+    first_published = (
+        _scanning(context["lifecycle"], context["identity"]).verify(proof=durable).publish()
+    )
+    second = release.ReleaseLifecycle(authority)
+    scanning = _scanning(second, context["identity"])
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        scanning.verify(proof=durable)
+    fresh = authority.issue(
+        proof.VerificationRequest(target=target, references=context["references"], issued_at=_NOW)
+    )
+    second_verified = scanning.verify(proof=fresh)
+    context.update(
+        first_published=first_published,
+        second=second,
+        second_scanning=scanning,
+        second_verified=second_verified,
+        second_published=second_verified.publish(),
+        second_fresh=fresh,
+    )
+
+
+@then("only a fresh issued proof advances the second lifecycle")
+def second_lifecycle_retires_old_proof(context: dict[str, Any]) -> None:
+    assert context["first_published"].status is release.ReleaseState.PUBLISHED
+    assert context["first_published"].proof_id == context["proof"].proof_id
+    assert context["second"] is not context["lifecycle"]
+    assert context["second_scanning"].status is release.ReleaseState.SCANNING
+    assert context["second_verified"].status is release.ReleaseState.VERIFIED
+    assert context["second_verified"].proof_id == context["second_fresh"].proof_id
+    assert context["second_fresh"].proof_id != context["proof"].proof_id
+    assert context["second_published"].status is release.ReleaseState.PUBLISHED
+    assert context["second_published"].proof_id == context["second_fresh"].proof_id
+
+
 @when("the published release is deprecated and rolled back")
 def deprecate_and_rollback(context: dict[str, Any]) -> None:
     scanning = _scanning(context["lifecycle"], context["identity"])
     published = scanning.verify(proof=context["proof"]).publish()
     deprecated = published.deprecate()
+    rollback = deprecated.rollback()
+    re_scanning = rollback.begin_resolving().begin_scanning()
+    with pytest.raises(release.ReleaseStateError, match=_ERROR):
+        re_scanning.verify(proof=context["proof"])
     context.update(
         published=published,
         deprecated=deprecated,
-        rollback=deprecated.rollback(),
+        rollback=rollback,
+        re_scanning=re_scanning,
     )
 
 
@@ -255,6 +304,7 @@ def deprecation_retained(context: dict[str, Any]) -> None:
     assert rollback is not context["draft"]
     assert rollback.status is release.ReleaseState.DRAFT
     assert rollback.identity.target == context["target"]
+    assert context["re_scanning"].status is release.ReleaseState.SCANNING
 
 
 def test_identity_validation_and_forged_state_boundaries() -> None:

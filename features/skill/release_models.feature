@@ -17,6 +17,10 @@ Feature: Enforce the release lifecycle with fixed trusted verification
     Given a trusted release lifecycle and proof
     When rollback is scanned with the old proof after the reader is emptied
     Then the old proof id is rejected and only a fresh issued proof advances
+  Scenario: Lifecycle wrappers for one authority share retired proof ids
+    Given a trusted release lifecycle and proof
+    When a second lifecycle for the same authority scans the retired proof
+    Then only a fresh issued proof advances the second lifecycle
   Scenario: Deprecation preserves history and rollback creates a new draft
     Given a trusted release lifecycle and proof
     When the published release is deprecated and rolled back
