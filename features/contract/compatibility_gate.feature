@@ -1,6 +1,4 @@
 Feature: Explainable additive contract compatibility gate
-  Only proven additive changes pass under additive-v1; all others fail precisely.
-
   Scenario: Valid additive contract changes are accepted and summarized
     Given baseline and candidate contract trees with valid additive changes
     When valid additive candidates are checked

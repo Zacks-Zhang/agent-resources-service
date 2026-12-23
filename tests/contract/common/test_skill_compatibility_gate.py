@@ -350,6 +350,7 @@ def encoding_cases(tmp_path: Path) -> dict[str, Any]:
             "openapi: 3.1.0\npaths: {}\n? [a, b]\n: value\n",
             "mapping keys must be strings",
         ),
+        "alias": ("base: &a [x, x]\nother: *a\n", "YAML aliases are not supported"),
     }
     cases = []
     for name, (content, expected) in documents.items():

@@ -180,6 +180,9 @@ def _json_value(value: object, active: set[int]) -> object:
 def _load_yaml(path: Path, display_path: str) -> object:
     try:
         text = path.read_text(encoding="utf-8")
+        events = yaml.parse(text, Loader=yaml.SafeLoader)
+        if any(isinstance(event, yaml.AliasEvent) for event in events):
+            raise CompatibilityError(f"{display_path}: YAML aliases are not supported")
         node = yaml.compose(text, Loader=yaml.SafeLoader)
     except (OSError, UnicodeDecodeError) as error:
         raise CompatibilityError(f"{display_path}: {error}") from error
