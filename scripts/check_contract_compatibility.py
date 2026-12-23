@@ -27,11 +27,17 @@ SPI_README_PATH = "plugin-spi/skill/README.md"
 POLICIES = frozenset({"frozen-v1", "additive-v1"})
 HTTP_OPERATIONS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
 # fmt: off
-COMPONENT_MAPS = frozenset(("schemas", "responses", "parameters", "examples", "requestBodies",
-                           "headers", "securitySchemes", "links", "callbacks", "pathItems"))
-COMPONENT_MAP_POINTERS = frozenset(f"/components/{group}" for group in COMPONENT_MAPS)
-OPAQUE_COMPONENT_POINTERS = frozenset(("/components/examples", "/components/links",
-                                       "/components/securitySchemes"))
+OPENAPI_FIELDS = {
+    "": {"paths": ">p", "webhooks": ">p", "components": "c"},
+    "c": {"schemas": ">s", "responses": ">r", "parameters": ">a", "requestBodies": ">q",
+           "headers": ">h", "callbacks": ">>p", "pathItems": ">p",
+           "examples": "x", "securitySchemes": "x", "links": "x"},
+    "p": {**dict.fromkeys(HTTP_OPERATIONS, "o"), "parameters": "*a"},
+    "o": {"parameters": "*a", "requestBody": "q", "responses": ">r", "callbacks": ">>p"},
+    "a": {"schema": "s", "content": ">m"}, "h": {"schema": "s", "content": ">m"},
+    "q": {"content": ">m"}, "r": {"headers": ">h", "content": ">m"},
+    "m": {"schema": "s", "encoding": ">e"}, "e": {"headers": ">h"},
+}
 # fmt: on
 SCHEMA_MARKER = "$ars-compatibility-schema"
 type DiffResult = tuple[list[str], list[str]]
@@ -444,32 +450,24 @@ def _additive_schema_diff(old: object, new: object, pointer: str = "") -> DiffRe
     return errors, additions
 
 
-def _mark_node(node: object, pointer: str, schemas: SchemaMap) -> object:
-    if isinstance(node, list):
-        return [
-            _mark_node(item, _child_pointer(pointer, i), schemas) for i, item in enumerate(node)
-        ]
-    if not isinstance(node, dict):
-        return node
-    return {key: _mark_entry(key, child, pointer, schemas) for key, child in node.items()}
-
-
-def _mark_entry(key: str, child: object, pointer: str, schemas: SchemaMap) -> object:
-    child_pointer = _child_pointer(pointer, key)
-    if pointer in COMPONENT_MAP_POINTERS and pointer != "/components/schemas":
-        return (
-            child
-            if pointer in OPAQUE_COMPONENT_POINTERS
-            else _mark_node(child, child_pointer, schemas)
-        )
-    if pointer == "/components" and key in COMPONENT_MAPS:
-        return _mark_node(child, child_pointer, schemas)
-    if (pointer == "/components/schemas" or key == "schema") and isinstance(child, dict):
-        schemas[child_pointer] = child
-        return {SCHEMA_MARKER: child_pointer}
-    if key.startswith("x-") or key in {"example", "examples", "links", "schema"}:
-        return child
-    return _mark_node(child, child_pointer, schemas)
+def _walk(node: object, pointer: str, schemas: SchemaMap, context: str = "") -> object:
+    result: object = node
+    cp = _child_pointer
+    if context == "s" and isinstance(node, dict):
+        schemas[pointer] = node
+        result = {SCHEMA_MARKER: pointer}
+    elif isinstance(node, dict):
+        map_context = context[1:] if context.startswith(">") else None
+        fields = OPENAPI_FIELDS.get(context, {})
+        out: dict[str, object] = {}
+        for key, child in node.items():
+            ctx = map_context or fields.get(key, "x")
+            out[key] = child if key[:2] == "x-" else _walk(child, cp(pointer, key), schemas, ctx)
+        result = out
+    elif context.startswith("*") and isinstance(node, list):
+        ctx = context[1:]
+        result = [_walk(item, cp(pointer, i), schemas, ctx) for i, item in enumerate(node)]
+    return result
 
 
 def _paths_diff(
@@ -539,7 +537,7 @@ def _components_diff(
         return
     for group in sorted(old.keys() | new.keys()):
         child = _child_pointer(pointer, group)
-        if group not in COMPONENT_MAPS:
+        if group not in OPENAPI_FIELDS["c"]:
             if group not in old:
                 errors.extend(_diff_values({}, {group: new[group]}, pointer))
             elif group not in new:
@@ -574,8 +572,8 @@ def _additive_openapi_diff(old: object, new: object) -> DiffResult:
         return _diff_values(old, new), []
     old_schemas: SchemaMap = {}
     new_schemas: SchemaMap = {}
-    old_marked = _mark_node(old, "", old_schemas)
-    new_marked = _mark_node(new, "", new_schemas)
+    old_marked = _walk(old, "", old_schemas)
+    new_marked = _walk(new, "", new_schemas)
     if not isinstance(old_marked, dict) or not isinstance(new_marked, dict):
         return _diff_values(old, new), []
     errors: list[str] = []
