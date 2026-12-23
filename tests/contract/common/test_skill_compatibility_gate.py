@@ -108,7 +108,8 @@ def _openapi() -> dict[str, Any]:
         "paths": {"/widgets": {"get": {
             "summary": "List widgets",
             "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer"}}],
-            "responses": {"200": {"description": "ok", "content": {"application/json": {
+            "responses": {"200": {"description": "ok", "headers": {"x-a": {"schema": {}}},
+            "content": {"application/json": {
                 "schema": {"$ref": "#/components/schemas/Widget"},
                 "example": {"schema": {"a": 1}}}}}},
         }}},
@@ -202,6 +203,7 @@ def valid_cases(tmp_path: Path) -> dict[str, Any]:
         ("set", "/components/schemas/Widget/properties/optional", {"type": "string"}),
         ("set", "/components/schemas/Widget/$defs", {"Identifier": {"type": "string"}}),
         ("set", "/components/schemas/Extra", {"type": "string"}),
+        ("set", _HEADER_SCHEMA, {"properties": {"optional": {"type": "string"}}}),
     )
     for action in actions:
         _mutate(candidate, OPENAPI, action)
@@ -212,7 +214,7 @@ def valid_cases(tmp_path: Path) -> dict[str, Any]:
             "baseline": baseline,
             "candidate": candidate,
             "count": 4,
-            "summary": ["additions=5", "/paths/~1health", "schemas/Extra"],
+            "summary": ["additions=6", "/paths/~1health", "schemas/Extra"],
         }
     )
     baseline, candidate = _candidate(tmp_path, "added-artifact", readme=False)
@@ -265,6 +267,7 @@ def compatible_reported(valid_context: dict[str, Any]) -> None:
 
 
 # fmt: off
+_HEADER_SCHEMA = "/paths/~1widgets/get/responses/200/headers/x-a/schema"
 _REF_PATH = ("/paths/~1widgets/get/responses/200/content/application~1json/schema/$ref")
 _EXAMPLE = ("/paths/~1widgets/get/responses/200/content/application~1json/example/schema")
 _DESTRUCTIVE = [
@@ -274,8 +277,7 @@ _DESTRUCTIVE = [
     ("required-remove", SCHEMA, ("del", "/required/0"), "/required/0"),
     ("enum", SCHEMA, ("append", "/properties/kind/enum", "three"), "/properties/kind/enum/2"),
     ("constraint", SCHEMA, ("set", "/properties/id/pattern", "^[0-9]+$"), "/properties/id/pattern"),
-    ("additional-properties", SCHEMA, ("set", "/additionalProperties", True),
-     "/additionalProperties"),
+    ("additional", SCHEMA, ("set", "/additionalProperties", True), "/additionalProperties"),
     ("items", SCHEMA, ("set", "/properties/tags/items/type", "integer"),
      "/properties/tags/items/type"),
     ("conditional", SCHEMA, ("set", "/allOf/0/if/properties/kind/const", "two"),

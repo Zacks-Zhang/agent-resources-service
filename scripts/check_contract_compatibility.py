@@ -28,12 +28,12 @@ POLICIES = frozenset({"frozen-v1", "additive-v1"})
 HTTP_OPERATIONS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
 # fmt: off
 OPENAPI_FIELDS = {
-    "": {"paths": ">p", "webhooks": ">p", "components": "c"},
+    "": {"paths": "%p", "webhooks": ">p", "components": "c"},
     "c": {"schemas": ">s", "responses": ">r", "parameters": ">a", "requestBodies": ">q",
-           "headers": ">h", "callbacks": ">>p", "pathItems": ">p",
+           "headers": ">h", "callbacks": ">%p", "pathItems": ">p",
            "examples": "x", "securitySchemes": "x", "links": "x"},
     "p": {**dict.fromkeys(HTTP_OPERATIONS, "o"), "parameters": "*a"},
-    "o": {"parameters": "*a", "requestBody": "q", "responses": ">r", "callbacks": ">>p"},
+    "o": {"parameters": "*a", "requestBody": "q", "responses": "%r", "callbacks": ">%p"},
     "a": {"schema": "s", "content": ">m"}, "h": {"schema": "s", "content": ">m"},
     "q": {"content": ">m"}, "r": {"headers": ">h", "content": ">m"},
     "m": {"schema": "s", "encoding": ">e"}, "e": {"headers": ">h"},
@@ -450,23 +450,23 @@ def _additive_schema_diff(old: object, new: object, pointer: str = "") -> DiffRe
     return errors, additions
 
 
-def _walk(node: object, pointer: str, schemas: SchemaMap, context: str = "") -> object:
-    result: object = node
+def _walk(value: object, p: str, schemas: SchemaMap, kind: str = "") -> object:
+    result: object = value
     cp = _child_pointer
-    if context == "s" and isinstance(node, dict):
-        schemas[pointer] = node
-        result = {SCHEMA_MARKER: pointer}
-    elif isinstance(node, dict):
-        map_context = context[1:] if context.startswith(">") else None
-        fields = OPENAPI_FIELDS.get(context, {})
+    if kind == "s" and isinstance(value, dict):
+        schemas[p] = value
+        result = {SCHEMA_MARKER: p}
+    elif isinstance(value, dict):
+        map_context = kind[1:] if kind[:1] in {">", "%"} else None
+        fields = OPENAPI_FIELDS.get(kind, {})
         out: dict[str, object] = {}
-        for key, child in node.items():
-            ctx = map_context or fields.get(key, "x")
-            out[key] = child if key[:2] == "x-" else _walk(child, cp(pointer, key), schemas, ctx)
+        for k, c in value.items():
+            ctx = map_context or fields.get(k, "x")
+            out[k] = c if kind[:1] != ">" and k[:2] == "x-" else _walk(c, cp(p, k), schemas, ctx)
         result = out
-    elif context.startswith("*") and isinstance(node, list):
-        ctx = context[1:]
-        result = [_walk(item, cp(pointer, i), schemas, ctx) for i, item in enumerate(node)]
+    elif kind.startswith("*") and isinstance(value, list):
+        ctx = kind[1:]
+        result = [_walk(c, cp(p, i), schemas, ctx) for i, c in enumerate(value)]
     return result
 
 
