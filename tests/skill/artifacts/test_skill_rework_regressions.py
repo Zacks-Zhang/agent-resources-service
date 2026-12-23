@@ -30,6 +30,14 @@ def _extra(field_id: int, payload: bytes) -> bytes:
 
 
 _EXTENDED_TIMESTAMP = _extra(0x5455, b"\x01" + struct.pack("<I", 0x60000000))
+_NTFS_TIMESTAMPS = _extra(
+    0x000A,
+    b"\x00" * 4 + struct.pack("<HH", 0x0001, 24) + b"\x00" * 24,
+)
+_UNIX_OWNER = _extra(
+    0x7875,
+    b"\x01\x04" + struct.pack("<I", 1000) + b"\x04" + struct.pack("<I", 1000),
+)
 
 
 def _unicode_path_extra(alternate: str) -> bytes:
@@ -218,6 +226,18 @@ def test_extended_timestamp_extra_remains_accepted(placement: str) -> None:
         local_extra = central_extra = b""
     else:
         local_extra, central_extra = _placement(placement, _EXTENDED_TIMESTAMP)
+    data = _build_zip(local_extra, central_extra)
+
+    first = _scan(data)
+    second = _scan(data)
+    assert first == second
+    assert first.state is ScanState.PASSED and first.findings == ()
+
+
+@pytest.mark.parametrize("extra", (_NTFS_TIMESTAMPS, _UNIX_OWNER))
+@pytest.mark.parametrize("placement", PLACEMENTS)
+def test_standard_metadata_extras_remain_accepted(placement: str, extra: bytes) -> None:
+    local_extra, central_extra = _placement(placement, extra)
     data = _build_zip(local_extra, central_extra)
 
     first = _scan(data)
