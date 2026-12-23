@@ -295,7 +295,7 @@ _DESTRUCTIVE = [
      _EXAMPLE + "/properties"),
     ("ref", OPENAPI, ("set", _REF_PATH, "#/components/schemas/Other"), _REF_PATH),
     ("golden", GOLDEN, ("set", "/value", 2), "/value"),
-    ("spi", README, ("text", "line one\nchanged\n"), "/"),
+    ("spi", README, ("text", "line one\nchanged\n"), ": /: value changed from"),
 ]
 # fmt: on
 
