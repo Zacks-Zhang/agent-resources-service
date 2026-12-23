@@ -160,6 +160,7 @@ CREATE TABLE skill.skill_root_artifact_grants (
     PRIMARY KEY (tenant_id, caller_id, content_digest),
     FOREIGN KEY (content_digest) REFERENCES skill.skill_root_artifacts (content_digest)
 );
+CREATE INDEX skill_root_artifact_grants_content_digest_idx ON skill.skill_root_artifact_grants (content_digest);
 CREATE TABLE skill.skill_releases (
     tenant_id text COLLATE "C" NOT NULL CHECK (skill.is_identifier(tenant_id)),
     caller_id text COLLATE "C" NOT NULL CHECK (skill.is_identifier(caller_id)),
