@@ -19,6 +19,7 @@ SUBJECT = "sha256:" + "d" * 64
 VALID_SKILL = b"---\nname: demo\n---\n# Instructions\n"
 NAME = b"SKILL.md"
 PLACEMENTS = ("local", "central", "both")
+_ZipEntry = tuple[bytes, bytes, bytes, bytes, int]
 _LIMITS = ArchiveLimits(1 << 20, ScanLimits(100, 1 << 20, 1 << 20))
 _DOS_DATE = 0x21
 _MADE_BY = (3 << 8) | 20
@@ -37,62 +38,78 @@ def _unicode_path_extra(alternate: str) -> bytes:
     return _extra(0x7075, payload)
 
 
+def _xl_external_attributes(mode: int) -> bytes:
+    payload = b"\x05" + struct.pack("<H", _MADE_BY) + struct.pack("<I", mode << 16)
+    return _extra(0x6C78, payload)
+
+
+def _build_zip_entries(entries: tuple[_ZipEntry, ...]) -> bytes:
+    local_blob = bytearray()
+    central_blob = bytearray()
+    offset = 0
+    for name, content, local_extra, central_extra, mode in entries:
+        crc = zlib.crc32(content) & 0xFFFFFFFF
+        size = len(content)
+        local_header = struct.pack(
+            "<4sHHHHHIIIHH",
+            b"PK\x03\x04",
+            20,
+            0,
+            0,
+            0,
+            _DOS_DATE,
+            crc,
+            size,
+            size,
+            len(name),
+            len(local_extra),
+        )
+        local = local_header + name + local_extra + content
+        central_header = struct.pack(
+            "<4sHHHHHHIIIHHHHHII",
+            b"PK\x01\x02",
+            _MADE_BY,
+            20,
+            0,
+            0,
+            0,
+            _DOS_DATE,
+            crc,
+            size,
+            size,
+            len(name),
+            len(central_extra),
+            0,
+            0,
+            0,
+            mode << 16,
+            offset,
+        )
+        local_blob.extend(local)
+        central_blob.extend(central_header + name + central_extra)
+        offset += len(local)
+    central = bytes(central_blob)
+    eocd = struct.pack(
+        "<4sHHHHIIH",
+        b"PK\x05\x06",
+        0,
+        0,
+        len(entries),
+        len(entries),
+        len(central),
+        offset,
+        0,
+    )
+    return bytes(local_blob) + central + eocd
+
+
 def _build_zip(
     local_extra: bytes = b"",
     central_extra: bytes = b"",
     *,
     mode: int = 0o100644,
 ) -> bytes:
-    crc = zlib.crc32(VALID_SKILL) & 0xFFFFFFFF
-    size = len(VALID_SKILL)
-    local_header = struct.pack(
-        "<4sHHHHHIIIHH",
-        b"PK\x03\x04",
-        20,
-        0,
-        0,
-        0,
-        _DOS_DATE,
-        crc,
-        size,
-        size,
-        len(NAME),
-        len(local_extra),
-    )
-    local = local_header + NAME + local_extra + VALID_SKILL
-    central_header = struct.pack(
-        "<4sHHHHHHIIIHHHHHII",
-        b"PK\x01\x02",
-        _MADE_BY,
-        20,
-        0,
-        0,
-        0,
-        _DOS_DATE,
-        crc,
-        size,
-        size,
-        len(NAME),
-        len(central_extra),
-        0,
-        0,
-        0,
-        mode << 16,
-        0,
-    )
-    central = central_header + NAME + central_extra
-    eocd = struct.pack(
-        "<4sHHHHIIH",
-        b"PK\x05\x06",
-        0,
-        0,
-        1,
-        1,
-        len(central),
-        len(local),
-        0,
-    )
-    return local + central + eocd
+    return _build_zip_entries(((NAME, VALID_SKILL, local_extra, central_extra, mode),))
 
 
 def _placement(placement: str, extra: bytes) -> tuple[bytes, bytes]:
@@ -163,6 +180,28 @@ def test_zip64_extra_fails_without_classic_sentinels(placement: str) -> None:
     assert struct.unpack_from("<I", data, 22)[0] == len(VALID_SKILL)
 
     _assert_archive_invalid(_scan(data))
+
+
+@pytest.mark.parametrize(
+    ("mode", "content"),
+    ((0o100755, b"plain\n"), (0o120777, b"../../outside")),
+)
+@pytest.mark.parametrize("placement", PLACEMENTS)
+def test_xl_extra_cannot_override_hidden_type_or_mode(
+    placement: str, mode: int, content: bytes
+) -> None:
+    local_extra, central_extra = _placement(placement, _xl_external_attributes(mode))
+    hidden = (b".hidden/run", content, local_extra, central_extra, 0o100644)
+    entries = ((NAME, VALID_SKILL, b"", b"", 0o100644), hidden)
+
+    _assert_archive_invalid(_scan(_build_zip_entries(entries)))
+
+
+@pytest.mark.parametrize("placement", PLACEMENTS)
+def test_unknown_extra_field_fails_closed(placement: str) -> None:
+    local_extra, central_extra = _placement(placement, _extra(0x1234, b"\x00"))
+
+    _assert_archive_invalid(_scan(_build_zip(local_extra, central_extra)))
 
 
 @pytest.mark.parametrize("placement", PLACEMENTS)

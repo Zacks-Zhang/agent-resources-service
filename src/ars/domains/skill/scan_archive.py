@@ -29,7 +29,7 @@ _STORED, _DEFLATED, _BZIP2, _ZIP_LZMA = 0, 8, 12, 14
 _METHODS = frozenset({_STORED, _DEFLATED, _BZIP2, _ZIP_LZMA})
 _FLAGS = 0x0806
 _ZIP64_16, _ZIP64_32 = 0xFFFF, 0xFFFFFFFF
-_EXTRA_HEADER = 4
+_EXTRA_HEADER, _SAFE_EXTRA_IDS = 4, frozenset({0x5455})
 _LZMA_HEADER, _LZMA_VERSION, _LZMA_PROPS, _LZMA_PB, _LZMA_MIN_DICT = 9, 9, 5, 4, 4096
 _SCRIPT_SUFFIXES = (".sh", ".bash", ".py", ".js", ".ts", ".rb", ".pl", ".ps1", ".bat")
 _FILE_TOO_LARGE = scan_codes.CODE_FILE_TOO_LARGE
@@ -185,7 +185,7 @@ def _validate_extra(extra: bytes) -> None:
             raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
         field_id, size = struct.unpack_from("<HH", extra, position)
         position += _EXTRA_HEADER
-        if field_id in {0x0001, 0x7075} or position + size > len(extra):
+        if field_id not in _SAFE_EXTRA_IDS or position + size > len(extra):
             raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
         position += size
 
