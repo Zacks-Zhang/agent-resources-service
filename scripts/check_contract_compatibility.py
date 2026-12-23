@@ -456,10 +456,7 @@ def _mark_node(node: object, pointer: str, schemas: SchemaMap) -> object:
 
 def _mark_entry(key: str, child: object, pointer: str, schemas: SchemaMap) -> object:
     child_pointer = _child_pointer(pointer, key)
-    if (pointer == "/components/schemas" or key == "schema") and isinstance(child, dict):
-        schemas[child_pointer] = child
-        return {SCHEMA_MARKER: child_pointer}
-    if pointer in COMPONENT_MAP_POINTERS:
+    if pointer in COMPONENT_MAP_POINTERS and pointer != "/components/schemas":
         return (
             child
             if pointer in OPAQUE_COMPONENT_POINTERS
@@ -467,6 +464,9 @@ def _mark_entry(key: str, child: object, pointer: str, schemas: SchemaMap) -> ob
         )
     if pointer == "/components" and key in COMPONENT_MAPS:
         return _mark_node(child, child_pointer, schemas)
+    if (pointer == "/components/schemas" or key == "schema") and isinstance(child, dict):
+        schemas[child_pointer] = child
+        return {SCHEMA_MARKER: child_pointer}
     if key.startswith("x-") or key in {"example", "examples", "links", "schema"}:
         return child
     return _mark_node(child, child_pointer, schemas)
