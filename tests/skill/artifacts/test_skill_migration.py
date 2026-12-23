@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -86,7 +86,7 @@ async def _prepare(port: int) -> None:
         await admin.close()
 
 @contextmanager
-def _postgres() -> Iterator[tuple[str, int]]:
+def _postgres() -> Generator[tuple[str, int], None, None]:
     project = f"ars-skill-migration-{os.getpid()}-{uuid.uuid4().hex}"
     try:
         started = _compose(project, "up", "--detach", "postgres", timeout=600)
