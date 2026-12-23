@@ -31,20 +31,16 @@ SEEDED_TABLES = CALLER_TABLES - {"skill_root_artifact_grants"}
 TOTAL_ROWS = "SELECT " + " + ".join(
     f"(SELECT count(*) FROM skill.{table})" for table in sorted(SEEDED_TABLES)
 )
-
 def _d(char: str) -> str:
     return "sha256:" + char * 64
-
 DA, DB, DC, DA2 = (_d(char) for char in "abcd")
 RA, RB, RA2, RF = (_d(char) for char in "1234")
 EVIDENCE, REVOCATION, RAL = _d("5"), _d("6"), _d("7")
-
 def _compose(project: str, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["docker", "compose", "--project-name", project, "--file", str(COMPOSE), *args],
         capture_output=True, text=True, timeout=timeout, check=False,
     )
-
 def _run_migration(project: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -56,11 +52,9 @@ def _run_migration(project: str) -> subprocess.CompletedProcess[str]:
         ],
         cwd=ROOT, capture_output=True, text=True, timeout=120, check=False,
     )
-
 async def _connect(port: int, user: str) -> asyncpg.Connection:
     return await asyncpg.connect(host="127.0.0.1", port=port, user=user, password=PASSWORD,
                                  database=DATABASE)
-
 async def _prepare(port: int) -> None:
     deadline = time.monotonic() + 60
     while True:
@@ -84,7 +78,6 @@ async def _prepare(port: int) -> None:
         await admin.execute(f"GRANT CONNECT ON DATABASE {DATABASE} TO skill_migrator, skill_app")
     finally:
         await admin.close()
-
 @contextmanager
 def _postgres() -> Generator[tuple[str, int], None, None]:
     project = f"ars-skill-migration-{os.getpid()}-{uuid.uuid4().hex}"
@@ -102,11 +95,9 @@ def _postgres() -> Generator[tuple[str, int], None, None]:
         stopped = _compose(project, "down", "--volumes", timeout=90)
         if stopped.returncode != 0:
             raise RuntimeError(stopped.stderr)
-
 async def _scope(conn: asyncpg.Connection, tenant: str, caller: str) -> None:
     await conn.execute("SELECT set_config('app.tenant_id',$1,false),"
                        "set_config('app.caller_id',$2,false)", tenant, caller)
-
 async def _assert_schema(admin: asyncpg.Connection, app: asyncpg.Connection) -> None:
     assert "16.15" in await admin.fetchval("SHOW server_version")
     history = [tuple(row) for row in await admin.fetch(
@@ -170,7 +161,6 @@ async def _assert_schema(admin: asyncpg.Connection, app: asyncpg.Connection) -> 
         "AND column_name='enabled'") == "boolean"
     with pytest.raises(pg.InsufficientPrivilegeError):
         await app.fetchval("SELECT count(*) FROM skill._ars_migration_history")
-
 async def _seed(conn: asyncpg.Connection, tenant: str, caller: str, suffix: str) -> None:
     content, report = (DA, RA) if suffix == "a" else (DB, RB)
     await conn.execute(f"""
@@ -195,7 +185,6 @@ async def _seed(conn: asyncpg.Connection, tenant: str, caller: str, suffix: str)
            'skill.version.created',now(),'1.0.0','{suffix * 32}','{{"skill_id":"skill-{suffix}"}}',
            '{report}',NULL,now());
     """)
-
 async def _assert_isolation(app: asyncpg.Connection, migrator: asyncpg.Connection) -> None:
     for tenant, caller, suffix in (("tenant-a", "a", "a"), ("tenant-b", "b", "b")):
         await _scope(app, tenant, caller)
@@ -228,7 +217,6 @@ async def _assert_isolation(app: asyncpg.Connection, migrator: asyncpg.Connectio
     with pytest.raises(pg.ForeignKeyViolationError):
         await migrator.execute("INSERT INTO skill.skill_files VALUES "
             f"('tenant-b','b','ver-a','cross.txt','{DB}',1,'other',now())")
-
 async def _assert_catalog(app: asyncpg.Connection, migrator: asyncpg.Connection) -> None:
     await migrator.executemany("INSERT INTO skill.skill_root_artifacts VALUES ($1,$2,now())",
                                [(DA, 10), (DB, 11), (DC, 12)])
@@ -256,7 +244,6 @@ async def _assert_catalog(app: asyncpg.Connection, migrator: asyncpg.Connection)
     ):
         with pytest.raises(pg.InsufficientPrivilegeError):
             await app.execute(sql)
-
 async def _assert_constraints(app: asyncpg.Connection, migrator: asyncpg.Connection) -> None:
     await _scope(app, "tenant-a", "a")
     file_ins = "INSERT INTO skill.skill_files VALUES "
@@ -305,7 +292,6 @@ async def _assert_constraints(app: asyncpg.Connection, migrator: asyncpg.Connect
     ):
         with pytest.raises(pg.CheckViolationError):
             await migrator.execute(sql)
-
 async def _assert_r1_constraints(app: asyncpg.Connection) -> None:
     await _scope(app, "tenant-a", "a")
     whitespace_sql = (
@@ -431,7 +417,6 @@ async def _assert_release_scan(app: asyncpg.Connection, migrator: asyncpg.Connec
         "version_id,content_digest,lock_reference,state,revocation_index_ref,revocation_index_digest,"
         f"revocation_watermark) VALUES ('tenant-a','a','rev-ok','skill-a','ver-a','{DA}','l',"
         f"'draft','idx','{REVOCATION}',1)")
-
 async def _assert_events(app: asyncpg.Connection, migrator: asyncpg.Connection) -> None:
     await _scope(app, "tenant-a", "a")
     base = ("INSERT INTO skill.skill_events VALUES ('tenant-a','a',$1,'skill','skill-a',$2,"
@@ -468,7 +453,6 @@ async def _assert_events(app: asyncpg.Connection, migrator: asyncpg.Connection) 
         await migrator.execute("DELETE FROM skill.skill_events WHERE event_id='event-a1'")
     assert await migrator.fetchval("SELECT count(*) FROM skill.skill_events "
         "WHERE event_id='event-a1'") == 1
-
 async def _exercise(port: int) -> None:
     admin, migrator, app = await asyncio.gather(_connect(port, "ars_admin"),
         _connect(port, "skill_migrator"), _connect(port, "skill_app"))
@@ -482,7 +466,6 @@ async def _exercise(port: int) -> None:
         await _assert_events(app, migrator)
     finally:
         await asyncio.gather(admin.close(), migrator.close(), app.close())
-
 def test_skill_root_migration_on_real_postgresql() -> None:
     with _postgres() as (project, port):
         first = _run_migration(project)
