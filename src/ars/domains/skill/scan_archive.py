@@ -29,6 +29,7 @@ _STORED, _DEFLATED, _BZIP2, _ZIP_LZMA = 0, 8, 12, 14
 _METHODS = frozenset({_STORED, _DEFLATED, _BZIP2, _ZIP_LZMA})
 _FLAGS = 0x0806
 _ZIP64_16, _ZIP64_32 = 0xFFFF, 0xFFFFFFFF
+_EXTRA_HEADER = 4
 _LZMA_HEADER, _LZMA_VERSION, _LZMA_PROPS, _LZMA_PB, _LZMA_MIN_DICT = 9, 9, 5, 4, 4096
 _SCRIPT_SUFFIXES = (".sh", ".bash", ".py", ".js", ".ts", ".rb", ".pl", ".ps1", ".bat")
 _FILE_TOO_LARGE = scan_codes.CODE_FILE_TOO_LARGE
@@ -177,6 +178,18 @@ def _directory_end(data: bytes) -> tuple[int, int, int]:
     return total, cd_offset, end
 
 
+def _validate_extra(extra: bytes) -> None:
+    position = 0
+    while position < len(extra):
+        if len(extra) - position < _EXTRA_HEADER:
+            raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
+        field_id, size = struct.unpack_from("<HH", extra, position)
+        position += _EXTRA_HEADER
+        if field_id in {0x0001, 0x7075} or position + size > len(extra):
+            raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
+        position += size
+
+
 def _located_record(
     data: bytes, position: int, cd_offset: int, cd_end: int
 ) -> tuple[_Entry, int, int, int]:
@@ -192,6 +205,8 @@ def _located_record(
         raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
     if _ZIP64_32 in (packed, size, offset):
         raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
+    central_extra = position + 46 + name_len
+    _validate_extra(data[central_extra : central_extra + extra_len])
     name_raw = data[position + 46 : position + 46 + name_len]
     path, directory = _zip_name(name_raw, flags)
     if offset + 30 > cd_offset or data[offset : offset + 4] != b"PK\x03\x04":
@@ -199,10 +214,12 @@ def _located_record(
     local_flags, local_method = struct.unpack_from("<HH", data, offset + 6)
     local_crc, local_packed, local_size = struct.unpack_from("<III", data, offset + 14)
     local_name_len, local_extra_len = struct.unpack_from("<HH", data, offset + 26)
-    data_start = offset + 30 + local_name_len + local_extra_len
+    local_extra_start = offset + 30 + local_name_len
+    data_start = local_extra_start + local_extra_len
     data_end = data_start + packed
     if data_end > cd_offset or data[offset + 30 : offset + 30 + local_name_len] != name_raw:
         raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
+    _validate_extra(data[local_extra_start:data_start])
     local = (local_flags, local_method, local_crc, local_packed, local_size)
     if local != (flags, method, crc, packed, size):
         raise _Failure(scan_codes.CODE_ARCHIVE_INVALID)
