@@ -16,15 +16,26 @@ CREATE FUNCTION skill.is_bounded_text(p_value text, p_max integer) RETURNS boole
     SELECT p_value IS NOT NULL
         AND p_max > 0
         AND pg_catalog.length(p_value) BETWEEN 1 AND p_max
-        AND pg_catalog.btrim(p_value) <> '';
+        AND (p_value COLLATE "C") !~ '^[[:space:]]*$';
+$function$;
+CREATE FUNCTION skill.is_trimmed_text(p_value text, p_max integer) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path = '' AS $function$
+    SELECT skill.is_bounded_text(p_value, p_max)
+        AND (p_value COLLATE "C") !~ '^[[:space:]]|[[:space:]]$';
 $function$;
 CREATE FUNCTION skill.is_safe_relative_path(p_value text) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path = '' AS $function$
     SELECT p_value IS NOT NULL
         AND pg_catalog.length(p_value) BETWEEN 1 AND 1024
         AND pg_catalog.left(p_value, 1) <> '/'
-        AND p_value !~ '^[A-Za-z]:'
         AND pg_catalog.strpos(p_value, pg_catalog.chr(92)) = 0
-        AND NOT ('..' = ANY (pg_catalog.string_to_array(p_value, '/')));
+        AND (p_value COLLATE "C") !~ '[[:cntrl:]]'
+        AND (p_value COLLATE "C") !~ '[<>:"|?*]'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM pg_catalog.unnest(pg_catalog.string_to_array(p_value, '/')) AS parts(segment)
+            WHERE segment IN ('', '.', '..')
+                OR pg_catalog.right(segment, 1) = '.'
+                OR (segment COLLATE "C") ~ '^[[:space:]]|[[:space:]]$'
+        );
 $function$;
 CREATE FUNCTION skill.is_unique_string_array(p_value jsonb, p_max_items integer, p_max_item integer)
 RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path = '' AS $function$
@@ -37,8 +48,7 @@ RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path = '' AS $fu
             FROM pg_catalog.jsonb_array_elements(p_value) AS entries(item)
             WHERE NOT (
                 pg_catalog.jsonb_typeof(item) = 'string'
-                AND pg_catalog.length(item #>> '{}') BETWEEN 1 AND p_max_item
-                AND pg_catalog.btrim(item #>> '{}') <> ''
+                AND skill.is_bounded_text(item #>> '{}', p_max_item)
             )
         )
         AND pg_catalog.jsonb_array_length(p_value) = (
@@ -54,7 +64,7 @@ CREATE FUNCTION skill.is_trace_id(p_value text) RETURNS boolean LANGUAGE sql IMM
 $function$;
 CREATE FUNCTION skill.is_valid_evidence_pair(p_ref text, p_digest text) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path = '' AS $function$
     SELECT (p_ref IS NULL AND p_digest IS NULL)
-        OR (skill.is_bounded_text(p_ref, 2048) AND skill.is_digest(p_digest));
+        OR (skill.is_trimmed_text(p_ref, 2048) AND skill.is_digest(p_digest));
 $function$;
 CREATE FUNCTION skill.is_current_caller(p_tenant text, p_caller text) RETURNS boolean LANGUAGE sql STABLE PARALLEL SAFE SET search_path = '' AS $function$
     SELECT COALESCE(
@@ -75,9 +85,7 @@ CREATE TABLE skill.skill_sources (
     source_id text COLLATE "C" NOT NULL CHECK (skill.is_identifier(source_id)),
     kind text COLLATE "C" NOT NULL CHECK (skill.is_identifier(kind)),
     namespace text COLLATE "C" NOT NULL CHECK (skill.is_bounded_text(namespace, 255)),
-    allowlist jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (
-        skill.is_unique_string_array(allowlist, 256, 255)
-    ),
+    allowlist jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (skill.is_unique_string_array(allowlist, 256, 255)),
     enabled boolean NOT NULL DEFAULT true,
     revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
     created_at timestamptz NOT NULL DEFAULT now(),
@@ -121,8 +129,7 @@ CREATE TABLE skill.skill_files (
     path text COLLATE "C" NOT NULL CHECK (skill.is_safe_relative_path(path)),
     content_digest text COLLATE "C" NOT NULL CHECK (skill.is_digest(content_digest)),
     size_bytes bigint NOT NULL CHECK (size_bytes BETWEEN 0 AND 2147483648),
-    role text COLLATE "C" NOT NULL
-        CHECK (role IN ('instructions', 'script', 'reference', 'asset', 'other')),
+    role text COLLATE "C" NOT NULL CHECK (role IN ('instructions', 'script', 'reference', 'asset', 'other')),
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, caller_id, version_id, path),
     FOREIGN KEY (tenant_id, caller_id, version_id)
@@ -136,16 +143,12 @@ CREATE TABLE skill.skill_scans (
     version_id text COLLATE "C" NOT NULL CHECK (skill.is_identifier(version_id)),
     content_digest text COLLATE "C" NOT NULL CHECK (skill.is_digest(content_digest)),
     verdict text COLLATE "C" NOT NULL CHECK (verdict IN ('passed', 'failed', 'rejected')),
-    findings jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (
-        skill.is_unique_string_array(findings, 256, 1024)
-    ),
+    findings jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (skill.is_unique_string_array(findings, 256, 1024)),
     report_digest text COLLATE "C" NOT NULL CHECK (skill.is_digest(report_digest)),
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, caller_id, scan_id),
     FOREIGN KEY (tenant_id, caller_id, skill_id, version_id, content_digest)
-        REFERENCES skill.skill_versions (
-            tenant_id, caller_id, skill_id, version_id, content_digest
-        )
+        REFERENCES skill.skill_versions (tenant_id, caller_id, skill_id, version_id, content_digest)
 );
 CREATE TABLE skill.skill_root_artifacts (
     content_digest text COLLATE "C" PRIMARY KEY CHECK (skill.is_digest(content_digest)),
@@ -168,7 +171,7 @@ CREATE TABLE skill.skill_releases (
     skill_id text COLLATE "C" NOT NULL CHECK (skill.is_identifier(skill_id)),
     version_id text COLLATE "C" NOT NULL CHECK (skill.is_identifier(version_id)),
     content_digest text COLLATE "C" NOT NULL CHECK (skill.is_digest(content_digest)),
-    lock_reference text COLLATE "C" NOT NULL CHECK (skill.is_bounded_text(lock_reference, 2048)),
+    lock_reference text COLLATE "C" NOT NULL CHECK (skill.is_trimmed_text(lock_reference, 2048)),
     state text COLLATE "C" NOT NULL CHECK (state IN (
         'draft', 'resolving', 'scanning', 'verified', 'published', 'deprecated'
     )),
@@ -186,30 +189,21 @@ CREATE TABLE skill.skill_releases (
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, caller_id, release_id),
     FOREIGN KEY (tenant_id, caller_id, skill_id, version_id, content_digest)
-        REFERENCES skill.skill_versions (
-            tenant_id, caller_id, skill_id, version_id, content_digest
-        ),
+        REFERENCES skill.skill_versions (tenant_id, caller_id, skill_id, version_id, content_digest),
     CHECK (skill.is_valid_evidence_pair(dependency_closure_ref, dependency_closure_digest)),
     CHECK (skill.is_valid_evidence_pair(scan_report_ref, scan_report_digest)),
     CHECK (skill.is_valid_evidence_pair(signature_provenance_ref, signature_provenance_digest)),
-    CHECK (
-        state IN ('draft', 'resolving', 'scanning')
+    CHECK (state IN ('draft', 'resolving', 'scanning')
             AND dependency_closure_ref IS NULL AND dependency_closure_digest IS NULL
             AND scan_id IS NULL AND scan_report_ref IS NULL AND scan_report_digest IS NULL
             AND signature_provenance_ref IS NULL AND signature_provenance_digest IS NULL
         OR state IN ('verified', 'published', 'deprecated')
             AND dependency_closure_ref IS NOT NULL AND dependency_closure_digest IS NOT NULL
-            AND scan_id IS NOT NULL AND scan_report_ref IS NOT NULL
-            AND scan_report_digest IS NOT NULL AND signature_provenance_ref IS NOT NULL
-            AND signature_provenance_digest IS NOT NULL
-    ),
-    CHECK (
-        revocation_index_ref IS NULL AND revocation_index_digest IS NULL
-            AND revocation_watermark IS NULL
-        OR skill.is_bounded_text(revocation_index_ref, 2048)
-            AND skill.is_digest(revocation_index_digest)
-            AND revocation_watermark IS NOT NULL AND revocation_watermark > 0
-    )
+            AND scan_id IS NOT NULL AND scan_report_ref IS NOT NULL AND scan_report_digest IS NOT NULL
+            AND signature_provenance_ref IS NOT NULL AND signature_provenance_digest IS NOT NULL),
+    CHECK (revocation_index_ref IS NULL AND revocation_index_digest IS NULL AND revocation_watermark IS NULL
+        OR skill.is_trimmed_text(revocation_index_ref, 2048) AND skill.is_digest(revocation_index_digest)
+            AND revocation_watermark IS NOT NULL AND revocation_watermark > 0)
 );
 CREATE TABLE skill.skill_events (
     tenant_id text COLLATE "C" NOT NULL CHECK (skill.is_identifier(tenant_id)),
@@ -229,23 +223,31 @@ CREATE TABLE skill.skill_events (
     PRIMARY KEY (tenant_id, caller_id, domain, aggregate_id, aggregate_seq),
     UNIQUE (tenant_id, caller_id, event_id)
 );
-CREATE FUNCTION skill.validate_release_scan() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $function$
+CREATE FUNCTION skill.guard_release() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $function$
 DECLARE
     v_scan skill.skill_scans%ROWTYPE;
 BEGIN
+    IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'skill releases are append-only'; END IF;
+    IF TG_OP = 'UPDATE' THEN
+        IF ROW(NEW.tenant_id,NEW.caller_id,NEW.release_id,NEW.skill_id,NEW.version_id,NEW.content_digest,NEW.lock_reference,NEW.created_at) IS DISTINCT FROM ROW(OLD.tenant_id,OLD.caller_id,OLD.release_id,OLD.skill_id,OLD.version_id,OLD.content_digest,OLD.lock_reference,OLD.created_at) THEN
+            RAISE EXCEPTION 'release identity is immutable';
+        END IF;
+        IF NEW.state IS DISTINCT FROM OLD.state AND NOT ((OLD.state || '>' || NEW.state) = ANY (ARRAY['draft>resolving','resolving>scanning','scanning>verified','verified>published','published>deprecated']::text[])) THEN
+            RAISE EXCEPTION 'release lifecycle is one-way';
+        END IF;
+        IF OLD.state IN ('verified', 'published', 'deprecated') AND ROW(OLD.dependency_closure_ref,OLD.dependency_closure_digest,OLD.scan_id,OLD.scan_report_ref,OLD.scan_report_digest,OLD.signature_provenance_ref,OLD.signature_provenance_digest) IS DISTINCT FROM ROW(NEW.dependency_closure_ref,NEW.dependency_closure_digest,NEW.scan_id,NEW.scan_report_ref,NEW.scan_report_digest,NEW.signature_provenance_ref,NEW.signature_provenance_digest) THEN
+            RAISE EXCEPTION 'verified release evidence is immutable';
+        END IF;
+    END IF;
     IF NEW.state IN ('verified', 'published', 'deprecated') AND NEW.scan_id IS NOT NULL THEN
         SELECT * INTO v_scan
         FROM skill.skill_scans
         WHERE tenant_id = NEW.tenant_id COLLATE "C"
             AND caller_id = NEW.caller_id COLLATE "C"
             AND scan_id = NEW.scan_id COLLATE "C";
-        IF NOT FOUND
-            OR v_scan.verdict <> 'passed'
-            OR (v_scan.skill_id COLLATE "C") <> (NEW.skill_id COLLATE "C")
-            OR (v_scan.version_id COLLATE "C") <> (NEW.version_id COLLATE "C")
-            OR (v_scan.content_digest COLLATE "C") <> (NEW.content_digest COLLATE "C")
-            OR (v_scan.report_digest COLLATE "C") <> (NEW.scan_report_digest COLLATE "C")
-        THEN
+        IF NOT FOUND OR v_scan.verdict <> 'passed'
+            OR (v_scan.skill_id COLLATE "C") <> (NEW.skill_id COLLATE "C") OR (v_scan.version_id COLLATE "C") <> (NEW.version_id COLLATE "C")
+            OR (v_scan.content_digest COLLATE "C") <> (NEW.content_digest COLLATE "C") OR (v_scan.report_digest COLLATE "C") <> (NEW.scan_report_digest COLLATE "C") THEN
             RAISE EXCEPTION 'release scan validation failed';
         END IF;
     END IF;
@@ -254,20 +256,16 @@ END
 $function$;
 CREATE FUNCTION skill.guard_event_update() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $function$
 BEGIN
-    IF (pg_catalog.to_jsonb(NEW) - 'published_at')
-        IS DISTINCT FROM (pg_catalog.to_jsonb(OLD) - 'published_at')
-    THEN
-        RAISE EXCEPTION 'event content is immutable';
+    IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'skill events are append-only'; END IF;
+    IF OLD.published_at IS NOT NULL AND NEW.published_at IS DISTINCT FROM OLD.published_at THEN
+        RAISE EXCEPTION 'event publish marker is one-way';
     END IF;
+    IF (pg_catalog.to_jsonb(NEW) - 'published_at') IS DISTINCT FROM (pg_catalog.to_jsonb(OLD) - 'published_at') THEN RAISE EXCEPTION 'event content is immutable'; END IF;
     RETURN NEW;
 END
 $function$;
-CREATE TRIGGER validate_release_scan
-    BEFORE INSERT OR UPDATE ON skill.skill_releases
-    FOR EACH ROW EXECUTE FUNCTION skill.validate_release_scan();
-CREATE TRIGGER guard_event_update
-    BEFORE UPDATE ON skill.skill_events
-    FOR EACH ROW EXECUTE FUNCTION skill.guard_event_update();
+CREATE TRIGGER guard_release BEFORE INSERT OR UPDATE OR DELETE ON skill.skill_releases FOR EACH ROW EXECUTE FUNCTION skill.guard_release();
+CREATE TRIGGER guard_event_update BEFORE UPDATE OR DELETE ON skill.skill_events FOR EACH ROW EXECUTE FUNCTION skill.guard_event_update();
 ALTER TABLE skill.skill_sources ENABLE ROW LEVEL SECURITY; ALTER TABLE skill.skill_sources FORCE ROW LEVEL SECURITY;
 ALTER TABLE skill.skills ENABLE ROW LEVEL SECURITY; ALTER TABLE skill.skills FORCE ROW LEVEL SECURITY;
 ALTER TABLE skill.skill_versions ENABLE ROW LEVEL SECURITY; ALTER TABLE skill.skill_versions FORCE ROW LEVEL SECURITY;
@@ -309,6 +307,7 @@ GRANT UPDATE (published_at) ON skill.skill_events TO skill_app;
 GRANT EXECUTE ON FUNCTION skill.is_identifier(text) TO skill_app;
 GRANT EXECUTE ON FUNCTION skill.is_digest(text) TO skill_app;
 GRANT EXECUTE ON FUNCTION skill.is_bounded_text(text, integer) TO skill_app;
+GRANT EXECUTE ON FUNCTION skill.is_trimmed_text(text, integer) TO skill_app;
 GRANT EXECUTE ON FUNCTION skill.is_safe_relative_path(text) TO skill_app;
 GRANT EXECUTE ON FUNCTION skill.is_unique_string_array(jsonb, integer, integer) TO skill_app;
 GRANT EXECUTE ON FUNCTION skill.is_trace_id(text) TO skill_app;
