@@ -37,7 +37,7 @@ def _d(char: str) -> str:
 
 DA, DB, DC, DA2 = (_d(char) for char in "abcd")
 RA, RB, RA2, RF = (_d(char) for char in "1234")
-EVIDENCE, REVOCATION = _d("5"), _d("6")
+EVIDENCE, REVOCATION, RAL = _d("5"), _d("6"), _d("7")
 
 def _compose(project: str, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -305,7 +305,63 @@ async def _assert_constraints(app: asyncpg.Connection, migrator: asyncpg.Connect
     ):
         with pytest.raises(pg.CheckViolationError):
             await migrator.execute(sql)
-async def _assert_release_scan(app: asyncpg.Connection) -> None:
+
+async def _assert_r1_constraints(app: asyncpg.Connection) -> None:
+    await _scope(app, "tenant-a", "a")
+    whitespace_sql = (
+        "INSERT INTO skill.skill_sources (tenant_id,caller_id,source_id,kind,namespace) "
+        "VALUES ('tenant-a','a','r1-ws','git',$1)",
+        "INSERT INTO skill.skills (tenant_id,caller_id,skill_id,name) "
+        "VALUES ('tenant-a','a','r1-ws',$1)",
+        f"INSERT INTO skill.skill_versions (tenant_id,caller_id,version_id,skill_id,format_version,"
+        f"manifest,entrypoint,content_digest,source_revision,scan_state) VALUES "
+        f"('tenant-a','a','r1-ws','skill-a','1.0','{{}}'::jsonb,'SKILL.md','{DA}',$1,'passed')",
+        f"INSERT INTO skill.skill_releases (tenant_id,caller_id,release_id,skill_id,version_id,"
+        f"content_digest,lock_reference,state) VALUES "
+        f"('tenant-a','a','r1-ws','skill-a','ver-a','{DA}',$1,'draft')",
+        f"INSERT INTO skill.skill_events (tenant_id,caller_id,event_id,domain,aggregate_id,"
+        f"aggregate_seq,event_type,occurred_at,schema_version,trace_id,payload_json,payload_hash) "
+        f"VALUES ('tenant-a','a','r1-ws','skill','skill-a',2,'skill.version.created',now(),$1,"
+        f"'{'b' * 32}','{{}}'::jsonb,'{RA}')",
+        "INSERT INTO skill.skill_sources (tenant_id,caller_id,source_id,kind,namespace,allowlist) "
+        "VALUES ('tenant-a','a','r1-allow','git','ns',jsonb_build_array($1::text))",
+        "INSERT INTO skill.skills (tenant_id,caller_id,skill_id,name,tags) "
+        "VALUES ('tenant-a','a','r1-tags','ok',jsonb_build_array($1::text))",
+        f"INSERT INTO skill.skill_scans (tenant_id,caller_id,scan_id,skill_id,version_id,"
+        f"content_digest,verdict,findings,report_digest) VALUES "
+        f"('tenant-a','a','r1-find','skill-a','ver-a','{DA}','passed',"
+        f"jsonb_build_array($1::text),'{RA}')",
+    )
+    for value in ("\t", "\n", "\r", " "):
+        for sql in whitespace_sql:
+            with pytest.raises(pg.CheckViolationError):
+                await app.execute(sql, value)
+    trimmed_sql = (
+        (f"INSERT INTO skill.skill_releases (tenant_id,caller_id,release_id,skill_id,version_id,"
+          f"content_digest,lock_reference,state) VALUES "
+          f"('tenant-a','a','r1-trim','skill-a','ver-a','{DA}',$1,'draft')", ("\tlocked",)),
+        (f"INSERT INTO skill.skill_releases (tenant_id,caller_id,release_id,skill_id,version_id,"
+          f"content_digest,lock_reference,state,dependency_closure_ref,dependency_closure_digest,"
+          f"scan_id,scan_report_ref,scan_report_digest,signature_provenance_ref,"
+          f"signature_provenance_digest) VALUES ('tenant-a','a','r1-dep','skill-a','ver-a',"
+          f"'{DA}','lock','verified',$1,'{EVIDENCE}','scan-a','scan','{RA}','sig','{EVIDENCE}')",
+         ("locked\n",)),
+        (f"INSERT INTO skill.skill_releases (tenant_id,caller_id,release_id,skill_id,version_id,"
+          f"content_digest,lock_reference,state,revocation_index_ref,revocation_index_digest,"
+          f"revocation_watermark) VALUES ('tenant-a','a','r1-rev','skill-a','ver-a','{DA}',"
+          f"'lock','draft',$1,'{REVOCATION}',1)", (" locked ",)),
+    )
+    for sql, args in trimmed_sql:
+        with pytest.raises(pg.CheckViolationError):
+            await app.execute(sql, *args)
+    await app.execute(f"INSERT INTO skill.skill_files VALUES "
+        f"('tenant-a','a','ver-a','dir/file','{DA}',1,'other',now())")
+    for path in ("\t", "dir/", "dir/./file", "dir//file", "dir/../dir/file", "dir/file.",
+                 " dir/file", "dir/file ", "dir<file", "dir\rfile"):
+        with pytest.raises(pg.CheckViolationError):
+            await app.execute("INSERT INTO skill.skill_files VALUES "
+                f"('tenant-a','a','ver-a',$1,'{DA}',1,'other',now())", path)
+async def _assert_release_scan(app: asyncpg.Connection, migrator: asyncpg.Connection) -> None:
     await _scope(app, "tenant-a", "a")
     base = ("INSERT INTO skill.skill_releases (tenant_id,caller_id,release_id,skill_id,version_id,"
         "content_digest,lock_reference,state,dependency_closure_ref,dependency_closure_digest,"
@@ -328,6 +384,49 @@ async def _assert_release_scan(app: asyncpg.Connection) -> None:
     with pytest.raises(pg.RaiseError):
         await app.execute(base, "wrong-content", "ver-a2", DA, EVIDENCE, "scan-a2", RA2,
                           EVIDENCE)
+    await app.execute(f"INSERT INTO skill.skill_scans VALUES "
+        f"('tenant-a','a','scan-a-alt','skill-a','ver-a','{DA}','passed','[]','{RAL}',now())")
+    await app.execute("INSERT INTO skill.skill_releases (tenant_id,caller_id,release_id,skill_id,"
+        f"version_id,content_digest,lock_reference,state) VALUES "
+        f"('tenant-a','a','r1-lifecycle','skill-a','ver-a','{DA}','lock-a','draft')")
+    for state in ("resolving", "scanning"):
+        assert await app.execute("UPDATE skill.skill_releases SET state=$1 "
+            "WHERE tenant_id='tenant-a' AND caller_id='a' AND release_id='r1-lifecycle'",
+            state) == "UPDATE 1"
+    assert await app.execute("UPDATE skill.skill_releases SET state='verified',"
+        "dependency_closure_ref='dep',dependency_closure_digest=$1,scan_id='scan-a',"
+        "scan_report_ref='scan',scan_report_digest=$2,signature_provenance_ref='sig',"
+        "signature_provenance_digest=$1 WHERE tenant_id='tenant-a' AND caller_id='a' "
+        "AND release_id='r1-lifecycle'", EVIDENCE, RA) == "UPDATE 1"
+    clear = ("dependency_closure_ref=NULL,dependency_closure_digest=NULL,scan_id=NULL,"
+        "scan_report_ref=NULL,scan_report_digest=NULL,signature_provenance_ref=NULL,"
+        "signature_provenance_digest=NULL")
+    mutations = (
+        ("UPDATE skill.skill_releases SET scan_id='scan-a-alt',scan_report_digest=$1 "
+         "WHERE tenant_id='tenant-a' AND caller_id='a' AND release_id='r1-lifecycle'", (RAL,)),
+        ("UPDATE skill.skill_releases SET lock_reference='rebound' "
+         "WHERE tenant_id='tenant-a' AND caller_id='a' AND release_id='r1-lifecycle'", ()),
+        (f"UPDATE skill.skill_releases SET {clear} "
+         "WHERE tenant_id='tenant-a' AND caller_id='a' AND release_id='r1-lifecycle'", ()),
+        (f"UPDATE skill.skill_releases SET state='draft',{clear} "
+         "WHERE tenant_id='tenant-a' AND caller_id='a' AND release_id='r1-lifecycle'", ()),
+    )
+    for sql, args in mutations:
+        with pytest.raises((pg.RaiseError, pg.CheckViolationError)):
+            await app.execute(sql, *args)
+    row = await app.fetchrow("SELECT state,lock_reference,scan_id,dependency_closure_ref,"
+        "scan_report_digest FROM skill.skill_releases WHERE release_id='r1-lifecycle'")
+    assert tuple(row) == ("verified", "lock-a", "scan-a", "dep", RA)
+    for state in ("published", "deprecated"):
+        assert await app.execute("UPDATE skill.skill_releases SET state=$1 "
+            "WHERE tenant_id='tenant-a' AND caller_id='a' AND release_id='r1-lifecycle'",
+            state) == "UPDATE 1"
+    row = await app.fetchrow("SELECT state,lock_reference,scan_id,dependency_closure_ref,"
+        "scan_report_digest FROM skill.skill_releases WHERE release_id='r1-lifecycle'")
+    assert tuple(row) == ("deprecated", "lock-a", "scan-a", "dep", RA)
+    await _scope(migrator, "tenant-a", "a")
+    with pytest.raises(pg.RaiseError):
+        await migrator.execute("DELETE FROM skill.skill_releases WHERE release_id='r1-lifecycle'")
     await app.execute("INSERT INTO skill.skill_releases (tenant_id,caller_id,release_id,skill_id,"
         "version_id,content_digest,lock_reference,state,revocation_index_ref,revocation_index_digest,"
         f"revocation_watermark) VALUES ('tenant-a','a','rev-ok','skill-a','ver-a','{DA}','l',"
@@ -346,6 +445,12 @@ async def _assert_events(app: asyncpg.Connection, migrator: asyncpg.Connection) 
             await app.execute(base, event, seq, trace, digest)
     await app.execute("UPDATE skill.skill_events SET published_at=now() "
         "WHERE tenant_id='tenant-a' AND caller_id='a' AND event_id='event-a1'")
+    for value in ("NULL", "now() + interval '1 second'"):
+        with pytest.raises(pg.RaiseError):
+            await app.execute(f"UPDATE skill.skill_events SET published_at={value} "
+                "WHERE tenant_id='tenant-a' AND caller_id='a' AND event_id='event-a1'")
+    assert await app.fetchval("SELECT published_at IS NOT NULL FROM skill.skill_events "
+        "WHERE event_id='event-a1'")
     with pytest.raises(pg.InsufficientPrivilegeError):
         await app.execute("UPDATE skill.skill_events SET payload_hash=$1 "
             "WHERE event_id='event-a1'", DC)
@@ -359,6 +464,10 @@ async def _assert_events(app: asyncpg.Connection, migrator: asyncpg.Connection) 
     with pytest.raises(pg.RaiseError):
         await migrator.execute("UPDATE skill.skill_events SET payload_hash=$1 "
             "WHERE event_id='event-a1'", DC)
+    with pytest.raises(pg.RaiseError):
+        await migrator.execute("DELETE FROM skill.skill_events WHERE event_id='event-a1'")
+    assert await migrator.fetchval("SELECT count(*) FROM skill.skill_events "
+        "WHERE event_id='event-a1'") == 1
 
 async def _exercise(port: int) -> None:
     admin, migrator, app = await asyncio.gather(_connect(port, "ars_admin"),
@@ -368,7 +477,8 @@ async def _exercise(port: int) -> None:
         await _assert_isolation(app, migrator)
         await _assert_catalog(app, migrator)
         await _assert_constraints(app, migrator)
-        await _assert_release_scan(app)
+        await _assert_r1_constraints(app)
+        await _assert_release_scan(app, migrator)
         await _assert_events(app, migrator)
     finally:
         await asyncio.gather(admin.close(), migrator.close(), app.close())
