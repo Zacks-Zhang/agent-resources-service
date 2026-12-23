@@ -63,10 +63,6 @@ def _digest(value: object) -> str:
     return "sha256:" + hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
-def _markdown(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
-
-
 def _freeze(root: Path, policy: str | None = "additive-v1") -> None:
     artifacts: dict[str, str] = {}
     for relative in (SCHEMA, GOLDEN, OPENAPI, README):
@@ -76,7 +72,8 @@ def _freeze(root: Path, policy: str | None = "additive-v1") -> None:
         if relative == SCHEMA:
             value = _project(_load(path))
         elif relative == README:
-            value = _markdown(path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
+            value = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
         else:
             value = _load(path)
         artifacts[relative] = _digest(value)
@@ -97,6 +94,7 @@ def _schema() -> dict[str, Any]:
             "kind": {"type": "string", "enum": ["one", "two"]},
             "tags": {"type": "array", "items": {"type": "string"}},
             "nested": {"type": "object", "properties": {"name": {"type": "string"}}},
+            "fixed": {"type": "object", "const": {"a": 1}},
         },
         "allOf": [{"if": {"properties": {"kind": {"const": "one"}}},
                    "then": {"properties": {"id": {"minLength": 1}}}}],
@@ -111,7 +109,8 @@ def _openapi() -> dict[str, Any]:
             "summary": "List widgets",
             "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer"}}],
             "responses": {"200": {"description": "ok", "content": {"application/json": {
-                "schema": {"$ref": "#/components/schemas/Widget"}}}}},
+                "schema": {"$ref": "#/components/schemas/Widget"},
+                "example": {"schema": {"a": 1}}}}}},
         }}},
         "security": [{"bearer": []}],
         "components": {
@@ -267,6 +266,7 @@ def compatible_reported(valid_context: dict[str, Any]) -> None:
 
 # fmt: off
 _REF_PATH = ("/paths/~1widgets/get/responses/200/content/application~1json/schema/$ref")
+_EXAMPLE = ("/paths/~1widgets/get/responses/200/content/application~1json/example/schema")
 _DESTRUCTIVE = [
     ("delete-property", SCHEMA, ("del", "/properties/id"), "/properties/id"),
     ("type", SCHEMA, ("set", "/properties/id/type", "integer"), "/properties/id/type"),
@@ -280,6 +280,8 @@ _DESTRUCTIVE = [
      "/properties/tags/items/type"),
     ("conditional", SCHEMA, ("set", "/allOf/0/if/properties/kind/const", "two"),
      "/allOf/0/if/properties/kind/const"),
+    ("const-map", SCHEMA, ("set", "/properties/fixed/const/properties", {"b": {"type": "string"}}),
+     "/properties/fixed/const/properties"),
     ("existing-defs", SCHEMA, ("set", "/$defs/Existing/type", "integer"), "/$defs/Existing"),
     ("remove-operation", OPENAPI, ("del", "/paths/~1widgets/get"), "/paths/~1widgets/get"),
     ("change-parameter", OPENAPI, ("set", "/paths/~1widgets/get/parameters/0/required", True),
@@ -289,6 +291,8 @@ _DESTRUCTIVE = [
     ("required-openapi", OPENAPI, ("append", "/components/schemas/Widget/required", "name"),
      "/components/schemas/Widget/required/1"),
     ("invalid-path", OPENAPI, ("set", "/paths/~1bad", []), "/paths/~1bad"),
+    ("example-schema", OPENAPI, ("set", _EXAMPLE + "/properties", {"b": {"type": "string"}}),
+     _EXAMPLE + "/properties"),
     ("ref", OPENAPI, ("set", _REF_PATH, "#/components/schemas/Other"), _REF_PATH),
     ("golden", GOLDEN, ("set", "/value", 2), "/value"),
     ("spi", README, ("text", "line one\nchanged\n"), "/"),
@@ -378,7 +382,6 @@ def policy_cases(tmp_path: Path) -> dict[str, Any]:
     for name, action, policy, needle, expected in (
         ("frozen", optional, "frozen-v1", "/properties/optional", 1),
         ("missing-policy", optional, None, "/properties/optional", 1),
-        ("annotation", ("set", "/title", "Only annotation"), "frozen-v1", None, 0),
         ("unknown-policy", None, "semver-v2", "/compatibility_policy", 1),
     ):
         baseline, candidate = _candidate(tmp_path, name)

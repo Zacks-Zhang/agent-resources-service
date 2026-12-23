@@ -29,9 +29,13 @@ HTTP_OPERATIONS = frozenset({"get", "put", "post", "delete", "options", "head", 
 # fmt: off
 COMPONENT_MAPS = frozenset(("schemas", "responses", "parameters", "examples", "requestBodies",
                            "headers", "securitySchemes", "links", "callbacks", "pathItems"))
+COMPONENT_MAP_POINTERS = frozenset(f"/components/{group}" for group in COMPONENT_MAPS)
+OPAQUE_COMPONENT_POINTERS = frozenset(("/components/examples", "/components/links",
+                                       "/components/securitySchemes"))
 # fmt: on
 SCHEMA_MARKER = "$ars-compatibility-schema"
 type DiffResult = tuple[list[str], list[str]]
+type SchemaMap = dict[str, dict[str, object]]
 ANNOTATIONS = frozenset({"title", "description", "$comment", "examples"})
 SCHEMA_VALUE_KEYWORDS = frozenset(
     {
@@ -190,14 +194,6 @@ def _load_yaml(path: Path, display_path: str) -> object:
         raise CompatibilityError(f"{display_path}: {error}") from error
 
 
-def _load_markdown(path: Path, display_path: str) -> str:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as error:
-        raise CompatibilityError(f"{display_path}: {error}") from error
-    return text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
-
-
 def _artifact_kind(relative_path: Path) -> str | None:
     display_path = relative_path.as_posix()
     if display_path == OPENAPI_PATH:
@@ -284,7 +280,8 @@ def _read_artifacts(root: Path) -> tuple[dict[str, Artifact], list[str]]:
                 if not isinstance(value, dict):
                     raise CompatibilityError(f"{relative}: OpenAPI document root must be an object")
             elif kind == "spi":
-                value = _load_markdown(path, relative)
+                text = path.read_text(encoding="utf-8")
+                value = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
             else:
                 value = _load_json(path, relative)
             if kind == "schema":
@@ -293,7 +290,7 @@ def _read_artifacts(root: Path) -> tuple[dict[str, Artifact], list[str]]:
             artifacts[relative] = Artifact(value, _digest(value))
         except CompatibilityError as error:
             errors.append(str(error))
-        except (TypeError, ValueError) as error:
+        except (OSError, TypeError, ValueError) as error:
             errors.append(f"{relative}: {error}")
     return artifacts, errors
 
@@ -440,39 +437,36 @@ def _additive_schema_diff(old: object, new: object, pointer: str = "") -> DiffRe
             errors.extend(found)
             additions.extend(added)
         else:
-            nested_errors, nested_additions = _additive_schema_diff(old[key], new[key], child)
-            errors.extend(nested_errors)
-            additions.extend(nested_additions)
+            errors.extend(_diff_values(old[key], new[key], child))
     return errors, additions
 
 
-def _mark_openapi(value: object) -> tuple[object, dict[str, dict[str, object]]]:
-    schemas: dict[str, dict[str, object]] = {}
-
-    def mark_schema(node: object, pointer: str) -> object:
-        if isinstance(node, dict):
-            schemas[pointer] = node
-            return {SCHEMA_MARKER: pointer}
+def _mark_node(node: object, pointer: str, schemas: SchemaMap) -> object:
+    if isinstance(node, list):
+        return [
+            _mark_node(item, _child_pointer(pointer, i), schemas) for i, item in enumerate(node)
+        ]
+    if not isinstance(node, dict):
         return node
+    return {key: _mark_entry(key, child, pointer, schemas) for key, child in node.items()}
 
-    def visit(node: object, pointer: str) -> object:
-        if isinstance(node, list):
-            return [visit(item, _child_pointer(pointer, index)) for index, item in enumerate(node)]
-        if not isinstance(node, dict):
-            return node
-        marked: dict[str, object] = {}
-        opaque = pointer.startswith(
-            ("/components/examples", "/components/links", "/components/securitySchemes")
+
+def _mark_entry(key: str, child: object, pointer: str, schemas: SchemaMap) -> object:
+    child_pointer = _child_pointer(pointer, key)
+    if (pointer == "/components/schemas" or key == "schema") and isinstance(child, dict):
+        schemas[child_pointer] = child
+        return {SCHEMA_MARKER: child_pointer}
+    if pointer in COMPONENT_MAP_POINTERS:
+        return (
+            child
+            if pointer in OPAQUE_COMPONENT_POINTERS
+            else _mark_node(child, child_pointer, schemas)
         )
-        for key, child in node.items():
-            child_pointer = _child_pointer(pointer, key)
-            if pointer == "/components/schemas" or (key == "schema" and not opaque):
-                marked[key] = mark_schema(child, child_pointer)
-            else:
-                marked[key] = visit(child, child_pointer)
-        return marked
-
-    return visit(value, ""), schemas
+    if pointer == "/components" and key in COMPONENT_MAPS:
+        return _mark_node(child, child_pointer, schemas)
+    if key.startswith("x-") or key in {"example", "examples", "links", "schema"}:
+        return child
+    return _mark_node(child, child_pointer, schemas)
 
 
 def _paths_diff(
@@ -575,8 +569,10 @@ def _openapi_root_diff(
 def _additive_openapi_diff(old: object, new: object) -> DiffResult:
     if not isinstance(old, dict) or not isinstance(new, dict):
         return _diff_values(old, new), []
-    old_marked, old_schemas = _mark_openapi(old)
-    new_marked, new_schemas = _mark_openapi(new)
+    old_schemas: SchemaMap = {}
+    new_schemas: SchemaMap = {}
+    old_marked = _mark_node(old, "", old_schemas)
+    new_marked = _mark_node(new, "", new_schemas)
     if not isinstance(old_marked, dict) or not isinstance(new_marked, dict):
         return _diff_values(old, new), []
     errors: list[str] = []
