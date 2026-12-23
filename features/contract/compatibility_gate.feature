@@ -1,7 +1,5 @@
 Feature: Explainable additive contract compatibility gate
-  Contract updates are classified against the committed compatibility manifest.
-  Only explicitly proven additive changes pass under additive-v1; all other
-  semantic changes fail with an artifact path and JSON Pointer.
+  Only proven additive changes pass under additive-v1; all others fail precisely.
 
   Scenario: Valid additive contract changes are accepted and summarized
     Given baseline and candidate contract trees with valid additive changes

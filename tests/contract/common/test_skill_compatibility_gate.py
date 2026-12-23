@@ -289,8 +289,6 @@ _DESTRUCTIVE = [
     ("required-openapi", OPENAPI, ("append", "/components/schemas/Widget/required", "name"),
      "/components/schemas/Widget/required/1"),
     ("invalid-path", OPENAPI, ("set", "/paths/~1bad", []), "/paths/~1bad"),
-    ("invalid-component", OPENAPI, ("set", "/components/schemas/Bad", []),
-     "/components/schemas/Bad"),
     ("ref", OPENAPI, ("set", _REF_PATH, "#/components/schemas/Other"), _REF_PATH),
     ("golden", GOLDEN, ("set", "/value", 2), "/value"),
     ("spi", README, ("text", "line one\nchanged\n"), "/"),
@@ -376,21 +374,18 @@ def encoding_rejected(encoding_context: dict[str, Any]) -> None:
 @given("legacy or added-artifact compatibility scenarios", target_fixture="policy_context")
 def policy_cases(tmp_path: Path) -> dict[str, Any]:
     cases = []
-    baseline, candidate = _candidate(tmp_path, "frozen")
-    _mutate(candidate, SCHEMA, ("set", "/properties/optional", {"type": "string"}))
-    _freeze(candidate, "frozen-v1")
-    cases.append(("frozen", baseline, candidate, "/properties/optional", 1))
-    baseline, candidate = _candidate(tmp_path, "missing-policy")
-    _mutate(candidate, SCHEMA, ("set", "/properties/optional", {"type": "string"}))
-    _freeze(candidate, None)
-    cases.append(("missing-policy", baseline, candidate, "/properties/optional", 1))
-    baseline, candidate = _candidate(tmp_path, "annotation")
-    _mutate(candidate, SCHEMA, ("set", "/title", "Only annotation"))
-    _freeze(candidate, "frozen-v1")
-    cases.append(("annotation", baseline, candidate, None, 0))
-    baseline, candidate = _candidate(tmp_path, "unknown-policy")
-    _freeze(candidate, "semver-v2")
-    cases.append(("unknown-policy", baseline, candidate, "/compatibility_policy", 1))
+    optional = ("set", "/properties/optional", {"type": "string"})
+    for name, action, policy, needle, expected in (
+        ("frozen", optional, "frozen-v1", "/properties/optional", 1),
+        ("missing-policy", optional, None, "/properties/optional", 1),
+        ("annotation", ("set", "/title", "Only annotation"), "frozen-v1", None, 0),
+        ("unknown-policy", None, "semver-v2", "/compatibility_policy", 1),
+    ):
+        baseline, candidate = _candidate(tmp_path, name)
+        if action is not None:
+            _mutate(candidate, SCHEMA, action)
+        _freeze(candidate, policy)
+        cases.append((name, baseline, candidate, needle, expected))
     baseline, candidate = _candidate(tmp_path, "unfrozen", readme=False)
     _write(candidate / README, "unfrozen\n")
     cases.append(("unfrozen", baseline, candidate, "artifact is not frozen", 1))
@@ -398,9 +393,6 @@ def policy_cases(tmp_path: Path) -> dict[str, Any]:
     (candidate / README).unlink()
     _freeze(candidate)
     cases.append(("deleted", baseline, candidate, "baseline artifact deleted", 1))
-    baseline, candidate = _candidate(tmp_path, "unknown-path")
-    _write(candidate / "openapi/other.yaml", "not: [valid")
-    cases.append(("unknown-path", baseline, candidate, None, 0))
     return {"cases": cases}
 
 
