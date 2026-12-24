@@ -400,21 +400,24 @@ def _compare_baseline(baseline: dict[str, Artifact], candidate: dict[str, Artifa
     return errors
 
 
-def _schema_map_diff(old: object, new: object, pointer: str, definitions: bool) -> DiffResult:
+def _map_diff(old: object, new: object, pointer: str, parent: object) -> DiffResult:
     errors: list[str] = []
     additions: list[str] = []
     if not isinstance(old, dict) or not isinstance(new, dict):
         return _diff_values(old, new, pointer), []
+    required = parent.get("required") if isinstance(parent, dict) else ()
     for name in sorted(old.keys() | new.keys()):
         child = _child_pointer(pointer, name)
         if name not in old:
-            if isinstance(new[name], dict):
+            if isinstance(required, list) and name in required:
+                errors.append(f"{child}: newly declared property is already required in baseline")
+            elif isinstance(new[name], dict):
                 additions.append(child)
             else:
                 errors.append(f"{child}: added schema must be an object")
         elif name not in new:
             errors.extend(_diff_values({name: old[name]}, {}, pointer))
-        elif definitions:
+        elif parent is None:
             errors.extend(_diff_values(old[name], new[name], child))
         else:
             nested_errors, nested_additions = _additive_schema_diff(old[name], new[name], child)
@@ -434,40 +437,38 @@ def _additive_schema_diff(old: object, new: object, pointer: str = "") -> DiffRe
         child = _child_pointer(pointer, key)
         if key not in old:
             if key in {"properties", "$defs"} and isinstance(new[key], dict) and new[key]:
-                found, added = _schema_map_diff({}, new[key], child, key == "$defs")
-                errors.extend(found)
-                additions.extend(added)
+                e, a = _map_diff({}, new[key], child, old if key == "properties" else None)
+                errors.extend(e)
+                additions.extend(a)
             else:
                 errors.extend(_diff_values({}, {key: new[key]}, pointer))
         elif key not in new:
             errors.extend(_diff_values({key: old[key]}, {}, pointer))
         elif key in {"properties", "$defs"}:
-            found, added = _schema_map_diff(old[key], new[key], child, key == "$defs")
-            errors.extend(found)
-            additions.extend(added)
+            e, a = _map_diff(old[key], new[key], child, old if key == "properties" else None)
+            errors.extend(e)
+            additions.extend(a)
         else:
             errors.extend(_diff_values(old[key], new[key], child))
     return errors, additions
 
 
 def _walk(value: object, p: str, schemas: SchemaMap, kind: str = "") -> object:
-    result: object = value
     cp = _child_pointer
     if kind == "s" and isinstance(value, dict):
         schemas[p] = value
-        result = {SCHEMA_MARKER: p}
-    elif isinstance(value, dict):
+        return {SCHEMA_MARKER: p}
+    if isinstance(value, dict):
         map_context = kind[1:] if kind[:1] in {">", "%"} else None
         fields = OPENAPI_FIELDS.get(kind, {})
         out: dict[str, object] = {}
         for k, c in value.items():
             ctx = map_context or fields.get(k, "x")
             out[k] = c if kind[:1] != ">" and k[:2] == "x-" else _walk(c, cp(p, k), schemas, ctx)
-        result = out
-    elif kind.startswith("*") and isinstance(value, list):
-        ctx = kind[1:]
-        result = [_walk(c, cp(p, i), schemas, ctx) for i, c in enumerate(value)]
-    return result
+        return out
+    if kind.startswith("*") and isinstance(value, list):
+        return [_walk(c, cp(p, i), schemas, kind[1:]) for i, c in enumerate(value)]
+    return value
 
 
 def _paths_diff(
