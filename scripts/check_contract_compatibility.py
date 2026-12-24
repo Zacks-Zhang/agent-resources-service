@@ -38,6 +38,8 @@ OPENAPI_FIELDS = {
     "q": {"content": ">m"}, "r": {"headers": ">h", "content": ">m"},
     "m": {"schema": "s", "encoding": ">e"}, "e": {"headers": ">h"},
 }
+_COMPOSITIONS = frozenset(("$ref", "allOf", "anyOf", "oneOf", "if", "then", "else",
+                           "dependentRequired", "dependentSchemas"))
 # fmt: on
 SCHEMA_MARKER = "$ars-compatibility-schema"
 type DiffResult = tuple[list[str], list[str]]
@@ -409,8 +411,9 @@ def _map_diff(old: object, new: object, pointer: str, parent: object) -> DiffRes
     for name in sorted(old.keys() | new.keys()):
         child = _child_pointer(pointer, name)
         if name not in old:
-            if isinstance(required, list) and name in required:
-                errors.append(f"{child}: newly declared property is already required in baseline")
+            blocked = isinstance(required, list) and name in required
+            if blocked or isinstance(parent, dict) and _COMPOSITIONS.intersection(parent):
+                errors.append(f"{child}: cannot prove new property is optional in baseline")
             elif isinstance(new[name], dict):
                 additions.append(child)
             else:

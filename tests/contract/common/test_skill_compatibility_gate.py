@@ -88,17 +88,18 @@ def _freeze(root: Path, policy: str | None = "additive-v1") -> None:
 def _schema() -> dict[str, Any]:
     return {
         "$schema": DIALECT, "title": "Example", "type": "object", "additionalProperties": False,
-        "required": ["id", "k", "tags", "extra"],
+        "required": ["id", "k", "tags", "d"],
         "properties": {
             "id": {"type": "string", "pattern": "^[a-z]+$", "maxLength": 20},
             "k": {"type": "string", "enum": ["one", "two"]},
             "tags": {"type": "array", "items": {"type": "string"}},
             "nested": {"type": "object", "properties": {"name": {"type": "string"}}},
             "fixed": {"type": "object", "const": {"a": 1}},
+            "r": {"$ref": "#/$defs/R"},
         },
         "allOf": [{"if": {"properties": {"k": {"const": "one"}}},
-                   "then": {"properties": {"id": {"minLength": 1}}}}],
-        "$defs": {"Existing": {"type": "string"}},
+                   "then": {"properties": {"id": {"minLength": 1}}}}, {"required": ["extra"]}],
+        "$defs": {"Existing": {"type": "string"}, "R": {"required": ["d"]}},
     }
 
 
@@ -110,14 +111,14 @@ def _openapi() -> dict[str, Any]:
             "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer"}}],
             "responses": {"200": {"description": "ok", "headers": {"x-a": {"schema": {}}},
             "content": {"application/json": {
-                "schema": {"$ref": "#/components/schemas/Widget"},
+                "schema": {"$ref": "#/components/schemas/W"},
                 "example": {"schema": {"a": 1}}}}}},
         }}},
         "security": [{"schema": []}],
         "components": {
             "securitySchemes": {"schema": {"type": "http", "scheme": "bearer"}},
-            "schemas": {"Widget": {"type": "object", "additionalProperties": False,
-                                    "required": ["id"], "properties": {"id": {"type": "string"}}}},
+            "schemas": {"W": {"type": "object", "additionalProperties": False,
+                                 "required": ["i"], "properties": {"i": {"type": "string"}}}},
         },
     }
 
@@ -139,10 +140,6 @@ def _candidate(tmp: Path, name: str, readme: bool = True) -> tuple[Path, Path]:
     return baseline, candidate
 
 
-def _tokens(pointer: str) -> list[str]:
-    return [p.replace("~1", "/").replace("~0", "~") for p in pointer.split("/")[1:]]
-
-
 def _at(document: Any, tokens: list[str]) -> Any:
     for token in tokens:
         document = document[int(token)] if isinstance(document, list) else document[token]
@@ -156,7 +153,7 @@ def _mutate(root: Path, relative: str, action: tuple[Any, ...]) -> None:
         return
     document = _load(path)
     op, pointer, *rest = action
-    tokens = _tokens(pointer)
+    tokens = [p.replace("~1", "/").replace("~0", "~") for p in pointer.split("/")[1:]]
     if op == "append":
         _at(document, tokens).append(rest[0])
     else:
@@ -179,7 +176,6 @@ def valid_cases(tmp_path: Path) -> dict[str, Any]:
     baseline, candidate = _candidate(tmp_path, "schema-add")
     actions = (
         ("set", "/title", "Changed annotation"),
-        ("set", "/properties/optional", {"type": "string"}),
         ("set", "/properties/nested/properties/label", {"type": "string"}),
         ("set", "/$defs/Added", {"type": "number"}),
     )
@@ -193,15 +189,15 @@ def valid_cases(tmp_path: Path) -> dict[str, Any]:
             "baseline": baseline,
             "candidate": candidate,
             "count": 4,
-            "summary": ["additions=3", "properties/optional", "$defs/Added"],
+            "summary": ["additions=2", "properties/nested", "$defs/Added"],
         }
     )
     baseline, candidate = _candidate(tmp_path, "openapi-add")
     actions = (
         ("set", "/paths/~1health", {"get": {"responses": {"204": {"description": "ok"}}}}),
         ("set", "/paths/~1widgets/post", {"responses": {"201": {"description": "created"}}}),
-        ("set", "/components/schemas/Widget/properties/optional", {"type": "string"}),
-        ("set", "/components/schemas/Widget/$defs", {"Identifier": {"type": "string"}}),
+        ("set", "/components/schemas/W/properties/optional", {"type": "string"}),
+        ("set", "/components/schemas/W/$defs", {"Identifier": {"type": "string"}}),
         ("set", "/components/schemas/Extra", {"type": "string"}),
         ("set", _HEADER_SCHEMA, {"properties": {"optional": {"type": "string"}}}),
     )
@@ -269,13 +265,15 @@ def compatible_reported(valid_context: dict[str, Any]) -> None:
 # fmt: off
 _HEADER_SCHEMA = "/paths/~1widgets/get/responses/200/headers/x-a/schema"
 _REF_PATH = ("/paths/~1widgets/get/responses/200/content/application~1json/schema/$ref")
-_EXAMPLE = ("/paths/~1widgets/get/responses/200/content/application~1json/example/schema")
+_EX = ("/paths/~1widgets/get/responses/200/content/application~1json/example/schema")
 _DESTRUCTIVE = [
     ("delete-property", SCHEMA, ("del", "/properties/id"), "/properties/id"),
     ("type", SCHEMA, ("set", "/properties/id/type", "integer"), "/properties/id/type"),
     ("required-add", SCHEMA, ("append", "/required", "nested"), "/required/4"),
     ("required-remove", SCHEMA, ("del", "/required/0"), "/required/0"),
-    ("required-new", SCHEMA, ("set", "/properties/extra", {"type": "string"}), "/properties/extra"),
+    ("direct", SCHEMA, ("set", "/properties/d", {"type": "string"}), "/properties/d"),
+    ("allof", SCHEMA, ("set", "/properties/extra", {"type": "string"}), "/properties/extra"),
+    ("rq", SCHEMA, ("set", "/properties/r/properties", {"d": {}}), "/properties/r/properties/d"),
     ("enum", SCHEMA, ("append", "/properties/k/enum", "three"), "/properties/k/enum/2"),
     ("constraint", SCHEMA, ("set", "/properties/id/pattern", "^[0-9]+$"), "/properties/id/pattern"),
     ("additional", SCHEMA, ("set", "/additionalProperties", True), "/additionalProperties"),
@@ -287,13 +285,12 @@ _DESTRUCTIVE = [
     ("remove-operation", OPENAPI, ("del", "/paths/~1widgets/get"), "/paths/~1widgets/get"),
     ("change-parameter", OPENAPI, ("set", "/paths/~1widgets/get/parameters/0/required", True),
      "/paths/~1widgets/get/parameters/0/required"),
-    ("remove-openapi-property", OPENAPI, ("del", "/components/schemas/Widget/properties/id"),
-     "/components/schemas/Widget/properties/id"),
+    ("remove-prop", OPENAPI, ("del", "/components/schemas/W/properties/i"),
+     "/components/schemas/W/properties/i"),
     ("component-schema", OPENAPI, ("set", "/components/securitySchemes/schema/properties",
      {"b": {"type": "string"}}), "/components/securitySchemes/schema/properties"),
     ("invalid-path", OPENAPI, ("set", "/paths/~1bad", []), "/paths/~1bad"),
-    ("example-schema", OPENAPI, ("set", _EXAMPLE + "/properties", {"b": {"type": "string"}}),
-     _EXAMPLE + "/properties"),
+    ("ex", OPENAPI, ("set", _EX + "/properties", {"b": {"type": "string"}}), _EX + "/properties"),
     ("ref", OPENAPI, ("set", _REF_PATH, "#/components/schemas/Other"), _REF_PATH),
     ("golden", GOLDEN, ("set", "/value", 2), "/value"),
     ("spi", README, ("text", "line one\nchanged\n"), ": /: value changed from"),
