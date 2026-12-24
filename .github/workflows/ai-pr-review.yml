@@ -1,5 +1,8 @@
 name: AI PR Review
 
+env:
+  PR_AGENT_IMAGE: pragent/pr-agent@sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe
+
 on:
   pull_request_target:
     types: [opened, reopened, synchronize, ready_for_review]
@@ -72,11 +75,271 @@ jobs:
               echo "::notice::Comment author no longer has write permission; skipping AI Review."
               ;;
           esac
+      - name: Prepare AI Review observability hook
+        if: >-
+          steps.check_config.outputs.has_openai_api_key == 'true' &&
+          (github.event_name != 'issue_comment' || steps.check_permission.outputs.allowed == 'true')
+        env:
+          HOOK_DIR: ${{ runner.temp }}/ai-review-observability
+        run: |
+          set -euo pipefail
+          rm -rf -- "$HOOK_DIR"
+          install -d -m 0700 "$HOOK_DIR"
+          cat > "$HOOK_DIR/sitecustomize.py" <<'PY'
+          """Bounded, redacted PR-Agent provider-attempt observations."""
+          import asyncio
+          from contextvars import ContextVar
+          import functools
+          import importlib
+          import inspect
+          import itertools
+          import json
+          import os
+          import threading
+          import time
+          import litellm
+          _PREFIX = "AI_REVIEW_OBSERVABILITY "
+          _SCHEMA = "ars.ai_review.observability.v1"
+          _MAX_LINE_BYTES = 1024
+          _ATTEMPTS = itertools.count(1)
+          _ATTEMPT_LOCK = threading.Lock()
+          _EMIT_LOCK = threading.Lock()
+          _STREAM_LOCK = threading.Lock()
+          _STREAM_USAGES = {}
+          _UNSET = object()
+          _RAW_USAGE = ContextVar("ars_ai_review_raw_usage", default=_UNSET)
+          _FINISH_REASONS = frozenset({"stop", "length", "content_filter", "tool_calls", "function_call", "cancelled"})
+          _USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens", "cached_input_tokens")
+          _PROVIDER_MODULES = frozenset({"openai", "litellm", "httpx", "aiohttp"})
+          _PROVIDER_ERRORS = frozenset({"connectionerror", "serviceunavailable", "apierror", "badrequest", "authenticationerror"})
+          def _field(value, name): return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+          def _count(value): return value if type(value) is int and value >= 0 else None
+          def _positive_int(value): return value if type(value) is int and value > 0 else None
+          def _finish_reason(value): return None if value is None else value if isinstance(value, str) and value in _FINISH_REASONS else "other"
+          def _usage(raw):
+              if raw is None:
+                  return {name: None for name in _USAGE_FIELDS}
+              completion_details = _field(raw, "completion_tokens_details")
+              prompt_details = _field(raw, "prompt_tokens_details")
+              reasoning = _count(_field(completion_details, "reasoning_tokens"))
+              reasoning = reasoning if reasoning is not None else _count(_field(raw, "reasoning_tokens"))
+              cached = _count(_field(prompt_details, "cached_tokens"))
+              cached = cached if cached is not None else _count(_field(raw, "cached_input_tokens"))
+              return {
+                  "prompt_tokens": _count(_field(raw, "prompt_tokens")),
+                  "completion_tokens": _count(_field(raw, "completion_tokens")),
+                  "total_tokens": _count(_field(raw, "total_tokens")),
+                  "reasoning_tokens": reasoning,
+                  "cached_input_tokens": cached,
+              }
+          def _raw_stream_usage(chunks):
+              found = _usage(None)
+              for chunk in chunks if isinstance(chunks, (list, tuple)) else ():
+                  raw = _field(chunk, "usage")
+                  raw = _field(_field(chunk, "_hidden_params"), "usage") if raw is None else raw
+                  found = _usage(raw) if raw is not None else found
+              return found
+          def _current_stream_usage(stream):
+              with _STREAM_LOCK: owner, usage = _STREAM_USAGES.get(id(stream), (None, _UNSET))
+              return usage if owner is stream else _UNSET
+          def _clear_stream_usage(stream):
+              with _STREAM_LOCK:
+                  owner, _ = _STREAM_USAGES.get(id(stream), (None, _UNSET))
+                  if owner is stream: _STREAM_USAGES.pop(id(stream), None)
+          def _failure_kind(error):
+              if isinstance(error, asyncio.CancelledError): return "cancelled"
+              names = [base.__name__.lower() for base in type(error).__mro__]
+              if any("cancel" in name for name in names): return "cancelled"
+              if any("timeout" in name or "timedout" in name for name in names): return "timeout"
+              if any("ratelimit" in name or "rate_limit" in name for name in names): return "rate_limit"
+              module = type(error).__module__.split(".", 1)[0]
+              if module in _PROVIDER_MODULES or any(name in _PROVIDER_ERRORS for name in names): return "provider_error"
+              return "other"
+          def _next_attempt():
+              with _ATTEMPT_LOCK: return next(_ATTEMPTS)
+          def _emit(attempt, status, finish_reason, failure_kind, usage, max_output, started_ns):
+              try:
+                  duration_ms = max(0, (time.monotonic_ns() - started_ns) // 1_000_000)
+                  record = {
+                      "schema": _SCHEMA, "event": "provider_attempt", "attempt": attempt, "status": status,
+                      "finish_reason": _finish_reason(finish_reason), "failure_kind": failure_kind, "usage": _usage(usage),
+                      "requested_max_output_tokens": max_output, "duration_ms": duration_ms,
+                  }
+                  text = _PREFIX + json.dumps(record, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+                  encoded = (text + "\n").encode("ascii")
+                  if len(encoded) > _MAX_LINE_BYTES: return
+                  with _EMIT_LOCK:
+                      if os.write(1, encoded) != len(encoded): return
+              except Exception:
+                  return
+          def _observe_nonstream(response, attempt, started_ns, max_output, raw_usage=_UNSET):
+              try:
+                  choices = _field(response, "choices")
+                  first = choices[0] if choices else None
+                  finish_reason = _field(first, "finish_reason") if first is not None else None
+                  message = _field(first, "message") if first is not None else None
+                  content = _field(message, "content") if message is not None else None
+                  empty = not content or (isinstance(content, str) and content.isspace())
+                  if first is None: status, failure_kind = "failure", "provider_error"
+                  elif empty and finish_reason == "length": status, failure_kind = "failure", "empty_length"
+                  elif empty: status, failure_kind = "failure", "provider_error"
+                  else: status, failure_kind = "success", None
+                  usage = raw_usage if raw_usage is not _UNSET else _field(response, "usage")
+                  _emit(attempt, status, finish_reason, failure_kind, usage, max_output, started_ns)
+              except Exception:
+                  return
+          class _ObservedStream:
+              def __init__(self, stream, attempt, started_ns, max_output):
+                  self._stream, self._iterator = stream, stream.__aiter__()
+                  self._attempt, self._started_ns, self._max_output = attempt, started_ns, max_output
+                  self._finish_reason = self._usage = None
+                  self._has_content = self._emitted = False
+              def __aiter__(self): return self
+              async def __anext__(self):
+                  try:
+                      chunk = await self._iterator.__anext__()
+                  except StopAsyncIteration:
+                      self._finish_stream()
+                      raise
+                  except BaseException as error:
+                      self._emit_once("failure", _failure_kind(error))
+                      raise
+                  try:
+                      self._observe_chunk(chunk)
+                  except Exception:
+                      pass
+                  return chunk
+              def _observe_chunk(self, chunk):
+                  choices = _field(chunk, "choices") or []
+                  if choices:
+                      first = choices[0]
+                      finish_reason = _field(first, "finish_reason")
+                      if finish_reason: self._finish_reason = finish_reason
+                      content = _field(_field(first, "delta"), "content")
+                      if content and not (isinstance(content, str) and content.isspace()): self._has_content = True
+                  usage = _field(chunk, "usage")
+                  if usage is None: usage = _field(_field(chunk, "_hidden_params"), "usage")
+                  raw_usage = _current_stream_usage(self._stream)
+                  if raw_usage is not _UNSET: self._usage = raw_usage
+                  elif usage is not None: self._usage = usage
+              def _finish_stream(self):
+                  raw_usage = _current_stream_usage(self._stream)
+                  if raw_usage is not _UNSET: self._usage = raw_usage
+                  _clear_stream_usage(self._stream)
+                  if self._has_content: status, failure_kind = "success", None
+                  elif self._finish_reason == "length": status, failure_kind = "failure", "empty_length"
+                  else: status, failure_kind = "failure", "provider_error"
+                  self._emit_once(status, failure_kind)
+              def _emit_once(self, status, failure_kind):
+                  if self._emitted: return
+                  self._emitted = True
+                  _emit(self._attempt, status, self._finish_reason, failure_kind, self._usage, self._max_output, self._started_ns)
+              async def aclose(self):
+                  try:
+                      close = getattr(self._stream, "aclose", None)
+                      if callable(close):
+                          result = close()
+                          if inspect.isawaitable(result):
+                              await result
+                  except BaseException as error:
+                      self._emit_once("failure", _failure_kind(error))
+                      raise
+                  else:
+                      self._emit_once("failure", "cancelled")
+                  finally:
+                      _clear_stream_usage(self._stream)
+              @staticmethod
+              def _restore_consumer_correlation_context(proxy):
+                  restore = getattr(type(proxy._stream), "_restore_consumer_correlation_context", None)
+                  if callable(restore): restore(proxy._stream)
+              def __getattr__(self, name): return getattr(self._stream, name)
+          def _wrap_convert(original):
+              @functools.wraps(original)
+              def observed_convert(*args, **kwargs):
+                  raw = kwargs.get("response_object", args[0] if args else None)
+                  try: _RAW_USAGE.set(_usage(_field(raw, "usage")))
+                  except Exception: pass
+                  return original(*args, **kwargs)
+              observed_convert._ars_ai_review_observability_wrapped = True
+              return observed_convert
+          def _install_origin_tracking():
+              module_names = ("litellm.utils", "litellm.llms.openai.openai", "litellm.llms.openai.chat.gpt_transformation")
+              for module_name in module_names:
+                  module = importlib.import_module(module_name)
+                  original_convert = getattr(module, "convert_to_model_response_object", None)
+                  if not callable(original_convert): raise RuntimeError("LiteLLM response conversion is unavailable")
+                  if not getattr(original_convert, "_ars_ai_review_observability_wrapped", False):
+                      setattr(module, "convert_to_model_response_object", _wrap_convert(original_convert))
+              module = importlib.import_module("litellm.litellm_core_utils.streaming_handler")
+              stream_class = getattr(module, "CustomStreamWrapper", None)
+              original_finalize = getattr(stream_class, "_finalize_completed_stream", None)
+              if not callable(original_finalize): raise RuntimeError("LiteLLM streaming finalizer is unavailable")
+              if not getattr(original_finalize, "_ars_ai_review_observability_wrapped", False):
+                  @functools.wraps(original_finalize)
+                  async def observed_finalize(stream, *args, **kwargs):
+                      try:
+                          usage = _raw_stream_usage(getattr(stream, "chunks", ()))
+                          with _STREAM_LOCK: _STREAM_USAGES[id(stream)] = (stream, usage)
+                      except Exception: pass
+                      return await original_finalize(stream, *args, **kwargs)
+                  observed_finalize._ars_ai_review_observability_wrapped = True
+                  stream_class._finalize_completed_stream = observed_finalize
+          def _install():
+              original = getattr(litellm, "acompletion", None)
+              if getattr(original, "_ars_ai_review_observability_wrapped", False): return original
+              if not callable(original): raise RuntimeError("LiteLLM acompletion is unavailable; AI review observability cannot start")
+              _install_origin_tracking()
+              @functools.wraps(original)
+              async def observed_acompletion(*args, **kwargs):
+                  attempt = _next_attempt()
+                  started_ns = time.monotonic_ns()
+                  max_output = _positive_int(kwargs.get("max_completion_tokens"))
+                  if max_output is None: max_output = _positive_int(kwargs.get("max_tokens"))
+                  raw_token = _RAW_USAGE.set(_UNSET)
+                  try:
+                      response = await original(*args, **kwargs)
+                  except BaseException as error:
+                      _RAW_USAGE.reset(raw_token)
+                      _emit(attempt, "failure", None, _failure_kind(error), None, max_output, started_ns)
+                      raise
+                  raw_usage = _RAW_USAGE.get()
+                  _RAW_USAGE.reset(raw_token)
+                  if hasattr(response, "__aiter__"):
+                      try:
+                          return _ObservedStream(response, attempt, started_ns, max_output)
+                      except Exception:
+                          _emit(attempt, "failure", None, "other", None, max_output, started_ns)
+                          return response
+                  _observe_nonstream(response, attempt, started_ns, max_output, raw_usage)
+                  return response
+              observed_acompletion._ars_ai_review_observability_wrapped = True
+              litellm.acompletion = observed_acompletion
+              return observed_acompletion
+          _install()
+          PY
+          chmod 0444 "$HOOK_DIR/sitecustomize.py"
+      - name: Verify AI Review observability hook
+        if: >-
+          steps.check_config.outputs.has_openai_api_key == 'true' &&
+          (github.event_name != 'issue_comment' || steps.check_permission.outputs.allowed == 'true')
+        env:
+          HOOK_DIR: ${{ runner.temp }}/ai-review-observability
+        run: |
+          set -euo pipefail
+          docker run --rm -i --network none --read-only \
+            --mount "type=bind,src=$HOOK_DIR,dst=/opt/ars-observability,readonly" \
+            --env PYTHONPATH=/opt/ars-observability:/app \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --entrypoint /app/.venv/bin/python \
+            "$PR_AGENT_IMAGE" - <<'PY'
+          import litellm
+
+          assert getattr(litellm.acompletion, "_ars_ai_review_observability_wrapped", False) is True
+          PY
       - name: Run PR Agent
         if: >-
           steps.check_config.outputs.has_openai_api_key == 'true' &&
           (github.event_name != 'issue_comment' || steps.check_permission.outputs.allowed == 'true')
-        uses: docker://pragent/pr-agent@sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe # v0.50.0
         env:
           OPENAI_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI__API_BASE: ${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}
@@ -101,3 +364,50 @@ jobs:
           pr_reviewer.persistent_comment: 'true'
           pr_reviewer.require_tests_review: 'true'
           pr_reviewer.require_security_review: 'true'
+        run: |
+          set -euo pipefail
+          HOOK_DIR="${{ runner.temp }}/ai-review-observability"
+          docker_env=(
+            GITHUB_EVENT_NAME
+            GITHUB_TOKEN
+            OPENAI_KEY
+            OPENAI__API_BASE
+            litellm.custom_llm_provider
+            litellm.force_streaming_custom_llm_provider
+            litellm.force_streaming_api_base_substrings
+            config.model
+            config.ai_timeout
+            config.retry_same_model_on_timeout
+            config.retry_same_model_on_length
+            config.num_retries
+            config.custom_model_max_tokens
+            config.max_model_tokens
+            config.max_output_tokens
+            config.fallback_models
+            config.enable_auto_approval
+            github_action_config.pr_actions
+            github_action_config.auto_review
+            github_action_config.auto_describe
+            github_action_config.auto_improve
+            pr_reviewer.persistent_comment
+            pr_reviewer.require_tests_review
+            pr_reviewer.require_security_review
+          )
+          docker_args=()
+          for name in "${docker_env[@]}"; do
+            docker_args+=(--env "$name")
+          done
+          docker run --rm \
+            "${docker_args[@]}" \
+            --mount "type=bind,src=$HOOK_DIR,dst=/opt/ars-observability,readonly" \
+            --mount "type=bind,src=$GITHUB_EVENT_PATH,dst=/tmp/ars-ai-review-event.json,readonly" \
+            --env GITHUB_EVENT_PATH=/tmp/ars-ai-review-event.json \
+            --env PYTHONPATH=/opt/ars-observability:/app \
+            "$PR_AGENT_IMAGE"
+      - name: Clean up AI Review observability hook
+        if: always()
+        env:
+          HOOK_DIR: ${{ runner.temp }}/ai-review-observability
+        run: |
+          set -euo pipefail
+          rm -rf -- "$HOOK_DIR"

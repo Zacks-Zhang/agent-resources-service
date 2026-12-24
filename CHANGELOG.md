@@ -4,6 +4,7 @@
 
 ### 变更
 
+- AI PR Review 为固定 PR-Agent v0.50.0 镜像的成功与失败 provider 尝试增加脱敏、严格白名单的单行观测：`AI_REVIEW_OBSERVABILITY ` 记录 `usage`、归一化 `finish_reason`、失败结束原因与耗时，覆盖空 content + `finish_reason=length` 在抛出 `EmptyTruncatedResponseError` 前的诊断盲区。观测通过受信任 workflow 生成的临时只读 hook 注册，不记录 secret、prompt、diff、回答、raw 响应、请求头、异常正文或 URL，不启用 DEBUG，不改变模型、cap、reasoning、provider、fallback、重试、timeout、审批、finding/verdict 或原异常传播；接线失败 fail closed，撤销该提交即可回滚。
 - AI PR Review 显式启用 PR-Agent v0.50.0 原生、有界的 length 同模型重试：`config.retry_same_model_on_length=true` 让空 content 且 `finish_reason=length` 的响应获得初始 1 次加至多 1 次同模型重试，`config.num_retries=4` 将 provider 拒绝请求限制为初始 1 次加至多 4 次重试；timeout 仍不启用同模型重试，fallback 保持为空。所有重试共享既有 Job timeout，默认 90 分钟不会为每次尝试额外续时，可能先于允许的重试或后续清理完成而终止 job；重试耗尽、仍为空或 job 超时均保持 fail closed，且不触发 GitHub 自动 rerun 或改变模型、输出 cap、reasoning、审批、finding 与 verdict 语义。移除 `retry_same_model_on_length` 可恢复原行为；`num_retries` 显式固定原镜像默认值以防漂移。
 - AI PR Review 启用受控 OpenAI force-streaming：设置 `litellm.custom_llm_provider=openai` 与 `litellm.force_streaming_custom_llm_provider=openai`，并以现有 `OPENAI__API_BASE` 运行时值经 `toJSON` 构造单元素 `litellm.force_streaming_api_base_substrings` 列表；命中请求发送 `stream=true` 与 `stream_options.include_usage=true`，不改变模型、64000 输出 cap、fallback、审批或 finding/verdict 语义。空 content 与 `finish_reason=length` 仍 fail closed；配置由固定镜像本地 mock 验证，移除三项配置可回退，换模型或端点须重验。真实 provider 由合并后下一次真实 AI Review 验证，失败即停。
 - AI PR Review 的默认超时预算提高：`review` job 由 60 分钟提高到 90 分钟，单次模型请求由 1800 秒提高到 3600 秒；保留 `AI_REVIEW_TIMEOUT_MINUTES` 与 `AI_REVIEW_MODEL_TIMEOUT_SECONDS` 覆盖，其他模型、fallback、触发、权限、审批与 finding/verdict 语义不变。
