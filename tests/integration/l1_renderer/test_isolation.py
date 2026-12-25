@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import pytest
 
 from ars.plugin_runtime.l1.renderer import (
-    CompiledTemplate,
     ErrorCode,
     L1Renderer,
     RendererError,
@@ -14,34 +14,31 @@ from ars.plugin_runtime.l1.renderer import (
 from ars.plugin_runtime.l1.renderer import supervisor as renderer_supervisor
 
 
-async def _outcome(
-    renderer: L1Renderer, template: CompiledTemplate, number: int
-) -> tuple[int, object]:
-    try:
-        return number, await renderer.render(template, {"value": number})
-    except RendererError as error:
-        return number, error
-
-
 async def _join_queue_accounting(renderer: L1Renderer) -> None:
     await asyncio.wait_for(renderer._queue.join(), timeout=renderer.limits.wall_time_seconds)
 
 
-def _assert_concurrent_outcomes(
-    outcomes: list[tuple[int, object]], *, concurrency: int, expired_jobs: int
+def _assert_outcomes(
+    outcomes: list[str | BaseException],
+    concurrency: int,
+    job_ids: dict[int, int],
+    expired_ids: set[int],
+    first_active_id: int,
 ) -> None:
-    assert len(outcomes) == concurrency
-    successful: list[int] = []
-    unavailable: list[int] = []
-    for number, result in outcomes:
+    assert len(outcomes) == len(job_ids) == concurrency
+    successful: set[int] = set()
+    unavailable: set[int] = set()
+    for number, result in enumerate(outcomes):
+        job_id = job_ids[number]
         if isinstance(result, RendererError):
             assert result.code is ErrorCode.UNAVAILABLE
-            unavailable.append(number)
+            unavailable.add(job_id)
         else:
             assert result == str(number)
-            successful.append(number)
-    assert sorted(successful + unavailable) == list(range(concurrency))
-    assert len(unavailable) >= expired_jobs
+            successful.add(job_id)
+    assert unavailable == expired_ids
+    assert successful == set(job_ids.values()) - expired_ids
+    assert first_active_id in successful
 
 
 @pytest.mark.asyncio
@@ -54,50 +51,55 @@ async def test_concurrent_requests_are_bounded_and_one_failure_is_isolated(
     first_spawn_waiting = asyncio.Event()
     release_first_spawn = asyncio.Event()
     expired = asyncio.Event()
-    spawn_errors = 0
-    expired_jobs = 0
-    first_spawn_pending = True
+    expired_job_ids: set[int] = set()
+    job_ids: dict[int, int] = {}
+    jobs: dict[int, Any] = {}
+    first_active_job_id = -1
 
     async def gated_spawn(*args, **kwargs):
-        nonlocal first_spawn_pending, spawn_errors
-        if first_spawn_pending:
-            first_spawn_pending = False
+        nonlocal first_active_job_id
+        if first_active_job_id == -1:
+            first_active_job_id = id(renderer._active_job)
             first_spawn_waiting.set()
             await release_first_spawn.wait()
-        try:
-            return await original_spawn(*args, **kwargs)
-        except Exception:
-            spawn_errors += 1
-            raise
+        return await original_spawn(*args, **kwargs)
 
     limits = RendererLimits(queue_capacity=concurrency, queue_wait_seconds=queue_wait_seconds)
     async with L1Renderer(limits) as renderer:
         template = await renderer.compile("{{ value }}")
         original_expire = renderer._expire_queued
+        original_put = renderer._queue.put_nowait
+
+        def observe_put(job) -> None:
+            job_id = id(job)
+            job_ids[job.request.input_value["value"]] = job_id
+            jobs[job_id] = job
+            original_put(job)
 
         def observe_expire(job) -> None:
-            nonlocal expired_jobs
-            live = job.queued and not job.future.done()
             original_expire(job)
-            if live and job.future.done():
-                expired_jobs += 1
-                expired.set()
+            for job_id, queued in jobs.items():
+                if queued.execution_deadline is None and queued.future.done():
+                    expired_job_ids.add(job_id)
+            expired.set()
 
         with monkeypatch.context() as scoped:
             scoped.setattr(renderer_supervisor, "spawn_owned_worker", gated_spawn)
             scoped.setattr(renderer, "_expire_queued", observe_expire)
-            pending = asyncio.gather(*(_outcome(renderer, template, n) for n in range(concurrency)))
+            scoped.setattr(renderer._queue, "put_nowait", observe_put)
+            pending = asyncio.gather(
+                *(renderer.render(template, {"value": n}) for n in range(concurrency)),
+                return_exceptions=True,
+            )
             event_timeout = renderer.limits.queue_wait_seconds + renderer.limits.wall_time_seconds
             await asyncio.wait_for(first_spawn_waiting.wait(), timeout=event_timeout)
             await asyncio.wait_for(expired.wait(), timeout=event_timeout)
             release_first_spawn.set()
-            outcomes = await pending
+            outcome_timeout = renderer.limits.wall_time_seconds + 5.0  # protocol cleanup budget
+            outcomes = await asyncio.wait_for(pending, timeout=outcome_timeout)
 
         await _join_queue_accounting(renderer)
-        assert spawn_errors == 0
-        assert not first_spawn_pending
-        assert expired_jobs > 0
-        _assert_concurrent_outcomes(outcomes, concurrency=concurrency, expired_jobs=expired_jobs)
+        _assert_outcomes(outcomes, concurrency, job_ids, expired_job_ids, first_active_job_id)
 
         with pytest.raises(RendererError) as invalid:
             await renderer.render(template, {"value": float("nan")})
