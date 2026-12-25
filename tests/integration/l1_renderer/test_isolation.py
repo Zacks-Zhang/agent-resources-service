@@ -4,8 +4,44 @@ import asyncio
 
 import pytest
 
-from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, RendererLimits
+from ars.plugin_runtime.l1.renderer import (
+    CompiledTemplate,
+    ErrorCode,
+    L1Renderer,
+    RendererError,
+    RendererLimits,
+)
 from ars.plugin_runtime.l1.renderer import supervisor as renderer_supervisor
+
+
+async def _outcome(
+    renderer: L1Renderer, template: CompiledTemplate, number: int
+) -> tuple[int, object]:
+    try:
+        return number, await renderer.render(template, {"value": number})
+    except RendererError as error:
+        return number, error
+
+
+async def _join_queue_accounting(renderer: L1Renderer) -> None:
+    await asyncio.wait_for(renderer._queue.join(), timeout=renderer.limits.wall_time_seconds)
+
+
+def _assert_concurrent_outcomes(
+    outcomes: list[tuple[int, object]], *, concurrency: int, expired_jobs: int
+) -> None:
+    assert len(outcomes) == concurrency
+    successful: list[int] = []
+    unavailable: list[int] = []
+    for number, result in outcomes:
+        if isinstance(result, RendererError):
+            assert result.code is ErrorCode.UNAVAILABLE
+            unavailable.append(number)
+        else:
+            assert result == str(number)
+            successful.append(number)
+    assert sorted(successful + unavailable) == list(range(concurrency))
+    assert len(unavailable) >= expired_jobs
 
 
 @pytest.mark.asyncio
@@ -13,56 +49,62 @@ async def test_concurrent_requests_are_bounded_and_one_failure_is_isolated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     original_spawn = renderer_supervisor.spawn_owned_worker
-    spawn_calls = 0
     concurrency = 8
+    queue_wait_seconds = 0.05
+    first_spawn_waiting = asyncio.Event()
+    release_first_spawn = asyncio.Event()
+    expired = asyncio.Event()
+    spawn_errors = 0
+    expired_jobs = 0
+    first_spawn_pending = True
 
-    async def delayed_spawn(*args, **kwargs):
-        nonlocal spawn_calls
-        spawn_calls += 1
-        # Test-only slowdown exercises the documented queue deadline.
-        await asyncio.sleep(0.35)
-        return await original_spawn(*args, **kwargs)
+    async def gated_spawn(*args, **kwargs):
+        nonlocal first_spawn_pending, spawn_errors
+        if first_spawn_pending:
+            first_spawn_pending = False
+            first_spawn_waiting.set()
+            await release_first_spawn.wait()
+        try:
+            return await original_spawn(*args, **kwargs)
+        except Exception:
+            spawn_errors += 1
+            raise
 
-    async with L1Renderer(RendererLimits(queue_capacity=concurrency)) as renderer:
+    limits = RendererLimits(queue_capacity=concurrency, queue_wait_seconds=queue_wait_seconds)
+    async with L1Renderer(limits) as renderer:
         template = await renderer.compile("{{ value }}")
-        loop = asyncio.get_running_loop()
+        original_expire = renderer._expire_queued
 
-        async def render_value(number: int) -> tuple[int, object, float]:
-            submitted_at = loop.time()
-            try:
-                value = await renderer.render(template, {"value": number})
-            except RendererError as error:
-                return number, error, loop.time() - submitted_at
-            return number, value, loop.time() - submitted_at
+        def observe_expire(job) -> None:
+            nonlocal expired_jobs
+            live = job.queued and not job.future.done()
+            original_expire(job)
+            if live and job.future.done():
+                expired_jobs += 1
+                expired.set()
 
         with monkeypatch.context() as scoped:
-            scoped.setattr(renderer_supervisor, "spawn_owned_worker", delayed_spawn)
-            outcomes = await asyncio.gather(
-                *(render_value(number) for number in range(concurrency))
-            )
+            scoped.setattr(renderer_supervisor, "spawn_owned_worker", gated_spawn)
+            scoped.setattr(renderer, "_expire_queued", observe_expire)
+            pending = asyncio.gather(*(_outcome(renderer, template, n) for n in range(concurrency)))
+            event_timeout = renderer.limits.queue_wait_seconds + renderer.limits.wall_time_seconds
+            await asyncio.wait_for(first_spawn_waiting.wait(), timeout=event_timeout)
+            await asyncio.wait_for(expired.wait(), timeout=event_timeout)
+            release_first_spawn.set()
+            outcomes = await pending
 
-        await asyncio.wait_for(renderer._queue.join(), timeout=1)
-        assert len(outcomes) == concurrency
-        assert spawn_calls > 0
-        successful = []
-        unavailable = []
-        for number, result, elapsed in outcomes:
-            if isinstance(result, RendererError):
-                assert result.code is ErrorCode.UNAVAILABLE
-                assert elapsed >= renderer.limits.queue_wait_seconds
-                unavailable.append(number)
-            else:
-                assert result == str(number)
-                successful.append(number)
-        assert successful
-        assert unavailable
+        await _join_queue_accounting(renderer)
+        assert spawn_errors == 0
+        assert not first_spawn_pending
+        assert expired_jobs > 0
+        _assert_concurrent_outcomes(outcomes, concurrency=concurrency, expired_jobs=expired_jobs)
 
         with pytest.raises(RendererError) as invalid:
             await renderer.render(template, {"value": float("nan")})
         assert invalid.value.code is ErrorCode.INVALID_CONFIG
-        await asyncio.wait_for(renderer._queue.join(), timeout=1)
+        await _join_queue_accounting(renderer)
         assert await renderer.render(template, {"value": "still-valid"}) == "still-valid"
-        await asyncio.wait_for(renderer._queue.join(), timeout=1)
+        await _join_queue_accounting(renderer)
 
 
 @pytest.mark.asyncio
