@@ -91,7 +91,8 @@ jobs:
           config.num_retries: '4'
           config.custom_model_max_tokens: ${{ secrets.AI_REVIEW_MAX_INPUT_TOKENS || '1000000' }}
           config.max_model_tokens: ${{ secrets.AI_REVIEW_PROMPT_TOKEN_BUDGET || '100000' }}
-          config.max_output_tokens: ${{ vars.AI_REVIEW_MAX_OUTPUT_TOKENS || '64000' }}
+          config.max_output_tokens: ${{ secrets.AI_REVIEW_MAX_OUTPUT_TOKEN || '64000' }}
+          config.reasoning_effort: ${{ vars.AI_REVIEW_REASONING_EFFORT || 'medium' }}
           config.fallback_models: '[]'
           config.enable_auto_approval: 'false'
           github_action_config.pr_actions: '["opened","reopened","synchronize","ready_for_review"]'
