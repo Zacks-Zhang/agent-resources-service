@@ -35,7 +35,7 @@ from ars.plugin_runtime.l1.executor import (
 )
 from ars.plugin_runtime.l1.executor import runtime as executor_runtime
 from ars.plugin_runtime.l1.executor import support as executor_support
-from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError
+from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, RendererLimits
 from ars.plugin_runtime.l1.revisions import (
     HeadDescriptor,
     InMemoryAtomicHeadRegistry,
@@ -52,8 +52,13 @@ _EXPECTED_CROSS_ORIGIN_REQUESTS = 2
 _EXPECTED_AUDITED_REDIRECTS = 5
 _EXPECTED_REDIRECT_STATUS_REQUESTS = 2
 _SECOND_HOP_SEND = 2
-_AUDIT_RESPONSE_BOUND_SECONDS = 0.8
 _MAX_AUDIT_QUEUE = 32
+_RENDERER_LIMITS = RendererLimits()
+_TRANSPORT_ENTRY_WAIT_SECONDS = (
+    _RENDERER_LIMITS.wall_time_seconds
+    + _RENDERER_LIMITS.queue_wait_seconds
+    + 5.0  # protocol cleanup budget
+)
 _REDIRECT_STATUS = 307
 _UPSTREAM_UNAVAILABLE = 503
 POST_MANIFEST = """schema: ars.l1.generic-rest-tool/v1
@@ -80,6 +85,14 @@ operations:
     allowed_statuses: [200]
     output:
       ok: /ok
+"""
+SIMPLE_MANIFEST = """schema: ars.l1.generic-rest-tool/v1
+plugin_id: generic-rest-tool
+input: {required: [user_id], properties: {user_id: string}}
+operations:
+  - {id: check, method: GET, endpoint: example-api, path_template: /v1/actions,
+    query: {}, headers: {}, body_template: null, secrets: [], allowed_statuses: [200],
+    output: {id: /data/id}}
 """
 HEAD_MANIFEST = """schema: ars.l1.generic-rest-tool/v1
 plugin_id: generic-rest-tool
@@ -256,6 +269,29 @@ def context() -> ToolInvocationContext:
         request_id="request",
         deadline=None,
     )
+
+
+async def _wait_for_transport_entry[T](started: asyncio.Event, task: asyncio.Task[T]) -> None:
+    started_wait = asyncio.create_task(started.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {started_wait, task},
+            timeout=_TRANSPORT_ENTRY_WAIT_SECONDS,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        started_wait.cancel()
+        await asyncio.gather(started_wait, return_exceptions=True)
+    if not done:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise AssertionError(f"transport entry exceeded {_TRANSPORT_ENTRY_WAIT_SECONDS:.1f}s")
+    if task in done:
+        task.result()
+        raise AssertionError("invoke completed before entering transport")
+    assert started_wait in done
+    assert await started_wait is True
+    assert not task.done()
 
 
 @pytest.mark.asyncio
@@ -600,7 +636,7 @@ async def test_body_secret_is_injected_and_post_revocation_is_outcome_unknown() 
                 context=context(),
             )
         )
-        await asyncio.wait_for(started.wait(), 1)
+        await _wait_for_transport_entry(started, task)
         await router.revoke("generic-rest-tool")
         with pytest.raises(ExecutorError) as revoked:
             await task
@@ -879,7 +915,7 @@ async def test_unavailable_missing_operation_payload_mismatch_and_cancellation()
                 context=context(),
             )
         )
-        await asyncio.wait_for(started.wait(), 1)
+        await _wait_for_transport_entry(started, task)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -909,7 +945,7 @@ async def test_cancellation_after_transport_entry_emits_outcome_unknown_audit() 
                 context=context(),
             )
         )
-        await asyncio.wait_for(started.wait(), 1)
+        await _wait_for_transport_entry(started, task)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -1128,15 +1164,15 @@ async def test_trust_check_uses_the_total_deadline() -> None:
         await asyncio.Event().wait()
 
     limits = EgressLimits(total_timeout_seconds=1)
-    async with harness(handler, limits=limits) as (executor, trust, _, _):
+    async with harness(handler, manifest=SIMPLE_MANIFEST, limits=limits) as (executor, trust, _, _):
         trust.on_check = slow_trust
         trust.on_check_after = 2
         with pytest.raises(ExecutorError) as timed_out:
             await asyncio.wait_for(
                 executor.invoke(
                     plugin_id="generic-rest-tool",
-                    operation_id="get_user",
-                    input_value={"user_id": "u-1", "include": "profile"},
+                    operation_id="check",
+                    input_value={"user_id": "u-1"},
                     context=context(),
                 ),
                 2,
@@ -1150,35 +1186,36 @@ async def test_trust_check_uses_the_total_deadline() -> None:
 @pytest.mark.asyncio
 async def test_hanging_audit_is_bounded_and_does_not_change_result() -> None:
     started = asyncio.Event()
+    release_audit = asyncio.Event()
 
     class HangingAudit:
         async def emit(self, event) -> None:
             del event
             started.set()
-            await asyncio.Event().wait()
+            await release_audit.wait()
 
     def handler(request: httpx.Request) -> httpx.Response:
         del request
         return httpx.Response(200, json={"data": {"id": "u-1", "name": "Ada"}})
 
     limits = EgressLimits(total_timeout_seconds=1)
-    async with harness(handler, limits=limits) as (executor, trust, _, _):
+    async with harness(handler, manifest=SIMPLE_MANIFEST, limits=limits) as (executor, trust, _, _):
         executor.services = ExecutorServices(trust, Secrets(), HangingAudit())
-        started_at = asyncio.get_running_loop().time()
         result = await asyncio.wait_for(
             executor.invoke(
                 plugin_id="generic-rest-tool",
-                operation_id="get_user",
-                input_value={"user_id": "u-1", "include": "profile"},
+                operation_id="check",
+                input_value={"user_id": "u-1"},
                 context=context(),
             ),
-            2,
+            _TRANSPORT_ENTRY_WAIT_SECONDS,
         )
-        await asyncio.wait_for(started.wait(), 0.5)
-        assert asyncio.get_running_loop().time() - started_at < _AUDIT_RESPONSE_BOUND_SECONDS
+        assert result.structured_content == {"id": "u-1"}
+        await asyncio.wait_for(started.wait(), _TRANSPORT_ENTRY_WAIT_SECONDS)
+        assert not release_audit.is_set()
+        release_audit.set()
         await executor.audit_idle()
     assert started.is_set()
-    assert result.structured_content == {"id": "u-1", "name": "Ada"}
 
 
 @pytest.mark.asyncio
@@ -1466,7 +1503,7 @@ async def test_revocation_before_transport_entry_is_not_outcome_unknown(monkeypa
         await asyncio.Event().wait()
 
     monkeypatch.setattr(executor_runtime, "send_once", blocked_before_send)
-    async with harness(lambda request: httpx.Response(200), manifest=POST_MANIFEST) as (
+    async with harness(lambda request: httpx.Response(200), manifest=SIMPLE_MANIFEST) as (
         executor,
         trust,
         router,
@@ -1474,15 +1511,28 @@ async def test_revocation_before_transport_entry_is_not_outcome_unknown(monkeypa
     ):
         audit = RecordingAudit()
         executor.services = ExecutorServices(trust, Secrets(), audit)
+        render = executor.renderer.render
+        delayed = False
+
+        async def delayed_render(*args, **kwargs):
+            nonlocal delayed
+            if not delayed:
+                delayed = True
+                # Stay below the production deadline but beyond the old test timeout.
+                await asyncio.sleep(1.05)
+            return await render(*args, **kwargs)
+
+        monkeypatch.setattr(executor.renderer, "render", delayed_render)
         task = asyncio.create_task(
             executor.invoke(
                 plugin_id="generic-rest-tool",
-                operation_id="send",
-                input_value={"item_id": "a-1"},
+                operation_id="check",
+                input_value={"user_id": "u-1"},
                 context=context(),
             )
         )
-        await asyncio.wait_for(started.wait(), 1)
+        await _wait_for_transport_entry(started, task)
+        assert delayed
         await router.revoke("generic-rest-tool")
         with pytest.raises(ExecutorError) as revoked:
             await task
