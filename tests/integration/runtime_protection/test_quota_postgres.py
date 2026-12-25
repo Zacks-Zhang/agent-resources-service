@@ -46,6 +46,9 @@ async def _reserve(
 @pytest.mark.asyncio
 async def test_concurrent_workers_share_one_authoritative_window(quota_factory) -> None:
     key = _key()
+    phase_limit = 1.0
+    while time.time() % 60 > phase_limit:
+        await asyncio.sleep(0.05)
     commands = [QuotaCommand(key, uuid4(), 1, 7, 60, 30) for _ in range(32)]
     results = await asyncio.gather(*(_reserve(quota_factory, item) for item in commands))
     expected_winners = 7
