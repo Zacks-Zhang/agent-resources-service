@@ -258,6 +258,28 @@ def context() -> ToolInvocationContext:
     )
 
 
+async def _wait_for_transport_entry[T](
+    started: asyncio.Event,
+    task: asyncio.Task[T],
+) -> None:
+    started_wait = asyncio.create_task(started.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {started_wait, task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        if not started_wait.done():
+            started_wait.cancel()
+        await asyncio.gather(started_wait, return_exceptions=True)
+    if task in done:
+        task.result()
+        raise AssertionError("invoke completed before entering transport")
+    assert started_wait in done
+    assert await started_wait is True
+    assert not task.done()
+
+
 @pytest.mark.asyncio
 async def test_fixture_runs_yaml_renderer_egress_and_mcp_envelope_once() -> None:
     observed: list[httpx.Request] = []
@@ -600,7 +622,7 @@ async def test_body_secret_is_injected_and_post_revocation_is_outcome_unknown() 
                 context=context(),
             )
         )
-        await asyncio.wait_for(started.wait(), 1)
+        await _wait_for_transport_entry(started, task)
         await router.revoke("generic-rest-tool")
         with pytest.raises(ExecutorError) as revoked:
             await task
@@ -879,7 +901,7 @@ async def test_unavailable_missing_operation_payload_mismatch_and_cancellation()
                 context=context(),
             )
         )
-        await asyncio.wait_for(started.wait(), 1)
+        await _wait_for_transport_entry(started, task)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -909,7 +931,7 @@ async def test_cancellation_after_transport_entry_emits_outcome_unknown_audit() 
                 context=context(),
             )
         )
-        await asyncio.wait_for(started.wait(), 1)
+        await _wait_for_transport_entry(started, task)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -1474,6 +1496,18 @@ async def test_revocation_before_transport_entry_is_not_outcome_unknown(monkeypa
     ):
         audit = RecordingAudit()
         executor.services = ExecutorServices(trust, Secrets(), audit)
+        render = executor.renderer.render
+        delayed = False
+
+        async def delayed_render(*args, **kwargs):
+            nonlocal delayed
+            if not delayed:
+                delayed = True
+                # Stay below the production deadline but beyond the old test timeout.
+                await asyncio.sleep(1.01)
+            return await render(*args, **kwargs)
+
+        monkeypatch.setattr(executor.renderer, "render", delayed_render)
         task = asyncio.create_task(
             executor.invoke(
                 plugin_id="generic-rest-tool",
@@ -1482,7 +1516,8 @@ async def test_revocation_before_transport_entry_is_not_outcome_unknown(monkeypa
                 context=context(),
             )
         )
-        await asyncio.wait_for(started.wait(), 1)
+        await _wait_for_transport_entry(started, task)
+        assert delayed
         await router.revoke("generic-rest-tool")
         with pytest.raises(ExecutorError) as revoked:
             await task

@@ -4,20 +4,65 @@ import asyncio
 
 import pytest
 
-from ars.plugin_runtime.l1.renderer import L1Renderer, RendererError, RendererLimits
+from ars.plugin_runtime.l1.renderer import ErrorCode, L1Renderer, RendererError, RendererLimits
+from ars.plugin_runtime.l1.renderer import supervisor as renderer_supervisor
 
 
 @pytest.mark.asyncio
-async def test_concurrent_requests_are_bounded_and_one_failure_is_isolated() -> None:
-    async with L1Renderer(RendererLimits(queue_capacity=8)) as renderer:
+async def test_concurrent_requests_are_bounded_and_one_failure_is_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_spawn = renderer_supervisor.spawn_owned_worker
+    spawn_calls = 0
+    concurrency = 8
+
+    async def delayed_spawn(*args, **kwargs):
+        nonlocal spawn_calls
+        spawn_calls += 1
+        # Test-only slowdown exercises the documented queue deadline.
+        await asyncio.sleep(0.35)
+        return await original_spawn(*args, **kwargs)
+
+    async with L1Renderer(RendererLimits(queue_capacity=concurrency)) as renderer:
         template = await renderer.compile("{{ value }}")
-        values = await asyncio.gather(
-            *(renderer.render(template, {"value": number}) for number in range(8))
-        )
-        with pytest.raises(RendererError):
+        loop = asyncio.get_running_loop()
+
+        async def render_value(number: int) -> tuple[int, object, float]:
+            submitted_at = loop.time()
+            try:
+                value = await renderer.render(template, {"value": number})
+            except RendererError as error:
+                return number, error, loop.time() - submitted_at
+            return number, value, loop.time() - submitted_at
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(renderer_supervisor, "spawn_owned_worker", delayed_spawn)
+            outcomes = await asyncio.gather(
+                *(render_value(number) for number in range(concurrency))
+            )
+
+        await asyncio.wait_for(renderer._queue.join(), timeout=1)
+        assert len(outcomes) == concurrency
+        assert spawn_calls > 0
+        successful = []
+        unavailable = []
+        for number, result, elapsed in outcomes:
+            if isinstance(result, RendererError):
+                assert result.code is ErrorCode.UNAVAILABLE
+                assert elapsed >= renderer.limits.queue_wait_seconds
+                unavailable.append(number)
+            else:
+                assert result == str(number)
+                successful.append(number)
+        assert successful
+        assert unavailable
+
+        with pytest.raises(RendererError) as invalid:
             await renderer.render(template, {"value": float("nan")})
+        assert invalid.value.code is ErrorCode.INVALID_CONFIG
+        await asyncio.wait_for(renderer._queue.join(), timeout=1)
         assert await renderer.render(template, {"value": "still-valid"}) == "still-valid"
-    assert values == [str(number) for number in range(8)]
+        await asyncio.wait_for(renderer._queue.join(), timeout=1)
 
 
 @pytest.mark.asyncio
