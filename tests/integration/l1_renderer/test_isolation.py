@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from ars.plugin_runtime.l1.renderer import (
+    CompiledTemplate,
     ErrorCode,
     L1Renderer,
     RendererError,
@@ -16,6 +17,21 @@ from ars.plugin_runtime.l1.renderer import supervisor as renderer_supervisor
 
 async def _join_queue_accounting(renderer: L1Renderer) -> None:
     await asyncio.wait_for(renderer._queue.join(), timeout=renderer.limits.wall_time_seconds)
+
+
+async def _assert_capacity_and_invalid_isolated(
+    renderer: L1Renderer, template: CompiledTemplate, concurrency: int
+) -> None:
+    values = await asyncio.gather(
+        *(renderer.render(template, {"value": number}) for number in range(concurrency))
+    )
+    assert values == [str(number) for number in range(concurrency)]
+    with pytest.raises(RendererError) as invalid:
+        await renderer.render(template, {"value": float("nan")})
+    assert invalid.value.code is ErrorCode.INVALID_CONFIG
+    await _join_queue_accounting(renderer)
+    assert await renderer.render(template, {"value": "still-valid"}) == "still-valid"
+    await _join_queue_accounting(renderer)
 
 
 def _assert_outcomes(
@@ -47,7 +63,6 @@ async def test_concurrent_requests_are_bounded_and_one_failure_is_isolated(
 ) -> None:
     original_spawn = renderer_supervisor.spawn_owned_worker
     concurrency = 8
-    queue_wait_seconds = 0.05
     first_spawn_waiting = asyncio.Event()
     release_first_spawn = asyncio.Event()
     expired = asyncio.Event()
@@ -64,9 +79,11 @@ async def test_concurrent_requests_are_bounded_and_one_failure_is_isolated(
             await release_first_spawn.wait()
         return await original_spawn(*args, **kwargs)
 
-    limits = RendererLimits(queue_capacity=concurrency, queue_wait_seconds=queue_wait_seconds)
-    async with L1Renderer(limits) as renderer:
+    capacity_limits = RendererLimits(queue_capacity=concurrency)
+    expiry_limits = RendererLimits(queue_capacity=concurrency, queue_wait_seconds=0.05)
+    async with L1Renderer(capacity_limits) as renderer:
         template = await renderer.compile("{{ value }}")
+        renderer.limits = expiry_limits
         original_expire = renderer._expire_queued
         original_put = renderer._queue.put_nowait
 
@@ -100,13 +117,8 @@ async def test_concurrent_requests_are_bounded_and_one_failure_is_isolated(
 
         await _join_queue_accounting(renderer)
         _assert_outcomes(outcomes, concurrency, job_ids, expired_job_ids, first_active_job_id)
-
-        with pytest.raises(RendererError) as invalid:
-            await renderer.render(template, {"value": float("nan")})
-        assert invalid.value.code is ErrorCode.INVALID_CONFIG
-        await _join_queue_accounting(renderer)
-        assert await renderer.render(template, {"value": "still-valid"}) == "still-valid"
-        await _join_queue_accounting(renderer)
+        renderer.limits = capacity_limits
+        await _assert_capacity_and_invalid_isolated(renderer, template, concurrency)
 
 
 @pytest.mark.asyncio
