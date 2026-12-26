@@ -94,6 +94,7 @@ npm run test:browser
 - 其余未指定调优项使用固定 PR-Agent `v0.50.0` 镜像默认值，包括 `config.reasoning_effort=medium`、`config.ai_timeout=120` 秒、`config.retry_same_model_on_timeout=true`、`config.retry_same_model_on_length=false`、`config.num_retries=4`、`config.fallback_models=["gpt-6-luna"]`、`pr_reviewer.persistent_comment=true`、`pr_reviewer.require_tests_review=true`、`pr_reviewer.require_security_review=true`、`config.enable_auto_approval=false`，且 `litellm.custom_llm_provider`、`litellm.force_streaming_custom_llm_provider` 为空、`litellm.force_streaming_api_base_substrings=[]`。工作流不再覆盖这些值，也不设置 Job 级 `timeout-minutes`，由 GitHub Actions 与固定镜像默认值决定超时、重试、fallback 和传输行为。
 - 工作流仅保留使当前 PR 事件继续执行 review 的结构性开关：`github_action_config.auto_review=true` 启用自动 review；`auto_describe=false`、`auto_improve=false` 明确关闭自动描述与修改建议，因为固定镜像在未设置时默认会执行三项工具；`handle_push_trigger=true` 与 `push_commands=["/review"]` 让 `synchronize` 事件执行 review，因为镜像默认会跳过 push trigger，而默认 push command 还包含 `/describe`。打开、重新打开和转为就绪沿用镜像默认 `pr_actions`，工作流触发器只放行当前四种 PR 事件。
 - 配置由 PR-Agent 通过 GitHub API 从受信任的默认分支读取；工作流不设置 `PR_AGENT_CONFIG_BRANCH` 或 `--config-branch`，不把 `GITHUB_HEAD_REF`、`github.head_ref` 或 PR 输入传给配置分支选择。修改必须合入 `main` 后，后续正常 PR 事件才使用新配置；本 PR 自身的自动审查在合并前仍读取旧 `main` 配置，不能作为新配置已生效的证据。
+- 运行 PR-Agent 前，工作流使用内置 `github.token` 查询当前默认分支并通过 GitHub Contents API 读取根目录 `.pr_agent.toml`，校验四项原生键存在且类型合法；文件缺失、API 失败、TOML 无效或键类型错误都会在模型调用前 fail closed，避免 PR-Agent loader 静默回落到镜像默认模型/预算。该预检不读取 PR head 配置，也不使用或输出额外仓库 Secret。
 - 本地审阅可在无外网条件下用固定镜像的真实 loader 加载根目录配置：
 
   ```bash

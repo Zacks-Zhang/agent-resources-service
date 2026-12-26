@@ -71,6 +71,47 @@ jobs:
               echo "::notice::Comment author no longer has write permission; skipping AI Review."
               ;;
           esac
+      - name: Verify default-branch PR-Agent configuration
+        if: >-
+          steps.check_config.outputs.has_openai_api_key == 'true' &&
+          (github.event_name != 'issue_comment' || steps.check_permission.outputs.allowed == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          default_branch="$(gh api "repos/$REPOSITORY" --jq .default_branch)"
+          if [ -z "$default_branch" ]; then
+            echo "::error::Unable to resolve the repository default branch; refusing to run PR-Agent."
+            exit 1
+          fi
+          encoded_branch="$(jq -rn --arg value "$default_branch" '$value | @uri')"
+          config_json="$(mktemp)"
+          trap 'rm -f "$config_json"' EXIT
+          gh api "repos/$REPOSITORY/contents/.pr_agent.toml?ref=$encoded_branch" > "$config_json"
+          python3 - "$config_json" <<'PY'
+          import base64
+          import json
+          import sys
+          import tomllib
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              payload = json.load(handle)
+          content = payload.get("content")
+          if payload.get("encoding") != "base64" or not isinstance(content, str):
+              raise SystemExit("default-branch .pr_agent.toml is missing or not base64 encoded")
+          data = tomllib.loads(base64.b64decode(content).decode("utf-8"))
+          config = data.get("config")
+          if not isinstance(config, dict):
+              raise SystemExit("default-branch .pr_agent.toml must contain a [config] table")
+          model = config.get("model")
+          if not isinstance(model, str) or not model.strip():
+              raise SystemExit("config.model must be a non-empty string")
+          for key in ("custom_model_max_tokens", "max_model_tokens", "max_output_tokens"):
+              value = config.get(key)
+              if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                  raise SystemExit(f"config.{key} must be a positive integer")
+          PY
       - name: Run PR Agent
         if: >-
           steps.check_config.outputs.has_openai_api_key == 'true' &&

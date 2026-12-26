@@ -264,6 +264,29 @@ def test_trigger_permissions_and_read_only_boundary_are_preserved() -> None:
     assert "collaborators/$encoded_author/permission" in permission_step["run"]
 
 
+def test_default_branch_configuration_preflight_fails_closed() -> None:
+    preflight_step = _workflow_step("Verify default-branch PR-Agent configuration")
+    run_step = _workflow_step("Run PR Agent")
+    preflight_run = preflight_step["run"]
+
+    assert preflight_step["if"].strip() == run_step["if"].strip()
+    assert preflight_step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "REPOSITORY": "${{ github.repository }}",
+    }
+    assert "secrets." not in str(preflight_step)
+    assert 'gh api "repos/$REPOSITORY" --jq .default_branch' in preflight_run
+    assert "contents/.pr_agent.toml?ref=$encoded_branch" in preflight_run
+    assert "exit 1" in preflight_run
+    assert "tomllib.loads" in preflight_run
+    for key in (
+        "custom_model_max_tokens",
+        "max_model_tokens",
+        "max_output_tokens",
+    ):
+        assert key in preflight_run
+
+
 def test_fixed_image_loads_local_config_and_preserves_image_defaults() -> None:
     if not _docker_server_available():
         raise unittest.SkipTest("需要可用的 Docker daemon 才能运行固定 PR-Agent 镜像")
