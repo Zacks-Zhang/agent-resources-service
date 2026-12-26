@@ -1,7 +1,13 @@
-"""AI PR Review workflow 的配置契约回归。"""
+"""AI PR Review workflow 与默认分支本地配置契约回归。"""
 
 from __future__ import annotations
 
+import json
+import re
+import shutil
+import subprocess
+import tomllib
+import unittest
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +15,89 @@ import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _WORKFLOW_PATH = _REPO_ROOT / ".github/workflows/ai-pr-review.yml"
+_CONFIG_PATH = _REPO_ROOT / ".pr_agent.toml"
+_PR_AGENT_IMAGE = (
+    "pragent/pr-agent@sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe"
+)
+_ALLOWED_REPOSITORY_SECRETS = {"OPENAI_API_KEY", "AI_REVIEW_BASE_URL"}
+_EXPECTED_LOCAL_CONFIG = {
+    "config": {
+        "model": "openai/gpt-6-astra",
+        "custom_model_max_tokens": 272000,
+        "max_model_tokens": 128000,
+        "max_output_tokens": 128000,
+    }
+}
+_EXPECTED_PR_AGENT_ENV = {
+    "OPENAI_KEY": "${{ secrets.OPENAI_API_KEY }}",
+    "OPENAI__API_BASE": ("${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}"),
+    "GITHUB_TOKEN": "${{ github.token }}",
+    "github_action_config.auto_review": "true",
+    "github_action_config.auto_describe": "false",
+    "github_action_config.auto_improve": "false",
+    "github_action_config.handle_push_trigger": "true",
+    "github_action_config.push_commands": '["/review"]',
+}
+_EXPECTED_IMAGE_DEFAULTS: dict[str, Any] = {
+    "config.ai_timeout": 120,
+    "config.retry_same_model_on_timeout": True,
+    "config.retry_same_model_on_length": False,
+    "config.num_retries": 4,
+    "config.fallback_models": ["gpt-6-luna"],
+    "config.reasoning_effort": "medium",
+    "config.enable_auto_approval": False,
+    "litellm.custom_llm_provider": "",
+    "litellm.force_streaming_custom_llm_provider": "",
+    "litellm.force_streaming_api_base_substrings": [],
+    "pr_reviewer.persistent_comment": True,
+    "pr_reviewer.require_tests_review": True,
+    "pr_reviewer.require_security_review": True,
+}
+_IMAGE_LOADER_SCRIPT = r"""
+import json
+
+from pr_agent.config_loader import get_settings
+from pr_agent.git_providers.git_provider import get_config_branch
+from pr_agent.git_providers.utils import _apply_repo_settings_file, _reapply_env_overrides
+
+KEYS = [
+    "config.model",
+    "config.custom_model_max_tokens",
+    "config.max_model_tokens",
+    "config.max_output_tokens",
+    "config.ai_timeout",
+    "config.retry_same_model_on_timeout",
+    "config.retry_same_model_on_length",
+    "config.num_retries",
+    "config.fallback_models",
+    "config.reasoning_effort",
+    "config.enable_auto_approval",
+    "litellm.custom_llm_provider",
+    "litellm.force_streaming_custom_llm_provider",
+    "litellm.force_streaming_api_base_substrings",
+    "pr_reviewer.persistent_comment",
+    "pr_reviewer.require_tests_review",
+    "pr_reviewer.require_security_review",
+    "github_action_config.auto_review",
+    "github_action_config.auto_describe",
+    "github_action_config.auto_improve",
+    "github_action_config.handle_push_trigger",
+    "github_action_config.push_commands",
+]
+
+
+def snapshot():
+    settings = get_settings()
+    return {key: settings.get(key.upper(), "__UNSET__") for key in KEYS}
+
+
+branch = get_config_branch()
+before = snapshot()
+_apply_repo_settings_file("/workspace/.pr_agent.toml")
+_reapply_env_overrides()
+after = snapshot()
+print("PR_AGENT_RESULT=" + json.dumps({"branch": branch, "before": before, "after": after}))
+"""
 
 
 def _workflow_text() -> str:
@@ -21,112 +110,132 @@ def _load_workflow() -> dict[str, Any]:
     return workflow
 
 
-def _run_pr_agent_step() -> dict[str, Any]:
-    workflow = _load_workflow()
-    steps = workflow["jobs"]["review"]["steps"]
+def _workflow_step(name: str) -> dict[str, Any]:
+    steps = _load_workflow()["jobs"]["review"]["steps"]
     assert isinstance(steps, list)
-    matching_steps = [step for step in steps if step.get("name") == "Run PR Agent"]
+    matching_steps = [step for step in steps if step.get("name") == name]
     assert len(matching_steps) == 1
     return matching_steps[0]
 
 
 def _run_pr_agent_env() -> dict[str, str]:
-    env = _run_pr_agent_step()["env"]
+    env = _workflow_step("Run PR Agent")["env"]
     assert isinstance(env, dict)
     return env
 
 
-def test_length_same_model_retry_is_explicitly_enabled() -> None:
-    env = _run_pr_agent_env()
+def _load_local_config() -> dict[str, Any]:
+    return tomllib.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
 
-    assert env.get("config.retry_same_model_on_length") == "true", (
-        "Run PR Agent 必须显式配置 config.retry_same_model_on_length: 'true'"
+
+def _docker_server_available() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    completed = subprocess.run(
+        ["docker", "info", "--format", "{{.ServerVersion}}"],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=15,
+    )
+    return completed.returncode == 0
+
+
+def _load_with_fixed_pr_agent_image(env: dict[str, str]) -> dict[str, Any]:
+    assert _CONFIG_PATH.is_file(), ".pr_agent.toml 必须位于仓库根目录"
+    command = [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--entrypoint",
+        "/app/.venv/bin/python",
+        "-v",
+        f"{_CONFIG_PATH.resolve()}:/workspace/.pr_agent.toml:ro",
+    ]
+    for key, value in env.items():
+        command.extend(["-e", f"{key}={value}"])
+    command.extend([_PR_AGENT_IMAGE, "-c", _IMAGE_LOADER_SCRIPT])
+    completed = subprocess.run(
+        command,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=300,
+    )
+    assert completed.returncode == 0, (
+        f"固定 PR-Agent 镜像加载失败: stdout={completed.stdout!r}, stderr={completed.stderr!r}"
+    )
+    result_lines = [
+        line.removeprefix("PR_AGENT_RESULT=")
+        for line in completed.stdout.splitlines()
+        if line.startswith("PR_AGENT_RESULT=")
+    ]
+    assert len(result_lines) == 1
+    result = json.loads(result_lines[0])
+    assert isinstance(result, dict)
+    return result
+
+
+def test_local_config_contains_only_the_four_required_overrides() -> None:
+    assert _load_local_config() == _EXPECTED_LOCAL_CONFIG
+
+
+def test_local_config_excludes_credentials_and_provider_endpoint() -> None:
+    lowered = _CONFIG_PATH.read_text(encoding="utf-8").lower()
+
+    for forbidden in (
+        "http://",
+        "https://",
+        "api_key",
+        "apikey",
+        "base_url",
+        "openai_key",
+        "github_token",
+        "secret",
+    ):
+        assert forbidden not in lowered
+
+
+def test_workflow_uses_only_the_two_allowed_repository_secrets() -> None:
+    secret_names = set(re.findall(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)", _workflow_text()))
+
+    assert secret_names == _ALLOWED_REPOSITORY_SECRETS
+    assert "github.token" in _workflow_text()
+
+
+def test_workflow_has_no_actions_variables_or_removed_ai_review_settings() -> None:
+    workflow_text = _workflow_text()
+
+    assert "vars." not in workflow_text
+    assert set(re.findall(r"\bAI_REVIEW_[A-Z0-9_]+\b", workflow_text)) == {"AI_REVIEW_BASE_URL"}
+    assert not any(
+        key.startswith(("config.", "litellm.", "pr_reviewer.")) for key in _run_pr_agent_env()
     )
 
 
-def test_retry_count_is_explicitly_bounded() -> None:
-    env = _run_pr_agent_env()
-
-    assert env.get("config.num_retries") == "4", "Run PR Agent 必须显式固定 config.num_retries: '4'"
+def test_workflow_keeps_only_structural_pr_agent_run_controls() -> None:
+    assert _run_pr_agent_env() == _EXPECTED_PR_AGENT_ENV
 
 
-def test_max_output_token_uses_singular_secret_with_safe_default() -> None:
-    env = _run_pr_agent_env()
-
-    # `||` supplies 64000 only when the secret is unset/empty. Non-empty values are
-    # passed to the fixed image, whose normalization is recorded in container evidence.
-    assert env.get("config.max_output_tokens") == (
-        "${{ secrets.AI_REVIEW_MAX_OUTPUT_TOKEN || '64000' }}"
-    )
-
-
-def test_legacy_plural_max_output_variable_is_removed() -> None:
+def test_config_is_loaded_from_the_trusted_default_branch() -> None:
     workflow_text = _workflow_text()
 
-    assert "AI_REVIEW_MAX_OUTPUT_TOKENS" not in workflow_text
-    assert "AI_REVIEW_MAX_OUTPUT_TOKEN" in workflow_text
+    assert "PR_AGENT_CONFIG_BRANCH" not in workflow_text
+    assert "--config-branch" not in workflow_text
+    assert "GITHUB_HEAD_REF" not in workflow_text
+    assert "github.head_ref" not in workflow_text
+    assert "github.event.pull_request.head.ref" not in workflow_text
 
 
-def test_reasoning_effort_uses_verified_v050_config_key() -> None:
-    env = _run_pr_agent_env()
-    workflow_text = _workflow_text()
-
-    # Empty values fall back to the v0.50.0 default here; other values are validated
-    # or normalized only by the fixed PR-Agent image, not by local workflow logic.
-    assert env.get("config.reasoning_effort") == (
-        "${{ vars.AI_REVIEW_REASONING_EFFORT || 'medium' }}"
-    )
-    assert "config.model_effort" not in workflow_text
-    assert "reviewer.effort" not in workflow_text
-    assert "secrets.AI_REVIEW_REASONING_EFFORT" not in workflow_text
-
-
-def test_secret_is_referenced_only_by_name_without_value_extraction() -> None:
-    workflow_text = _workflow_text()
-    lowered = workflow_text.lower()
-
-    assert workflow_text.count("secrets.AI_REVIEW_MAX_OUTPUT_TOKEN") == 1
-    assert "gh secret" not in lowered
-    assert "printenv" not in lowered
-    assert "env |" not in lowered
-
-
-def test_existing_review_semantics_are_preserved() -> None:
-    env = _run_pr_agent_env()
-    expected = {
-        "litellm.custom_llm_provider": "openai",
-        "litellm.force_streaming_custom_llm_provider": "openai",
-        "litellm.force_streaming_api_base_substrings": (
-            "[${{ toJSON(secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1') }}]"
-        ),
-        "config.model": "${{ secrets.AI_REVIEW_MODEL || 'gpt-6-astra' }}",
-        "config.ai_timeout": "${{ vars.AI_REVIEW_MODEL_TIMEOUT_SECONDS || '3600' }}",
-        "config.retry_same_model_on_timeout": "false",
-        "config.custom_model_max_tokens": (
-            "${{ secrets.AI_REVIEW_MAX_INPUT_TOKENS || '1000000' }}"
-        ),
-        "config.max_model_tokens": "${{ secrets.AI_REVIEW_PROMPT_TOKEN_BUDGET || '100000' }}",
-        "config.max_output_tokens": ("${{ secrets.AI_REVIEW_MAX_OUTPUT_TOKEN || '64000' }}"),
-        "config.reasoning_effort": ("${{ vars.AI_REVIEW_REASONING_EFFORT || 'medium' }}"),
-        "config.fallback_models": "[]",
-        "config.enable_auto_approval": "false",
-        "github_action_config.pr_actions": (
-            '["opened","reopened","synchronize","ready_for_review"]'
-        ),
-        "github_action_config.auto_review": "true",
-        "github_action_config.auto_describe": "false",
-        "github_action_config.auto_improve": "false",
-        "pr_reviewer.persistent_comment": "true",
-        "pr_reviewer.require_tests_review": "true",
-        "pr_reviewer.require_security_review": "true",
-    }
-
-    assert {key: env.get(key) for key in expected} == expected
-
-
-def test_trigger_and_fixed_image_contract_are_preserved() -> None:
+def test_trigger_permissions_and_read_only_boundary_are_preserved() -> None:
     workflow = _load_workflow()
-    step = _run_pr_agent_step()
+    job = workflow["jobs"]["review"]
+    steps = job["steps"]
+    run_step = _workflow_step("Run PR Agent")
+    check_step = _workflow_step("Check AI Review configuration")
+    permission_step = _workflow_step("Check issue comment author permission")
 
     assert workflow["on"] == {
         "pull_request_target": {"types": ["opened", "reopened", "synchronize", "ready_for_review"]},
@@ -137,7 +246,69 @@ def test_trigger_and_fixed_image_contract_are_preserved() -> None:
         "issues": "write",
         "pull-requests": "write",
     }
-    assert step["uses"] == (
-        "docker://pragent/pr-agent@"
-        "sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe"
-    )
+    assert run_step["uses"] == f"docker://{_PR_AGENT_IMAGE}"
+    assert "timeout-minutes" not in job
+    assert "continue-on-error" not in run_step
+    assert all("checkout" not in str(step.get("uses", "")) for step in steps)
+    assert "GITHUB_ACTIONS" not in run_step["env"]
+    assert check_step["env"] == {"HAS_OPENAI_API_KEY": "${{ secrets.OPENAI_API_KEY != '' }}"}
+    assert permission_step["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert "github.event.sender.type != 'Bot'" in job["if"]
+    assert "github.event.pull_request.draft == false" in job["if"]
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in job["if"]
+    assert "github.event.issue.pull_request" in job["if"]
+    assert "github.event.comment.author_association == 'OWNER'" in job["if"]
+    assert "github.event.comment.author_association == 'MEMBER'" in job["if"]
+    assert "github.event.comment.author_association == 'COLLABORATOR'" in job["if"]
+    assert "admin|maintain|write" in permission_step["run"]
+    assert "collaborators/$encoded_author/permission" in permission_step["run"]
+
+
+def test_default_branch_configuration_preflight_fails_closed() -> None:
+    preflight_step = _workflow_step("Verify default-branch PR-Agent configuration")
+    run_step = _workflow_step("Run PR Agent")
+    preflight_run = preflight_step["run"]
+
+    assert preflight_step["if"].strip() == run_step["if"].strip()
+    assert preflight_step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "REPOSITORY": "${{ github.repository }}",
+    }
+    assert "secrets." not in str(preflight_step)
+    assert 'gh api "repos/$REPOSITORY" --jq .default_branch' in preflight_run
+    assert "contents/.pr_agent.toml?ref=$encoded_branch" in preflight_run
+    assert "exit 1" in preflight_run
+    assert "tomllib.loads" in preflight_run
+    for key in (
+        "custom_model_max_tokens",
+        "max_model_tokens",
+        "max_output_tokens",
+    ):
+        assert key in preflight_run
+
+
+def test_fixed_image_loads_local_config_and_preserves_image_defaults() -> None:
+    if not _docker_server_available():
+        raise unittest.SkipTest("需要可用的 Docker daemon 才能运行固定 PR-Agent 镜像")
+
+    structural_env = {
+        key: value
+        for key, value in _run_pr_agent_env().items()
+        if key.startswith("github_action_config.")
+    }
+    result = _load_with_fixed_pr_agent_image(structural_env)
+    before = result["before"]
+    after = result["after"]
+
+    assert result["branch"] == ""
+    assert {f"config.{key}": value for key, value in _EXPECTED_LOCAL_CONFIG["config"].items()} == {
+        f"config.{key}": after[f"config.{key}"] for key in _EXPECTED_LOCAL_CONFIG["config"]
+    }
+    for key, expected in _EXPECTED_IMAGE_DEFAULTS.items():
+        assert before[key] == expected
+        assert after[key] == expected
+    assert after["github_action_config.auto_review"] is True
+    assert after["github_action_config.auto_describe"] is False
+    assert after["github_action_config.auto_improve"] is False
+    assert after["github_action_config.handle_push_trigger"] is True
+    assert after["github_action_config.push_commands"] == ["/review"]
