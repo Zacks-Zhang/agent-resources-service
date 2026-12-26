@@ -1,0 +1,5 @@
+[config]
+model = "openai/gpt-6-astra"
+custom_model_max_tokens = 272000
+max_model_tokens = 128000
+max_output_tokens = 128000

@@ -36,7 +36,6 @@ jobs:
         )
       )
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ fromJSON(vars.AI_REVIEW_TIMEOUT_MINUTES || '90') }}
     steps:
       - name: Check AI Review configuration
         id: check_config
@@ -80,25 +79,9 @@ jobs:
         env:
           OPENAI_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI__API_BASE: ${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}
-          litellm.custom_llm_provider: openai
-          litellm.force_streaming_custom_llm_provider: openai
-          litellm.force_streaming_api_base_substrings: '[${{ toJSON(secrets.AI_REVIEW_BASE_URL || ''https://api.openai.com/v1'') }}]'
           GITHUB_TOKEN: ${{ github.token }}
-          config.model: ${{ secrets.AI_REVIEW_MODEL || 'gpt-6-astra' }}
-          config.ai_timeout: ${{ vars.AI_REVIEW_MODEL_TIMEOUT_SECONDS || '3600' }}
-          config.retry_same_model_on_timeout: 'false'
-          config.retry_same_model_on_length: 'true'
-          config.num_retries: '4'
-          config.custom_model_max_tokens: ${{ secrets.AI_REVIEW_MAX_INPUT_TOKENS || '1000000' }}
-          config.max_model_tokens: ${{ secrets.AI_REVIEW_PROMPT_TOKEN_BUDGET || '100000' }}
-          config.max_output_tokens: ${{ secrets.AI_REVIEW_MAX_OUTPUT_TOKEN || '64000' }}
-          config.reasoning_effort: ${{ vars.AI_REVIEW_REASONING_EFFORT || 'medium' }}
-          config.fallback_models: '[]'
-          config.enable_auto_approval: 'false'
-          github_action_config.pr_actions: '["opened","reopened","synchronize","ready_for_review"]'
           github_action_config.auto_review: 'true'
           github_action_config.auto_describe: 'false'
           github_action_config.auto_improve: 'false'
-          pr_reviewer.persistent_comment: 'true'
-          pr_reviewer.require_tests_review: 'true'
-          pr_reviewer.require_security_review: 'true'
+          github_action_config.handle_push_trigger: 'true'
+          github_action_config.push_commands: '["/review"]'
