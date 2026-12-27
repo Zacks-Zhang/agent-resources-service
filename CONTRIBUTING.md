@@ -86,8 +86,8 @@ npm run test:browser
   | 原配置名 | `.pr_agent.toml` 原生键 | 当前值 |
   | --- | --- | --- |
   | `AI_REVIEW_MODEL` | `config.model` | `openai/gpt-6-astra` |
-  | `AI_REVIEW_MAX_INPUT_TOKENS` | `config.custom_model_max_tokens` | `272000` |
-  | `AI_REVIEW_PROMPT_TOKEN_BUDGET` | `config.max_model_tokens` | `128000` |
+  | `AI_REVIEW_MAX_INPUT_TOKENS` | `config.custom_model_max_tokens` | `1000000` |
+  | `AI_REVIEW_PROMPT_TOKEN_BUDGET` | `config.max_model_tokens` | `1000000` |
   | `AI_REVIEW_MAX_OUTPUT_TOKEN` | `config.max_output_tokens` | `128000` |
 
 - `.pr_agent.toml` 不保存 base URL、API key、token 凭据、个人数据或 provider endpoint。`config.custom_model_max_tokens` 声明模型输入能力，`config.max_model_tokens` 限制输入提示词预算，`config.max_output_tokens` 是包含 reasoning 与可见回答的输出上限；更换模型或端点时必须重新核实模型限额与 provider 行为。
@@ -104,7 +104,7 @@ npm run test:browser
     -c 'from pr_agent.config_loader import get_settings; from pr_agent.git_providers.utils import _apply_repo_settings_file; _apply_repo_settings_file("/workspace/.pr_agent.toml"); s=get_settings(); print(s.config.model, s.config.custom_model_max_tokens, s.config.max_model_tokens, s.config.max_output_tokens, s.config.reasoning_effort)'
   ```
 
-  预期输出为 `openai/gpt-6-astra 272000 128000 128000 medium`。
+  预期输出为 `openai/gpt-6-astra 1000000 1000000 128000 medium`。
 - 回滚通过普通 PR 修改 `.pr_agent.toml` 或 `.github/workflows/ai-pr-review.yml` 并合入 `main`：恢复期望的本地配置值即可回滚模型/预算；恢复上一条提交则回滚配置迁移。配置读取始终以默认分支为准，不要通过 force/rebase 或 PR head 配置实现回滚。
 - 启用前须确认模型调用费用，以及将 PR diff 发送至所配置模型服务的数据合规要求，尤其是私有仓库和 fork PR。
 - 工作流使用 `pull_request_target`，但不检出或执行 PR 代码；PR-Agent 通过 GitHub API 读取差异。仓库 Actions policy 仅对 `.github/workflows/ai-pr-review.yml` 放行 `pull_request_target` 与 `issue_comment`。不要为支持 fork 自动审查而引入 checkout、构建或测试步骤。

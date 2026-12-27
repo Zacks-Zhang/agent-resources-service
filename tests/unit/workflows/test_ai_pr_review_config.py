@@ -25,8 +25,8 @@ _ALLOWED_REPOSITORY_SECRETS = {"OPENAI_API_KEY", "AI_REVIEW_BASE_URL"}
 _EXPECTED_LOCAL_CONFIG = {
     "config": {
         "model": "openai/gpt-6-astra",
-        "custom_model_max_tokens": 272000,
-        "max_model_tokens": 128000,
+        "custom_model_max_tokens": 1000000,
+        "max_model_tokens": 1000000,
         "max_output_tokens": 128000,
     }
 }
@@ -240,8 +240,8 @@ def _load_with_fixed_pr_agent_image(env: dict[str, str]) -> dict[str, Any]:
 def _config_text(**overrides: str) -> str:
     values = {
         "model": '"openai/gpt-6-astra"',
-        "custom_model_max_tokens": "272000",
-        "max_model_tokens": "128000",
+        "custom_model_max_tokens": "1000000",
+        "max_model_tokens": "1000000",
         "max_output_tokens": "128000",
     }
     values.update(overrides)
@@ -488,8 +488,8 @@ def test_preflight_rejects_contents_api_missing_toml_and_bad_payload(
         pytest.param("[config\nmodel = 'x'\n", id="bad-toml"),
         pytest.param('model = "openai/gpt-6-astra"\n', id="missing-config-table"),
         pytest.param(
-            "[config]\ncustom_model_max_tokens = 272000\n"
-            "max_model_tokens = 128000\nmax_output_tokens = 128000\n",
+            "[config]\ncustom_model_max_tokens = 1000000\n"
+            "max_model_tokens = 1000000\nmax_output_tokens = 128000\n",
             id="missing-model",
         ),
         pytest.param(_config_text(model='"   "'), id="empty-model"),
