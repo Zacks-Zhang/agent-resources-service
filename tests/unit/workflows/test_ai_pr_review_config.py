@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -98,6 +100,63 @@ _reapply_env_overrides()
 after = snapshot()
 print("PR_AGENT_RESULT=" + json.dumps({"branch": branch, "before": before, "after": after}))
 """
+_FAKE_GH_SCRIPT = r"""#!/usr/bin/env python3
+import base64
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["FAKE_GH_CALLS"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(args) + "\n")
+
+repository = os.environ["REPOSITORY"]
+default_branch_url = f"repos/{repository}"
+contents_url = (
+    f"repos/{repository}/contents/.pr_agent.toml?ref={os.environ['FAKE_GH_ENCODED_BRANCH']}"
+)
+
+if args[:2] == ["api", default_branch_url]:
+    mode = os.environ["FAKE_GH_DEFAULT_MODE"]
+    if mode == "fail":
+        sys.stderr.write("default branch API failed\n")
+        raise SystemExit(1)
+    if mode == "empty":
+        raise SystemExit(0)
+    if mode == "ok":
+        print(os.environ["FAKE_GH_DEFAULT_BRANCH"])
+        raise SystemExit(0)
+    raise SystemExit(64)
+
+if args[:2] == ["api", contents_url]:
+    mode = os.environ["FAKE_GH_CONTENTS_MODE"]
+    if mode == "fail":
+        sys.stderr.write("contents API failed\n")
+        raise SystemExit(1)
+    if mode == "not_found":
+        sys.stderr.write("gh: Not Found (HTTP 404)\n")
+        raise SystemExit(22)
+    if mode == "wrong_encoding":
+        print(json.dumps({"encoding": "utf-8", "content": "ignored"}))
+        raise SystemExit(0)
+    if mode == "non_string_content":
+        print(json.dumps({"encoding": "base64", "content": 123}))
+        raise SystemExit(0)
+    if mode == "invalid_base64":
+        print(json.dumps({"encoding": "base64", "content": "A"}))
+        raise SystemExit(0)
+    if mode == "empty":
+        print(json.dumps({"encoding": "base64", "content": ""}))
+        raise SystemExit(0)
+    if mode == "ok":
+        content = base64.b64encode(os.environ["FAKE_GH_CONFIG_TEXT"].encode()).decode()
+        print(json.dumps({"encoding": "base64", "content": content}))
+        raise SystemExit(0)
+    raise SystemExit(64)
+
+sys.stderr.write(f"unexpected gh call: {args!r}\n")
+raise SystemExit(64)
+"""
 
 
 def _workflow_text() -> str:
@@ -176,6 +235,88 @@ def _load_with_fixed_pr_agent_image(env: dict[str, str]) -> dict[str, Any]:
     result = json.loads(result_lines[0])
     assert isinstance(result, dict)
     return result
+
+
+def _config_text(**overrides: str) -> str:
+    values = {
+        "model": '"openai/gpt-6-astra"',
+        "custom_model_max_tokens": "272000",
+        "max_model_tokens": "128000",
+        "max_output_tokens": "128000",
+    }
+    values.update(overrides)
+    body = "\n".join(f"{key} = {value}" for key, value in values.items())
+    return f"[config]\n{body}\n"
+
+
+def _run_preflight_shell(
+    tmp_path: Path,
+    config_text: str,
+    *,
+    default_mode: str = "ok",
+    contents_mode: str = "ok",
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]], Path]:
+    preflight_step = _workflow_step("Verify default-branch PR-Agent configuration")
+    preflight_script = preflight_step["run"]
+    assert isinstance(preflight_script, str)
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(_FAKE_GH_SCRIPT, encoding="utf-8")
+    fake_gh.chmod(0o755)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    calls_file = tmp_path / "gh-calls.jsonl"
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "GH_TOKEN": "test-token",
+        "REPOSITORY": "acme/demo",
+        "TMPDIR": f"{scratch}{os.sep}",
+        "FAKE_GH_CALLS": str(calls_file),
+        "FAKE_GH_DEFAULT_MODE": default_mode,
+        "FAKE_GH_DEFAULT_BRANCH": "release/default",
+        "FAKE_GH_ENCODED_BRANCH": "release%2Fdefault",
+        "FAKE_GH_CONTENTS_MODE": contents_mode,
+        "FAKE_GH_CONFIG_TEXT": config_text,
+    }
+    completed = subprocess.run(
+        [bash, "-c", preflight_script],
+        capture_output=True,
+        check=False,
+        env=env,
+        text=True,
+        timeout=30,
+    )
+    calls = (
+        [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()]
+        if calls_file.exists()
+        else []
+    )
+    return completed, calls, scratch
+
+
+def _assert_preflight_rejected(
+    tmp_path: Path,
+    config_text: str,
+    *,
+    default_mode: str = "ok",
+    contents_mode: str = "ok",
+) -> subprocess.CompletedProcess[str]:
+    completed, calls, scratch = _run_preflight_shell(
+        tmp_path,
+        config_text,
+        default_mode=default_mode,
+        contents_mode=contents_mode,
+    )
+
+    assert completed.returncode != 0
+    assert list(scratch.iterdir()) == []
+    expected_calls = 1 if default_mode in {"fail", "empty"} else 2
+    assert len(calls) == expected_calls
+    return completed
 
 
 def test_local_config_contains_only_the_four_required_overrides() -> None:
@@ -265,11 +406,21 @@ def test_trigger_permissions_and_read_only_boundary_are_preserved() -> None:
 
 
 def test_default_branch_configuration_preflight_fails_closed() -> None:
+    workflow = _load_workflow()
+    steps = workflow["jobs"]["review"]["steps"]
+    step_names = [step.get("name") for step in steps]
     preflight_step = _workflow_step("Verify default-branch PR-Agent configuration")
     run_step = _workflow_step("Run PR Agent")
     preflight_run = preflight_step["run"]
 
+    preflight_index = step_names.index("Verify default-branch PR-Agent configuration")
+    run_index = step_names.index("Run PR Agent")
+    assert run_index == preflight_index + 1
     assert preflight_step["if"].strip() == run_step["if"].strip()
+    assert "continue-on-error" not in preflight_step
+    assert "continue-on-error" not in run_step
+    for status_override in ("always()", "failure()", "cancelled()"):
+        assert status_override not in run_step["if"]
     assert preflight_step["env"] == {
         "GH_TOKEN": "${{ github.token }}",
         "REPOSITORY": "${{ github.repository }}",
@@ -285,6 +436,80 @@ def test_default_branch_configuration_preflight_fails_closed() -> None:
         "max_output_tokens",
     ):
         assert key in preflight_run
+
+
+def test_preflight_accepts_valid_default_branch_config(tmp_path: Path) -> None:
+    completed, calls, scratch = _run_preflight_shell(
+        tmp_path,
+        _CONFIG_PATH.read_text(encoding="utf-8"),
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert calls == [
+        ["api", "repos/acme/demo", "--jq", ".default_branch"],
+        ["api", "repos/acme/demo/contents/.pr_agent.toml?ref=release%2Fdefault"],
+    ]
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("default_mode", ["fail", "empty"])
+def test_preflight_rejects_default_branch_api_failures(tmp_path: Path, default_mode: str) -> None:
+    _assert_preflight_rejected(
+        tmp_path,
+        _CONFIG_PATH.read_text(encoding="utf-8"),
+        default_mode=default_mode,
+    )
+
+
+@pytest.mark.parametrize(
+    "contents_mode",
+    [
+        "fail",
+        "not_found",
+        "wrong_encoding",
+        "non_string_content",
+        "invalid_base64",
+        "empty",
+    ],
+)
+def test_preflight_rejects_contents_api_missing_toml_and_bad_payload(
+    tmp_path: Path, contents_mode: str
+) -> None:
+    _assert_preflight_rejected(
+        tmp_path,
+        _CONFIG_PATH.read_text(encoding="utf-8"),
+        contents_mode=contents_mode,
+    )
+
+
+@pytest.mark.parametrize(
+    "config_text",
+    [
+        pytest.param("[config\nmodel = 'x'\n", id="bad-toml"),
+        pytest.param('model = "openai/gpt-6-astra"\n', id="missing-config-table"),
+        pytest.param(
+            "[config]\ncustom_model_max_tokens = 272000\n"
+            "max_model_tokens = 128000\nmax_output_tokens = 128000\n",
+            id="missing-model",
+        ),
+        pytest.param(_config_text(model='"   "'), id="empty-model"),
+        pytest.param(_config_text(model="true"), id="boolean-model"),
+    ],
+)
+def test_preflight_rejects_invalid_toml_and_model(tmp_path: Path, config_text: str) -> None:
+    _assert_preflight_rejected(tmp_path, config_text)
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["custom_model_max_tokens", "max_model_tokens", "max_output_tokens"],
+)
+@pytest.mark.parametrize(
+    "literal",
+    ["true", '"128000"', "0", "-1"],
+)
+def test_preflight_rejects_invalid_integer_values(tmp_path: Path, key: str, literal: str) -> None:
+    _assert_preflight_rejected(tmp_path, _config_text(**{key: literal}))
 
 
 def test_fixed_image_loads_local_config_and_preserves_image_defaults() -> None:
