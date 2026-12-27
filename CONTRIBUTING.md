@@ -80,17 +80,32 @@ npm run test:browser
 - 现有 CI 对 PR 执行 Ruff 静态检查、格式检查、`ty` 类型检查、import-linter、模块大小检查、测试与构建；AI Review 不重复替代这些检查。
 - AI Review 使用 PR-Agent `v0.50.0`，运行镜像固定为 `pragent/pr-agent@sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe`；不再使用滚动 `github_action` 标签。自动触发只执行 `/review` 并更新持久评论，不自动生成描述、修改建议或批准合并。
 - 同一仓库的非草稿 PR 在打开、更新和转为就绪时自动审查；可在任意 PR（包括 fork）评论 `/review`、`/describe`、`/improve`、`/ask "问题"` 手动触发，但评论者必须实时具有 `admin`、`maintain` 或 `write` collaborator 权限，权限查询失败时 fail closed 并跳过。fork PR 不自动审查。
-- 配置仓库 Actions secrets：`OPENAI_API_KEY` 为必需项且无默认值，`AI_REVIEW_BASE_URL` 默认为 `https://api.openai.com/v1`，`AI_REVIEW_MODEL` 默认为 `gpt-6-astra`，`AI_REVIEW_MAX_INPUT_TOKENS` 默认为当前模型已验证的 `1000000`（1M）输入 token 上限。未配置 API Key 时，工作流记录 notice 并跳过 PR-Agent，不会失败。
-- 工作流将 `AI_REVIEW_MAX_INPUT_TOKENS` 映射为 `config.custom_model_max_tokens`，用于补足 PR-Agent 内置限额表和 LiteLLM 元数据中缺失的模型输入上限；更换模型或端点时必须同步核实并调整。`config.max_model_tokens` 只能进一步限制已解析的输入预算，不能代替模型能力配置；不要猜测模型限额。
-- 常规 `/review` 的输入提示词预算由 `AI_REVIEW_PROMPT_TOKEN_BUDGET` 配置，默认为 `100000`（100k），映射为 `config.max_model_tokens`。可按调用成本、时延和审查质量调整；它不是输出上限，也不会提高模型自身能力上限。
-- 单次模型响应的输出预算由 GitHub Actions secret `AI_REVIEW_MAX_OUTPUT_TOKEN`（单数）配置，并映射为 `config.max_output_tokens`；它是包含 reasoning 与可见回答在内的输出 token 上限，当前 `gpt-6-astra` 支持的正整数范围为 `1..128000`。工作流只按名称引用该 secret，不读取、打印或回显其值，并在进入 PR-Agent 前对未配置或为空的 secret 通过 `|| '64000'` 回退 `64000`。固定 PR-Agent v0.50.0 内部对 `1..4095` 的合法正整数记录 warning 后提升到 `4096`；对数值 `0`、字符串 `"0"` 或空字符串静默按未设置处理，不进入 warning 分支；对负数与非整数（例如 `-1`、`64k`）记录 warning 后按未设置处理；上述未设置路径均不发送显式输出上限而由 provider 默认值决定。它对 `4096..128000` 保留原值，也不会把超过模型能力的值裁剪到 `128000`，超限值会原样传给 provider 并可能被拒绝。因此 secret 必须是 `1..128000` 内的十进制整数，非法非空配置不会被 PR-Agent 当作 fail-closed 错误。该值不是输入提示词预算或模型输入能力上限：输入提示词仍由 `AI_REVIEW_PROMPT_TOKEN_BUDGET` / `config.max_model_tokens` 控制，模型输入能力仍由 `AI_REVIEW_MAX_INPUT_TOKENS` / `config.custom_model_max_tokens` 声明。它与 `90` 分钟 Job 超时、默认 `3600` 秒单次请求超时相互独立：timeout 只限制等待时间，provider 已因输出预算耗尽返回 `finish_reason=length` 时，延长 timeout 不会产生可见回答。更换模型或端点时必须复核模型输出上限、reasoning 是否计入输出预算及 PR-Agent 的参数映射。
-- 评审模型的 reasoning effort 通过固定 PR-Agent v0.50.0 的 `config.reasoning_effort` 配置，由非敏感仓库 Actions 变量 `AI_REVIEW_REASONING_EFFORT` 设置，未配置或为空时默认 `medium`。官方接受的精确小写值为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；默认模型 `gpt-6-astra` 会将 `low`、`medium`、`high`、`xhigh`、`max` 传给 LiteLLM，把 `none`、`minimal` 钳制为 `low`，空字符串、大小写不符、带空白或其它未知值记录 warning 后回落到 `medium`，不会 fail closed。更换模型或端点时必须重新核实可选档位和 provider 行为。
-- `review` 任务默认超时为 `90` 分钟。可通过仓库 Actions 变量 `AI_REVIEW_TIMEOUT_MINUTES` 设置正整数分钟数覆盖默认值；该配置不是敏感信息，无需存入 Secrets。
-- 单次模型请求默认超时为 `3600` 秒（60 分钟），可通过仓库 Actions 变量 `AI_REVIEW_MODEL_TIMEOUT_SECONDS` 设置正整数秒数覆盖默认值，映射为 `config.ai_timeout`。它与 GitHub Job 超时独立；同模型超时后不重试，避免外层 Job 先于后续处理终止。若需覆盖完整的默认 `3600` 秒请求及后续处理，`AI_REVIEW_TIMEOUT_MINUTES` 必须大于 `60` 分钟；默认 `90` 分钟为后续处理预留 `30` 分钟。该 Job timeout 仍是整个 job 的硬上界，新增的 length 同模型重试与既有 provider 拒绝重试都共享它，不会为每次尝试另行增加 90 分钟：length 路径的名义最坏窗口为 `2 × 3600` 秒，provider 拒绝路径还允许更多尝试，因此默认 90 分钟可能在全部允许的重试或后续清理完成前终止 job。该提前终止仍 fail closed，且不会自动 rerun；若运维策略要求完整容纳名义重试窗口与后续处理，必须在获授权后显式提高 `AI_REVIEW_TIMEOUT_MINUTES`，本次配置不改变默认值。
-- 固定 PR-Agent `v0.50.0` 镜像原生提供 `config.retry_same_model_on_length` 与 `config.num_retries`。工作流显式设置前者为 `true`、后者为 `4`：provider 因输出预算耗尽返回空 content 且 `finish_reason=length` 时，PR-Agent 的 `MODEL_RETRIES=2` 将同模型尝试限制为初始 1 次加至多 1 次重试；provider 拒绝请求（包括 429、5xx 或连接拒绝）时，由 `config.num_retries=4` 限制为初始 1 次加至多 4 次重试。`config.retry_same_model_on_timeout` 保持 `false`，timeout 不启用同模型重试；`config.fallback_models=[]` 保持无 fallback，所有重试路径均有界，不触发 GitHub 自动 rerun，也不改变模型、输出预算、reasoning effort、审批、finding 或 verdict 的配置语义。
-- length 同模型重试只给 provider 一次额外机会；重试耗尽或仍返回空 content 时，AI Review 仍可最终 fail closed。回退时移除 `config.retry_same_model_on_length` 即可恢复原先不做 length 同模型重试的行为；`config.num_retries=4` 显式固定了原镜像默认值，防止默认值漂移。
-- 工作流以受控 force-streaming 适配 OpenAI 兼容端点的非流式响应规范化边界：设置 `litellm.custom_llm_provider: openai`、`litellm.force_streaming_custom_llm_provider: openai`，并以与 `OPENAI__API_BASE` 相同的运行时表达式经 `toJSON` 构造单元素 `litellm.force_streaming_api_base_substrings` 列表，默认值同为 `https://api.openai.com/v1`。模型前缀只参与解析 request provider；force hook 先比较非空的显式 custom provider 与 force provider，再要求 api_base 命中子串，因此只配置 force provider 与子串不会命中。该列表未硬编码或猜测生产域名，工作流不打印其值或 Secret；通过 `toJSON` 可安全保留端点值中的引号并保持默认回退一致。
-- 命中后 PR-Agent 只对匹配的 OpenAI provider 请求发送 `stream=true` 与 `stream_options.include_usage=true`；模型、输出预算、reasoning effort、fallback、权限、审批与 finding/verdict 语义不变。PR-Agent v0.50.0 的流式路径在空 content 且 `finish_reason=length` 时仍抛 `EmptyTruncatedResponseError`；启流只改变响应传输与 usage 聚合，不能保证解决真实输出预算耗尽。该配置由固定镜像与仅回环 mock 验证，合并后下一次真实 AI Review 才是真实 provider 验证，失败即停。回退时移除这三项 `litellm.*` 配置即可恢复原有非流式路径；更换模型或 `AI_REVIEW_BASE_URL` 端点后必须重新核对 provider、base 匹配与流式兼容性。
+- 仓库 GitHub Secrets 只允许 `OPENAI_API_KEY` 与 `AI_REVIEW_BASE_URL`：前者为必需项且无默认值，后者为可选 base URL，未设置或为空时使用 `https://api.openai.com/v1`。内置 `github.token` 仅用于 GitHub provider，不属于仓库 Secret。未配置 API Key 时，工作流记录 notice 并跳过 PR-Agent，不会失败；工作流不再读取其他 `AI_REVIEW_*` Secrets 或 Actions Variables。
+- 非敏感模型与 token 预算配置位于默认分支根目录的 `.pr_agent.toml`，由 `.github/workflows/ai-pr-review.yml` 直接交给固定 PR-Agent `v0.50.0` 镜像加载。该文件只保存以下四项原生配置：
+
+  | 原配置名 | `.pr_agent.toml` 原生键 | 当前值 |
+  | --- | --- | --- |
+  | `AI_REVIEW_MODEL` | `config.model` | `openai/gpt-6-astra` |
+  | `AI_REVIEW_MAX_INPUT_TOKENS` | `config.custom_model_max_tokens` | `272000` |
+  | `AI_REVIEW_PROMPT_TOKEN_BUDGET` | `config.max_model_tokens` | `128000` |
+  | `AI_REVIEW_MAX_OUTPUT_TOKEN` | `config.max_output_tokens` | `128000` |
+
+- `.pr_agent.toml` 不保存 base URL、API key、token 凭据、个人数据或 provider endpoint。`config.custom_model_max_tokens` 声明模型输入能力，`config.max_model_tokens` 限制输入提示词预算，`config.max_output_tokens` 是包含 reasoning 与可见回答的输出上限；更换模型或端点时必须重新核实模型限额与 provider 行为。
+- 其余未指定调优项使用固定 PR-Agent `v0.50.0` 镜像默认值，包括 `config.reasoning_effort=medium`、`config.ai_timeout=120` 秒、`config.retry_same_model_on_timeout=true`、`config.retry_same_model_on_length=false`、`config.num_retries=4`、`config.fallback_models=["gpt-6-luna"]`、`pr_reviewer.persistent_comment=true`、`pr_reviewer.require_tests_review=true`、`pr_reviewer.require_security_review=true`、`config.enable_auto_approval=false`，且 `litellm.custom_llm_provider`、`litellm.force_streaming_custom_llm_provider` 为空、`litellm.force_streaming_api_base_substrings=[]`。工作流不再覆盖这些值，也不设置 Job 级 `timeout-minutes`，由 GitHub Actions 与固定镜像默认值决定超时、重试、fallback 和传输行为。
+- 工作流仅保留使当前 PR 事件继续执行 review 的结构性开关：`github_action_config.auto_review=true` 启用自动 review；`auto_describe=false`、`auto_improve=false` 明确关闭自动描述与修改建议，因为固定镜像在未设置时默认会执行三项工具；`handle_push_trigger=true` 与 `push_commands=["/review"]` 让 `synchronize` 事件执行 review，因为镜像默认会跳过 push trigger，而默认 push command 还包含 `/describe`。打开、重新打开和转为就绪沿用镜像默认 `pr_actions`，工作流触发器只放行当前四种 PR 事件。
+- 配置由 PR-Agent 通过 GitHub API 从受信任的默认分支读取；工作流不设置 `PR_AGENT_CONFIG_BRANCH` 或 `--config-branch`，不把 `GITHUB_HEAD_REF`、`github.head_ref` 或 PR 输入传给配置分支选择。修改必须合入 `main` 后，后续正常 PR 事件才使用新配置；本 PR 自身的自动审查在合并前仍读取旧 `main` 配置，不能作为新配置已生效的证据。
+- 运行 PR-Agent 前，工作流使用内置 `github.token` 查询当前默认分支并通过 GitHub Contents API 读取根目录 `.pr_agent.toml`，校验四项原生键存在且类型合法；文件缺失、API 失败、TOML 无效或键类型错误都会在模型调用前 fail closed，避免 PR-Agent loader 静默回落到镜像默认模型/预算。该预检不读取 PR head 配置，也不使用或输出额外仓库 Secret。
+- 本地审阅可在无外网条件下用固定镜像的真实 loader 加载根目录配置：
+
+  ```bash
+  docker run --rm --network none --entrypoint /app/.venv/bin/python \
+    -v "$PWD/.pr_agent.toml:/workspace/.pr_agent.toml:ro" \
+    pragent/pr-agent@sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe \
+    -c 'from pr_agent.config_loader import get_settings; from pr_agent.git_providers.utils import _apply_repo_settings_file; _apply_repo_settings_file("/workspace/.pr_agent.toml"); s=get_settings(); print(s.config.model, s.config.custom_model_max_tokens, s.config.max_model_tokens, s.config.max_output_tokens, s.config.reasoning_effort)'
+  ```
+
+  预期输出为 `openai/gpt-6-astra 272000 128000 128000 medium`。
+- 回滚通过普通 PR 修改 `.pr_agent.toml` 或 `.github/workflows/ai-pr-review.yml` 并合入 `main`：恢复期望的本地配置值即可回滚模型/预算；恢复上一条提交则回滚配置迁移。配置读取始终以默认分支为准，不要通过 force/rebase 或 PR head 配置实现回滚。
 - 启用前须确认模型调用费用，以及将 PR diff 发送至所配置模型服务的数据合规要求，尤其是私有仓库和 fork PR。
 - 工作流使用 `pull_request_target`，但不检出或执行 PR 代码；PR-Agent 通过 GitHub API 读取差异。仓库 Actions policy 仅对 `.github/workflows/ai-pr-review.yml` 放行 `pull_request_target` 与 `issue_comment`。不要为支持 fork 自动审查而引入 checkout、构建或测试步骤。
 - AI Review 可能漏报或误报，维护者必须核实意见；它是非阻塞辅助信号，不应设为必需合并门禁。
