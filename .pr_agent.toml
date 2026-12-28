@@ -3,3 +3,11 @@ model = "openai/gpt-6-astra"
 custom_model_max_tokens = 1000000
 max_model_tokens = 1000000
 max_output_tokens = 128000
+ai_timeout = 3600
+retry_same_model_on_timeout = false
+retry_same_model_on_length = true
+num_retries = 4
+
+[litellm]
+custom_llm_provider = "openai"
+force_streaming_custom_llm_provider = "openai"

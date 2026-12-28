@@ -111,6 +111,23 @@ jobs:
               value = config.get(key)
               if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                   raise SystemExit(f"config.{key} must be a positive integer")
+          expected_config = {
+              "ai_timeout": 3600,
+              "retry_same_model_on_timeout": False,
+              "retry_same_model_on_length": True,
+              "num_retries": 4,
+          }
+          for key, expected in expected_config.items():
+              if type(config.get(key)) is not type(expected) or config.get(key) != expected:
+                  raise SystemExit(f"config.{key} must equal {expected!r}")
+          litellm = data.get("litellm")
+          if not isinstance(litellm, dict):
+              raise SystemExit(".pr_agent.toml must contain a [litellm] table")
+          for key in ("custom_llm_provider", "force_streaming_custom_llm_provider"):
+              if litellm.get(key) != "openai":
+                  raise SystemExit(f"litellm.{key} must equal 'openai'")
+          if "force_streaming_api_base_substrings" in litellm:
+              raise SystemExit("litellm.force_streaming_api_base_substrings is runtime-only")
           PY
       - name: Run PR Agent
         if: >-
@@ -120,6 +137,7 @@ jobs:
         env:
           OPENAI_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI__API_BASE: ${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}
+          LITELLM__FORCE_STREAMING_API_BASE_SUBSTRINGS: '[${{ toJSON(secrets.AI_REVIEW_BASE_URL || ''https://api.openai.com/v1'') }}]'
           GITHUB_TOKEN: ${{ github.token }}
           github_action_config.auto_review: 'true'
           github_action_config.auto_describe: 'false'
