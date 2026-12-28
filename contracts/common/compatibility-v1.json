@@ -1,5 +1,6 @@
 {
   "format_version": 1,
+  "compatibility_policy": "additive-v1",
   "artifacts": {
     "common/golden/cursor.json": "sha256:bda4ee8313346c942aeb55c8f36a86df6eeaf4692c50b510f3a56646f69a9401",
     "common/list-cursor.schema.json": "sha256:56e0a9afc8dbd1b055fdf5b5db6e2ffd208176622151392aeafb9f5339d10166",
