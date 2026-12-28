@@ -868,6 +868,10 @@ def test_observability_hook_is_trusted_read_only_and_fail_closed() -> None:
     assert "--network none" in verify_script and "--read-only" in verify_script
     assert "_ars_ai_review_observability_wrapped" in verify_script
     assert "--env GITHUB_ACTIONS=true" in run_script
+    docker_env = run_script.split("docker_env=(", 1)[1].split(")", 1)[0].split()
+    required_context = ["GITHUB_REPOSITORY", "GITHUB_SERVER_URL", "GITHUB_API_URL"]
+    required_context += ["GITHUB_REF", "GITHUB_SHA", "GITHUB_RUN_ID"]
+    assert set(required_context) <= set(docker_env)
     assert "PR_AGENT_CONFIG_BRANCH" not in run_script
     assert re.search(r"(?m)^\s+(?:config\.|litellm\.|pr_reviewer\.)", run_script) is None
     assert (

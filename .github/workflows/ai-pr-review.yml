@@ -411,7 +411,14 @@ jobs:
           set -euo pipefail
           HOOK_DIR="${{ runner.temp }}/ai-review-observability"
           docker_env=(
+            # 仅转发非敏感 GitHub 上下文；不转发 workspace/PR head-ref，也不挂载或检出 PR 代码。
             GITHUB_EVENT_NAME
+            GITHUB_REPOSITORY
+            GITHUB_SERVER_URL
+            GITHUB_API_URL
+            GITHUB_REF
+            GITHUB_SHA
+            GITHUB_RUN_ID
             GITHUB_TOKEN
             OPENAI_KEY
             OPENAI__API_BASE
