@@ -49,8 +49,9 @@ RETURNING {columns(TASK_FIELDS)}
 
 RENEW_TASK = f"""
 UPDATE memory.memory_tasks SET
-    lease_expires_at = memory.lease_deadline(
-        :now, CAST(:lease_seconds_json AS jsonb), deadline_at
+    lease_expires_at = GREATEST(
+        lease_expires_at,
+        memory.lease_deadline(:now, CAST(:lease_seconds_json AS jsonb), deadline_at)
     ),
     heartbeat_at = :now, updated_at = :now
 WHERE {SCOPE} AND task_id = :task_id AND status = 'running'

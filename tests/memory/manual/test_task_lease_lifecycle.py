@@ -94,6 +94,34 @@ async def _admin_connection(postgres: MemoryPostgres) -> Any:
     )
 
 
+async def _insert_legacy_task(connection: Any, task_id: UUID, task: dict[str, object]) -> None:
+    digest = "sha256:" + "a" * 64
+    leased = task.get("lease_owner") is not None
+    await connection.execute(
+        "INSERT INTO memory.memory_tasks ("
+        "tenant_id, caller_id, space_id, task_id, kind, operation, status, request_hash, "
+        "owner_digest, authz_context_hash, attempt, deadline_at, lease_owner, lease_epoch, "
+        "fencing_epoch, acquired_at, lease_expires_at, heartbeat_at, started_at, finished_at, "
+        "external_cleanup, result_ref, error_code, max_items, created_at, updated_at) "
+        "VALUES ($1,$2,$3,$4,'export','export',$5,$6,$6,$6,$7,$8,$9,$10,$10,$11,$12,$13,$11,"
+        "NULL,'not_required',NULL,NULL,10,$14,$14)",
+        CALLER_A.tenant_id,
+        CALLER_A.caller_id,
+        SPACE,
+        task_id,
+        task["status"],
+        digest,
+        int(leased),
+        task["deadline_at"],
+        task.get("lease_owner"),
+        int(leased),
+        task.get("acquired_at"),
+        task.get("lease_expires_at"),
+        task.get("heartbeat_at"),
+        task["created_at"],
+    )
+
+
 @pytest.mark.parametrize("lease_seconds", INVALID_LEASE_SECONDS)
 async def test_application_rejects_invalid_lease_seconds_without_mutation(
     stack: MemoryStack, lease_seconds: Any
@@ -231,6 +259,12 @@ async def test_renew_extends_live_lease_without_changing_epochs(stack: MemorySta
     assert renewed.lease_epoch == claimed.lease_epoch
     assert renewed.fencing_epoch == claimed.fencing_epoch
     assert renewed.attempt == claimed.attempt
+    stack.clock.advance(timedelta(seconds=1))
+    shorter = await stack.services.consolidation.renew(
+        CALLER_A, renewed, owner="worker-1", lease_seconds=1
+    )
+    assert shorter.lease_expires_at == renewed.lease_expires_at
+    assert shorter.heartbeat_at == NOW + timedelta(seconds=6)
     renewed_expires_at = renewed.lease_expires_at
     assert renewed_expires_at is not None
     async with uow(CALLER_A) as tx:
@@ -400,58 +434,61 @@ async def test_expand_migration_tightens_existing_over_deadline_lease(
         await connection.execute(
             "ALTER TABLE memory.memory_tasks DROP CONSTRAINT IF EXISTS memory_tasks_lease_bounds"
         )
+        database_now = await connection.fetchval("SELECT clock_timestamp()")
         task_id = uuid4()
-        digest = "sha256:" + "a" * 64
+        expired_task_id = uuid4()
         await connection.execute(
-            """
-            INSERT INTO memory.memory_spaces (
-                tenant_id, caller_id, space_id, status, revision, created_at, updated_at
-            ) VALUES ($1, $2, $3, 'active', 1, $4, $4)
-            """,
+            "INSERT INTO memory.memory_spaces (tenant_id, caller_id, space_id, status, "
+            "revision, created_at, updated_at) VALUES ($1,$2,$3,'active',1,$4,$4)",
             CALLER_A.tenant_id,
             CALLER_A.caller_id,
             SPACE,
-            NOW,
+            database_now,
         )
-        await connection.execute(
-            """
-            INSERT INTO memory.memory_tasks (
-                tenant_id, caller_id, space_id, task_id, kind, operation, status,
-                request_hash, owner_digest, authz_context_hash, attempt, deadline_at,
-                lease_owner, lease_epoch, fencing_epoch, acquired_at, lease_expires_at,
-                heartbeat_at, started_at, finished_at, external_cleanup, result_ref,
-                error_code, max_items, created_at, updated_at
-            ) VALUES (
-                $1, $2, $3, $4, 'export', 'export', 'running',
-                $5, $5, $5, 1, $6,
-                'legacy-worker', 1, 1, $7, $8,
-                $9, $7, NULL, 'not_required', NULL,
-                NULL, 10, $7, $7
-            )
-            """,
-            CALLER_A.tenant_id,
-            CALLER_A.caller_id,
-            SPACE,
+        await _insert_legacy_task(
+            connection,
             task_id,
-            digest,
-            NOW + timedelta(hours=1),
-            NOW,
-            NOW + timedelta(hours=2),
-            NOW + timedelta(seconds=30),
+            {
+                "status": "running",
+                "deadline_at": database_now + timedelta(hours=1),
+                "created_at": database_now,
+                "lease_owner": "legacy-worker",
+                "acquired_at": database_now,
+                "lease_expires_at": database_now + timedelta(hours=2),
+                "heartbeat_at": database_now + timedelta(seconds=30),
+            },
+        )
+        await _insert_legacy_task(
+            connection,
+            expired_task_id,
+            {
+                "status": "queued",
+                "deadline_at": database_now - timedelta(hours=1),
+                "created_at": database_now - timedelta(hours=2),
+            },
         )
         await connection.execute(MIGRATION.read_text(encoding="utf-8"))
         stored = await connection.fetchrow(
-            """
-            SELECT lease_owner, acquired_at, lease_expires_at, deadline_at, heartbeat_at
-            FROM memory.memory_tasks WHERE task_id = $1
-            """,
+            "SELECT status,lease_owner,acquired_at,lease_expires_at,deadline_at,heartbeat_at "
+            "FROM memory.memory_tasks WHERE task_id=$1",
             task_id,
         )
         assert stored is not None
+        assert stored["status"] == "running"
         assert stored["lease_owner"] == "legacy-worker"
         assert stored["acquired_at"] < stored["lease_expires_at"]
         assert stored["lease_expires_at"] == stored["deadline_at"]
         assert stored["heartbeat_at"] <= stored["lease_expires_at"]
+        expired = await connection.fetchrow(
+            "SELECT status,lease_owner,finished_at,error_code FROM memory.memory_tasks "
+            "WHERE task_id=$1",
+            expired_task_id,
+        )
+        assert expired is not None
+        assert expired["status"] == "failed"
+        assert expired["lease_owner"] is None
+        assert expired["finished_at"] is not None
+        assert expired["error_code"] == "lease_deadline_exceeded"
     finally:
         await transaction.rollback()
         await connection.close()

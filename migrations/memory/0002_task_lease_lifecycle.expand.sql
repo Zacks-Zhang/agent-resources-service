@@ -1,21 +1,13 @@
--- S01: task lease lifecycle hardening.
---
--- Existing leases created before this migration may violate the new bounds.
--- Impossible acquisitions are failed closed; otherwise the expiry is tightened
--- deterministically to the earliest of the current expiry, task deadline, and
--- acquired_at + 3600 seconds.
-
+-- S01: fail-close expired/impossible leases, clamp valid leases, then enforce bounds.
 UPDATE memory.memory_tasks
-SET status = 'failed', lease_owner = NULL, acquired_at = NULL,
-    lease_expires_at = NULL, heartbeat_at = NULL,
-    finished_at = COALESCE(finished_at, clock_timestamp()),
-    result_ref = NULL,
+SET status = 'failed', lease_owner = NULL, acquired_at = NULL, lease_expires_at = NULL,
+    heartbeat_at = NULL, finished_at = COALESCE(finished_at, clock_timestamp()), result_ref = NULL,
     error_code = COALESCE(error_code, 'lease_deadline_exceeded'),
     updated_at = clock_timestamp()
-WHERE lease_owner IS NOT NULL
-  AND (acquired_at IS NULL OR lease_expires_at IS NULL OR heartbeat_at IS NULL
-       OR deadline_at <= acquired_at OR lease_expires_at <= acquired_at);
-
+WHERE (status IN ('queued', 'running') AND deadline_at <= clock_timestamp())
+   OR (lease_owner IS NOT NULL
+       AND (acquired_at IS NULL OR lease_expires_at IS NULL OR heartbeat_at IS NULL
+            OR deadline_at <= acquired_at OR lease_expires_at <= acquired_at));
 UPDATE memory.memory_tasks
 SET lease_expires_at = LEAST(lease_expires_at, deadline_at, acquired_at + interval '3600 seconds'),
     heartbeat_at = GREATEST(acquired_at, LEAST(heartbeat_at, lease_expires_at, deadline_at,
@@ -27,12 +19,7 @@ WHERE lease_owner IS NOT NULL
        OR heartbeat_at < acquired_at
        OR heartbeat_at > LEAST(lease_expires_at, deadline_at,
                                acquired_at + interval '3600 seconds'));
-
-CREATE OR REPLACE FUNCTION memory.lease_deadline(
-    p_now timestamptz,
-    p_lease_seconds jsonb,
-    p_deadline timestamptz
-)
+CREATE OR REPLACE FUNCTION memory.lease_deadline(p_now timestamptz, p_lease_seconds jsonb, p_deadline timestamptz)
 RETURNS timestamptz
 LANGUAGE plpgsql
 IMMUTABLE
@@ -60,10 +47,8 @@ BEGIN
     RETURN LEAST(p_deadline, p_now + make_interval(secs => v_lease_seconds));
 END
 $function$;
-
 REVOKE ALL ON FUNCTION memory.lease_deadline(timestamptz, jsonb, timestamptz) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION memory.lease_deadline(timestamptz, jsonb, timestamptz) TO memory_app;
-
 ALTER TABLE memory.memory_tasks
     ADD CONSTRAINT memory_tasks_lease_bounds CHECK (
         lease_owner IS NULL
