@@ -266,26 +266,6 @@ WHERE {SCOPE} AND space_id = :space_id AND kind = 'forget'
 ORDER BY created_at, task_id
 """
 
-CLAIM_TASK = f"""
-UPDATE memory.memory_tasks SET
-    status = 'running', attempt = attempt + 1, lease_epoch = lease_epoch + 1,
-    fencing_epoch = fencing_epoch + 1, lease_owner = :owner, acquired_at = :now,
-    lease_expires_at = :now + CAST(:lease_seconds AS integer) * interval '1 second',
-    heartbeat_at = :now, started_at = COALESCE(started_at, :now), updated_at = :now
-WHERE {SCOPE} AND task_id = :task_id
-  AND (status = 'queued' OR (status = 'running' AND lease_expires_at <= :now))
-RETURNING {columns(TASK_FIELDS)}
-"""
-
-FINISH_TASK = f"""
-UPDATE memory.memory_tasks SET
-    status = :status, external_cleanup = :external_cleanup, result_ref = :result_ref,
-    error_code = :error_code, finished_at = :finished_at, updated_at = :updated_at,
-    lease_owner = NULL, acquired_at = NULL, lease_expires_at = NULL, heartbeat_at = NULL
-WHERE {SCOPE} AND task_id = :task_id AND lease_owner = :owner
-  AND lease_epoch = :lease_epoch AND fencing_epoch = :fencing_epoch
-"""
-
 SET_EXTERNAL_CLEANUP = f"""
 UPDATE memory.memory_tasks SET external_cleanup = :external_cleanup, updated_at = :now
 WHERE {SCOPE} AND task_id = :task_id

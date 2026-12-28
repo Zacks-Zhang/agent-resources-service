@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from uuid import UUID
 
@@ -11,19 +12,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ars.domains.memory.domain.enums import ExternalCleanup
 from ars.domains.memory.domain.errors import StaleLease, TaskNotFound
 from ars.domains.memory.domain.scope import CallerScope
-from ars.domains.memory.domain.tasks import MemoryTask
+from ars.domains.memory.domain.tasks import MemoryTask, validate_lease_seconds
 
 from ._rows import task_from_row
 from ._session import row_count, scope_parameters
 from ._sql import (
-    CLAIM_TASK,
-    FINISH_TASK,
     INSERT_TASK,
     LATEST_FORGET,
     RECONCILABLE,
     SET_EXTERNAL_CLEANUP,
     TASK_BY_ID,
 )
+from ._task_sql import CLAIM_TASK, FINISH_TASK, RENEW_TASK
 
 
 class PostgresTaskRepository:
@@ -48,11 +48,43 @@ class PostgresTaskRepository:
         now: datetime,
         lease_seconds: int = 60,
     ) -> MemoryTask | None:
+        lease_seconds = validate_lease_seconds(lease_seconds)
         return await self._one(
             CLAIM_TASK,
             scope_parameters(scope)
-            | {"task_id": task_id, "owner": owner, "now": now, "lease_seconds": lease_seconds},
+            | {
+                "task_id": task_id,
+                "owner": owner,
+                "now": now,
+                "lease_seconds_json": json.dumps(lease_seconds),
+            },
         )
+
+    async def renew(
+        self,
+        scope: CallerScope,
+        task: MemoryTask,
+        *,
+        owner: str,
+        now: datetime,
+        lease_seconds: int = 60,
+    ) -> MemoryTask:
+        lease_seconds = validate_lease_seconds(lease_seconds)
+        renewed = await self._one(
+            RENEW_TASK,
+            scope_parameters(scope)
+            | {
+                "task_id": task.task_id,
+                "owner": owner,
+                "now": now,
+                "lease_epoch": task.lease_epoch,
+                "fencing_epoch": task.fencing_epoch,
+                "lease_seconds_json": json.dumps(lease_seconds),
+            },
+        )
+        if renewed is None:
+            raise StaleLease("memory task lease no longer matches this worker")
+        return renewed
 
     async def finish(self, scope: CallerScope, task: MemoryTask, *, owner: str) -> None:
         result = await self._session.execute(

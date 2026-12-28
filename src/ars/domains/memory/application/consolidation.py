@@ -293,6 +293,16 @@ class ConsolidationService:
     ) -> MemoryTask | None:
         return await self._runner.run_once(scope, task_id, owner=owner, lease_seconds=lease_seconds)
 
+    async def renew(
+        self,
+        scope: CallerScope,
+        task: MemoryTask,
+        *,
+        owner: str,
+        lease_seconds: int = 60,
+    ) -> MemoryTask:
+        return await self._runner.renew(scope, task, owner=owner, lease_seconds=lease_seconds)
+
     async def run_pending(self, scope: CallerScope, space_id: str, *, owner: str) -> int:
         return await self._runner.run_pending(scope, space_id, owner=owner)
 

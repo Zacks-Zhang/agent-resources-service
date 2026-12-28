@@ -181,9 +181,10 @@ queued --claim--> running --finish--> succeeded | failed
 
 - memory 只使用公共 Task 契约中的 `queued`、`running`、`succeeded`、`failed` 四个状态；没有 cancel、input_required 或 outcome_unknown。
 - 创建：forget/export 命令事务内插入 `status=queued`、`attempt=0`、lease 字段为空、`deadline_at = now + 1h` 的任务，并写 `memory.task.updated`；202 的响应体是 TaskView，`Location: /api/v1/callers/{caller_id}/memory/tasks/{task_id}`。
-- 认领在独立事务中执行：`UPDATE ... WHERE status='queued' OR (status='running' AND lease_expires_at <= now)`，`attempt+1`、`lease_epoch+1`、`fencing_epoch+1`、`lease_expires_at = now + lease_seconds`（默认 60 秒）。认领失败不执行任务；lease 过期的 running 任务可被接管。`deadline_at` 只记录，不作为认领条件。
+- 认领在独立事务中执行：`lease_seconds` 必须是非 bool 整数且位于 1..3600，默认 60 秒；应用入口与 PostgreSQL 函数 `memory.lease_deadline` 均拒绝非法值。只有 `deadline_at > now` 且任务为 queued 或 running 且 lease 已过期时可认领；认领写入 `attempt+1`、`lease_epoch+1`、`fencing_epoch+1`，并把 `lease_expires_at` 截断为 `min(deadline_at, now + lease_seconds)`，所以恒有 `acquired_at < lease_expires_at <= deadline_at`。认领失败不执行任务；deadline 已到的任务不得认领。
+- `renew` 只允许当前 owner、`lease_epoch`、`fencing_epoch` 均匹配且 lease 尚未过期的 running 任务调用；它把 expiry 延长到 `min(deadline_at, now + lease_seconds)`、更新 heartbeat，但不改变 attempt 或两代 epoch。已过期 lease 不得续租；lease 被接管后，旧 owner 的 renew 或 finish 均返回稳定 `stale_lease`。
 - 执行阶段不持有任务行锁；外部 provider 或导出读取抛出的任何异常都转为 `failed`，`error_code` 为 `<kind>_failed`，不记录异常文本。
-- 写回按 `(task_id, lease_owner, lease_epoch, fencing_epoch)` 条件更新 status、external_cleanup、result_ref、error_code、finished_at 并清空 lease；影响行数不为 1 时抛 `StaleLease`，旧 owner 不能覆盖新 owner 的结果。导出 artifact 与 succeeded 状态在同一事务写入。
+- 写回按 `(task_id, lease_owner, lease_epoch, fencing_epoch)` 且 `lease_expires_at > finished_at` 条件更新 status、external_cleanup、result_ref、error_code、finished_at 并清空 lease；即使尚无新 owner 接管，过期 lease 也不能写回。影响行数不为 1 时抛 `StaleLease`，旧 owner 不能覆盖新 owner 的结果。导出 artifact 与 succeeded 状态在同一事务写入。
 - 命令提交后在同一进程以 `asyncio.create_task` 执行 `run_once`；后台异常只记录异常类型名。本切片没有持久 worker、重试队列或周期调度器。
 
 ### 6.2 external_cleanup 与 compliance

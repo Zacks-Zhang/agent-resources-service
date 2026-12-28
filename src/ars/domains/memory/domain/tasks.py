@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import cast
 from uuid import UUID
 
 from ._validation import (
@@ -19,6 +20,16 @@ from ._validation import (
 )
 from .enums import ExternalCleanup, TaskKind, TaskStatus
 from .scope import CallerScope
+
+MAX_LEASE_SECONDS = 3600
+
+
+def validate_lease_seconds(lease_seconds: object) -> int:
+    if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, int):
+        raise ValueError("lease_seconds must be an integer")
+    if not 1 <= lease_seconds <= MAX_LEASE_SECONDS:
+        raise ValueError("lease_seconds must be between 1 and 3600")
+    return lease_seconds
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,21 +101,44 @@ class ExportArtifact:
 
 
 def _ensure_lease(task: MemoryTask) -> None:
-    times = (task.acquired_at, task.lease_expires_at, task.heartbeat_at)
+    lease_times: tuple[datetime, datetime, datetime] | None = None
     if task.lease_owner is None:
-        if any(value is not None for value in times):
+        if any(
+            value is not None
+            for value in (task.acquired_at, task.lease_expires_at, task.heartbeat_at)
+        ):
             raise ValueError("lease times must be null when lease_owner is null")
     else:
         ensure_nonempty(task.lease_owner, "lease_owner")
+        raw_times = (task.acquired_at, task.lease_expires_at, task.heartbeat_at)
         names = ("acquired_at", "lease_expires_at", "heartbeat_at")
-        for value, name in zip(times, names, strict=True):
+        for value, name in zip(raw_times, names, strict=True):
             if value is None:
                 raise ValueError(f"{name} must be set when lease_owner is set")
             ensure_aware(value, name)
+        lease_times = cast(tuple[datetime, datetime, datetime], raw_times)
     ensure_positive(task.lease_epoch, "lease_epoch", allow_zero=True)
     ensure_positive(task.fencing_epoch, "fencing_epoch", allow_zero=True)
     if (task.status == TaskStatus.RUNNING) != (task.lease_owner is not None):
         raise ValueError("only a running task may hold a lease")
+    if lease_times is not None:
+        _ensure_lease_window(task, *lease_times)
+
+
+def _ensure_lease_window(
+    task: MemoryTask,
+    acquired_at: datetime,
+    lease_expires_at: datetime,
+    heartbeat_at: datetime,
+) -> None:
+    if lease_expires_at <= acquired_at:
+        raise ValueError("lease_expires_at must be later than acquired_at")
+    if lease_expires_at > task.deadline_at:
+        raise ValueError("lease_expires_at must not exceed deadline_at")
+    if heartbeat_at < acquired_at or heartbeat_at > lease_expires_at:
+        raise ValueError("heartbeat_at must be within the lease window")
+    if lease_expires_at - acquired_at > timedelta(seconds=MAX_LEASE_SECONDS):
+        raise ValueError("lease duration must not exceed 3600 seconds")
 
 
 def _ensure_terminal(task: MemoryTask) -> None:

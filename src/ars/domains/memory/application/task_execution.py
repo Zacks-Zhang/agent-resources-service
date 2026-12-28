@@ -20,7 +20,11 @@ from ars.domains.memory.domain.events import memory_event
 from ars.domains.memory.domain.models import MemorySpace
 from ars.domains.memory.domain.ports import Clock, ExternalCleanupPort
 from ars.domains.memory.domain.scope import CallerScope
-from ars.domains.memory.domain.tasks import ExportArtifact, MemoryTask
+from ars.domains.memory.domain.tasks import (
+    ExportArtifact,
+    MemoryTask,
+    validate_lease_seconds,
+)
 from ars.kernel.events.models import EventDraft
 
 EXPORT_LIMIT_BYTES = 1_048_576
@@ -98,6 +102,7 @@ class TaskRunner:
     ) -> MemoryTask | None:
         """事务 1 认领租约，认领失败返回 None；外部 provider 调用不持有行锁，最后按租约写回。"""
 
+        lease_seconds = validate_lease_seconds(lease_seconds)
         async with self._uow(scope) as tx:
             claimed = await tx.tasks.claim(
                 scope, task_id, owner=owner, now=self._clock.now(), lease_seconds=lease_seconds
@@ -116,6 +121,26 @@ class TaskRunner:
                 error_code=f"{claimed.kind.value}_failed",
             )
         return await self._finish(scope, claimed, owner, outcome)
+
+    async def renew(
+        self,
+        scope: CallerScope,
+        task: MemoryTask,
+        *,
+        owner: str,
+        lease_seconds: int = 60,
+    ) -> MemoryTask:
+        """在当前 lease 有效期内续租；旧 owner 或已过期 lease 抛 StaleLease。"""
+
+        lease_seconds = validate_lease_seconds(lease_seconds)
+        async with self._uow(scope) as tx:
+            return await tx.tasks.renew(
+                scope,
+                task,
+                owner=owner,
+                now=self._clock.now(),
+                lease_seconds=lease_seconds,
+            )
 
     async def _forget_outcome(self, scope: CallerScope, task: MemoryTask) -> _Outcome:
         outcome = await self._external.forget(scope, space_id=task.space_id, item_ids=())

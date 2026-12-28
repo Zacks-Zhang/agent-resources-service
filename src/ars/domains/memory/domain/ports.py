@@ -133,6 +133,16 @@ class TaskRepository(Protocol):
         lease_seconds: int = 60,
     ) -> MemoryTask | None: ...
 
+    async def renew(
+        self,
+        scope: CallerScope,
+        task: MemoryTask,
+        *,
+        owner: str,
+        now: datetime,
+        lease_seconds: int = 60,
+    ) -> MemoryTask: ...
+
     async def finish(self, scope: CallerScope, task: MemoryTask, *, owner: str) -> None: ...
 
     async def set_external_cleanup(
