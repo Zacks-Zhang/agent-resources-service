@@ -23,7 +23,7 @@ from ._sql import (
     SET_EXTERNAL_CLEANUP,
     TASK_BY_ID,
 )
-from ._task_sql import CLAIM_TASK, FINISH_TASK, RENEW_TASK
+from ._task_sql import CLAIM_TASK, FAIL_EXPIRED_TASK, FINISH_TASK, RENEW_TASK
 
 
 class PostgresTaskRepository:
@@ -49,7 +49,7 @@ class PostgresTaskRepository:
         lease_seconds: int = 60,
     ) -> MemoryTask | None:
         lease_seconds = validate_lease_seconds(lease_seconds)
-        return await self._one(
+        claimed = await self._one(
             CLAIM_TASK,
             scope_parameters(scope)
             | {
@@ -59,6 +59,9 @@ class PostgresTaskRepository:
                 "lease_seconds_json": json.dumps(lease_seconds),
             },
         )
+        if claimed is None:
+            await self._fail_expired(scope, task_id, now)
+        return claimed
 
     async def renew(
         self,
@@ -83,6 +86,7 @@ class PostgresTaskRepository:
             },
         )
         if renewed is None:
+            await self._fail_expired(scope, task.task_id, now)
             raise StaleLease("memory task lease no longer matches this worker")
         return renewed
 
@@ -104,6 +108,8 @@ class PostgresTaskRepository:
             },
         )
         if row_count(result) != 1:
+            assert task.finished_at is not None
+            await self._fail_expired(scope, task.task_id, task.finished_at)
             raise StaleLease("memory task lease no longer matches this worker")
 
     async def set_external_cleanup(
@@ -137,6 +143,12 @@ class PostgresTaskRepository:
     async def _one(self, statement: str, params: dict[str, object]) -> MemoryTask | None:
         row = (await self._session.execute(text(statement), params)).mappings().one_or_none()
         return None if row is None else task_from_row(row)
+
+    async def _fail_expired(self, scope: CallerScope, task_id: UUID, now: datetime) -> None:
+        await self._session.execute(
+            text(FAIL_EXPIRED_TASK),
+            scope_parameters(scope) | {"task_id": task_id, "now": now},
+        )
 
 
 def _parameters(task: MemoryTask) -> dict[str, object]:

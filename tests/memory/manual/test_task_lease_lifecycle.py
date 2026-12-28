@@ -24,7 +24,7 @@ from memory.manual.support import (
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from ars.domains.memory.api.auth import MemoryPrincipal
+from ars.domains.memory.application.task_execution import _Outcome
 from ars.domains.memory.domain import TaskKind, TaskStatus
 from ars.domains.memory.domain.errors import StaleLease
 from ars.domains.memory.domain.tasks import MemoryTask
@@ -41,7 +41,7 @@ MIGRATION = Path(__file__).resolve().parents[3] / (
 INVALID_LEASE_SECONDS = (True, False, 0, -1, 3601, 1.5, "60", None)
 
 
-async def _queued_task(stack: MemoryStack) -> tuple[MemoryPrincipal, MemoryTask]:
+async def _queued_task(stack: MemoryStack) -> MemoryTask:
     principal = await caller_only_principal()
     await stack.services.spaces.create(
         principal, space_id=SPACE, retention_days=None, idempotency_key="space-1"
@@ -51,7 +51,43 @@ async def _queued_task(stack: MemoryStack) -> tuple[MemoryPrincipal, MemoryTask]
     )
     assert accepted.task.kind is TaskKind.EXPORT
     assert accepted.task.status is TaskStatus.QUEUED
-    return principal, accepted.task
+    return accepted.task
+
+
+def _uow(stack: MemoryStack) -> PostgresMemoryUnitOfWork:
+    return PostgresMemoryUnitOfWork(db(stack).app_factory)
+
+
+async def _claim(
+    uow: PostgresMemoryUnitOfWork,
+    task_id: UUID,
+    *,
+    now: datetime = NOW,
+    owner: str = "worker-1",
+    lease_seconds: int = LEASE_SECONDS,
+) -> MemoryTask | None:
+    async with uow(CALLER_A) as tx:
+        return await tx.tasks.claim(
+            CALLER_A, task_id, owner=owner, now=now, lease_seconds=lease_seconds
+        )
+
+
+async def _claimed(uow: PostgresMemoryUnitOfWork, task_id: UUID, **changes: Any) -> MemoryTask:
+    task = await _claim(uow, task_id, **changes)
+    assert task is not None
+    return task
+
+
+async def _get_task(uow: PostgresMemoryUnitOfWork, task_id: UUID) -> MemoryTask | None:
+    async with uow(CALLER_A) as tx:
+        return await tx.tasks.get(CALLER_A, task_id)
+
+
+def _assert_failed(task: MemoryTask | None) -> None:
+    assert task is not None
+    assert task.status is TaskStatus.FAILED
+    assert task.error_code == "lease_deadline_exceeded"
+    assert task.lease_owner is None
 
 
 def _finished(task: MemoryTask, at: datetime) -> MemoryTask:
@@ -126,18 +162,11 @@ async def _insert_legacy_task(connection: Any, task_id: UUID, task: dict[str, ob
 async def test_application_rejects_invalid_lease_seconds_without_mutation(
     stack: MemoryStack, lease_seconds: Any
 ) -> None:
-    _, task = await _queued_task(stack)
+    task = await _queued_task(stack)
     events_before = await read_events(db(stack))
-    uow = PostgresMemoryUnitOfWork(db(stack).app_factory)
+    uow = _uow(stack)
     with pytest.raises(ValueError, match="lease_seconds"):
-        async with uow(CALLER_A) as tx:
-            await tx.tasks.claim(
-                CALLER_A,
-                task.task_id,
-                owner="worker-1",
-                now=NOW,
-                lease_seconds=lease_seconds,
-            )
+        await _claim(uow, task.task_id, lease_seconds=lease_seconds)
     with pytest.raises(ValueError, match="lease_seconds"):
         await stack.services.consolidation.run_once(
             CALLER_A,
@@ -145,12 +174,13 @@ async def test_application_rejects_invalid_lease_seconds_without_mutation(
             owner="worker-1",
             lease_seconds=lease_seconds,
         )
-    async with uow(CALLER_A) as tx:
-        unchanged = await tx.tasks.get(CALLER_A, task.task_id)
+    unchanged = await _get_task(uow, task.task_id)
     assert unchanged is not None
-    assert unchanged.status is TaskStatus.QUEUED
-    assert unchanged.attempt == 0
-    assert unchanged.lease_owner is None
+    assert (unchanged.status, unchanged.attempt, unchanged.lease_owner) == (
+        TaskStatus.QUEUED,
+        0,
+        None,
+    )
     assert await read_events(db(stack)) == events_before
 
 
@@ -158,13 +188,9 @@ async def test_application_rejects_invalid_lease_seconds_without_mutation(
 async def test_renew_rejects_invalid_lease_seconds_without_extension(
     stack: MemoryStack, lease_seconds: Any
 ) -> None:
-    _, task = await _queued_task(stack)
-    uow = PostgresMemoryUnitOfWork(db(stack).app_factory)
-    async with uow(CALLER_A) as tx:
-        claimed = await tx.tasks.claim(
-            CALLER_A, task.task_id, owner="worker-1", now=NOW, lease_seconds=LEASE_SECONDS
-        )
-    assert claimed is not None
+    task = await _queued_task(stack)
+    uow = _uow(stack)
+    claimed = await _claimed(uow, task.task_id)
     stack.clock.advance(timedelta(seconds=1))
     with pytest.raises(ValueError, match="lease_seconds"):
         await stack.services.consolidation.renew(
@@ -173,8 +199,7 @@ async def test_renew_rejects_invalid_lease_seconds_without_extension(
             owner="worker-1",
             lease_seconds=lease_seconds,
         )
-    async with uow(CALLER_A) as tx:
-        stored = await tx.tasks.get(CALLER_A, task.task_id)
+    stored = await _get_task(uow, task.task_id)
     assert stored is not None
     assert stored.lease_expires_at == claimed.lease_expires_at
     assert stored.heartbeat_at == claimed.heartbeat_at
@@ -209,18 +234,10 @@ async def test_database_rejects_invalid_lease_seconds(
 async def test_claim_clamps_expiry_to_deadline_and_rejects_expired_task(
     stack: MemoryStack,
 ) -> None:
-    _, task = await _queued_task(stack)
-    uow = PostgresMemoryUnitOfWork(db(stack).app_factory)
+    task = await _queued_task(stack)
+    uow = _uow(stack)
     before_deadline = task.deadline_at - timedelta(seconds=1)
-    async with uow(CALLER_A) as tx:
-        claimed = await tx.tasks.claim(
-            CALLER_A,
-            task.task_id,
-            owner="worker-1",
-            now=before_deadline,
-            lease_seconds=60,
-        )
-    assert claimed is not None
+    claimed = await _claimed(uow, task.task_id, now=before_deadline, lease_seconds=60)
     assert claimed.acquired_at == before_deadline
     assert claimed.lease_expires_at == task.deadline_at
     acquired_at = claimed.acquired_at
@@ -228,27 +245,18 @@ async def test_claim_clamps_expiry_to_deadline_and_rejects_expired_task(
     assert acquired_at is not None
     assert lease_expires_at is not None
     assert acquired_at < lease_expires_at <= task.deadline_at
-    async with uow(CALLER_A) as tx:
-        assert (
-            await tx.tasks.claim(
-                CALLER_A,
-                task.task_id,
-                owner="worker-2",
-                now=task.deadline_at,
-                lease_seconds=60,
-            )
-            is None
-        )
+    assert (
+        await _claim(uow, task.task_id, owner="worker-2", now=task.deadline_at, lease_seconds=60)
+        is None
+    )
+    expired = await _get_task(uow, task.task_id)
+    _assert_failed(expired)
 
 
 async def test_renew_extends_live_lease_without_changing_epochs(stack: MemoryStack) -> None:
-    _, task = await _queued_task(stack)
-    uow = PostgresMemoryUnitOfWork(db(stack).app_factory)
-    async with uow(CALLER_A) as tx:
-        claimed = await tx.tasks.claim(
-            CALLER_A, task.task_id, owner="worker-1", now=NOW, lease_seconds=LEASE_SECONDS
-        )
-    assert claimed is not None
+    task = await _queued_task(stack)
+    uow = _uow(stack)
+    claimed = await _claimed(uow, task.task_id)
     stack.clock.advance(timedelta(seconds=5))
     renewed = await stack.services.consolidation.renew(
         CALLER_A, claimed, owner="worker-1", lease_seconds=30
@@ -265,28 +273,13 @@ async def test_renew_extends_live_lease_without_changing_epochs(stack: MemorySta
     )
     assert shorter.lease_expires_at == renewed.lease_expires_at
     assert shorter.heartbeat_at == NOW + timedelta(seconds=6)
-    renewed_expires_at = renewed.lease_expires_at
-    assert renewed_expires_at is not None
-    async with uow(CALLER_A) as tx:
-        with pytest.raises(StaleLease):
-            await tx.tasks.renew(
-                CALLER_A,
-                renewed,
-                owner="worker-1",
-                now=renewed_expires_at,
-                lease_seconds=30,
-            )
 
 
 async def test_expired_lease_cannot_finish_even_without_new_owner(stack: MemoryStack) -> None:
-    _, task = await _queued_task(stack)
+    task = await _queued_task(stack)
     events_before = await read_events(db(stack))
-    uow = PostgresMemoryUnitOfWork(db(stack).app_factory)
-    async with uow(CALLER_A) as tx:
-        claimed = await tx.tasks.claim(
-            CALLER_A, task.task_id, owner="worker-1", now=NOW, lease_seconds=LEASE_SECONDS
-        )
-    assert claimed is not None
+    uow = _uow(stack)
+    claimed = await _claimed(uow, task.task_id)
     claimed_expires_at = claimed.lease_expires_at
     assert claimed_expires_at is not None
     async with uow(CALLER_A) as tx:
@@ -296,19 +289,45 @@ async def test_expired_lease_cannot_finish_even_without_new_owner(stack: MemoryS
                 _finished(claimed, claimed_expires_at + timedelta(seconds=1)),
                 owner="worker-1",
             )
-    async with uow(CALLER_A) as tx:
-        stored = await tx.tasks.get(CALLER_A, task.task_id)
+    stored = await _get_task(uow, task.task_id)
     assert stored is not None
     assert stored.status is TaskStatus.RUNNING
     assert stored.lease_owner == "worker-1"
     assert await read_events(db(stack)) == events_before
 
 
+async def test_expired_renew_is_rejected_and_fail_closes_task(stack: MemoryStack) -> None:
+    task = await _queued_task(stack)
+    uow = _uow(stack)
+    claimed = await _claimed(
+        uow, task.task_id, now=task.deadline_at - timedelta(seconds=10), lease_seconds=60
+    )
+    stack.clock.current = task.deadline_at
+    with pytest.raises(StaleLease):
+        await stack.services.consolidation.renew(
+            CALLER_A, claimed, owner="worker-1", lease_seconds=60
+        )
+    _assert_failed(await _get_task(uow, task.task_id))
+
+
+async def test_expired_finish_is_rejected_and_fail_closes_task(stack: MemoryStack) -> None:
+    task = await _queued_task(stack)
+    uow = _uow(stack)
+    claimed = await _claimed(
+        uow, task.task_id, now=task.deadline_at - timedelta(seconds=10), lease_seconds=60
+    )
+    stack.clock.current = task.deadline_at
+    outcome = _Outcome(TaskStatus.FAILED, claimed.external_cleanup, error_code="export_failed")
+    with pytest.raises(StaleLease):
+        await stack.services.consolidation._runner._finish(CALLER_A, claimed, "worker-1", outcome)
+    _assert_failed(await _get_task(uow, task.task_id))
+
+
 async def test_two_transactions_allow_only_later_claim_and_reject_old_owner(
     stack: MemoryStack,
 ) -> None:
-    _, task = await _queued_task(stack)
-    uow = PostgresMemoryUnitOfWork(db(stack).app_factory)
+    task = await _queued_task(stack)
+    uow = _uow(stack)
     first_claimed = asyncio.Event()
     release_first = asyncio.Event()
     later = NOW + timedelta(seconds=LEASE_SECONDS + 1)
@@ -329,9 +348,7 @@ async def test_two_transactions_allow_only_later_claim_and_reject_old_owner(
 
     first_task = asyncio.create_task(hold_first_claim())
     await first_claimed.wait()
-    second_task = asyncio.create_task(
-        _claim_in_new_transaction(uow, task.task_id, owner="worker-2", now=later)
-    )
+    second_task = asyncio.create_task(_claim(uow, task.task_id, owner="worker-2", now=later))
     waited_for_lock = await _wait_for_task_lock(db(stack).admin_engine)
     release_first.set()
     first = await first_task
@@ -360,35 +377,14 @@ async def test_two_transactions_allow_only_later_claim_and_reject_old_owner(
             )
 
 
-async def _claim_in_new_transaction(
-    uow: PostgresMemoryUnitOfWork,
-    task_id: UUID,
-    *,
-    owner: str,
-    now: datetime,
-) -> MemoryTask | None:
-    async with uow(CALLER_A) as tx:
-        return await tx.tasks.claim(
-            CALLER_A,
-            task_id,
-            owner=owner,
-            now=now,
-            lease_seconds=LEASE_SECONDS,
-        )
-
-
 async def _wait_for_task_lock(engine: AsyncEngine) -> bool:
     for _ in range(100):
         async with engine.connect() as connection:
             waiting = await connection.scalar(
                 text(
-                    """
-                    SELECT count(*) FROM pg_stat_activity
-                    WHERE datname = current_database()
-                      AND state = 'active'
-                      AND wait_event_type = 'Lock'
-                      AND query ILIKE '%UPDATE memory.memory_tasks%'
-                    """
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname=current_database() AND state='active' "
+                    "AND wait_event_type='Lock' AND query ILIKE '%UPDATE memory.memory_tasks%'"
                 )
             )
         if waiting:
@@ -419,7 +415,7 @@ async def _wait_for_task_lock(engine: AsyncEngine) -> bool:
 async def test_domain_rejects_invalid_lease_time_shape(
     stack: MemoryStack, changes: dict[str, object], message: str
 ) -> None:
-    _, task = await _queued_task(stack)
+    task = await _queued_task(stack)
     with pytest.raises(ValueError, match=message):
         _running(task, **changes)
 

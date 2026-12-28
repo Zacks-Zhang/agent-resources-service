@@ -71,3 +71,11 @@ WHERE tenant_id = :tenant_id AND caller_id = :caller_id AND task_id = :task_id
   AND lease_epoch = :lease_epoch AND fencing_epoch = :fencing_epoch
   AND lease_expires_at > :finished_at
 """
+
+FAIL_EXPIRED_TASK = f"""
+UPDATE memory.memory_tasks SET
+    status = 'failed', lease_owner = NULL, acquired_at = NULL, lease_expires_at = NULL,
+    heartbeat_at = NULL, finished_at = COALESCE(finished_at, :now), result_ref = NULL,
+    error_code = COALESCE(error_code, 'lease_deadline_exceeded'), updated_at = :now
+WHERE {SCOPE} AND task_id = :task_id AND status IN ('queued', 'running') AND deadline_at <= :now
+"""
