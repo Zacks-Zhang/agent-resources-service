@@ -28,11 +28,25 @@ _EXPECTED_LOCAL_CONFIG = {
         "custom_model_max_tokens": 1000000,
         "max_model_tokens": 1000000,
         "max_output_tokens": 128000,
-    }
+        "ai_timeout": 3600,
+        "retry_same_model_on_timeout": False,
+        "retry_same_model_on_length": True,
+        "num_retries": 4,
+    },
+    "litellm": {
+        "custom_llm_provider": "openai",
+        "force_streaming_custom_llm_provider": "openai",
+    },
 }
+_FORCE_STREAMING_ENV = "LITELLM__FORCE_STREAMING_API_BASE_SUBSTRINGS"
+_EXPECTED_FORCE_STREAMING_SUBSTRINGS = (
+    "[${{ toJSON(secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1') }}]"
+)
+_DUMMY_OPENAI_BASE = "dummy-openai-base-sentinel"
 _EXPECTED_PR_AGENT_ENV = {
     "OPENAI_KEY": "${{ secrets.OPENAI_API_KEY }}",
     "OPENAI__API_BASE": ("${{ secrets.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}"),
+    _FORCE_STREAMING_ENV: _EXPECTED_FORCE_STREAMING_SUBSTRINGS,
     "GITHUB_TOKEN": "${{ github.token }}",
     "github_action_config.auto_review": "true",
     "github_action_config.auto_describe": "false",
@@ -85,6 +99,7 @@ KEYS = [
     "github_action_config.auto_improve",
     "github_action_config.handle_push_trigger",
     "github_action_config.push_commands",
+    "openai.api_base",
 ]
 
 
@@ -243,10 +258,19 @@ def _config_text(**overrides: str) -> str:
         "custom_model_max_tokens": "1000000",
         "max_model_tokens": "1000000",
         "max_output_tokens": "128000",
+        "ai_timeout": "3600",
+        "retry_same_model_on_timeout": "false",
+        "retry_same_model_on_length": "true",
+        "num_retries": "4",
     }
     values.update(overrides)
     body = "\n".join(f"{key} = {value}" for key, value in values.items())
-    return f"[config]\n{body}\n"
+    return (
+        f"[config]\n{body}\n\n"
+        "[litellm]\n"
+        'custom_llm_provider = "openai"\n'
+        'force_streaming_custom_llm_provider = "openai"\n'
+    )
 
 
 def _run_preflight_shell(
@@ -319,7 +343,7 @@ def _assert_preflight_rejected(
     return completed
 
 
-def test_local_config_contains_only_the_four_required_overrides() -> None:
+def test_local_config_contains_only_the_required_overrides() -> None:
     assert _load_local_config() == _EXPECTED_LOCAL_CONFIG
 
 
@@ -356,8 +380,15 @@ def test_workflow_has_no_actions_variables_or_removed_ai_review_settings() -> No
     )
 
 
-def test_workflow_keeps_only_structural_pr_agent_run_controls() -> None:
+def test_workflow_keeps_only_allowed_pr_agent_run_controls() -> None:
     assert _run_pr_agent_env() == _EXPECTED_PR_AGENT_ENV
+
+
+def test_force_streaming_substring_is_derived_at_runtime_without_local_secret_data() -> None:
+    assert _run_pr_agent_env()[_FORCE_STREAMING_ENV] == _EXPECTED_FORCE_STREAMING_SUBSTRINGS
+    config_text = _CONFIG_PATH.read_text(encoding="utf-8")
+    assert "force_streaming_api_base_substrings" not in config_text
+    assert "AI_REVIEW_BASE_URL" not in config_text
 
 
 def test_config_is_loaded_from_the_trusted_default_branch() -> None:
@@ -434,6 +465,12 @@ def test_default_branch_configuration_preflight_fails_closed() -> None:
         "custom_model_max_tokens",
         "max_model_tokens",
         "max_output_tokens",
+        "ai_timeout",
+        "retry_same_model_on_timeout",
+        "retry_same_model_on_length",
+        "num_retries",
+        "custom_llm_provider",
+        "force_streaming_custom_llm_provider",
     ):
         assert key in preflight_run
 
@@ -512,26 +549,88 @@ def test_preflight_rejects_invalid_integer_values(tmp_path: Path, key: str, lite
     _assert_preflight_rejected(tmp_path, _config_text(**{key: literal}))
 
 
-def test_fixed_image_loads_local_config_and_preserves_image_defaults() -> None:
+@pytest.mark.parametrize(
+    ("key", "literal"),
+    [
+        pytest.param("ai_timeout", "true", id="timeout-boolean"),
+        pytest.param("ai_timeout", '"3600"', id="timeout-string"),
+        pytest.param("ai_timeout", "120", id="timeout-wrong-value"),
+        pytest.param("retry_same_model_on_timeout", "true", id="timeout-retry-enabled"),
+        pytest.param("retry_same_model_on_timeout", '"false"', id="timeout-retry-string"),
+        pytest.param("retry_same_model_on_length", "false", id="length-retry-disabled"),
+        pytest.param("retry_same_model_on_length", "0", id="length-retry-integer"),
+        pytest.param("num_retries", "4.0", id="retries-float"),
+        pytest.param("num_retries", "3", id="retries-wrong-value"),
+    ],
+)
+def test_preflight_rejects_invalid_restored_tuning(tmp_path: Path, key: str, literal: str) -> None:
+    _assert_preflight_rejected(tmp_path, _config_text(**{key: literal}))
+
+
+@pytest.mark.parametrize(
+    "config_text",
+    [
+        pytest.param(
+            _config_text().replace("ai_timeout = 3600\n", ""),
+            id="missing-ai-timeout",
+        ),
+        pytest.param(_config_text().replace("[litellm]\n", ""), id="missing-litellm-table"),
+        pytest.param(
+            _config_text().replace(
+                'force_streaming_custom_llm_provider = "openai"',
+                'force_streaming_custom_llm_provider = ""',
+            ),
+            id="empty-force-streaming-provider",
+        ),
+        pytest.param(
+            _config_text().replace(
+                'force_streaming_custom_llm_provider = "openai"',
+                'force_streaming_custom_llm_provider = "openai"\n'
+                'force_streaming_api_base_substrings = ["dummy-sentinel"]',
+            ),
+            id="runtime-substrings-stored-in-config",
+        ),
+    ],
+)
+def test_preflight_rejects_missing_or_literal_force_streaming_config(
+    tmp_path: Path, config_text: str
+) -> None:
+    _assert_preflight_rejected(tmp_path, config_text)
+
+
+def test_fixed_image_loads_local_config_and_runtime_streaming_settings() -> None:
     if not _docker_server_available():
         raise unittest.SkipTest("需要可用的 Docker daemon 才能运行固定 PR-Agent 镜像")
 
-    structural_env = {
+    runtime_env = {
         key: value
         for key, value in _run_pr_agent_env().items()
         if key.startswith("github_action_config.")
     }
-    result = _load_with_fixed_pr_agent_image(structural_env)
+    runtime_env.update(
+        {
+            "OPENAI__API_BASE": _DUMMY_OPENAI_BASE,
+            _FORCE_STREAMING_ENV: json.dumps([_DUMMY_OPENAI_BASE]),
+        }
+    )
+    result = _load_with_fixed_pr_agent_image(runtime_env)
     before = result["before"]
     after = result["after"]
 
     assert result["branch"] == ""
-    assert {f"config.{key}": value for key, value in _EXPECTED_LOCAL_CONFIG["config"].items()} == {
-        f"config.{key}": after[f"config.{key}"] for key in _EXPECTED_LOCAL_CONFIG["config"]
-    }
     for key, expected in _EXPECTED_IMAGE_DEFAULTS.items():
+        if key == "litellm.force_streaming_api_base_substrings":
+            continue
         assert before[key] == expected
+    expected_after = dict(_EXPECTED_IMAGE_DEFAULTS)
+    for table, values in _EXPECTED_LOCAL_CONFIG.items():
+        for key, value in values.items():
+            expected_after[f"{table}.{key}"] = value
+    expected_after["openai.api_base"] = _DUMMY_OPENAI_BASE
+    expected_after["litellm.force_streaming_api_base_substrings"] = [_DUMMY_OPENAI_BASE]
+    for key, expected in expected_after.items():
         assert after[key] == expected
+    assert after["litellm.force_streaming_api_base_substrings"] == [after["openai.api_base"]]
     assert after["github_action_config.auto_review"] is True
     assert after["github_action_config.auto_describe"] is False
     assert after["github_action_config.auto_improve"] is False
