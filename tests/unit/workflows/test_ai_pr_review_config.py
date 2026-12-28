@@ -33,7 +33,7 @@ _EXPECTED_LOCAL_CONFIG = {
         "model": "openai/gpt-6-astra",
         "custom_model_max_tokens": 1000000,
         "max_model_tokens": 1000000,
-        "max_output_tokens": 128000,
+        "max_output_tokens": 384000,
         "ai_timeout": 3600,
         "retry_same_model_on_timeout": False,
         "retry_same_model_on_length": True,
@@ -120,6 +120,59 @@ _apply_repo_settings_file("/workspace/.pr_agent.toml")
 _reapply_env_overrides()
 after = snapshot()
 print("PR_AGENT_RESULT=" + json.dumps({"branch": branch, "before": before, "after": after}))
+"""
+_REQUEST_MAPPING_IMAGE_SCRIPT = r"""
+import asyncio
+import json
+
+from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+from pr_agent.algo.token_budget import AttemptTokenBudget
+from pr_agent.config_loader import get_settings
+from pr_agent.git_providers.utils import _apply_repo_settings_file
+
+_apply_repo_settings_file("/workspace/.pr_agent.toml")
+handler = LiteLLMAIHandler()
+captured = {}
+
+
+class _CapturedRequest(BaseException):
+    pass
+
+
+async def _capture_completion(**kwargs):
+    captured.update(kwargs)
+    raise _CapturedRequest
+
+
+handler._get_completion = _capture_completion
+try:
+    asyncio.run(handler.chat_completion("openai/gpt-6-astra", "system", "user"))
+except _CapturedRequest:
+    pass
+
+budget = AttemptTokenBudget.for_attempt(
+    "openai/gpt-6-astra",
+    token_handler=None,
+    output_token_reserve=handler.get_output_token_reserve,
+)
+print(
+    "REQUEST_MAPPING_RESULT="
+    + json.dumps(
+        {
+            "config_max_output_tokens": get_settings().config.max_output_tokens,
+            "configured_max_output_tokens": handler._configured_max_output_tokens(),
+            "resolved_output_token_limit": handler._resolve_output_token_limit("gpt-6-astra", None),
+            "output_token_limit_param": handler._output_token_limit_param("gpt-6-astra", "openai"),
+            "request_max_completion_tokens": captured.get("max_completion_tokens"),
+            "request_has_max_tokens": "max_tokens" in captured,
+            "request_has_max_output_tokens": "max_output_tokens" in captured,
+            "output_token_reserve": handler.get_output_token_reserve("openai/gpt-6-astra", 128000),
+            "context_window": budget.context_window,
+            "available_tokens": budget.available_tokens(128000, prompt_tokens=1),
+        },
+        sort_keys=True,
+    )
+)
 """
 _FAKE_GH_SCRIPT = r"""#!/usr/bin/env python3
 import base64
@@ -258,12 +311,49 @@ def _load_with_fixed_pr_agent_image(env: dict[str, str]) -> dict[str, Any]:
     return result
 
 
+def _load_request_mapping_from_fixed_image(env: dict[str, str]) -> dict[str, Any]:
+    assert _CONFIG_PATH.is_file(), ".pr_agent.toml 必须位于仓库根目录"
+    command = [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--entrypoint",
+        "/app/.venv/bin/python",
+        "-v",
+        f"{_CONFIG_PATH.resolve()}:/workspace/.pr_agent.toml:ro",
+    ]
+    for key, value in env.items():
+        command.extend(["-e", f"{key}={value}"])
+    command.extend([_PR_AGENT_IMAGE, "-c", _REQUEST_MAPPING_IMAGE_SCRIPT])
+    completed = subprocess.run(
+        command,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=300,
+    )
+    assert completed.returncode == 0, (
+        f"固定 PR-Agent 请求映射探针失败: stdout={completed.stdout!r}, stderr={completed.stderr!r}"
+    )
+    result_lines = [
+        line.removeprefix("REQUEST_MAPPING_RESULT=")
+        for line in completed.stdout.splitlines()
+        if line.startswith("REQUEST_MAPPING_RESULT=")
+    ]
+    assert len(result_lines) == 1
+    result = json.loads(result_lines[0])
+    assert isinstance(result, dict)
+    return result
+
+
 def _config_text(**overrides: str) -> str:
     values = {
         "model": '"openai/gpt-6-astra"',
         "custom_model_max_tokens": "1000000",
         "max_model_tokens": "1000000",
-        "max_output_tokens": "128000",
+        "max_output_tokens": "384000",
         "ai_timeout": "3600",
         "retry_same_model_on_timeout": "false",
         "retry_same_model_on_length": "true",
@@ -648,6 +738,31 @@ def test_fixed_image_loads_local_config_and_runtime_streaming_settings() -> None
     assert after["github_action_config.auto_improve"] is False
     assert after["github_action_config.handle_push_trigger"] is True
     assert after["github_action_config.push_commands"] == ["/review"]
+
+
+def test_fixed_image_maps_config_budget_to_max_completion_tokens_request() -> None:
+    if not _docker_server_available():
+        raise unittest.SkipTest("需要可用的 Docker daemon 才能运行固定 PR-Agent 镜像")
+
+    result = _load_request_mapping_from_fixed_image(
+        {
+            "OPENAI__API_BASE": _DUMMY_OPENAI_BASE,
+            _FORCE_STREAMING_ENV: json.dumps([_DUMMY_OPENAI_BASE]),
+        }
+    )
+
+    assert result == {
+        "config_max_output_tokens": 384000,
+        "configured_max_output_tokens": 384000,
+        "resolved_output_token_limit": 384000,
+        "output_token_limit_param": "max_completion_tokens",
+        "request_max_completion_tokens": 384000,
+        "request_has_max_tokens": False,
+        "request_has_max_output_tokens": False,
+        "output_token_reserve": 384000,
+        "context_window": 1000000,
+        "available_tokens": 615999,
+    }
 
 
 _PREFIX = "AI_REVIEW_OBSERVABILITY "

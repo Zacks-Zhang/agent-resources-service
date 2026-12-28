@@ -88,7 +88,7 @@ npm run test:browser
   | `config.model` | `openai/gpt-6-astra` |
   | `config.custom_model_max_tokens` | `1000000` |
   | `config.max_model_tokens` | `1000000` |
-  | `config.max_output_tokens` | `128000` |
+  | `config.max_output_tokens` | `384000` |
   | `config.ai_timeout` | `3600` |
   | `config.retry_same_model_on_timeout` | `false` |
   | `config.retry_same_model_on_length` | `true` |
@@ -96,8 +96,8 @@ npm run test:browser
   | `litellm.custom_llm_provider` | `openai` |
   | `litellm.force_streaming_custom_llm_provider` | `openai` |
 
-- `.pr_agent.toml` 不保存 base URL、API key、token 凭据、个人数据或 provider endpoint。`config.custom_model_max_tokens` 声明模型输入能力，`config.max_model_tokens` 限制输入提示词预算，`config.max_output_tokens` 是包含 reasoning 与可见回答的输出上限；更换模型或端点时必须重新核实模型限额与 provider 行为。
-- 恢复的 `config.ai_timeout=3600` 是单次模型客户端请求超时，不是 job 总时限；`config.retry_same_model_on_timeout=false` 禁用同模型 timeout 重试，`config.retry_same_model_on_length=true` 允许有界的同模型 length 重试，`config.num_retries=4` 固定 provider 重试上限。固定镜像 `v0.50.0` 将 `config.num_retries` 标记为 host-only 并忽略仓库文件中的该键，仍从固定镜像默认值得到 4；回归测试同时锁定本地声明值和 loader 读回的实际值。两个 `litellm` provider 键只对匹配的 base 启用强制流式，并让流式请求返回 usage；它们不改变模型、1M/1M/128k 预算、reasoning 或 fallback。
+- `.pr_agent.toml` 不保存 base URL、API key、token 凭据、个人数据或 provider endpoint。`config.custom_model_max_tokens` 声明模型输入能力，`config.max_model_tokens` 限制输入提示词预算，`config.max_output_tokens` 是包含 reasoning 与可见回答的输出上限：当前 `384000`。固定镜像 PR-Agent `v0.50.0` 的 `_configured_max_output_tokens()` → `_resolve_output_token_limit()` → `_output_token_limit_param()` 将 `config.max_output_tokens` 对 `openai/gpt-6-astra` 路由映射为请求参数 `max_completion_tokens` 并传 `384000`，不静默回退 `128000`；`context_window=1000000`、`output_reserve=384000`，一个固定 prompt token 时 `available=615999`。更换模型或端点时必须重新核实模型限额与 provider 行为。
+- 恢复的 `config.ai_timeout=3600` 是单次模型客户端请求超时，不是 job 总时限；`config.retry_same_model_on_timeout=false` 禁用同模型 timeout 重试，`config.retry_same_model_on_length=true` 允许有界的同模型 length 重试，`config.num_retries=4` 固定 provider 重试上限。固定镜像 `v0.50.0` 将 `config.num_retries` 标记为 host-only 并忽略仓库文件中的该键，仍从固定镜像默认值得到 4；回归测试同时锁定本地声明值和 loader 读回的实际值。两个 `litellm` provider 键只对匹配的 base 启用强制流式，并让流式请求返回 usage；它们不改变模型、1M/1M/384k 预算、reasoning 或 fallback。
 - `litellm.force_streaming_api_base_substrings` 不写入 `.pr_agent.toml`：工作流仅在运行 PR-Agent 步骤用现有 `AI_REVIEW_BASE_URL` 或默认 OpenAI base 经 `toJSON` 生成单元素 JSON 数组，并通过 `LITELLM__FORCE_STREAMING_API_BASE_SUBSTRINGS` 传给固定镜像。Secret URL 与 API key 不写入仓库、日志或证据；不得把运行时 URL 固化为本地配置。
 - 其余未指定调优项使用固定 PR-Agent `v0.50.0` 镜像默认值，包括 `config.reasoning_effort=medium`、`config.fallback_models=["gpt-6-luna"]`、`pr_reviewer.persistent_comment=true`、`pr_reviewer.require_tests_review=true`、`pr_reviewer.require_security_review=true`、`config.enable_auto_approval=false`。工作流不设置 Job 级 `timeout-minutes`，也不恢复其他旧 `AI_REVIEW_*` 非敏感覆盖。
 - 工作流仅保留使当前 PR 事件继续执行 review 的结构性开关：`github_action_config.auto_review=true` 启用自动 review；`auto_describe=false`、`auto_improve=false` 明确关闭自动描述与修改建议，因为固定镜像在未设置时默认会执行三项工具；`handle_push_trigger=true` 与 `push_commands=["/review"]` 让 `synchronize` 事件执行 review，因为镜像默认会跳过 push trigger，而默认 push command 还包含 `/describe`。打开、重新打开和转为就绪沿用镜像默认 `pr_actions`，工作流触发器只放行当前四种 PR 事件。
@@ -117,7 +117,7 @@ npm run test:browser
     -c 'from pr_agent.config_loader import get_settings; from pr_agent.git_providers.utils import _apply_repo_settings_file; _apply_repo_settings_file("/workspace/.pr_agent.toml"); s=get_settings(); print(s.config.model, s.config.custom_model_max_tokens, s.config.max_model_tokens, s.config.max_output_tokens, s.config.ai_timeout, s.config.retry_same_model_on_timeout, s.config.retry_same_model_on_length, s.config.num_retries, s.config.reasoning_effort, s.litellm.custom_llm_provider, s.litellm.force_streaming_custom_llm_provider, s.litellm.force_streaming_api_base_substrings)'
   ```
 
-  预期输出为 `openai/gpt-6-astra 1000000 1000000 128000 3600 False True 4 medium openai openai ['dummy-base-sentinel']`；命令只加载配置，不调用 provider。
+  预期输出为 `openai/gpt-6-astra 1000000 1000000 384000 3600 False True 4 medium openai openai ['dummy-base-sentinel']`；命令只加载配置，不调用 provider。
 - 回滚通过普通 PR 修改 `.pr_agent.toml` 或 `.github/workflows/ai-pr-review.yml` 并合入 `main`：恢复期望的本地配置值即可回滚模型、预算或超时/重试策略；回滚强制流式时同时移除两个 provider 键和动态 substring 环境映射。配置读取始终以默认分支为准，不要通过 force/rebase 或 PR head 配置实现回滚。
 - 启用前须确认模型调用费用，以及将 PR diff 发送至所配置模型服务的数据合规要求，尤其是私有仓库和 fork PR。
 - 工作流使用 `pull_request_target`，但不检出或执行 PR 代码；PR-Agent 通过 GitHub API 读取差异。仓库 Actions policy 仅对 `.github/workflows/ai-pr-review.yml` 放行 `pull_request_target` 与 `issue_comment`。不要为支持 fork 自动审查而引入 checkout、构建或测试步骤。
