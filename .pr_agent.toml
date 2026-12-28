@@ -2,7 +2,7 @@
 model = "openai/gpt-6-astra"
 custom_model_max_tokens = 1000000
 max_model_tokens = 1000000
-max_output_tokens = 128000
+max_output_tokens = 384000
 ai_timeout = 3600
 retry_same_model_on_timeout = false
 retry_same_model_on_length = true
