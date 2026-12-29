@@ -104,11 +104,10 @@ class ReconciliationLease:
         require_instance(self.task_id, UUID, "task_id")
         ensure_nonempty(self.owner, "owner")
         ensure_positive(self.epoch, "epoch")
-        for value, name in (
-            (self.acquired_at, "acquired_at"),
-            (self.lease_expires_at, "lease_expires_at"),
-            (self.heartbeat_at, "heartbeat_at"),
-            (self.deadline_at, "deadline_at"),
+        for value, name in zip(
+            (self.acquired_at, self.lease_expires_at, self.heartbeat_at, self.deadline_at),
+            ("acquired_at", "lease_expires_at", "heartbeat_at", "deadline_at"),
+            strict=True,
         ):
             ensure_aware(value, name)
         ensure_optional_aware(self.finished_at, "finished_at")

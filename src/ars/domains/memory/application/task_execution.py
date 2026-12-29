@@ -104,13 +104,12 @@ class TaskRunner:
         """事务 1 认领租约，认领失败返回 None；外部 provider 调用不持有行锁，最后按租约写回。"""
 
         lease_seconds = validate_lease_seconds(lease_seconds)
-        now = self._clock.now()
         async with self._uow(scope) as tx:
             claimed = await tx.tasks.claim(
-                scope, task_id, owner=owner, now=now, lease_seconds=lease_seconds
+                scope, task_id, owner=owner, now=self._clock.now, lease_seconds=lease_seconds
             )
             if claimed is not None and claimed.status is TaskStatus.FAILED:
-                await tx.events.append(task_event(scope, claimed, now))
+                await tx.events.append(task_event(scope, claimed, claimed.updated_at))
                 return None
         if claimed is None:
             return None

@@ -66,7 +66,7 @@ class PostgresTaskRepository:
         task_id: UUID,
         *,
         owner: str,
-        now: datetime,
+        now: datetime | Callable[[], datetime],
         lease_seconds: int = 60,
     ) -> MemoryTask | None:
         lease_seconds = validate_lease_seconds(lease_seconds)
@@ -74,18 +74,19 @@ class PostgresTaskRepository:
         locked = await self._session.execute(text(LOCK_TASK_SPACE), values | {"task_id": task_id})
         if row_count(locked) != 1:
             return None
+        current = now if isinstance(now, datetime) else now()
         claimed = await self._one(
             CLAIM_TASK,
             values
             | {
                 "task_id": task_id,
                 "owner": owner,
-                "now": now,
+                "now": current,
                 "lease_seconds_json": json.dumps(lease_seconds),
             },
         )
         if claimed is None:
-            return await self._fail_expired(scope, task_id, now)
+            return await self._fail_expired(scope, task_id, current)
         return claimed
 
     async def renew(
@@ -94,26 +95,27 @@ class PostgresTaskRepository:
         task: MemoryTask,
         *,
         owner: str,
-        now: datetime,
+        now: datetime | Callable[[], datetime],
         lease_seconds: int = 60,
     ) -> MemoryTask:
         lease_seconds = validate_lease_seconds(lease_seconds)
         values = scope_parameters(scope)
         await self._lock_space(values, task.space_id)
+        current = now if isinstance(now, datetime) else now()
         renewed = await self._one(
             RENEW_TASK,
             values
             | {
                 "task_id": task.task_id,
                 "owner": owner,
-                "now": now,
+                "now": current,
                 "lease_epoch": task.lease_epoch,
                 "fencing_epoch": task.fencing_epoch,
                 "lease_seconds_json": json.dumps(lease_seconds),
             },
         )
         if renewed is None:
-            failed = await self._fail_expired(scope, task.task_id, now)
+            failed = await self._fail_expired(scope, task.task_id, current)
             if failed is not None:
                 return failed
             raise StaleLease("memory task lease no longer matches this worker")
@@ -155,15 +157,17 @@ class PostgresTaskRepository:
         lease_seconds: int = 60,
     ) -> ReconciliationLease | None:
         lease_seconds = validate_lease_seconds(lease_seconds)
-        scope_params = scope_parameters(scope)
-        task = await self._one(TASK_BY_ID, scope_params | {"task_id": task_id})
-        if task is None:
+        values = scope_parameters(scope)
+        locked = await self._session.execute(text(LOCK_TASK_SPACE), values | {"task_id": task_id})
+        if row_count(locked) != 1:
             return None
-        await self._lock_space(scope_params, task.space_id)
-        current = now() if callable(now) else now
-        params = scope_params | {"task_id": task_id, "owner": owner, "now": current}
-        params["lease_seconds_json"] = str(lease_seconds)
-        return await self._one_lease(CLAIM_RECONCILIATION_LEASE, params)
+        params = values | {
+            "task_id": task_id,
+            "owner": owner,
+            "now": now if isinstance(now, datetime) else now(),
+            "lease_seconds_json": str(lease_seconds),
+        }
+        return await self._lease(CLAIM_RECONCILIATION_LEASE, params)
 
     async def renew_reconciliation(
         self,
@@ -171,14 +175,19 @@ class PostgresTaskRepository:
         lease: ReconciliationLease,
         *,
         owner: str,
-        now: datetime,
+        now: datetime | Callable[[], datetime],
         lease_seconds: int = 60,
     ) -> ReconciliationLease:
         lease_seconds = validate_lease_seconds(lease_seconds)
-        params = scope_parameters(scope) | {"task_id": lease.task_id, "owner": owner}
+        params = scope_parameters(scope) | {
+            "task_id": lease.task_id,
+            "owner": owner,
+            "epoch": lease.epoch,
+            "lease_seconds_json": str(lease_seconds),
+        }
         await self._lock_space(params, lease.space_id)
-        params |= {"epoch": lease.epoch, "now": now, "lease_seconds_json": str(lease_seconds)}
-        renewed = await self._one_lease(RENEW_RECONCILIATION_LEASE, params)
+        params["now"] = now if isinstance(now, datetime) else now()
+        renewed = await self._lease(RENEW_RECONCILIATION_LEASE, params)
         if renewed is None:
             raise StaleLease("memory reconciliation lease no longer matches this worker")
         return renewed
@@ -238,10 +247,8 @@ class PostgresTaskRepository:
         row = (await self._session.execute(text(statement), params)).mappings().one_or_none()
         return None if row is None else task_from_row(row)
 
-    async def _one_lease(
-        self, statement: str, params: dict[str, object]
-    ) -> ReconciliationLease | None:
-        row = (await self._session.execute(text(statement), params)).mappings().one_or_none()
+    async def _lease(self, sql: str, params: dict[str, object]) -> ReconciliationLease | None:
+        row = (await self._session.execute(text(sql), params)).mappings().one_or_none()
         return None if row is None else _lease_from_row(row)
 
     async def _fail_expired(
@@ -253,19 +260,16 @@ class PostgresTaskRepository:
         )
 
 
+# fmt: off
 def _lease_from_row(row: Mapping[str, Any]) -> ReconciliationLease:
+    tv, dv = text_value, datetime_value
     return ReconciliationLease(
-        CallerScope(text_value(row, "tenant_id"), text_value(row, "caller_id")),
-        text_value(row, "space_id"),
-        uuid_value(row, "task_id"),
-        text_value(row, "lease_owner"),
-        int_value(row, "lease_epoch"),
-        datetime_value(row, "acquired_at"),
-        datetime_value(row, "lease_expires_at"),
-        datetime_value(row, "heartbeat_at"),
-        datetime_value(row, "deadline_at"),
-        optional_datetime(row, "finished_at"),
+        CallerScope(tv(row, "tenant_id"), tv(row, "caller_id")),
+        tv(row, "space_id"), uuid_value(row, "task_id"), tv(row, "lease_owner"),
+        int_value(row, "lease_epoch"), dv(row, "acquired_at"), dv(row, "lease_expires_at"),
+        dv(row, "heartbeat_at"), dv(row, "deadline_at"), optional_datetime(row, "finished_at"),
     )
+# fmt: on
 
 
 def _parameters(task: MemoryTask) -> dict[str, object]:

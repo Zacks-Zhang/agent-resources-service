@@ -131,7 +131,7 @@ class TaskRepository(Protocol):
         task_id: UUID,
         *,
         owner: str,
-        now: datetime,
+        now: datetime | Callable[[], datetime],
         lease_seconds: int = 60,
     ) -> MemoryTask | None: ...
 
@@ -141,7 +141,7 @@ class TaskRepository(Protocol):
         task: MemoryTask,
         *,
         owner: str,
-        now: datetime,
+        now: datetime | Callable[[], datetime],
         lease_seconds: int = 60,
     ) -> MemoryTask: ...
 
@@ -163,7 +163,7 @@ class TaskRepository(Protocol):
         lease: ReconciliationLease,
         *,
         owner: str,
-        now: datetime,
+        now: datetime | Callable[[], datetime],
         lease_seconds: int = 60,
     ) -> ReconciliationLease: ...
 
