@@ -314,8 +314,12 @@ class ConsolidationService:
                 return renewed
         raise StaleLease("memory task lease no longer matches this worker")
 
-    async def run_pending(self, scope: CallerScope, space_id: str, *, owner: str) -> int:
-        return await self._runner.run_pending(scope, space_id, owner=owner)
+    async def run_pending(
+        self, scope: CallerScope, space_id: str, *, owner: str, lease_seconds: int = 60
+    ) -> int:
+        return await self._runner.run_pending(
+            scope, space_id, owner=owner, lease_seconds=lease_seconds
+        )
 
     def _schedule(self, scope: CallerScope, task_id: UUID) -> None:
         if self._scheduler is not None:

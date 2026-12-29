@@ -24,7 +24,7 @@ from .models import (
     StoredResponse,
 )
 from .scope import CallerScope, MemoryScopeRef, NarrowedScope
-from .tasks import MemoryTask
+from .tasks import MemoryTask, ReconciliationLease
 
 TaskResult = MemoryTask | None
 
@@ -146,6 +146,36 @@ class TaskRepository(Protocol):
     ) -> MemoryTask: ...
 
     async def finish(self, scope: CallerScope, task: MemoryTask, *, owner: str) -> TaskResult: ...
+
+    async def claim_reconciliation(
+        self,
+        scope: CallerScope,
+        task_id: UUID,
+        *,
+        owner: str,
+        now: datetime,
+        lease_seconds: int = 60,
+    ) -> ReconciliationLease | None: ...
+
+    async def renew_reconciliation(
+        self,
+        scope: CallerScope,
+        lease: ReconciliationLease,
+        *,
+        owner: str,
+        now: datetime,
+        lease_seconds: int = 60,
+    ) -> ReconciliationLease: ...
+
+    async def finish_reconciliation(
+        self,
+        scope: CallerScope,
+        lease: ReconciliationLease,
+        *,
+        owner: str,
+        now: datetime,
+        external_cleanup: ExternalCleanup,
+    ) -> MemoryTask: ...
 
     async def set_external_cleanup(
         self,

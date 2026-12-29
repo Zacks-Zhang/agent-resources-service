@@ -83,6 +83,47 @@ class MemoryTask:
 
 
 @dataclass(frozen=True, slots=True)
+class ReconciliationLease:
+    caller: CallerScope
+    space_id: str
+    task_id: UUID
+    owner: str
+    epoch: int
+    acquired_at: datetime
+    lease_expires_at: datetime
+    heartbeat_at: datetime
+    deadline_at: datetime
+    finished_at: datetime | None
+
+    def __post_init__(self) -> None:
+        require_instance(self.caller, CallerScope, "caller")
+        ensure_identifier(self.space_id, "space_id")
+        require_instance(self.task_id, UUID, "task_id")
+        ensure_nonempty(self.owner, "owner")
+        ensure_positive(self.epoch, "epoch")
+        for value, name in (
+            (self.acquired_at, "acquired_at"),
+            (self.lease_expires_at, "lease_expires_at"),
+            (self.heartbeat_at, "heartbeat_at"),
+            (self.deadline_at, "deadline_at"),
+        ):
+            ensure_aware(value, name)
+        ensure_optional_aware(self.finished_at, "finished_at")
+        if self.lease_expires_at <= self.acquired_at:
+            raise ValueError("lease_expires_at must be later than acquired_at")
+        if self.lease_expires_at > self.deadline_at:
+            raise ValueError("lease_expires_at must not exceed task deadline")
+        if self.heartbeat_at < self.acquired_at or self.heartbeat_at > self.lease_expires_at:
+            raise ValueError("heartbeat_at must be within the reconciliation lease window")
+        if self.lease_expires_at - self.acquired_at > timedelta(seconds=MAX_LEASE_SECONDS):
+            raise ValueError("reconciliation lease duration must not exceed 3600 seconds")
+        if self.finished_at is not None and not (
+            self.heartbeat_at <= self.finished_at < self.lease_expires_at
+        ):
+            raise ValueError("finished_at must be within the live reconciliation lease window")
+
+
+@dataclass(frozen=True, slots=True)
 class ExportArtifact:
     caller: CallerScope
     space_id: str

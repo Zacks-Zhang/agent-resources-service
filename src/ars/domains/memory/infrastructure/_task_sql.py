@@ -42,3 +42,75 @@ FROM locked_space WHERE {SCOPE} AND task_id = :task_id AND locked_space.locked =
   AND status IN ('queued', 'running') AND deadline_at <= :now
 RETURNING {columns(TASK_FIELDS)}
 """
+
+RECONCILIATION_LEASE_FIELDS = (
+    "tenant_id",
+    "caller_id",
+    "space_id",
+    "task_id",
+    "lease_owner",
+    "lease_epoch",
+    "acquired_at",
+    "lease_expires_at",
+    "heartbeat_at",
+    "deadline_at",
+    "finished_at",
+)
+
+CLAIM_RECONCILIATION_LEASE = f"""
+INSERT INTO memory.memory_task_reconciliation_leases AS lease
+    ({columns(RECONCILIATION_LEASE_FIELDS)})
+SELECT task.tenant_id, task.caller_id, task.space_id, task.task_id, :owner, 1, :now,
+    memory.lease_deadline(:now, CAST(:lease_seconds_json AS jsonb), task.deadline_at),
+    :now, task.deadline_at, NULL
+FROM memory.memory_tasks AS task
+WHERE task.tenant_id = :tenant_id AND task.caller_id = :caller_id AND task.task_id = :task_id
+  AND task.kind = 'forget' AND task.external_cleanup IN ('pending_reconciliation', 'unconfirmed')
+  AND task.deadline_at > :now
+ON CONFLICT (tenant_id, caller_id, task_id) DO UPDATE SET
+    lease_owner = EXCLUDED.lease_owner, lease_epoch = lease.lease_epoch + 1,
+    acquired_at = EXCLUDED.acquired_at, lease_expires_at = EXCLUDED.lease_expires_at,
+    heartbeat_at = EXCLUDED.heartbeat_at, deadline_at = EXCLUDED.deadline_at, finished_at = NULL
+WHERE lease.finished_at IS NOT NULL OR lease.lease_expires_at <= :now
+RETURNING {columns(RECONCILIATION_LEASE_FIELDS)}
+"""
+
+RENEW_RECONCILIATION_LEASE = f"""
+UPDATE memory.memory_task_reconciliation_leases AS lease SET lease_expires_at = LEAST(
+        GREATEST(lease.lease_expires_at,
+            memory.lease_deadline(:now, CAST(:lease_seconds_json AS jsonb), lease.deadline_at)),
+        lease.acquired_at + interval '3600 seconds'), heartbeat_at = :now
+FROM memory.memory_tasks AS task
+WHERE lease.tenant_id = :tenant_id AND lease.caller_id = :caller_id AND lease.task_id = :task_id
+  AND lease.lease_owner = :owner AND lease.lease_epoch = :epoch AND lease.finished_at IS NULL
+  AND lease.lease_expires_at > :now AND task.tenant_id = lease.tenant_id
+  AND task.caller_id = lease.caller_id AND task.task_id = lease.task_id AND task.kind = 'forget'
+  AND task.external_cleanup IN ('pending_reconciliation', 'unconfirmed') AND task.deadline_at > :now
+RETURNING {columns(RECONCILIATION_LEASE_FIELDS, prefix="lease.")}
+"""
+
+FINISH_RECONCILIATION_LEASE = f"""
+UPDATE memory.memory_task_reconciliation_leases AS lease SET finished_at = :now, heartbeat_at = :now
+WHERE lease.tenant_id = :tenant_id AND lease.caller_id = :caller_id AND lease.task_id = :task_id
+  AND lease.lease_owner = :owner AND lease.lease_epoch = :epoch AND lease.finished_at IS NULL
+  AND lease.lease_expires_at > :now
+  AND EXISTS (
+      SELECT 1 FROM memory.memory_tasks AS task
+      WHERE task.tenant_id = lease.tenant_id AND task.caller_id = lease.caller_id
+        AND task.task_id = lease.task_id AND task.kind = 'forget'
+        AND task.external_cleanup IN ('pending_reconciliation', 'unconfirmed')
+        AND task.deadline_at > :now
+  )
+RETURNING {columns(RECONCILIATION_LEASE_FIELDS, prefix="lease.")}
+"""
+
+UPDATE_RECONCILED_TASK = f"""
+UPDATE memory.memory_tasks AS task SET external_cleanup = :external_cleanup, updated_at = :now
+FROM memory.memory_task_reconciliation_leases AS lease
+WHERE task.tenant_id = :tenant_id AND task.caller_id = :caller_id AND task.task_id = :task_id
+  AND task.kind = 'forget' AND task.external_cleanup IN ('pending_reconciliation', 'unconfirmed')
+  AND task.deadline_at > :now AND lease.tenant_id = task.tenant_id
+  AND lease.caller_id = task.caller_id AND lease.task_id = task.task_id
+  AND lease.lease_owner = :owner AND lease.lease_epoch = :epoch AND lease.finished_at = :now
+RETURNING {columns(TASK_FIELDS, prefix="task.")}
+"""

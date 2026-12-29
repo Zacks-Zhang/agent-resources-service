@@ -200,19 +200,34 @@ class TaskRunner:
             raise StaleLease("memory task lease no longer matches this worker")
         return finished
 
-    async def run_pending(self, scope: CallerScope, space_id: str, *, owner: str) -> int:
-        """对 pending/unconfirmed 的 forget 任务重新执行外部清理；返回处理数量。"""
+    async def run_pending(
+        self, scope: CallerScope, space_id: str, *, owner: str, lease_seconds: int = 60
+    ) -> int:
+        """claim 独立 reconciliation lease 后调用 provider；外部调用期间不持事务锁。"""
 
+        lease_seconds = validate_lease_seconds(lease_seconds)
         async with self._uow(scope) as tx:
             tasks = await tx.tasks.list_reconcilable(scope, space_id)
+        processed = 0
         for task in tasks:
+            now = self._clock.now()
+            async with self._uow(scope) as tx:
+                lease = await tx.tasks.claim_reconciliation(
+                    scope,
+                    task.task_id,
+                    owner=owner,
+                    now=now,
+                    lease_seconds=lease_seconds,
+                )
+            if lease is None:
+                continue
+            processed += 1
             outcome = await self._external.forget(scope, space_id=task.space_id, item_ids=())
             now = self._clock.now()
-            reconciled = replace(task, external_cleanup=outcome, updated_at=now)
             async with self._uow(scope) as tx:
-                await _lock_task_space(tx, scope, task.space_id)
-                await tx.tasks.set_external_cleanup(
-                    scope, task.task_id, external_cleanup=outcome, now=now
+                await _lock_task_space(tx, scope, lease.space_id)
+                reconciled = await tx.tasks.finish_reconciliation(
+                    scope, lease, owner=owner, now=now, external_cleanup=outcome
                 )
                 await tx.events.append(task_event(scope, reconciled, now, {"reconciled_by": owner}))
-        return len(tasks)
+        return processed

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
@@ -12,10 +14,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ars.domains.memory.domain.enums import ExternalCleanup
 from ars.domains.memory.domain.errors import StaleLease, TaskNotFound
 from ars.domains.memory.domain.scope import CallerScope
-from ars.domains.memory.domain.tasks import MemoryTask, validate_lease_seconds
+from ars.domains.memory.domain.tasks import MemoryTask, ReconciliationLease, validate_lease_seconds
 
 from ._rows import task_from_row
-from ._session import row_count, scope_parameters
+from ._session import (
+    datetime_value,
+    int_value,
+    optional_datetime,
+    row_count,
+    scope_parameters,
+    text_value,
+    uuid_value,
+)
 from ._sql import (
     FINISH_TASK,
     INSERT_TASK,
@@ -24,7 +34,15 @@ from ._sql import (
     SET_EXTERNAL_CLEANUP,
     TASK_BY_ID,
 )
-from ._task_sql import CLAIM_TASK, FAIL_EXPIRED_TASK, RENEW_TASK
+from ._task_sql import (
+    CLAIM_RECONCILIATION_LEASE,
+    CLAIM_TASK,
+    FAIL_EXPIRED_TASK,
+    FINISH_RECONCILIATION_LEASE,
+    RENEW_RECONCILIATION_LEASE,
+    RENEW_TASK,
+    UPDATE_RECONCILED_TASK,
+)
 
 
 class PostgresTaskRepository:
@@ -119,6 +137,76 @@ class PostgresTaskRepository:
                 return failed
             raise StaleLease("memory task lease no longer matches this worker")
 
+    async def claim_reconciliation(
+        self,
+        scope: CallerScope,
+        task_id: UUID,
+        *,
+        owner: str,
+        now: datetime,
+        lease_seconds: int = 60,
+    ) -> ReconciliationLease | None:
+        lease_seconds = validate_lease_seconds(lease_seconds)
+        return await self._one_lease(
+            CLAIM_RECONCILIATION_LEASE,
+            scope_parameters(scope)
+            | {
+                "task_id": task_id,
+                "owner": owner,
+                "now": now,
+                "lease_seconds_json": json.dumps(lease_seconds),
+            },
+        )
+
+    async def renew_reconciliation(
+        self,
+        scope: CallerScope,
+        lease: ReconciliationLease,
+        *,
+        owner: str,
+        now: datetime,
+        lease_seconds: int = 60,
+    ) -> ReconciliationLease:
+        lease_seconds = validate_lease_seconds(lease_seconds)
+        renewed = await self._one_lease(
+            RENEW_RECONCILIATION_LEASE,
+            scope_parameters(scope)
+            | {
+                "task_id": lease.task_id,
+                "owner": owner,
+                "epoch": lease.epoch,
+                "now": now,
+                "lease_seconds_json": json.dumps(lease_seconds),
+            },
+        )
+        if renewed is None:
+            raise StaleLease("memory reconciliation lease no longer matches this worker")
+        return renewed
+
+    async def finish_reconciliation(
+        self,
+        scope: CallerScope,
+        lease: ReconciliationLease,
+        *,
+        owner: str,
+        now: datetime,
+        external_cleanup: ExternalCleanup,
+    ) -> MemoryTask:
+        params = scope_parameters(scope) | {
+            "task_id": lease.task_id,
+            "owner": owner,
+            "epoch": lease.epoch,
+            "now": now,
+            "external_cleanup": external_cleanup.value,
+        }
+        result = await self._session.execute(text(FINISH_RECONCILIATION_LEASE), params)
+        if row_count(result) != 1:
+            raise StaleLease("memory reconciliation lease no longer matches this worker")
+        task = await self._one(UPDATE_RECONCILED_TASK, params)
+        if task is None:
+            raise StaleLease("memory reconciliation task is no longer eligible")
+        return task
+
     async def set_external_cleanup(
         self,
         scope: CallerScope,
@@ -151,6 +239,12 @@ class PostgresTaskRepository:
         row = (await self._session.execute(text(statement), params)).mappings().one_or_none()
         return None if row is None else task_from_row(row)
 
+    async def _one_lease(
+        self, statement: str, params: dict[str, object]
+    ) -> ReconciliationLease | None:
+        row = (await self._session.execute(text(statement), params)).mappings().one_or_none()
+        return None if row is None else _lease_from_row(row)
+
     async def _fail_expired(
         self, scope: CallerScope, task_id: UUID, now: datetime
     ) -> MemoryTask | None:
@@ -158,6 +252,21 @@ class PostgresTaskRepository:
             FAIL_EXPIRED_TASK,
             scope_parameters(scope) | {"task_id": task_id, "now": now},
         )
+
+
+def _lease_from_row(row: Mapping[str, Any]) -> ReconciliationLease:
+    return ReconciliationLease(
+        caller=CallerScope(text_value(row, "tenant_id"), text_value(row, "caller_id")),
+        space_id=text_value(row, "space_id"),
+        task_id=uuid_value(row, "task_id"),
+        owner=text_value(row, "lease_owner"),
+        epoch=int_value(row, "lease_epoch"),
+        acquired_at=datetime_value(row, "acquired_at"),
+        lease_expires_at=datetime_value(row, "lease_expires_at"),
+        heartbeat_at=datetime_value(row, "heartbeat_at"),
+        deadline_at=datetime_value(row, "deadline_at"),
+        finished_at=optional_datetime(row, "finished_at"),
+    )
 
 
 def _parameters(task: MemoryTask) -> dict[str, object]:
