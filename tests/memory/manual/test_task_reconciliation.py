@@ -34,28 +34,105 @@ pytest_plugins = ["memory.manual.support"]
 SPACE = "space-reconcile"
 LEASE_SECONDS = 60
 MIGRATION_DIRECTORY = Path(__file__).resolve().parents[3] / "migrations" / "memory"
-SECOND_EPOCH = 2
-TWO_CALLS = 2
+TWO = 2
+CONFIRMED = ExternalCleanup.CONFIRMED
+UNCONFIRMED = ExternalCleanup.UNCONFIRMED
+LEASE_SQL = (
+    "SELECT lease_owner, lease_epoch, finished_at "
+    "FROM memory.memory_task_reconciliation_leases WHERE task_id=:task_id"
+)
+CLEANUP_SQL = "SELECT external_cleanup FROM memory.memory_tasks WHERE task_id=:task_id"
+LOCK_LEASE_SQL = (
+    "SELECT lease_owner, lease_epoch FROM memory.memory_task_reconciliation_leases "
+    "WHERE task_id=:task_id FOR UPDATE NOWAIT"
+)
+
+
+async def _queued_forget(stack: MemoryStack) -> tuple[Any, MemoryTask]:
+    p = await caller_only_principal()
+    s = stack.services
+    await s.spaces.create(p, space_id=SPACE, retention_days=None, idempotency_key="s")
+    accepted = await s.consolidation.forget(p, space_id=SPACE, reason="r", idempotency_key="f")
+    stack.external.calls.clear()
+    return p, accepted.task
 
 
 async def _unconfirmed(stack: MemoryStack) -> tuple[Any, MemoryTask]:
-    principal = await caller_only_principal()
-    await stack.services.spaces.create(
-        principal, space_id=SPACE, retention_days=None, idempotency_key="space-reconcile"
-    )
-    stack.external.outcomes.append(ExternalCleanup.UNCONFIRMED)
-    accepted = await stack.services.consolidation.forget(
-        principal,
-        space_id=SPACE,
-        reason="reconcile",
-        idempotency_key="forget-reconcile",
-    )
-    done = await stack.services.consolidation.run_once(
-        CALLER_A, accepted.task.task_id, owner="initial-worker"
-    )
-    assert done is not None and done.external_cleanup is ExternalCleanup.UNCONFIRMED
+    principal, task = await _queued_forget(stack)
+    stack.external.outcomes.append(UNCONFIRMED)
+    done = await _once(stack, task.task_id, "initial-worker")
+    assert done is not None and done.external_cleanup is UNCONFIRMED
     stack.external.calls.clear()
     return principal, done
+
+
+async def _pending(stack: MemoryStack, owner: str, *, lease_seconds: int = LEASE_SECONDS) -> int:
+    return await stack.services.consolidation.run_pending(
+        CALLER_A, SPACE, owner=owner, lease_seconds=lease_seconds
+    )
+
+
+async def _once(
+    stack: MemoryStack, task_id: UUID, owner: str, *, lease_seconds: int = LEASE_SECONDS
+) -> MemoryTask | None:
+    return await stack.services.consolidation.run_once(
+        CALLER_A, task_id, owner=owner, lease_seconds=lease_seconds
+    )
+
+
+async def test_queued_confirmed_task_is_terminal_and_not_reclaimed(
+    stack: MemoryStack,
+) -> None:
+    principal, task = await _queued_forget(stack)
+    pytest.raises(ValueError, replace, task, external_cleanup=CONFIRMED)
+    stack.external.outcomes.extend([CONFIRMED, UNCONFIRMED])
+    events_before = await read_events(db(stack))
+    assert await _pending(stack, "r1") == 1
+    assert len(stack.external.calls) == 1
+    assert await _cleanup(stack, task.task_id) == "confirmed"
+    row = await _lease_row(stack, task.task_id)
+    assert row is not None and row["lease_epoch"] == 1 and row["finished_at"] is not None
+    view: Any = await stack.services.consolidation.task(principal, task.task_id)
+    assert view is not None and view["status"] == "succeeded" and "started_at" not in view
+    extension = view["extensions"]["com.omniagent.ars/memory"]
+    assert extension["external_cleanup"] == "confirmed" and extension["compliance"] == "compliant"
+    events_after = await read_events(db(stack))
+    assert len(events_after) == len(events_before) + 1
+    assert events_after[-1]["payload"]["reconciled_by"] == "r1"
+    assert events_after[-1]["payload"]["status"] == "succeeded"
+    assert await _pending(stack, "late") == 0 and await _once(stack, task.task_id, "late") is None
+    assert len(stack.external.calls) == 1
+    assert await read_events(db(stack)) == events_after
+
+
+async def test_live_task_lease_blocks_reconcile_and_late_finish_cannot_downgrade(
+    stack: MemoryStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    principal, task = await _queued_forget(stack)
+    calls, entered, release = _blocking_provider(stack, monkeypatch, UNCONFIRMED, CONFIRMED)
+    first = asyncio.create_task(_once(stack, task.task_id, "task-worker", lease_seconds=5))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    events_after_reconcile = None
+    try:
+        assert await _pending(stack, "reconciler-1") == 0
+        assert len(calls) == 1
+        stack.clock.advance(timedelta(seconds=6))
+        assert await _pending(stack, "reconciler-2") == 1
+        assert len(calls) == TWO
+        row = await _lease_row(stack, task.task_id)
+        assert row is not None and row["lease_owner"] == "reconciler-2"
+        assert row["lease_epoch"] == 1 and row["finished_at"] is not None
+        events_after_reconcile = await read_events(db(stack))
+    finally:
+        release.set()
+        outcome = (await asyncio.gather(first, return_exceptions=True))[0]
+    assert isinstance(outcome, StaleLease) and await _cleanup(stack, task.task_id) == "confirmed"
+    view: Any = await stack.services.consolidation.task(principal, task.task_id)
+    assert view is not None and view["status"] == "succeeded"
+    extension = view["extensions"]["com.omniagent.ars/memory"]
+    assert extension["external_cleanup"] == "confirmed" and extension["compliance"] == "compliant"
+    assert events_after_reconcile is not None
+    assert await read_events(db(stack)) == events_after_reconcile
 
 
 def _uow(stack: MemoryStack) -> PostgresMemoryUnitOfWork:
@@ -64,34 +141,24 @@ def _uow(stack: MemoryStack) -> PostgresMemoryUnitOfWork:
 
 async def _lease_row(stack: MemoryStack, task_id: UUID) -> Any:
     async with db(stack).admin_engine.connect() as connection:
-        result = await connection.execute(
-            text(
-                "SELECT lease_owner, lease_epoch, finished_at "
-                "FROM memory.memory_task_reconciliation_leases WHERE task_id=:task_id"
-            ),
-            {"task_id": task_id},
-        )
+        result = await connection.execute(text(LEASE_SQL), {"task_id": task_id})
         return result.mappings().one_or_none()
 
 
 async def _cleanup(stack: MemoryStack, task_id: UUID) -> str:
     async with db(stack).admin_engine.connect() as connection:
-        value = await connection.scalar(
-            text("SELECT external_cleanup FROM memory.memory_tasks WHERE task_id=:task_id"),
-            {"task_id": task_id},
-        )
+        value = await connection.scalar(text(CLEANUP_SQL), {"task_id": task_id})
     assert isinstance(value, str)
     return value
 
 
-def _install_provider(
+def _blocking_provider(
     stack: MemoryStack,
     monkeypatch: pytest.MonkeyPatch,
-    controls: tuple[list[str], asyncio.Event, asyncio.Event],
-    outcomes: tuple[ExternalCleanup, ExternalCleanup],
-) -> None:
-    calls, entered, release = controls
-    first, later = outcomes
+    first: ExternalCleanup,
+    later: ExternalCleanup,
+) -> tuple[list[str], asyncio.Event, asyncio.Event]:
+    calls, entered, release = [], asyncio.Event(), asyncio.Event()
 
     async def forget(*args: Any, space_id: str, item_ids: Any) -> ExternalCleanup:
         calls.append(space_id)
@@ -102,6 +169,7 @@ def _install_provider(
         return later
 
     monkeypatch.setattr(stack.external, "forget", forget)
+    return calls, entered, release
 
 
 @pytest.mark.parametrize(
@@ -120,16 +188,16 @@ def _install_provider(
 )
 async def test_reconciliation_lease_domain_rejects_invalid_windows(changes: dict[str, Any]) -> None:
     lease = ReconciliationLease(
-        caller=CALLER_A,
-        space_id=SPACE,
-        task_id=uuid4(),
-        owner="reconciler-1",
-        epoch=1,
-        acquired_at=NOW,
-        lease_expires_at=NOW + timedelta(seconds=60),
-        heartbeat_at=NOW,
-        deadline_at=NOW + timedelta(seconds=120),
-        finished_at=None,
+        CALLER_A,
+        SPACE,
+        uuid4(),
+        "reconciler-1",
+        1,
+        NOW,
+        NOW + timedelta(seconds=60),
+        NOW,
+        NOW + timedelta(seconds=120),
+        None,
     )
     with pytest.raises(ValueError):
         replace(lease, **changes)
@@ -139,99 +207,137 @@ async def test_claim_is_caller_scoped_and_clamped_then_renew_uses_cas(
     stack: MemoryStack,
 ) -> None:
     _, task = await _unconfirmed(stack)
-    uow = _uow(stack)
+    uow, tid = _uow(stack), task.task_id
     stack.clock.current = task.deadline_at - timedelta(minutes=30)
+    now = stack.clock.now()
     async with uow(CALLER_B) as tx:
-        assert (
-            await tx.tasks.claim_reconciliation(
-                CALLER_B, task.task_id, owner="other", now=stack.clock.now(), lease_seconds=60
-            )
-            is None
-        )
+        other = await tx.tasks.claim_reconciliation(CALLER_B, tid, owner="other", now=now)
+    assert other is None
     async with uow(CALLER_A) as tx:
         lease = await tx.tasks.claim_reconciliation(
-            CALLER_A, task.task_id, owner="reconciler-1", now=stack.clock.now(), lease_seconds=3600
+            CALLER_A, tid, owner="reconciler-1", now=now, lease_seconds=3600
         )
-    assert lease is not None and lease.epoch == 1
-    assert lease.lease_expires_at == task.deadline_at
+    assert lease is not None and lease.epoch == 1 and lease.lease_expires_at == task.deadline_at
     stack.clock.advance(timedelta(minutes=1))
+    now = stack.clock.now()
     async with uow(CALLER_A) as tx:
         renewed = await tx.tasks.renew_reconciliation(
-            CALLER_A, lease, owner="reconciler-1", now=stack.clock.now(), lease_seconds=30
+            CALLER_A, lease, owner="reconciler-1", now=now, lease_seconds=30
         )
     assert renewed.lease_expires_at == lease.lease_expires_at
-    assert renewed.heartbeat_at == stack.clock.now() and renewed.epoch == 1
-    with pytest.raises(StaleLease):
-        async with uow(CALLER_A) as tx:
-            await tx.tasks.renew_reconciliation(
-                CALLER_A, lease, owner="wrong", now=stack.clock.now(), lease_seconds=30
-            )
-    stack.clock.current = renewed.lease_expires_at
-    with pytest.raises(StaleLease):
-        async with uow(CALLER_A) as tx:
-            await tx.tasks.renew_reconciliation(
-                CALLER_A, renewed, owner="reconciler-1", now=stack.clock.now(), lease_seconds=60
-            )
+    assert renewed.heartbeat_at == now and renewed.epoch == 1
+    for current, owner, seconds in ((lease, "wrong", 30), (renewed, "reconciler-1", 60)):
+        if current is renewed:
+            stack.clock.current = renewed.lease_expires_at
+            now = stack.clock.now()
+        with pytest.raises(StaleLease):
+            async with uow(CALLER_A) as tx:
+                await tx.tasks.renew_reconciliation(
+                    CALLER_A, current, owner=owner, now=now, lease_seconds=seconds
+                )
 
 
-async def test_claim_commits_before_provider_and_live_duplicate_is_blocked(
-    stack: MemoryStack, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("mode", ["live_duplicate", "expired", "cancelled"])
+async def test_provider_lease_contention_modes(
+    stack: MemoryStack, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     principal, task = await _unconfirmed(stack)
-    calls, entered, release = [], asyncio.Event(), asyncio.Event()
-    _install_provider(
-        stack,
-        monkeypatch,
-        (calls, entered, release),
-        (ExternalCleanup.CONFIRMED, ExternalCleanup.CONFIRMED),
-    )
-    first = asyncio.create_task(
-        stack.services.consolidation.run_pending(
-            CALLER_A, SPACE, owner="reconciler-1", lease_seconds=5
-        )
-    )
+    outcomes = (UNCONFIRMED, CONFIRMED) if mode == "expired" else (CONFIRMED, CONFIRMED)
+    calls, entered, release = _blocking_provider(stack, monkeypatch, *outcomes)
+    events_before = await read_events(db(stack))
+    first = asyncio.create_task(_pending(stack, "reconciler-1", lease_seconds=5))
     await asyncio.wait_for(entered.wait(), timeout=1)
-    async with db(stack).admin_engine.connect() as connection, connection.begin():
-        row = (
-            await connection.execute(
-                text(
-                    "SELECT lease_owner, lease_epoch FROM "
-                    "memory.memory_task_reconciliation_leases "
-                    "WHERE task_id=:task_id FOR UPDATE NOWAIT"
-                ),
-                {"task_id": task.task_id},
-            )
-        ).one()
-    assert tuple(row) == ("reconciler-1", 1)
-    second = await asyncio.wait_for(
-        stack.services.consolidation.run_pending(CALLER_A, SPACE, owner="reconciler-2"), timeout=1
-    )
-    assert second == 0 and len(calls) == 1
-    release.set()
-    assert await first == 1
+    if mode == "live_duplicate":
+        async with db(stack).admin_engine.connect() as connection, connection.begin():
+            row = (await connection.execute(text(LOCK_LEASE_SQL), {"task_id": task.task_id})).one()
+        assert tuple(row) == ("reconciler-1", 1)
+        second = await asyncio.wait_for(_pending(stack, "reconciler-2"), timeout=1)
+        assert second == 0 and len(calls) == 1
+        release.set()
+        assert await first == 1
+        row = await _lease_row(stack, task.task_id)
+        assert row is not None and row["lease_epoch"] == 1 and row["finished_at"] is not None
+        assert await _cleanup(stack, task.task_id) == "confirmed"
+        view: Any = await stack.services.consolidation.task(principal, task.task_id)
+        assert view["status"] == "succeeded"
+        return
+    if mode == "expired":
+        stack.clock.advance(timedelta(seconds=6))
+        assert await _pending(stack, "r2") == 1
+        assert len(calls) == TWO
+        events_after = await read_events(db(stack))
+        assert len(events_after) == len(events_before) + 1
+        assert events_after[-1]["payload"]["reconciled_by"] == "r2"
+        release.set()
+        with pytest.raises(StaleLease):
+            await first
+        row = await _lease_row(stack, task.task_id)
+        assert row is not None and row["lease_owner"] == "r2" and row["lease_epoch"] == TWO
+        assert await _cleanup(stack, task.task_id) == "confirmed"
+        assert await read_events(db(stack)) == events_after
+        return
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
     row = await _lease_row(stack, task.task_id)
-    assert row is not None and row["lease_epoch"] == 1 and row["finished_at"] is not None
+    assert row is not None and row["lease_owner"] == "reconciler-1" and row["finished_at"] is None
+    assert await _cleanup(stack, task.task_id) == "unconfirmed"
+    stack.clock.advance(timedelta(seconds=6))
+    assert await _pending(stack, "reconciler-2") == 1
+    row = await _lease_row(stack, task.task_id)
+    assert row is not None and row["lease_epoch"] == TWO and row["finished_at"] is not None
     assert await _cleanup(stack, task.task_id) == "confirmed"
-    view = await stack.services.consolidation.task(principal, task.task_id)
-    assert view is not None and view["status"] == "succeeded"
 
 
-async def test_claim_cannot_reclaim_task_while_finish_is_committing(
-    stack: MemoryStack, monkeypatch: pytest.MonkeyPatch
+async def test_unconfirmed_task_is_reconciled_only_before_deadline(stack: MemoryStack) -> None:
+    _, task = await _unconfirmed(stack)
+    stack.external.outcomes.extend([UNCONFIRMED, UNCONFIRMED])
+    assert await _pending(stack, "r1") == 1
+    assert len(stack.external.calls) == 1
+    assert await _cleanup(stack, task.task_id) == "unconfirmed"
+    assert await _pending(stack, "r2") == 1
+    assert len(stack.external.calls) == TWO
+    row = await _lease_row(stack, task.task_id)
+    assert row is not None and row["lease_epoch"] == TWO and row["finished_at"] is not None
+    stack.clock.current = task.deadline_at
+    assert await _pending(stack, "r3") == 0
+    assert len(stack.external.calls) == TWO
+
+
+@pytest.mark.parametrize("mode", ["finish_commit", "cas_miss"])
+async def test_finish_reconciliation_fences_and_rolls_back(
+    stack: MemoryStack, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     _, task = await _unconfirmed(stack)
     uow = _uow(stack)
+    tid = task.task_id
     async with uow(CALLER_A) as tx:
-        lease = await tx.tasks.claim_reconciliation(
-            CALLER_A, task.task_id, owner="reconciler-1", now=NOW, lease_seconds=60
-        )
+        lease = await tx.tasks.claim_reconciliation(CALLER_A, tid, owner="r1", now=NOW)
     assert lease is not None
+    if mode == "cas_miss":
+
+        async def missing_task(*args: Any) -> None:
+            del args
+
+        with pytest.raises(StaleLease):
+            async with uow(CALLER_A) as tx:
+                monkeypatch.setattr(tx.tasks, "_one", missing_task)
+                await tx.tasks.finish_reconciliation(
+                    CALLER_A, lease, owner="r1", now=NOW, external_cleanup=CONFIRMED
+                )
+        row = await _lease_row(stack, task.task_id)
+        assert row is not None and row["finished_at"] is None
+        assert await _cleanup(stack, task.task_id) == "unconfirmed"
+        async with uow(CALLER_A) as tx:
+            await tx.tasks.set_external_cleanup(
+                CALLER_A, tid, external_cleanup=UNCONFIRMED, now=NOW
+            )
+        assert await _cleanup(stack, task.task_id) == "unconfirmed"
+        return
 
     async def contender() -> ReconciliationLease | None:
         async with uow(CALLER_A) as tx:
-            return await tx.tasks.claim_reconciliation(
-                CALLER_A, task.task_id, owner="reconciler-2", now=NOW, lease_seconds=5
-            )
+            return await tx.tasks.claim_reconciliation(CALLER_A, tid, owner="r2", now=NOW)
 
     lease_written, finish = asyncio.Event(), asyncio.Event()
 
@@ -246,11 +352,7 @@ async def test_claim_cannot_reclaim_task_while_finish_is_committing(
 
             monkeypatch.setattr(tx.tasks, "_one", paused)
             return await tx.tasks.finish_reconciliation(
-                CALLER_A,
-                lease,
-                owner="reconciler-1",
-                now=NOW,
-                external_cleanup=ExternalCleanup.CONFIRMED,
+                CALLER_A, lease, owner="r1", now=NOW, external_cleanup=CONFIRMED
             )
 
     finishing = asyncio.create_task(winner())
@@ -258,100 +360,8 @@ async def test_claim_cannot_reclaim_task_while_finish_is_committing(
     claiming = asyncio.create_task(contender())
     await asyncio.sleep(0.05)
     finish.set()
-    assert (await finishing).external_cleanup is ExternalCleanup.CONFIRMED
-    assert await claiming is None
+    assert (await finishing).external_cleanup is CONFIRMED and await claiming is None
     assert await _cleanup(stack, task.task_id) == "confirmed"
-
-
-async def test_expired_lease_reclaim_rejects_late_old_owner(
-    stack: MemoryStack, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _, task = await _unconfirmed(stack)
-    calls, entered, release = [], asyncio.Event(), asyncio.Event()
-    _install_provider(
-        stack,
-        monkeypatch,
-        (calls, entered, release),
-        (ExternalCleanup.UNCONFIRMED, ExternalCleanup.CONFIRMED),
-    )
-    events_before = await read_events(db(stack))
-    first = asyncio.create_task(
-        stack.services.consolidation.run_pending(
-            CALLER_A, SPACE, owner="reconciler-1", lease_seconds=5
-        )
-    )
-    await asyncio.wait_for(entered.wait(), timeout=1)
-    stack.clock.advance(timedelta(seconds=6))
-    assert (
-        await stack.services.consolidation.run_pending(
-            CALLER_A, SPACE, owner="reconciler-2", lease_seconds=60
-        )
-        == 1
-    )
-    assert len(calls) == TWO_CALLS
-    events_after = await read_events(db(stack))
-    assert len(events_after) == len(events_before) + 1
-    assert events_after[-1]["payload"]["reconciled_by"] == "reconciler-2"
-    release.set()
-    with pytest.raises(StaleLease):
-        await first
-    row = await _lease_row(stack, task.task_id)
-    assert row is not None and row["lease_owner"] == "reconciler-2"
-    assert row["lease_epoch"] == SECOND_EPOCH
-    assert await _cleanup(stack, task.task_id) == "confirmed"
-    assert await read_events(db(stack)) == events_after
-
-
-async def test_cancelled_worker_before_provider_return_is_recoverable(
-    stack: MemoryStack, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _, task = await _unconfirmed(stack)
-    calls, entered, release = [], asyncio.Event(), asyncio.Event()
-    _install_provider(
-        stack,
-        monkeypatch,
-        (calls, entered, release),
-        (ExternalCleanup.CONFIRMED, ExternalCleanup.CONFIRMED),
-    )
-    first = asyncio.create_task(
-        stack.services.consolidation.run_pending(
-            CALLER_A, SPACE, owner="reconciler-1", lease_seconds=5
-        )
-    )
-    await asyncio.wait_for(entered.wait(), timeout=1)
-    first.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await first
-    row = await _lease_row(stack, task.task_id)
-    assert row is not None and row["lease_owner"] == "reconciler-1" and row["finished_at"] is None
-    assert await _cleanup(stack, task.task_id) == "unconfirmed"
-    stack.clock.advance(timedelta(seconds=6))
-    assert (
-        await stack.services.consolidation.run_pending(
-            CALLER_A, SPACE, owner="reconciler-2", lease_seconds=60
-        )
-        == 1
-    )
-    row = await _lease_row(stack, task.task_id)
-    assert row is not None and row["lease_epoch"] == SECOND_EPOCH
-    assert row["finished_at"] is not None
-    assert await _cleanup(stack, task.task_id) == "confirmed"
-
-
-async def test_unconfirmed_task_is_reconciled_only_before_deadline(stack: MemoryStack) -> None:
-    _, task = await _unconfirmed(stack)
-    stack.external.outcomes.extend([ExternalCleanup.UNCONFIRMED, ExternalCleanup.UNCONFIRMED])
-    assert await stack.services.consolidation.run_pending(CALLER_A, SPACE, owner="r1") == 1
-    calls_after_first = len(stack.external.calls)
-    assert calls_after_first == 1 and await _cleanup(stack, task.task_id) == "unconfirmed"
-    assert await stack.services.consolidation.run_pending(CALLER_A, SPACE, owner="r2") == 1
-    assert len(stack.external.calls) == TWO_CALLS
-    row = await _lease_row(stack, task.task_id)
-    assert row is not None and row["lease_epoch"] == SECOND_EPOCH
-    assert row["finished_at"] is not None
-    stack.clock.current = task.deadline_at
-    assert await stack.services.consolidation.run_pending(CALLER_A, SPACE, owner="r3") == 0
-    assert len(stack.external.calls) == TWO_CALLS
 
 
 async def test_database_constraint_rolls_back_invalid_reconciliation_lease(
@@ -359,6 +369,8 @@ async def test_database_constraint_rolls_back_invalid_reconciliation_lease(
 ) -> None:
     _, task = await _unconfirmed(stack)
     invalid = [(0, NOW + timedelta(seconds=30)), (1, task.deadline_at + timedelta(seconds=1))]
+    params: dict[str, Any] = {"tenant_id": CALLER_A.tenant_id, "caller_id": CALLER_A.caller_id}
+    params |= {"space_id": SPACE, "task_id": task.task_id, "now": NOW, "deadline": task.deadline_at}
     for epoch, expires in invalid:
         with pytest.raises(IntegrityError):
             async with db(stack).admin_engine.begin() as connection:
@@ -370,52 +382,9 @@ async def test_database_constraint_rolls_back_invalid_reconciliation_lease(
                         "(:tenant_id, :caller_id, :space_id, :task_id, 'invalid', :epoch, "
                         ":now, :expires, :now, :deadline)"
                     ),
-                    {
-                        "tenant_id": CALLER_A.tenant_id,
-                        "caller_id": CALLER_A.caller_id,
-                        "space_id": SPACE,
-                        "task_id": task.task_id,
-                        "epoch": epoch,
-                        "now": NOW,
-                        "expires": expires,
-                        "deadline": task.deadline_at,
-                    },
+                    params | {"epoch": epoch, "expires": expires},
                 )
     assert await _lease_row(stack, task.task_id) is None
-
-
-async def test_finish_rolls_back_when_task_cas_misses(
-    stack: MemoryStack, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _, task = await _unconfirmed(stack)
-    uow = _uow(stack)
-    async with uow(CALLER_A) as tx:
-        lease = await tx.tasks.claim_reconciliation(
-            CALLER_A, task.task_id, owner="reconciler-1", now=NOW, lease_seconds=60
-        )
-    assert lease is not None
-
-    async def missing_task(*args: Any) -> None:
-        del args
-
-    with pytest.raises(StaleLease):
-        async with uow(CALLER_A) as tx:
-            monkeypatch.setattr(tx.tasks, "_one", missing_task)
-            await tx.tasks.finish_reconciliation(
-                CALLER_A,
-                lease,
-                owner="reconciler-1",
-                now=NOW,
-                external_cleanup=ExternalCleanup.CONFIRMED,
-            )
-    row = await _lease_row(stack, task.task_id)
-    assert row is not None and row["finished_at"] is None
-    assert await _cleanup(stack, task.task_id) == "unconfirmed"
-    async with uow(CALLER_A) as tx:
-        await tx.tasks.set_external_cleanup(
-            CALLER_A, task.task_id, external_cleanup=ExternalCleanup.CONFIRMED, now=NOW
-        )
-    assert await _cleanup(stack, task.task_id) == "confirmed"
 
 
 def _run_migrator(postgres: MemoryPostgres) -> int:

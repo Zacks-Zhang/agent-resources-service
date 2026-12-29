@@ -76,6 +76,9 @@ class MemoryTask:
         _ensure_lease(self)
         _ensure_terminal(self)
         require_instance(self.external_cleanup, ExternalCleanup, "external_cleanup")
+        confirmed = self.external_cleanup is ExternalCleanup.CONFIRMED
+        if confirmed and self.status not in (TaskStatus.SUCCEEDED, TaskStatus.FAILED):
+            raise ValueError("confirmed cleanup requires a terminal task")
         if self.max_items is not None:
             ensure_positive(self.max_items, "max_items")
         ensure_aware(self.created_at, "created_at")
@@ -109,17 +112,14 @@ class ReconciliationLease:
         ):
             ensure_aware(value, name)
         ensure_optional_aware(self.finished_at, "finished_at")
-        if self.lease_expires_at <= self.acquired_at:
-            raise ValueError("lease_expires_at must be later than acquired_at")
-        if self.lease_expires_at > self.deadline_at:
-            raise ValueError("lease_expires_at must not exceed task deadline")
+        if not self.acquired_at < self.lease_expires_at <= self.deadline_at:
+            raise ValueError("reconciliation lease window must be inside task deadline")
         if self.heartbeat_at < self.acquired_at or self.heartbeat_at > self.lease_expires_at:
             raise ValueError("heartbeat_at must be within the reconciliation lease window")
         if self.lease_expires_at - self.acquired_at > timedelta(seconds=MAX_LEASE_SECONDS):
             raise ValueError("reconciliation lease duration must not exceed 3600 seconds")
-        if self.finished_at is not None and not (
-            self.heartbeat_at <= self.finished_at < self.lease_expires_at
-        ):
+        finished = self.finished_at
+        if finished is not None and not self.heartbeat_at <= finished < self.lease_expires_at:
             raise ValueError("finished_at must be within the live reconciliation lease window")
 
 
@@ -188,8 +188,9 @@ def _ensure_terminal(task: MemoryTask) -> None:
         raise ValueError("finished_at must be set exactly for a terminal task")
     ensure_optional_aware(task.finished_at, "finished_at")
     ensure_optional_aware(task.started_at, "started_at")
-    started = task.status in (TaskStatus.RUNNING, TaskStatus.SUCCEEDED)
-    if task.status is not TaskStatus.FAILED and started != (task.started_at is not None):
+    if (task.status is TaskStatus.QUEUED and task.started_at is not None) or (
+        task.status is TaskStatus.RUNNING and task.started_at is None
+    ):
         raise ValueError("started_at must be set exactly when the task has started")
     if task.status == TaskStatus.SUCCEEDED:
         ensure_nonempty(task.result_ref or "", "result_ref")

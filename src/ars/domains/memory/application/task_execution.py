@@ -213,11 +213,7 @@ class TaskRunner:
             now = self._clock.now()
             async with self._uow(scope) as tx:
                 lease = await tx.tasks.claim_reconciliation(
-                    scope,
-                    task.task_id,
-                    owner=owner,
-                    now=now,
-                    lease_seconds=lease_seconds,
+                    scope, task.task_id, owner=owner, now=now, lease_seconds=lease_seconds
                 )
             if lease is None:
                 continue

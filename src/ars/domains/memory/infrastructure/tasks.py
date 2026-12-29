@@ -40,6 +40,7 @@ from ._task_sql import (
     CLAIM_TASK,
     FAIL_EXPIRED_TASK,
     FINISH_RECONCILIATION_LEASE,
+    LOCK_TASK_SPACE,
     RENEW_RECONCILIATION_LEASE,
     RENEW_TASK,
     UPDATE_RECONCILED_TASK,
@@ -69,9 +70,13 @@ class PostgresTaskRepository:
         lease_seconds: int = 60,
     ) -> MemoryTask | None:
         lease_seconds = validate_lease_seconds(lease_seconds)
+        values = scope_parameters(scope)
+        locked = await self._session.execute(text(LOCK_TASK_SPACE), values | {"task_id": task_id})
+        if row_count(locked) != 1:
+            return None
         claimed = await self._one(
             CLAIM_TASK,
-            scope_parameters(scope)
+            values
             | {
                 "task_id": task_id,
                 "owner": owner,
@@ -93,9 +98,11 @@ class PostgresTaskRepository:
         lease_seconds: int = 60,
     ) -> MemoryTask:
         lease_seconds = validate_lease_seconds(lease_seconds)
+        values = scope_parameters(scope)
+        await self._lock_space(values, task.space_id)
         renewed = await self._one(
             RENEW_TASK,
-            scope_parameters(scope)
+            values
             | {
                 "task_id": task.task_id,
                 "owner": owner,
@@ -152,9 +159,7 @@ class PostgresTaskRepository:
         task = await self._one(TASK_BY_ID, scope_params | {"task_id": task_id})
         if task is None:
             return None
-        await self._session.execute(
-            text(SPACE_FOR_UPDATE), scope_params | {"space_id": task.space_id}
-        )
+        await self._lock_space(scope_params, task.space_id)
         return await self._one_lease(
             CLAIM_RECONCILIATION_LEASE,
             scope_params
@@ -200,15 +205,9 @@ class PostgresTaskRepository:
         now: datetime,
         external_cleanup: ExternalCleanup,
     ) -> MemoryTask:
-        values = scope_parameters(scope)
-        await self._session.execute(text(SPACE_FOR_UPDATE), values | {"space_id": lease.space_id})
-        params = values | {
-            "task_id": lease.task_id,
-            "owner": owner,
-            "epoch": lease.epoch,
-            "now": now,
-            "external_cleanup": external_cleanup.value,
-        }
+        params = scope_parameters(scope) | {"task_id": lease.task_id, "owner": owner}
+        params |= {"epoch": lease.epoch, "now": now, "external_cleanup": external_cleanup.value}
+        await self._lock_space(params, lease.space_id)
         result = await self._session.execute(text(FINISH_RECONCILIATION_LEASE), params)
         if row_count(result) != 1:
             raise StaleLease("memory reconciliation lease no longer matches this worker")
@@ -232,6 +231,9 @@ class PostgresTaskRepository:
         )
         if row_count(result) != 1:
             raise TaskNotFound("memory task is not found")
+
+    async def _lock_space(self, values: dict[str, object], space_id: str) -> None:
+        await self._session.execute(text(SPACE_FOR_UPDATE), values | {"space_id": space_id})
 
     async def list_reconcilable(self, scope: CallerScope, space_id: str) -> tuple[MemoryTask, ...]:
         rows = (
@@ -266,16 +268,16 @@ class PostgresTaskRepository:
 
 def _lease_from_row(row: Mapping[str, Any]) -> ReconciliationLease:
     return ReconciliationLease(
-        caller=CallerScope(text_value(row, "tenant_id"), text_value(row, "caller_id")),
-        space_id=text_value(row, "space_id"),
-        task_id=uuid_value(row, "task_id"),
-        owner=text_value(row, "lease_owner"),
-        epoch=int_value(row, "lease_epoch"),
-        acquired_at=datetime_value(row, "acquired_at"),
-        lease_expires_at=datetime_value(row, "lease_expires_at"),
-        heartbeat_at=datetime_value(row, "heartbeat_at"),
-        deadline_at=datetime_value(row, "deadline_at"),
-        finished_at=optional_datetime(row, "finished_at"),
+        CallerScope(text_value(row, "tenant_id"), text_value(row, "caller_id")),
+        text_value(row, "space_id"),
+        uuid_value(row, "task_id"),
+        text_value(row, "lease_owner"),
+        int_value(row, "lease_epoch"),
+        datetime_value(row, "acquired_at"),
+        datetime_value(row, "lease_expires_at"),
+        datetime_value(row, "heartbeat_at"),
+        datetime_value(row, "deadline_at"),
+        optional_datetime(row, "finished_at"),
     )
 
 
