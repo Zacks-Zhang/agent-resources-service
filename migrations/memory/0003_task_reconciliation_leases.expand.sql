@@ -8,8 +8,7 @@ ALTER TABLE memory.memory_tasks FORCE ROW LEVEL SECURITY;
 ALTER TABLE memory.memory_tasks ADD CONSTRAINT memory_tasks_confirmed_terminal CHECK (
     external_cleanup <> 'confirmed' OR status NOT IN ('queued', 'running')
 );
-CREATE FUNCTION memory.enforce_confirmed_cleanup()
-RETURNS trigger LANGUAGE plpgsql SET search_path = '' AS $function$
+CREATE FUNCTION memory.enforce_confirmed_cleanup() RETURNS trigger LANGUAGE plpgsql SET search_path = '' AS $function$
 BEGIN
     IF OLD.external_cleanup = 'confirmed' AND NEW.external_cleanup <> 'confirmed' THEN
         RAISE EXCEPTION 'confirmed external cleanup cannot regress' USING ERRCODE = '23514';
@@ -48,13 +47,9 @@ CREATE TABLE memory.memory_task_reconciliation_leases (
         AND (finished_at IS NULL OR (finished_at >= heartbeat_at AND finished_at < lease_expires_at))
     )
 );
-ALTER TABLE memory.memory_task_reconciliation_leases ENABLE ROW LEVEL SECURITY;
-ALTER TABLE memory.memory_task_reconciliation_leases FORCE ROW LEVEL SECURITY;
-CREATE POLICY caller_scope ON memory.memory_task_reconciliation_leases USING (
-    memory.caller_scope_matches(tenant_id, caller_id)
-) WITH CHECK (
-    memory.caller_scope_matches(tenant_id, caller_id)
-);
-REVOKE ALL ON memory.memory_task_reconciliation_leases FROM PUBLIC;
-REVOKE ALL ON memory.memory_task_reconciliation_leases FROM memory_app;
+ALTER TABLE memory.memory_task_reconciliation_leases ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+CREATE POLICY caller_scope ON memory.memory_task_reconciliation_leases
+    USING (memory.caller_scope_matches(tenant_id, caller_id))
+    WITH CHECK (memory.caller_scope_matches(tenant_id, caller_id));
+REVOKE ALL ON memory.memory_task_reconciliation_leases FROM PUBLIC, memory_app;
 GRANT SELECT, INSERT, UPDATE ON memory.memory_task_reconciliation_leases TO memory_app;

@@ -177,10 +177,10 @@ class TaskRunner:
     ) -> MemoryTask:
         """按 (owner, lease_epoch, fencing_epoch) 条件写回；租约失配抛 StaleLease。"""
 
-        now = self._clock.now()
-        finished = _finished(task, outcome, now)
         async with self._uow(scope) as tx:
             space = await _lock_task_space(tx, scope, task.space_id)
+            now = self._clock.now()
+            finished = _finished(task, outcome, now)
             if outcome.artifact is not None and space.status is not SpaceStatus.ACTIVE:
                 # 读取 items 与写入产物之间空间可能已被遗忘：持锁复核后不得落地含正文的产物。
                 outcome = _Outcome(
@@ -209,6 +209,7 @@ class TaskRunner:
         async with self._uow(scope) as tx:
             tasks = await tx.tasks.list_reconcilable(scope, space_id)
         processed = 0
+        stale: StaleLease | None = None
         for task in tasks:
             now = self._clock.now()
             async with self._uow(scope) as tx:
@@ -220,10 +221,17 @@ class TaskRunner:
             processed += 1
             outcome = await self._external.forget(scope, space_id=task.space_id, item_ids=())
             now = self._clock.now()
-            async with self._uow(scope) as tx:
-                await _lock_task_space(tx, scope, lease.space_id)
-                reconciled = await tx.tasks.finish_reconciliation(
-                    scope, lease, owner=owner, now=now, external_cleanup=outcome
-                )
-                await tx.events.append(task_event(scope, reconciled, now, {"reconciled_by": owner}))
+            try:
+                async with self._uow(scope) as tx:
+                    await _lock_task_space(tx, scope, lease.space_id)
+                    reconciled = await tx.tasks.finish_reconciliation(
+                        scope, lease, owner=owner, now=now, external_cleanup=outcome
+                    )
+                    await tx.events.append(
+                        task_event(scope, reconciled, now, {"reconciled_by": owner})
+                    )
+            except StaleLease as error:
+                stale = error
+        if stale is not None:
+            raise stale
         return processed

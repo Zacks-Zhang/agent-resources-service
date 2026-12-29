@@ -160,16 +160,9 @@ class PostgresTaskRepository:
         if task is None:
             return None
         await self._lock_space(scope_params, task.space_id)
-        return await self._one_lease(
-            CLAIM_RECONCILIATION_LEASE,
-            scope_params
-            | {
-                "task_id": task_id,
-                "owner": owner,
-                "now": now,
-                "lease_seconds_json": json.dumps(lease_seconds),
-            },
-        )
+        params = scope_params | {"task_id": task_id, "owner": owner, "now": now}
+        params["lease_seconds_json"] = json.dumps(lease_seconds)
+        return await self._one_lease(CLAIM_RECONCILIATION_LEASE, params)
 
     async def renew_reconciliation(
         self,
@@ -181,18 +174,12 @@ class PostgresTaskRepository:
         lease_seconds: int = 60,
     ) -> ReconciliationLease:
         lease_seconds = validate_lease_seconds(lease_seconds)
-        await self._lock_space(scope_parameters(scope), lease.space_id)
-        renewed = await self._one_lease(
-            RENEW_RECONCILIATION_LEASE,
-            scope_parameters(scope)
-            | {
-                "task_id": lease.task_id,
-                "owner": owner,
-                "epoch": lease.epoch,
-                "now": now,
-                "lease_seconds_json": json.dumps(lease_seconds),
-            },
-        )
+        values = scope_parameters(scope)
+        await self._lock_space(values, lease.space_id)
+        params = values | {"task_id": lease.task_id, "owner": owner}
+        params |= {"epoch": lease.epoch, "now": now}
+        params["lease_seconds_json"] = json.dumps(lease_seconds)
+        renewed = await self._one_lease(RENEW_RECONCILIATION_LEASE, params)
         if renewed is None:
             raise StaleLease("memory reconciliation lease no longer matches this worker")
         return renewed
