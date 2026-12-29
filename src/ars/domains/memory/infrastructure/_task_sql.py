@@ -36,6 +36,9 @@ UPDATE memory.memory_tasks SET lease_expires_at = LEAST(GREATEST(lease_expires_a
 WHERE {SCOPE} AND task_id = :task_id AND status = 'running' AND lease_owner = :owner
   AND lease_epoch = :lease_epoch AND fencing_epoch = :fencing_epoch
   AND lease_expires_at > :now AND deadline_at > :now
+  AND NOT EXISTS (SELECT 1 FROM memory.memory_task_reconciliation_leases AS r
+    WHERE r.tenant_id = :tenant_id AND r.caller_id = :caller_id
+      AND r.task_id = :task_id AND r.finished_at IS NULL AND r.lease_expires_at > :now)
 RETURNING {columns(TASK_FIELDS)}
 """
 
@@ -96,6 +99,7 @@ WHERE lease.tenant_id = :tenant_id AND lease.caller_id = :caller_id AND lease.ta
   AND lease.lease_expires_at > :now AND task.tenant_id = lease.tenant_id
   AND task.caller_id = lease.caller_id AND task.task_id = lease.task_id AND task.kind = 'forget'
   AND task.external_cleanup IN ('pending_reconciliation', 'unconfirmed') AND task.deadline_at > :now
+  AND NOT (task.status = 'running' AND task.lease_expires_at > :now)
 RETURNING {columns(RECONCILIATION_LEASE_FIELDS, prefix="lease.")}
 """
 

@@ -181,6 +181,7 @@ class PostgresTaskRepository:
         lease_seconds: int = 60,
     ) -> ReconciliationLease:
         lease_seconds = validate_lease_seconds(lease_seconds)
+        await self._lock_space(scope_parameters(scope), lease.space_id)
         renewed = await self._one_lease(
             RENEW_RECONCILIATION_LEASE,
             scope_parameters(scope)
