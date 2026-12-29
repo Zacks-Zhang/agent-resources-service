@@ -26,6 +26,8 @@ from .models import (
 from .scope import CallerScope, MemoryScopeRef, NarrowedScope
 from .tasks import MemoryTask
 
+TaskResult = MemoryTask | None
+
 
 @runtime_checkable
 class Clock(Protocol):
@@ -133,7 +135,17 @@ class TaskRepository(Protocol):
         lease_seconds: int = 60,
     ) -> MemoryTask | None: ...
 
-    async def finish(self, scope: CallerScope, task: MemoryTask, *, owner: str) -> None: ...
+    async def renew(
+        self,
+        scope: CallerScope,
+        task: MemoryTask,
+        *,
+        owner: str,
+        now: datetime,
+        lease_seconds: int = 60,
+    ) -> MemoryTask: ...
+
+    async def finish(self, scope: CallerScope, task: MemoryTask, *, owner: str) -> TaskResult: ...
 
     async def set_external_cleanup(
         self,

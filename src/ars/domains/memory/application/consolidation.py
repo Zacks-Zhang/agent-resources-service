@@ -26,12 +26,13 @@ from ars.domains.memory.domain.errors import (
     SpaceNotActive,
     SpaceNotFound,
     SpaceUnavailable,
+    StaleLease,
     TaskNotFound,
 )
 from ars.domains.memory.domain.events import memory_event
 from ars.domains.memory.domain.ports import Clock, ExternalCleanupPort, SearchCache
 from ars.domains.memory.domain.scope import CallerScope
-from ars.domains.memory.domain.tasks import MemoryTask
+from ars.domains.memory.domain.tasks import MemoryTask, validate_lease_seconds
 from ars.kernel.events.models import digest
 
 if TYPE_CHECKING:
@@ -292,6 +293,26 @@ class ConsolidationService:
         self, scope: CallerScope, task_id: UUID, *, owner: str, lease_seconds: int = 60
     ) -> MemoryTask | None:
         return await self._runner.run_once(scope, task_id, owner=owner, lease_seconds=lease_seconds)
+
+    async def renew(
+        self,
+        scope: CallerScope,
+        task: MemoryTask,
+        *,
+        owner: str,
+        lease_seconds: int = 60,
+    ) -> MemoryTask:
+        lease_seconds = validate_lease_seconds(lease_seconds)
+        now = self._clock.now()
+        async with self._uow(scope) as tx:
+            renewed = await tx.tasks.renew(
+                scope, task, owner=owner, now=now, lease_seconds=lease_seconds
+            )
+            if renewed.status is TaskStatus.FAILED:
+                await tx.events.append(task_event(scope, renewed, now))
+            else:
+                return renewed
+        raise StaleLease("memory task lease no longer matches this worker")
 
     async def run_pending(self, scope: CallerScope, space_id: str, *, owner: str) -> int:
         return await self._runner.run_pending(scope, space_id, owner=owner)

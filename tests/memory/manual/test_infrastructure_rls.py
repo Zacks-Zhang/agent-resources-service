@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -25,7 +26,7 @@ CALLER_TABLES = {
     "memory_events",
     "memory_idempotency",
 }
-MIGRATION_FILE = "0001_manual_memory.expand.sql"
+MIGRATION_DIRECTORY = Path(__file__).resolve().parents[3] / "migrations" / "memory"
 
 
 async def _insert_space(postgres: MemoryPostgres, scope: CallerScope, space_id: str) -> None:
@@ -56,9 +57,15 @@ async def _rows(postgres: MemoryPostgres, statement: str) -> list[Any]:
 async def test_migration_history_records_expand_phase(memory_postgres: MemoryPostgres) -> None:
     rows = await _rows(
         memory_postgres,
-        "SELECT phase, revision, file_name FROM memory._ars_migration_history",
+        "SELECT phase, revision, file_name FROM memory._ars_migration_history "
+        "ORDER BY phase, revision::integer",
     )
-    assert rows == [("expand", "1", MIGRATION_FILE)]
+    migrations = sorted(
+        MIGRATION_DIRECTORY.glob("*.expand.sql"),
+        key=lambda path: int(path.name.split("_", 1)[0]),
+    )
+    expected = [("expand", str(int(path.name.split("_", 1)[0])), path.name) for path in migrations]
+    assert rows == expected
 
 
 async def test_every_caller_table_enables_and_forces_rls(memory_postgres: MemoryPostgres) -> None:

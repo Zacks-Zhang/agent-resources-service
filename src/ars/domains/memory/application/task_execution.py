@@ -16,11 +16,16 @@ from ars.domains.memory.domain.enums import (
     TaskKind,
     TaskStatus,
 )
+from ars.domains.memory.domain.errors import StaleLease
 from ars.domains.memory.domain.events import memory_event
 from ars.domains.memory.domain.models import MemorySpace
 from ars.domains.memory.domain.ports import Clock, ExternalCleanupPort
 from ars.domains.memory.domain.scope import CallerScope
-from ars.domains.memory.domain.tasks import ExportArtifact, MemoryTask
+from ars.domains.memory.domain.tasks import (
+    ExportArtifact,
+    MemoryTask,
+    validate_lease_seconds,
+)
 from ars.kernel.events.models import EventDraft
 
 EXPORT_LIMIT_BYTES = 1_048_576
@@ -98,10 +103,15 @@ class TaskRunner:
     ) -> MemoryTask | None:
         """事务 1 认领租约，认领失败返回 None；外部 provider 调用不持有行锁，最后按租约写回。"""
 
+        lease_seconds = validate_lease_seconds(lease_seconds)
+        now = self._clock.now()
         async with self._uow(scope) as tx:
             claimed = await tx.tasks.claim(
-                scope, task_id, owner=owner, now=self._clock.now(), lease_seconds=lease_seconds
+                scope, task_id, owner=owner, now=now, lease_seconds=lease_seconds
             )
+            if claimed is not None and claimed.status is TaskStatus.FAILED:
+                await tx.events.append(task_event(scope, claimed, now))
+                return None
         if claimed is None:
             return None
         try:
@@ -179,10 +189,15 @@ class TaskRunner:
                     error_code="space_not_active",
                 )
                 finished = _finished(task, outcome, now)
-            if outcome.artifact is not None:
-                await tx.exports.insert(outcome.artifact)
-            await tx.tasks.finish(scope, finished, owner=owner)
-            await tx.events.append(task_event(scope, finished, now))
+            failed = await tx.tasks.finish(scope, finished, owner=owner)
+            if failed is not None:
+                await tx.events.append(task_event(scope, failed, now))
+            else:
+                if outcome.artifact is not None:
+                    await tx.exports.insert(outcome.artifact)
+                await tx.events.append(task_event(scope, finished, now))
+        if failed is not None:
+            raise StaleLease("memory task lease no longer matches this worker")
         return finished
 
     async def run_pending(self, scope: CallerScope, space_id: str, *, owner: str) -> int:

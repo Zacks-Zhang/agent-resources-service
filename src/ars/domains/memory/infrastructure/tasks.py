@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from uuid import UUID
 
@@ -11,12 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ars.domains.memory.domain.enums import ExternalCleanup
 from ars.domains.memory.domain.errors import StaleLease, TaskNotFound
 from ars.domains.memory.domain.scope import CallerScope
-from ars.domains.memory.domain.tasks import MemoryTask
+from ars.domains.memory.domain.tasks import MemoryTask, validate_lease_seconds
 
 from ._rows import task_from_row
 from ._session import row_count, scope_parameters
 from ._sql import (
-    CLAIM_TASK,
     FINISH_TASK,
     INSERT_TASK,
     LATEST_FORGET,
@@ -24,6 +24,7 @@ from ._sql import (
     SET_EXTERNAL_CLEANUP,
     TASK_BY_ID,
 )
+from ._task_sql import CLAIM_TASK, FAIL_EXPIRED_TASK, RENEW_TASK
 
 
 class PostgresTaskRepository:
@@ -48,13 +49,53 @@ class PostgresTaskRepository:
         now: datetime,
         lease_seconds: int = 60,
     ) -> MemoryTask | None:
-        return await self._one(
+        lease_seconds = validate_lease_seconds(lease_seconds)
+        claimed = await self._one(
             CLAIM_TASK,
             scope_parameters(scope)
-            | {"task_id": task_id, "owner": owner, "now": now, "lease_seconds": lease_seconds},
+            | {
+                "task_id": task_id,
+                "owner": owner,
+                "now": now,
+                "lease_seconds_json": json.dumps(lease_seconds),
+            },
         )
+        if claimed is None:
+            return await self._fail_expired(scope, task_id, now)
+        return claimed
 
-    async def finish(self, scope: CallerScope, task: MemoryTask, *, owner: str) -> None:
+    async def renew(
+        self,
+        scope: CallerScope,
+        task: MemoryTask,
+        *,
+        owner: str,
+        now: datetime,
+        lease_seconds: int = 60,
+    ) -> MemoryTask:
+        lease_seconds = validate_lease_seconds(lease_seconds)
+        renewed = await self._one(
+            RENEW_TASK,
+            scope_parameters(scope)
+            | {
+                "task_id": task.task_id,
+                "owner": owner,
+                "now": now,
+                "lease_epoch": task.lease_epoch,
+                "fencing_epoch": task.fencing_epoch,
+                "lease_seconds_json": json.dumps(lease_seconds),
+            },
+        )
+        if renewed is None:
+            failed = await self._fail_expired(scope, task.task_id, now)
+            if failed is not None:
+                return failed
+            raise StaleLease("memory task lease no longer matches this worker")
+        return renewed
+
+    async def finish(
+        self, scope: CallerScope, task: MemoryTask, *, owner: str
+    ) -> MemoryTask | None:
         result = await self._session.execute(
             text(FINISH_TASK),
             scope_parameters(scope)
@@ -72,6 +113,10 @@ class PostgresTaskRepository:
             },
         )
         if row_count(result) != 1:
+            assert task.finished_at is not None
+            failed = await self._fail_expired(scope, task.task_id, task.finished_at)
+            if failed is not None:
+                return failed
             raise StaleLease("memory task lease no longer matches this worker")
 
     async def set_external_cleanup(
@@ -105,6 +150,14 @@ class PostgresTaskRepository:
     async def _one(self, statement: str, params: dict[str, object]) -> MemoryTask | None:
         row = (await self._session.execute(text(statement), params)).mappings().one_or_none()
         return None if row is None else task_from_row(row)
+
+    async def _fail_expired(
+        self, scope: CallerScope, task_id: UUID, now: datetime
+    ) -> MemoryTask | None:
+        return await self._one(
+            FAIL_EXPIRED_TASK,
+            scope_parameters(scope) | {"task_id": task_id, "now": now},
+        )
 
 
 def _parameters(task: MemoryTask) -> dict[str, object]:
