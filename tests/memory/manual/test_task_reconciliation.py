@@ -27,11 +27,6 @@ from ars.domains.memory.domain import ExternalCleanup
 from ars.domains.memory.domain.errors import StaleLease
 from ars.domains.memory.domain.tasks import MemoryTask, ReconciliationLease
 from ars.domains.memory.infrastructure import PostgresMemoryUnitOfWork
-from ars.domains.memory.infrastructure._sql import SPACE_FOR_UPDATE
-from ars.domains.memory.infrastructure._task_sql import (
-    FINISH_RECONCILIATION_LEASE,
-    UPDATE_RECONCILED_TASK,
-)
 
 pytestmark = pytest.mark.asyncio
 pytest_plugins = ["memory.manual.support"]
@@ -221,16 +216,16 @@ async def test_claim_commits_before_provider_and_live_duplicate_is_blocked(
     assert view is not None and view["status"] == "succeeded"
 
 
-async def test_claim_cannot_reclaim_task_while_finish_is_committing(stack: MemoryStack) -> None:
+async def test_claim_cannot_reclaim_task_while_finish_is_committing(
+    stack: MemoryStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _, task = await _unconfirmed(stack)
     uow = _uow(stack)
     async with uow(CALLER_A) as tx:
-        assert (
-            await tx.tasks.claim_reconciliation(
-                CALLER_A, task.task_id, owner="reconciler-1", now=NOW, lease_seconds=60
-            )
-            is not None
+        lease = await tx.tasks.claim_reconciliation(
+            CALLER_A, task.task_id, owner="reconciler-1", now=NOW, lease_seconds=60
         )
+    assert lease is not None
 
     async def contender() -> ReconciliationLease | None:
         async with uow(CALLER_A) as tx:
@@ -238,23 +233,32 @@ async def test_claim_cannot_reclaim_task_while_finish_is_committing(stack: Memor
                 CALLER_A, task.task_id, owner="reconciler-2", now=NOW, lease_seconds=5
             )
 
-    params = {
-        "tenant_id": CALLER_A.tenant_id,
-        "caller_id": CALLER_A.caller_id,
-        "space_id": SPACE,
-        "task_id": task.task_id,
-        "owner": "reconciler-1",
-        "epoch": 1,
-        "now": NOW,
-    }
-    async with db(stack).admin_engine.connect() as connection, connection.begin():
-        await connection.execute(text(SPACE_FOR_UPDATE), params)
-        await connection.execute(text(FINISH_RECONCILIATION_LEASE), params)
-        claiming = asyncio.create_task(contender())
-        await asyncio.sleep(0.05)
-        await connection.execute(
-            text(UPDATE_RECONCILED_TASK), params | {"external_cleanup": "confirmed"}
-        )
+    lease_written, finish = asyncio.Event(), asyncio.Event()
+
+    async def winner() -> MemoryTask:
+        async with uow(CALLER_A) as tx:
+            original_one = tx.tasks._one
+
+            async def paused(statement: str, params: dict[str, object]) -> MemoryTask | None:
+                lease_written.set()
+                await finish.wait()
+                return await original_one(statement, params)
+
+            monkeypatch.setattr(tx.tasks, "_one", paused)
+            return await tx.tasks.finish_reconciliation(
+                CALLER_A,
+                lease,
+                owner="reconciler-1",
+                now=NOW,
+                external_cleanup=ExternalCleanup.CONFIRMED,
+            )
+
+    finishing = asyncio.create_task(winner())
+    await asyncio.wait_for(lease_written.wait(), timeout=1)
+    claiming = asyncio.create_task(contender())
+    await asyncio.sleep(0.05)
+    finish.set()
+    assert (await finishing).external_cleanup is ExternalCleanup.CONFIRMED
     assert await claiming is None
     assert await _cleanup(stack, task.task_id) == "confirmed"
 
@@ -423,15 +427,9 @@ def _run_migrator(postgres: MemoryPostgres) -> int:
 
 
 async def test_reconciliation_migration_is_idempotent(memory_postgres: MemoryPostgres) -> None:
-    assert _run_migrator(memory_postgres) == 0
-    assert _run_migrator(memory_postgres) == 0
+    assert (_run_migrator(memory_postgres), _run_migrator(memory_postgres)) == (0, 0)
     async with memory_postgres.admin_engine.connect() as connection:
-        rows = tuple(
-            await connection.execute(
-                text(
-                    "SELECT phase, revision, file_name FROM memory._ars_migration_history "
-                    "WHERE phase='expand' AND revision='3'"
-                )
-            )
+        count = await connection.scalar(
+            text("SELECT count(*) FROM memory._ars_migration_history WHERE revision='3'")
         )
-    assert rows == (("expand", "3", "0003_task_reconciliation_leases.expand.sql"),)
+    assert count == 1

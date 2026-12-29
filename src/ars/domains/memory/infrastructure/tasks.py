@@ -200,7 +200,9 @@ class PostgresTaskRepository:
         now: datetime,
         external_cleanup: ExternalCleanup,
     ) -> MemoryTask:
-        params = scope_parameters(scope) | {
+        values = scope_parameters(scope)
+        await self._session.execute(text(SPACE_FOR_UPDATE), values | {"space_id": lease.space_id})
+        params = values | {
             "task_id": lease.task_id,
             "owner": owner,
             "epoch": lease.epoch,

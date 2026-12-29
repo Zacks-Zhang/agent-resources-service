@@ -71,7 +71,7 @@ ON CONFLICT (tenant_id, caller_id, task_id) DO UPDATE SET
     lease_owner = EXCLUDED.lease_owner, lease_epoch = lease.lease_epoch + 1,
     acquired_at = EXCLUDED.acquired_at, lease_expires_at = EXCLUDED.lease_expires_at,
     heartbeat_at = EXCLUDED.heartbeat_at, deadline_at = EXCLUDED.deadline_at, finished_at = NULL
-WHERE lease.finished_at IS NOT NULL OR lease.lease_expires_at <= :now
+WHERE (lease.finished_at IS NOT NULL OR lease.lease_expires_at <= :now)
 AND EXISTS (SELECT 1 FROM memory.memory_tasks AS current
     WHERE current.tenant_id = :tenant_id AND current.caller_id = :caller_id
       AND current.task_id = :task_id AND current.kind = 'forget'
