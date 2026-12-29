@@ -32,6 +32,7 @@ from ._sql import (
     LATEST_FORGET,
     RECONCILABLE,
     SET_EXTERNAL_CLEANUP,
+    SPACE_FOR_UPDATE,
     TASK_BY_ID,
 )
 from ._task_sql import (
@@ -147,9 +148,16 @@ class PostgresTaskRepository:
         lease_seconds: int = 60,
     ) -> ReconciliationLease | None:
         lease_seconds = validate_lease_seconds(lease_seconds)
+        scope_params = scope_parameters(scope)
+        task = await self._one(TASK_BY_ID, scope_params | {"task_id": task_id})
+        if task is None:
+            return None
+        await self._session.execute(
+            text(SPACE_FOR_UPDATE), scope_params | {"space_id": task.space_id}
+        )
         return await self._one_lease(
             CLAIM_RECONCILIATION_LEASE,
-            scope_parameters(scope)
+            scope_params
             | {
                 "task_id": task_id,
                 "owner": owner,
