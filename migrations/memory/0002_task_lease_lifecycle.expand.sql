@@ -26,7 +26,8 @@ BEGIN
 END $function$;
 REVOKE ALL ON FUNCTION memory.lease_deadline(timestamptz, jsonb, timestamptz) FROM PUBLIC; GRANT EXECUTE ON FUNCTION memory.lease_deadline(timestamptz, jsonb, timestamptz) TO memory_app;
 ALTER TABLE memory.memory_tasks ADD CONSTRAINT memory_tasks_lease_bounds CHECK (
-    lease_owner IS NULL OR (acquired_at < lease_expires_at AND lease_expires_at <= deadline_at
+    lease_owner IS NULL OR (acquired_at IS NOT NULL AND lease_expires_at IS NOT NULL
+        AND heartbeat_at IS NOT NULL AND acquired_at < lease_expires_at AND lease_expires_at <= deadline_at
         AND heartbeat_at >= acquired_at AND heartbeat_at <= lease_expires_at
         AND lease_expires_at <= acquired_at + interval '3600 seconds')
 );

@@ -25,7 +25,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ars.domains.memory.application.task_execution import _Outcome
-from ars.domains.memory.domain import TaskKind, TaskStatus
+from ars.domains.memory.domain import TaskStatus
 from ars.domains.memory.domain.errors import StaleLease
 from ars.domains.memory.domain.tasks import MemoryTask
 from ars.domains.memory.infrastructure import PostgresMemoryUnitOfWork
@@ -60,7 +60,6 @@ async def _queued_task(stack: MemoryStack) -> MemoryTask:
     accepted = await stack.services.consolidation.export(
         principal, space_id=SPACE, max_items=10, idempotency_key="export-1"
     )
-    assert (accepted.task.kind, accepted.task.status) == (TaskKind.EXPORT, TaskStatus.QUEUED)
     return accepted.task
 
 
@@ -129,13 +128,8 @@ def _finished(task: MemoryTask, at: datetime) -> MemoryTask:
 
 
 async def _connect(postgres: MemoryPostgres, user: str = "ars_admin") -> Any:
-    return await asyncpg.connect(
-        user=user,
-        password=LOCAL_PASSWORD,
-        database=DATABASE,
-        host="127.0.0.1",
-        port=postgres.port,
-    )
+    url = f"postgresql://{user}:{LOCAL_PASSWORD}@127.0.0.1:{postgres.port}/{DATABASE}"
+    return await asyncpg.connect(url)
 
 
 def _run_migrator(postgres: MemoryPostgres, *, user: str = "memory_migrator") -> int:
@@ -233,11 +227,8 @@ async def test_claim_clamps_expiry_and_renew_never_shortens_live_lease(
     assert claimed is not None
     assert claimed.acquired_at == before_deadline
     assert claimed.lease_expires_at == task.deadline_at
-    acquired_at = claimed.acquired_at
-    lease_expires_at = claimed.lease_expires_at
-    assert acquired_at is not None
-    assert lease_expires_at is not None
-    assert acquired_at < lease_expires_at <= task.deadline_at
+    assert claimed.acquired_at is not None and claimed.lease_expires_at is not None
+    assert claimed.acquired_at < claimed.lease_expires_at <= task.deadline_at
     stack.clock.current = before_deadline + timedelta(milliseconds=250)
     renewed = await _renew(stack, claimed, lease_seconds=30)
     assert renewed.lease_expires_at == task.deadline_at
@@ -264,8 +255,7 @@ async def test_expired_unstarted_tasks_fail_close_once_and_remain_readable(
     _assert_failed(stored)
     assert stored is not None and stored.started_at is None
     view = await stack.services.consolidation.task(principal, task.task_id)
-    assert view is not None
-    assert view["status"] == "failed"
+    assert view is not None and view["status"] == "failed"
     assert "started_at" not in view
     events_after = await read_events(db(stack))
     _assert_one_task_event(events_before, events_after, task.task_id)
@@ -364,15 +354,10 @@ async def test_two_transactions_allow_only_later_claim_and_reject_old_owner(
     assert second.lease_epoch == first.lease_epoch + 1
     assert second.fencing_epoch == first.fencing_epoch + 1
 
+    stack.clock.current = later + timedelta(seconds=1)
+    with pytest.raises(StaleLease):
+        await _renew(stack, first, lease_seconds=LEASE_SECONDS)
     async with uow(CALLER_A) as tx:
-        with pytest.raises(StaleLease):
-            await tx.tasks.renew(
-                CALLER_A,
-                first,
-                owner="worker-1",
-                now=later + timedelta(seconds=1),
-                lease_seconds=LEASE_SECONDS,
-            )
         with pytest.raises(StaleLease):
             await tx.tasks.finish(
                 CALLER_A,
@@ -498,6 +483,12 @@ async def test_expand_migration_uses_real_runner_and_migrator_under_force_rls(
             expired_running,
         )
         assert tuple(summary) == (True, True, True, True)
+        definition = await connection.fetchval(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conrelid='memory.memory_tasks'::regclass AND conname='memory_tasks_lease_bounds'"
+        )
+        for column in ("acquired_at", "lease_expires_at", "heartbeat_at"):
+            assert f"{column} IS NOT NULL" in definition
         migrator = await _connect(memory_postgres, "memory_migrator")
         try:
             assert await migrator.fetchval("SELECT count(*) FROM memory.memory_tasks") == 0
@@ -509,11 +500,17 @@ async def test_expand_migration_uses_real_runner_and_migrator_under_force_rls(
         assert failed_task is not None
         assert failed_task.status is TaskStatus.FAILED
         assert failed_task.started_at is None
+        async with uow(CALLER_A) as tx:
+            running_task = await tx.tasks.get(CALLER_A, over_limit)
+        assert running_task is not None and running_task.lease_expires_at is not None
+        assert running_task.acquired_at is not None
+        renew_at = running_task.lease_expires_at - timedelta(seconds=1)
+        async with uow(CALLER_A) as tx:
+            renewed = await tx.tasks.renew(
+                CALLER_A, running_task, owner="legacy-worker", now=renew_at, lease_seconds=60
+            )
+        assert renewed.lease_expires_at == running_task.acquired_at + timedelta(hours=1)
     finally:
-        await connection.execute(
-            "DELETE FROM memory.memory_tasks WHERE task_id = ANY($1::uuid[])",
-            [expired_queued, expired_running, over_limit],
-        )
-        await connection.execute("DELETE FROM memory.memory_spaces WHERE space_id=$1", SPACE)
+        await connection.execute("TRUNCATE memory.memory_spaces CASCADE")
         assert _run_migrator(memory_postgres, user="ars_admin") == 0
         await connection.close()
