@@ -220,10 +220,10 @@ class TaskRunner:
                 continue
             processed += 1
             outcome = await self._external.forget(scope, space_id=task.space_id, item_ids=())
-            now = self._clock.now()
             try:
                 async with self._uow(scope) as tx:
                     await _lock_task_space(tx, scope, lease.space_id)
+                    now = self._clock.now()
                     reconciled = await tx.tasks.finish_reconciliation(
                         scope, lease, owner=owner, now=now, external_cleanup=outcome
                     )
