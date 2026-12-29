@@ -211,10 +211,10 @@ class TaskRunner:
         processed = 0
         stale: StaleLease | None = None
         for task in tasks:
-            now = self._clock.now()
+            clock = self._clock.now
             async with self._uow(scope) as tx:
                 lease = await tx.tasks.claim_reconciliation(
-                    scope, task.task_id, owner=owner, now=now, lease_seconds=lease_seconds
+                    scope, task.task_id, owner=owner, now=clock, lease_seconds=lease_seconds
                 )
             if lease is None:
                 continue
@@ -227,9 +227,8 @@ class TaskRunner:
                     reconciled = await tx.tasks.finish_reconciliation(
                         scope, lease, owner=owner, now=now, external_cleanup=outcome
                     )
-                    await tx.events.append(
-                        task_event(scope, reconciled, now, {"reconciled_by": owner})
-                    )
+                    event = task_event(scope, reconciled, now, {"reconciled_by": owner})
+                    await tx.events.append(event)
             except StaleLease as error:
                 stale = error
         if stale is not None:

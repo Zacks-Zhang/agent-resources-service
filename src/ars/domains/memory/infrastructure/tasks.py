@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -151,7 +151,7 @@ class PostgresTaskRepository:
         task_id: UUID,
         *,
         owner: str,
-        now: datetime,
+        now: datetime | Callable[[], datetime],
         lease_seconds: int = 60,
     ) -> ReconciliationLease | None:
         lease_seconds = validate_lease_seconds(lease_seconds)
@@ -160,7 +160,8 @@ class PostgresTaskRepository:
         if task is None:
             return None
         await self._lock_space(scope_params, task.space_id)
-        params = scope_params | {"task_id": task_id, "owner": owner, "now": now}
+        current = now() if callable(now) else now
+        params = scope_params | {"task_id": task_id, "owner": owner, "now": current}
         params["lease_seconds_json"] = str(lease_seconds)
         return await self._one_lease(CLAIM_RECONCILIATION_LEASE, params)
 
@@ -174,9 +175,8 @@ class PostgresTaskRepository:
         lease_seconds: int = 60,
     ) -> ReconciliationLease:
         lease_seconds = validate_lease_seconds(lease_seconds)
-        values = scope_parameters(scope)
-        await self._lock_space(values, lease.space_id)
-        params = values | {"task_id": lease.task_id, "owner": owner}
+        params = scope_parameters(scope) | {"task_id": lease.task_id, "owner": owner}
+        await self._lock_space(params, lease.space_id)
         params |= {"epoch": lease.epoch, "now": now, "lease_seconds_json": str(lease_seconds)}
         renewed = await self._one_lease(RENEW_RECONCILIATION_LEASE, params)
         if renewed is None:

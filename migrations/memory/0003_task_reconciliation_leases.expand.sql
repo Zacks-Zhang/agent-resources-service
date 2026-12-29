@@ -5,9 +5,8 @@ UPDATE memory.memory_tasks SET status = 'succeeded', finished_at = COALESCE(fini
     lease_owner = NULL, acquired_at = NULL, lease_expires_at = NULL, heartbeat_at = NULL
 WHERE kind = 'forget' AND external_cleanup = 'confirmed' AND status IN ('queued', 'running');
 ALTER TABLE memory.memory_tasks FORCE ROW LEVEL SECURITY;
-ALTER TABLE memory.memory_tasks ADD CONSTRAINT memory_tasks_confirmed_terminal CHECK (
-    external_cleanup <> 'confirmed' OR status NOT IN ('queued', 'running')
-);
+ALTER TABLE memory.memory_tasks ADD CONSTRAINT memory_tasks_confirmed_terminal
+    CHECK (external_cleanup <> 'confirmed' OR status NOT IN ('queued', 'running'));
 CREATE FUNCTION memory.enforce_confirmed_cleanup() RETURNS trigger LANGUAGE plpgsql SET search_path = '' AS $function$
 BEGIN
     IF OLD.external_cleanup = 'confirmed' AND NEW.external_cleanup <> 'confirmed' THEN

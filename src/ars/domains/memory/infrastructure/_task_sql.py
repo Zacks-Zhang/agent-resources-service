@@ -58,7 +58,6 @@ FROM locked_space WHERE {SCOPE} AND task_id = :task_id AND locked_space.locked =
   AND status IN ('queued', 'running') AND deadline_at <= :now
 RETURNING {columns(TASK_FIELDS)}
 """
-
 RECONCILIATION_LEASE_FIELDS = (
     "tenant_id",
     "caller_id",
@@ -85,7 +84,8 @@ ON CONFLICT (tenant_id, caller_id, task_id) DO UPDATE SET
 WHERE (lease.finished_at IS NOT NULL OR lease.lease_expires_at <= :now)
 AND EXISTS (SELECT 1 FROM memory.memory_tasks AS c WHERE c.tenant_id = :tenant_id
     AND c.caller_id = :caller_id AND c.task_id = :task_id AND c.kind = 'forget'
-    AND c.external_cleanup IN ('pending_reconciliation', 'unconfirmed') AND c.deadline_at > :now)
+    AND c.external_cleanup IN ('pending_reconciliation', 'unconfirmed') AND c.deadline_at > :now
+    AND NOT (c.status = 'running' AND c.lease_expires_at > :now))
 RETURNING {columns(RECONCILIATION_LEASE_FIELDS)}
 """
 RENEW_RECONCILIATION_LEASE = f"""

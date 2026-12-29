@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 from uuid import UUID
@@ -153,7 +153,7 @@ class TaskRepository(Protocol):
         task_id: UUID,
         *,
         owner: str,
-        now: datetime,
+        now: datetime | Callable[[], datetime],
         lease_seconds: int = 60,
     ) -> ReconciliationLease | None: ...
 

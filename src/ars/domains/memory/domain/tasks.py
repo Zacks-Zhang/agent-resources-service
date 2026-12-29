@@ -112,15 +112,14 @@ class ReconciliationLease:
         ):
             ensure_aware(value, name)
         ensure_optional_aware(self.finished_at, "finished_at")
-        if not self.acquired_at < self.lease_expires_at <= self.deadline_at:
-            raise ValueError("reconciliation lease window must be inside task deadline")
-        if self.heartbeat_at < self.acquired_at or self.heartbeat_at > self.lease_expires_at:
-            raise ValueError("heartbeat_at must be within the reconciliation lease window")
-        if self.lease_expires_at - self.acquired_at > timedelta(seconds=MAX_LEASE_SECONDS):
-            raise ValueError("reconciliation lease duration must not exceed 3600 seconds")
         finished = self.finished_at
-        if finished is not None and not self.heartbeat_at <= finished < self.lease_expires_at:
-            raise ValueError("finished_at must be within the live reconciliation lease window")
+        if not (
+            self.acquired_at < self.lease_expires_at <= self.deadline_at
+            and self.acquired_at <= self.heartbeat_at <= self.lease_expires_at
+            and self.lease_expires_at - self.acquired_at <= timedelta(seconds=MAX_LEASE_SECONDS)
+            and (finished is None or self.heartbeat_at <= finished < self.lease_expires_at)
+        ):
+            raise ValueError("reconciliation lease window is invalid")
 
 
 @dataclass(frozen=True, slots=True)
