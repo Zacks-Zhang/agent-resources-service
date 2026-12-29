@@ -104,10 +104,14 @@ class TaskRunner:
         """事务 1 认领租约，认领失败返回 None；外部 provider 调用不持有行锁，最后按租约写回。"""
 
         lease_seconds = validate_lease_seconds(lease_seconds)
+        now = self._clock.now()
         async with self._uow(scope) as tx:
             claimed = await tx.tasks.claim(
-                scope, task_id, owner=owner, now=self._clock.now(), lease_seconds=lease_seconds
+                scope, task_id, owner=owner, now=now, lease_seconds=lease_seconds
             )
+            if claimed is not None and claimed.status is TaskStatus.FAILED:
+                await tx.events.append(task_event(scope, claimed, now))
+                return None
         if claimed is None:
             return None
         try:
@@ -175,7 +179,6 @@ class TaskRunner:
 
         now = self._clock.now()
         finished = _finished(task, outcome, now)
-        stale: StaleLease | None = None
         async with self._uow(scope) as tx:
             space = await _lock_task_space(tx, scope, task.space_id)
             if outcome.artifact is not None and space.status is not SpaceStatus.ACTIVE:
@@ -186,16 +189,15 @@ class TaskRunner:
                     error_code="space_not_active",
                 )
                 finished = _finished(task, outcome, now)
-            try:
-                await tx.tasks.finish(scope, finished, owner=owner)
-            except StaleLease as exc:
-                stale = exc
+            failed = await tx.tasks.finish(scope, finished, owner=owner)
+            if failed is not None:
+                await tx.events.append(task_event(scope, failed, now))
             else:
                 if outcome.artifact is not None:
                     await tx.exports.insert(outcome.artifact)
                 await tx.events.append(task_event(scope, finished, now))
-        if stale is not None:
-            raise stale
+        if failed is not None:
+            raise StaleLease("memory task lease no longer matches this worker")
         return finished
 
     async def run_pending(self, scope: CallerScope, space_id: str, *, owner: str) -> int:

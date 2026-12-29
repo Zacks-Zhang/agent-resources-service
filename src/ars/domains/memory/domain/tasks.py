@@ -147,7 +147,8 @@ def _ensure_terminal(task: MemoryTask) -> None:
         raise ValueError("finished_at must be set exactly for a terminal task")
     ensure_optional_aware(task.finished_at, "finished_at")
     ensure_optional_aware(task.started_at, "started_at")
-    if (task.status == TaskStatus.QUEUED) != (task.started_at is None):
+    started = task.status in (TaskStatus.RUNNING, TaskStatus.SUCCEEDED)
+    if task.status is not TaskStatus.FAILED and started != (task.started_at is not None):
         raise ValueError("started_at must be set exactly when the task has started")
     if task.status == TaskStatus.SUCCEEDED:
         ensure_nonempty(task.result_ref or "", "result_ref")

@@ -266,6 +266,16 @@ WHERE {SCOPE} AND space_id = :space_id AND kind = 'forget'
 ORDER BY created_at, task_id
 """
 
+FINISH_TASK = f"""
+UPDATE memory.memory_tasks SET
+    status = :status, external_cleanup = :external_cleanup, result_ref = :result_ref,
+    error_code = :error_code, finished_at = :finished_at, updated_at = :updated_at,
+    lease_owner = NULL, acquired_at = NULL, lease_expires_at = NULL, heartbeat_at = NULL
+WHERE {SCOPE} AND task_id = :task_id AND status = 'running' AND lease_owner = :owner
+  AND lease_epoch = :lease_epoch AND fencing_epoch = :fencing_epoch
+  AND lease_expires_at > :finished_at
+"""
+
 SET_EXTERNAL_CLEANUP = f"""
 UPDATE memory.memory_tasks SET external_cleanup = :external_cleanup, updated_at = :now
 WHERE {SCOPE} AND task_id = :task_id
