@@ -50,6 +50,6 @@ forget/export 创建任务时必须在同一事务写入不可变任务授权绑
 
 绑定表启用 caller RLS 与 FORCE RLS，`memory_app` 仅有 SELECT/INSERT；对绑定的直接 UPDATE/DELETE 既无授权，也被 trigger 对 owner/migrator/runtime 一律拒绝，仅删除 owning task 时由 FK cascade 清理绑定。任务 claim 与 reconciliation lease claim 在同一事务内校验绑定，缺失/损坏或预检后交错插入均在 provider/lease 前 fail closed；旧任务不回填，缺少可信历史 actor 时不伪造绑定。
 
-业务 worker 必须以进程内保留的已验证 actor/authenticated-caller 上下文重建 `FenceRequirement`，用真实 `actor.effective_scopes` 与 immutable binding 逐项核对 stable owner、actor-context/authz 摘要、credential generation/expiry，并对当前 identity fence 做 fresh 重验。`run_once` 在 claim 后、provider/export 读取前与成功提交/artifact 写入前重验；`run_pending` 在 reconciliation claim 后、外部清理前与最终 CAS 前重验。
+业务 worker 必须以进程内保留的已验证 actor/authenticated-caller 上下文重建 `FenceRequirement`，用真实 `actor.effective_scopes` 与 immutable binding 逐项核对 stable owner、actor-context/authz 摘要、credential generation/expiry，并对当前 identity fence 做 fresh 重验。`run_once` 在 claim 后、provider/export 读取前与成功提交/artifact 写入前重验；`run_pending` 在 reconciliation claim 后、外部清理前与最终 CAS 前重验，同批单任务绑定/授权/`StaleLease` 失败逐项隔离并继续后续候选。finish 与 reconciliation 的最终 fresh 重验都在最终写事务取得 space 锁前完成，锁内仅做本地 CAS/状态/事件写入，不执行 identity I/O。
 
 无 authorizer/可信上下文、身份事实或绑定不匹配均 fail closed：拒权不泄露撤销细节、不调用未授权 provider、不写 artifact 或 succeeded，并保留 `task_authorization_denied` 稳定类别；授权源不可用保留可回收 lease，不永久失败。provider 请求发出后发生撤销无法撤回外部副作用，但会阻止成功状态与 artifact。原始 bearer、assertion、JTI、签名与 secret 不进入持久绑定、日志、事件、错误或文档；默认无 authorizer 时 worker 不执行副作用，生产 identity 连接池由 APPWIRE 装配。
