@@ -39,7 +39,6 @@ from ars.domains.memory.api.auth import (
 )
 from ars.domains.memory.application.task_authorization import (
     TaskAuthorizationContext,
-    TaskAuthorizationDependency,
 )
 from ars.domains.memory.domain import (
     ExternalCleanup,
@@ -324,7 +323,7 @@ async def actor_principal(
 
 
 @dataclass
-class FakeExternalCleanupPort(TaskAuthorizationDependency):
+class FakeExternalCleanupPort:
     """可配置的外部 provider 清理端口：按顺序返回结果或抛出异常。"""
 
     outcomes: list[ExternalCleanup | Exception] = field(default_factory=list)
@@ -348,12 +347,10 @@ class FakeExternalCleanupPort(TaskAuthorizationDependency):
     # fmt: off
     def resolve_context(self, task_id: UUID, binding: TaskAuthorizationBinding):
         direct = self.authorization_contexts.get(task_id)
-        if direct is not None:
-            return direct
-        return next((context for context in self.authorization_contexts.values()
-                     if context.owner_digest == binding.owner_digest
-                     and context.caller.tenant_id == binding.caller.tenant_id
-                     and context.caller.caller_id == binding.caller.caller_id), None)
+        owner, caller = binding.owner_digest, binding.caller
+        return direct or next((c for c in self.authorization_contexts.values()
+            if c.owner_digest == owner and c.caller.tenant_id == caller.tenant_id
+            and c.caller.caller_id == caller.caller_id), None)
     # fmt: on
 
 
@@ -364,6 +361,7 @@ class ScriptedTaskAuthorizer:
     outcomes: list[Exception | None] = field(default_factory=list)
     calls: list[tuple[MemoryTask, TaskAuthorizationContext]] = field(default_factory=list)
     trace: list[str] = field(default_factory=list)
+    hook: Any = None
 
     async def authorize(self, *, task: Any, binding: Any, context: Any, now: Any) -> None:
         del binding, now
@@ -371,6 +369,8 @@ class ScriptedTaskAuthorizer:
             raise TaskAuthorizationUnavailable()
         self.calls.append((task, context))
         self.trace.append("authorize")
+        if self.hook is not None:
+            await self.hook(task, len(self.calls))
         outcome = self.outcomes.pop(0) if self.outcomes else None
         if isinstance(outcome, Exception):
             raise outcome

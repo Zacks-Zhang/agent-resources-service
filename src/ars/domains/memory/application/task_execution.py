@@ -32,7 +32,10 @@ from ars.domains.memory.domain.events import memory_event
 from ars.domains.memory.domain.models import MemorySpace
 from ars.domains.memory.domain.ports import Clock, ExternalCleanupPort
 from ars.domains.memory.domain.scope import CallerScope
-from ars.domains.memory.domain.task_authorization import TaskAuthorizationBinding
+from ars.domains.memory.domain.task_authorization import (
+    TaskAuthorizationBinding,
+    TaskAuthorizationBindingError,
+)
 from ars.domains.memory.domain.tasks import (
     ExportArtifact,
     MemoryTask,
@@ -105,9 +108,13 @@ def _finished(task: MemoryTask, outcome: _Outcome, now: datetime) -> MemoryTask:
 
 class TaskRunner:
     # fmt: off
-    def __init__(self, *, uow: MemoryUnitOfWork, clock: Clock, external: ExternalCleanupPort,
-                 authorizer: Any = _AUTHORIZER_OMITTED) -> None:
-        self._uow, self._clock, self._external = uow, clock, external
+    def __init__(
+        self, *, uow: MemoryUnitOfWork, clock: Clock, external: ExternalCleanupPort,
+        authorizer: Any = _AUTHORIZER_OMITTED
+    ) -> None:
+        self._uow = uow
+        self._clock = clock
+        self._external = external
         self._authorization_dependency: TaskAuthorizationDependency | None = None
         if isinstance(external, TaskAuthorizationDependency):
             self._authorization_dependency = external
@@ -142,18 +149,6 @@ class TaskRunner:
         except Exception:
             raise TaskAuthorizationUnavailable() from None
 
-    async def _load_executable_task(self, scope: CallerScope, task_id: UUID
-                                    ) -> tuple[MemoryTask, TaskAuthorizationBinding] | None:
-        async with self._uow(scope) as tx:
-            task = await tx.tasks.get(scope, task_id)
-            if task is None:
-                return None
-            if task.status in (TaskStatus.SUCCEEDED, TaskStatus.FAILED):
-                self._release_context_if_done(task)
-                return None
-            binding = await tx.task_authorizations.require(scope, task_id)
-        return task, binding
-
     def _release_context_if_done(self, task: MemoryTask) -> None:
         reconcilable = task.kind is TaskKind.FORGET and task.external_cleanup in (
             ExternalCleanup.PENDING_RECONCILIATION, ExternalCleanup.UNCONFIRMED)
@@ -175,10 +170,14 @@ class TaskRunner:
 
     async def _prepare_execution(self, scope: CallerScope, task_id: UUID) -> (
             tuple[MemoryTask, TaskAuthorizationBinding, TaskAuthorizationContext | None] | None):
-        loaded = await self._load_executable_task(scope, task_id)
-        if loaded is None:
-            return None
-        task, binding = loaded
+        async with self._uow(scope) as tx:
+            task = await tx.tasks.get(scope, task_id)
+            if task is None:
+                return None
+            if task.status in (TaskStatus.SUCCEEDED, TaskStatus.FAILED):
+                self._release_context_if_done(task)
+                return None
+            binding = await tx.task_authorizations.require(scope, task_id)
         context = self._context_for(task_id, binding)
         now = self._clock.now()
         if task.deadline_at > now:
@@ -289,29 +288,25 @@ class TaskRunner:
             ),
         )
 
-    async def _finish(
-        self,
-        scope: CallerScope,
-        task: MemoryTask,
-        owner: str,
-        outcome: _Outcome,
-        *,
-        authorization: tuple[TaskAuthorizationBinding, TaskAuthorizationContext | None]
-        | None = None,
-    ) -> MemoryTask:
+    # fmt: off
+    async def _finish(self, scope: CallerScope, task: MemoryTask, owner: str, outcome: _Outcome,
+                      *, authorization: tuple[TaskAuthorizationBinding,
+                                              TaskAuthorizationContext | None] | None = None
+                      ) -> MemoryTask:
         """按 (owner, lease_epoch, fencing_epoch) 条件写回；租约失配抛 StaleLease。"""
 
+        if outcome.status is TaskStatus.SUCCEEDED:
+            if authorization is None:
+                raise TaskAuthorizationUnavailable()
+            try:
+                binding, context = authorization
+                await self._authorize(task=task, binding=binding, context=context,
+                                      now=self._clock.now())
+            except TaskAuthorizationDenied:
+                outcome = self._authorization_failure(outcome.external_cleanup)
         async with self._uow(scope) as tx:
             space = await _lock_task_space(tx, scope, task.space_id)
             now = self._clock.now()
-            if outcome.status is TaskStatus.SUCCEEDED:
-                if authorization is None:
-                    raise TaskAuthorizationUnavailable()
-                try:
-                    binding, context = authorization
-                    await self._authorize(task=task, binding=binding, context=context, now=now)
-                except TaskAuthorizationDenied:
-                    outcome = self._authorization_failure(outcome.external_cleanup)
             finished = _finished(task, outcome, now)
             if outcome.artifact is not None and space.status is not SpaceStatus.ACTIVE:
                 # 读取 items 与写入产物之间空间可能已被遗忘：持锁复核后不得落地含正文的产物。
@@ -332,6 +327,7 @@ class TaskRunner:
             raise StaleLease("memory task lease no longer matches this worker")
         self._release_context_if_done(finished)
         return finished
+    # fmt: on
 
     async def run_pending(
         self, scope: CallerScope, space_id: str, *, owner: str, lease_seconds: int = 60
@@ -342,35 +338,45 @@ class TaskRunner:
         async with self._uow(scope) as tx:
             tasks = await tx.tasks.list_reconcilable(scope, space_id)
         processed = 0
-        stale: StaleLease | None = None
+        failure: Exception | None = None
         for task in tasks:
-            clock = self._clock.now
-            async with self._uow(scope) as tx:
-                lease = await tx.tasks.claim_reconciliation(
-                    scope, task.task_id, owner=owner, now=clock, lease_seconds=lease_seconds
-                )
-                if lease is None:
-                    continue
-                binding = await tx.task_authorizations.require(scope, task.task_id)
-            context = self._context_for(task.task_id, binding)
-            processed += 1
-            for _ in range(2):
-                await self._authorize(task=task, binding=binding, context=context)
-            outcome = await self._external.forget(scope, space_id=task.space_id, item_ids=())
             try:
+                clock = self._clock.now
+                async with self._uow(scope) as tx:
+                    lease = await tx.tasks.claim_reconciliation(
+                        scope, task.task_id, owner=owner, now=clock, lease_seconds=lease_seconds
+                    )
+                    if lease is None:
+                        continue
+                    binding = await tx.task_authorizations.require(scope, task.task_id)
+                context = self._context_for(task.task_id, binding)
+                processed += 1
+                for _ in range(2):
+                    await self._authorize(task=task, binding=binding, context=context)
+                outcome = await self._external.forget(scope, space_id=task.space_id, item_ids=())
+                await self._authorize(
+                    task=task, binding=binding, context=context, now=self._clock.now()
+                )
                 async with self._uow(scope) as tx:
                     await _lock_task_space(tx, scope, lease.space_id)
                     now = self._clock.now()
-                    await self._authorize(task=task, binding=binding, context=context, now=now)
                     reconciled = await tx.tasks.finish_reconciliation(
                         scope, lease, owner=owner, now=now, external_cleanup=outcome
                     )
                     event = task_event(scope, reconciled, now, {"reconciled_by": owner})
                     await tx.events.append(event)
-            except StaleLease as error:
-                stale = error
-            else:
-                self._release_context_if_done(reconciled)
-        if stale is not None:
-            raise stale
+            except (
+                TaskAuthorizationBindingError,
+                TaskAuthorizationDenied,
+                TaskAuthorizationUnavailable,
+                StaleLease,
+            ) as error:
+                if failure is None or (
+                    isinstance(error, StaleLease) and not isinstance(failure, StaleLease)
+                ):
+                    failure = error
+                continue
+            self._release_context_if_done(reconciled)
+        if failure is not None:
+            raise failure
         return processed
