@@ -129,6 +129,19 @@ class StaleLease(MemoryError):
     message = "memory task lease is no longer owned by this worker"
 
 
+class TaskAuthorizationDenied(MemoryError):
+    code = "task_authorization_denied"
+    status_code = 403
+    message = "memory task authorization is denied"
+
+
+class TaskAuthorizationUnavailable(MemoryError):
+    code = "task_authorization_unavailable"
+    status_code = 503
+    retryable = True
+    message = "memory task authorization is unavailable"
+
+
 class SpaceUnavailable(MemoryError):
     code = "space_unavailable"
     status_code = 503

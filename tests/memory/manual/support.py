@@ -37,14 +37,18 @@ from ars.domains.memory.api.auth import (
     KernelActorVerifier,
     MemoryPrincipal,
 )
+from ars.domains.memory.application.task_authorization import TaskAuthorizationContext
 from ars.domains.memory.domain import (
     ExternalCleanup,
     MemorySpace,
     SearchPage,
     SpaceStatus,
 )
+from ars.domains.memory.domain.errors import TaskAuthorizationUnavailable
 from ars.domains.memory.domain.events import memory_event
 from ars.domains.memory.domain.scope import CallerScope
+from ars.domains.memory.domain.task_authorization import TaskAuthorizationBinding
+from ars.domains.memory.domain.tasks import MemoryTask
 from ars.domains.memory.infrastructure.cache import InMemorySearchCache
 from ars.kernel.events.models import EventDraft
 from ars.kernel.identity import (
@@ -275,6 +279,7 @@ def principal_for(actor: VerifiedActor, *, scopes: frozenset[str] | None = None)
     return MemoryPrincipal(
         caller=CallerScope(caller.tenant_id, caller.caller_id),
         scopes=scopes if scopes is not None else frozenset(caller.scopes),
+        effective_scopes=actor.effective_scopes,
         actor=actor.actor_context,
         authenticated_caller=caller,
         owner_identity=owner_identity,
@@ -320,6 +325,7 @@ class FakeExternalCleanupPort:
 
     outcomes: list[ExternalCleanup | Exception] = field(default_factory=list)
     calls: list[tuple[str, tuple[UUID, ...]]] = field(default_factory=list)
+    authorization_contexts: dict[UUID, TaskAuthorizationContext] = field(default_factory=dict)
 
     async def forget(
         self, scope: CallerScope, *, space_id: str, item_ids: Sequence[UUID]
@@ -330,6 +336,35 @@ class FakeExternalCleanupPort:
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
+
+    # fmt: off
+    def resolve_task_authorization(self):
+        return ScriptedTaskAuthorizer(), self.authorization_contexts
+    def resolve_context(self, task_id: UUID, binding: TaskAuthorizationBinding):
+        return self.authorization_contexts.get(task_id) or next((c for c in
+            self.authorization_contexts.values() if c.owner_digest == binding.owner_digest
+            and (c.caller.tenant_id, c.caller.caller_id) == binding.caller.key), None)
+
+
+# fmt: off
+@dataclass
+class ScriptedTaskAuthorizer:
+    """可脚本化禁止/不可用时点的任务授权测试替身。"""
+    outcomes: list[Exception | None] = field(default_factory=list)
+    calls: list[tuple[MemoryTask, TaskAuthorizationContext]] = field(default_factory=list)
+    trace: list[str] = field(default_factory=list)
+    hook: Any = None
+    async def authorize(self, *, task: Any, binding: Any, context: Any, now: Any) -> None:
+        if not isinstance(context, TaskAuthorizationContext):
+            raise TaskAuthorizationUnavailable()
+        self.calls.append((task, context))
+        self.trace.append("authorize")
+        if self.hook is not None:
+            await self.hook(task, len(self.calls))
+        outcome = self.outcomes.pop(0) if self.outcomes else None
+        if isinstance(outcome, Exception):
+            raise outcome
+# fmt: on
 
 
 @dataclass
@@ -369,13 +404,14 @@ class MemoryStack:
     postgres: MemoryPostgres | None = None
 
 
-def build_stack(
+def build_stack(  # noqa: PLR0913 - harness exposes injectable test ports
     postgres: MemoryPostgres,
     *,
     clock: StaticClock | None = None,
     external: FakeExternalCleanupPort | None = None,
     actor_verifier: Any = None,
     schedule_background: bool = False,
+    authorizer: Any = Ellipsis,
 ) -> MemoryStack:
     stack = build_stack_from_factory(
         postgres.app_factory,
@@ -383,17 +419,19 @@ def build_stack(
         external=external,
         actor_verifier=actor_verifier,
         schedule_background=schedule_background,
+        authorizer=authorizer,
     )
     return replace(stack, postgres=postgres)
 
 
-def build_stack_from_factory(
+def build_stack_from_factory(  # noqa: PLR0913 - harness exposes injectable test ports
     factory: async_sessionmaker[AsyncSession],
     *,
     clock: StaticClock | None = None,
     external: FakeExternalCleanupPort | None = None,
     actor_verifier: Any = None,
     schedule_background: bool = False,
+    authorizer: Any = Ellipsis,
 ) -> MemoryStack:
     """独立进程用同一装配：只依赖 session factory，不依赖 pytest 夹具。"""
 
@@ -407,6 +445,7 @@ def build_stack_from_factory(
             cache=cache,
             external=cleanup,
             actor_verifier=actor_verifier,
+            authorizer=ScriptedTaskAuthorizer() if authorizer is Ellipsis else authorizer,
             schedule_background=schedule_background,
         )
     )
@@ -488,6 +527,7 @@ def build_api_harness(
             cache=cache,
             external=cleanup,
             actor_verifier=verifier,
+            authorizer=ScriptedTaskAuthorizer(),
             schedule_background=schedule_background,
         )
     )

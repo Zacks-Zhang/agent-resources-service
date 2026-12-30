@@ -74,6 +74,7 @@ class MemoryPrincipal:
 
     caller: CallerScope
     scopes: frozenset[str]
+    effective_scopes: tuple[str, ...]
     actor: ActorContext
     authenticated_caller: AuthenticatedCaller
     owner_identity: TaskOwnerIdentity
@@ -207,6 +208,7 @@ class MemoryRequestAuthenticator:
         return MemoryPrincipal(
             caller=CallerScope(tenant_id=token.tenant_id, caller_id=token.caller_id),
             scopes=token.scopes,
+            effective_scopes=actor.effective_scopes,
             actor=actor.actor_context,
             authenticated_caller=caller,
             owner_identity=owner_identity,

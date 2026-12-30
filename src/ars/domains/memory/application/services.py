@@ -13,6 +13,7 @@ from ars.domains.memory.application.episodes import EpisodeService
 from ars.domains.memory.application.items import ItemService
 from ars.domains.memory.application.search import SearchService
 from ars.domains.memory.application.spaces import MemorySpaceService
+from ars.domains.memory.application.task_authorization import TaskAuthorizer
 from ars.domains.memory.application.unit_of_work import AcceptedTask, MemoryUnitOfWork
 from ars.domains.memory.domain.ports import Clock, ExternalCleanupPort, SearchCache
 from ars.domains.memory.domain.scope import CallerScope
@@ -35,6 +36,7 @@ class ServiceOptions:
     """进程级运行选项：verifier 供认证容器使用；关闭后台调度后由测试手动 run_once。"""
 
     actor_verifier: ActorVerifier | None = None
+    authorizer: TaskAuthorizer | None = None
     schedule_background: bool = True
 
 
@@ -66,9 +68,11 @@ class ApplicationMemoryServices:
         self.episodes = EpisodeService(uow=uow, clock=clock)
         self.items = ItemService(uow=uow, clock=clock)
         self.search = SearchService(uow=uow, clock=clock, cache=cache)
+        # fmt: off
         self.consolidation = ConsolidationService(
-            uow=uow, clock=clock, cache=cache, external=external, scheduler=self
-        )
+            uow=uow, clock=clock, cache=cache, external=external, scheduler=self,
+            authorizer=options.authorizer)
+        # fmt: on
         self.actor_verifier = options.actor_verifier
         self._schedule_background = options.schedule_background
         self._owner = f"memory-worker-{uuid4().hex}"
