@@ -303,19 +303,22 @@ class ConsolidationService:
         lease_seconds: int = 60,
     ) -> MemoryTask:
         lease_seconds = validate_lease_seconds(lease_seconds)
-        now = self._clock.now()
         async with self._uow(scope) as tx:
             renewed = await tx.tasks.renew(
-                scope, task, owner=owner, now=now, lease_seconds=lease_seconds
+                scope, task, owner=owner, now=self._clock.now, lease_seconds=lease_seconds
             )
             if renewed.status is TaskStatus.FAILED:
-                await tx.events.append(task_event(scope, renewed, now))
+                await tx.events.append(task_event(scope, renewed, renewed.updated_at))
             else:
                 return renewed
         raise StaleLease("memory task lease no longer matches this worker")
 
-    async def run_pending(self, scope: CallerScope, space_id: str, *, owner: str) -> int:
-        return await self._runner.run_pending(scope, space_id, owner=owner)
+    async def run_pending(
+        self, scope: CallerScope, space_id: str, *, owner: str, lease_seconds: int = 60
+    ) -> int:
+        return await self._runner.run_pending(
+            scope, space_id, owner=owner, lease_seconds=lease_seconds
+        )
 
     def _schedule(self, scope: CallerScope, task_id: UUID) -> None:
         if self._scheduler is not None:

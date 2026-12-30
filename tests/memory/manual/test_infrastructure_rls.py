@@ -25,6 +25,7 @@ CALLER_TABLES = {
     "memory_export_artifacts",
     "memory_events",
     "memory_idempotency",
+    "memory_task_reconciliation_leases",
 }
 MIGRATION_DIRECTORY = Path(__file__).resolve().parents[3] / "migrations" / "memory"
 
@@ -81,6 +82,18 @@ async def test_every_caller_table_enables_and_forces_rls(memory_postgres: Memory
     flags = {name: (enabled, forced) for name, enabled, forced in rows}
     assert set(flags) == CALLER_TABLES
     assert all(value == (True, True) for value in flags.values())
+
+
+async def test_reconciliation_lease_table_has_minimal_runtime_grants(
+    memory_postgres: MemoryPostgres,
+) -> None:
+    rows = await _rows(
+        memory_postgres,
+        "SELECT privilege_type FROM information_schema.role_table_grants "
+        "WHERE table_schema='memory' AND table_name='memory_task_reconciliation_leases' "
+        "AND grantee='memory_app' ORDER BY privilege_type",
+    )
+    assert [row[0] for row in rows] == ["INSERT", "SELECT", "UPDATE"]
 
 
 async def test_memory_app_without_caller_settings_reads_nothing(

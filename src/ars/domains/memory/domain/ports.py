@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 from uuid import UUID
@@ -24,7 +24,7 @@ from .models import (
     StoredResponse,
 )
 from .scope import CallerScope, MemoryScopeRef, NarrowedScope
-from .tasks import MemoryTask
+from .tasks import MemoryTask, ReconciliationLease
 
 TaskResult = MemoryTask | None
 
@@ -131,7 +131,7 @@ class TaskRepository(Protocol):
         task_id: UUID,
         *,
         owner: str,
-        now: datetime,
+        now: datetime | Callable[[], datetime],
         lease_seconds: int = 60,
     ) -> MemoryTask | None: ...
 
@@ -141,11 +141,41 @@ class TaskRepository(Protocol):
         task: MemoryTask,
         *,
         owner: str,
-        now: datetime,
+        now: datetime | Callable[[], datetime],
         lease_seconds: int = 60,
     ) -> MemoryTask: ...
 
     async def finish(self, scope: CallerScope, task: MemoryTask, *, owner: str) -> TaskResult: ...
+
+    async def claim_reconciliation(
+        self,
+        scope: CallerScope,
+        task_id: UUID,
+        *,
+        owner: str,
+        now: datetime | Callable[[], datetime],
+        lease_seconds: int = 60,
+    ) -> ReconciliationLease | None: ...
+
+    async def renew_reconciliation(
+        self,
+        scope: CallerScope,
+        lease: ReconciliationLease,
+        *,
+        owner: str,
+        now: datetime | Callable[[], datetime],
+        lease_seconds: int = 60,
+    ) -> ReconciliationLease: ...
+
+    async def finish_reconciliation(
+        self,
+        scope: CallerScope,
+        lease: ReconciliationLease,
+        *,
+        owner: str,
+        now: datetime,
+        external_cleanup: ExternalCleanup,
+    ) -> MemoryTask: ...
 
     async def set_external_cleanup(
         self,
