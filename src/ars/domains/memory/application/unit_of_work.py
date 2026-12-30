@@ -25,6 +25,7 @@ from ars.domains.memory.domain.ports import (
     RevisionRepository,
     SearchRepository,
     SpaceRepository,
+    TaskAuthorizationRepository,
     TaskRepository,
 )
 from ars.domains.memory.domain.scope import CallerScope
@@ -56,6 +57,9 @@ class MemorySession(Protocol):
 
     @property
     def tasks(self) -> TaskRepository: ...
+
+    @property
+    def task_authorizations(self) -> TaskAuthorizationRepository: ...
 
     @property
     def exports(self) -> ExportRepository: ...

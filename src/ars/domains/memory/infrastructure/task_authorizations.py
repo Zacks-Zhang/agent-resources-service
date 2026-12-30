@@ -1,0 +1,89 @@
+"""PostgreSQL adapter for immutable task authorization bindings."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ars.domains.memory.domain.scope import CallerScope
+from ars.domains.memory.domain.task_authorization import (
+    BINDING_SCHEMA_VERSION,
+    TaskAuthorizationBinding,
+    TaskAuthorizationBindingCorrupt,
+    TaskAuthorizationBindingMissing,
+)
+
+from ._session import (
+    datetime_value,
+    int_value,
+    scope_parameters,
+    text_value,
+    uuid_value,
+)
+from ._task_authorization_sql import INSERT_BINDING, SELECT_BINDING
+
+
+class PostgresTaskAuthorizationRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def insert(self, binding: TaskAuthorizationBinding) -> None:
+        await self._session.execute(text(INSERT_BINDING), _parameters(binding))
+
+    async def get(self, scope: CallerScope, task_id: UUID) -> TaskAuthorizationBinding | None:
+        row = (
+            (
+                await self._session.execute(
+                    text(SELECT_BINDING),
+                    scope_parameters(scope) | {"task_id": task_id},
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _binding_from_row(row)
+
+    async def require(self, scope: CallerScope, task_id: UUID) -> TaskAuthorizationBinding:
+        binding = await self.get(scope, task_id)
+        if binding is None:
+            raise TaskAuthorizationBindingMissing("task authorization binding is missing")
+        return binding
+
+
+def _parameters(binding: TaskAuthorizationBinding) -> dict[str, object]:
+    return scope_parameters(binding.caller) | {
+        "space_id": binding.space_id,
+        "task_id": binding.task_id,
+        "binding_schema_version": BINDING_SCHEMA_VERSION,
+        "owner_digest": binding.owner_digest,
+        "actor_context_digest": binding.actor_context_digest,
+        "authz_context_hash": binding.authz_context_hash,
+        "credential_generation_digest": binding.credential_generation_digest,
+        "credential_not_after": binding.credential_not_after,
+        "binding_digest": binding.binding_digest,
+        "created_at": binding.created_at,
+    }
+
+
+# fmt: off
+def _binding_from_row(row: Mapping[str, Any]) -> TaskAuthorizationBinding:
+    binding = TaskAuthorizationBinding(
+        CallerScope(text_value(row, "tenant_id"), text_value(row, "caller_id")),
+        text_value(row, "space_id"), uuid_value(row, "task_id"),
+        text_value(row, "owner_digest"), text_value(row, "actor_context_digest"),
+        text_value(row, "authz_context_hash"),
+        text_value(row, "credential_generation_digest"),
+        datetime_value(row, "credential_not_after"), datetime_value(row, "created_at"),
+    )
+    if int_value(row, "binding_schema_version") != BINDING_SCHEMA_VERSION or (
+        binding.binding_digest != text_value(row, "binding_digest")
+    ):
+        raise TaskAuthorizationBindingCorrupt(
+            "task authorization binding failed integrity verification"
+        )
+    return binding
+# fmt: on

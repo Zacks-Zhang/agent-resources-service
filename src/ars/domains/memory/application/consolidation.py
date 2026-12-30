@@ -32,6 +32,7 @@ from ars.domains.memory.domain.errors import (
 from ars.domains.memory.domain.events import memory_event
 from ars.domains.memory.domain.ports import Clock, ExternalCleanupPort, SearchCache
 from ars.domains.memory.domain.scope import CallerScope
+from ars.domains.memory.domain.task_authorization import TaskAuthorizationBinding
 from ars.domains.memory.domain.tasks import MemoryTask, validate_lease_seconds
 from ars.kernel.events.models import digest
 
@@ -84,6 +85,17 @@ def _queued_task(
         max_items=spec.max_items,
         created_at=now,
         updated_at=now,
+    )
+
+
+def _task_binding(
+    principal: MemoryPrincipal, task: MemoryTask, *, now: datetime
+) -> TaskAuthorizationBinding:
+    return TaskAuthorizationBinding.issue(
+        subject=principal,
+        space_id=task.space_id,
+        task_id=task.task_id,
+        created_at=now,
     )
 
 
@@ -189,6 +201,7 @@ class ConsolidationService:
         )
         await tx.spaces.update(forgotten, expected_revision=space.revision)
         await tx.tasks.insert(task)
+        await tx.task_authorizations.insert(_task_binding(principal, task, now=now))
         await tx.events.append(
             memory_event(
                 scope,
@@ -254,6 +267,7 @@ class ConsolidationService:
                 now=now,
             )
             await tx.tasks.insert(task)
+            await tx.task_authorizations.insert(_task_binding(principal, task, now=now))
             await tx.events.append(task_event(scope, task, now))
             result = await opened.commit(
                 CommandResult(status_code=202, body=task_view(task), replayed=False)
@@ -292,6 +306,11 @@ class ConsolidationService:
     async def run_once(
         self, scope: CallerScope, task_id: UUID, *, owner: str, lease_seconds: int = 60
     ) -> MemoryTask | None:
+        async with self._uow(scope) as tx:
+            existing = await tx.tasks.get(scope, task_id)
+            if existing is None:
+                return None
+            await tx.task_authorizations.require(scope, task_id)
         return await self._runner.run_once(scope, task_id, owner=owner, lease_seconds=lease_seconds)
 
     async def renew(
@@ -304,6 +323,7 @@ class ConsolidationService:
     ) -> MemoryTask:
         lease_seconds = validate_lease_seconds(lease_seconds)
         async with self._uow(scope) as tx:
+            await tx.task_authorizations.require(scope, task.task_id)
             renewed = await tx.tasks.renew(
                 scope, task, owner=owner, now=self._clock.now, lease_seconds=lease_seconds
             )
@@ -316,6 +336,10 @@ class ConsolidationService:
     async def run_pending(
         self, scope: CallerScope, space_id: str, *, owner: str, lease_seconds: int = 60
     ) -> int:
+        async with self._uow(scope) as tx:
+            tasks = await tx.tasks.list_reconcilable(scope, space_id)
+            for task in tasks:
+                await tx.task_authorizations.require(scope, task.task_id)
         return await self._runner.run_pending(
             scope, space_id, owner=owner, lease_seconds=lease_seconds
         )

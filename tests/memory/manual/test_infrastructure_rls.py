@@ -26,6 +26,7 @@ CALLER_TABLES = {
     "memory_events",
     "memory_idempotency",
     "memory_task_reconciliation_leases",
+    "memory_task_authorization_bindings",
 }
 MIGRATION_DIRECTORY = Path(__file__).resolve().parents[3] / "migrations" / "memory"
 
@@ -94,6 +95,25 @@ async def test_reconciliation_lease_table_has_minimal_runtime_grants(
         "AND grantee='memory_app' ORDER BY privilege_type",
     )
     assert [row[0] for row in rows] == ["INSERT", "SELECT", "UPDATE"]
+
+
+async def test_task_authorization_binding_table_has_minimal_grants_and_trigger(
+    memory_postgres: MemoryPostgres,
+) -> None:
+    privileges = await _rows(
+        memory_postgres,
+        "SELECT privilege_type FROM information_schema.role_table_grants "
+        "WHERE table_schema='memory' AND table_name='memory_task_authorization_bindings' "
+        "AND grantee='memory_app' ORDER BY privilege_type",
+    )
+    triggers = await _rows(
+        memory_postgres,
+        "SELECT tgname FROM pg_trigger "
+        "WHERE tgrelid='memory.memory_task_authorization_bindings'::regclass "
+        "AND NOT tgisinternal ORDER BY tgname",
+    )
+    assert [row[0] for row in privileges] == ["INSERT", "SELECT"]
+    assert [row[0] for row in triggers] == ["memory_task_authorization_bindings_immutable"]
 
 
 async def test_memory_app_without_caller_settings_reads_nothing(

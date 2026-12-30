@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 
 from ars.domains.memory.domain import ExternalCleanup, TaskStatus
 from ars.domains.memory.domain.errors import StaleLease
+from ars.domains.memory.domain.task_authorization import TaskAuthorizationBinding
 from ars.domains.memory.domain.tasks import MemoryTask, ReconciliationLease
 from ars.domains.memory.infrastructure import PostgresMemoryUnitOfWork
 
@@ -281,10 +282,14 @@ async def test_reconciliation_lease_domain_rejects_invalid_windows(changes: dict
 @pytest.mark.parametrize("mode", ["live_duplicate", "expired", "cancelled", "stale_batch"])
 async def test_lease_modes(stack: MemoryStack, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     if mode == "stale_batch":
-        _, task = await _forget(stack)
+        principal, task = await _forget(stack)
         later = replace(task, task_id=uuid4(), created_at=NOW + ONE, updated_at=NOW + ONE)
         async with _uow(stack)(CALLER_A) as tx:
             await tx.tasks.insert(later)
+            # fmt: off
+            await tx.task_authorizations.insert(TaskAuthorizationBinding.issue(
+                subject=principal, space_id=SPACE, task_id=later.task_id, created_at=NOW + ONE))
+            # fmt: on
         calls, entered, release = _blocking(stack, monkeypatch, (UNCONFIRMED, CONFIRMED))
         first = asyncio.create_task(_pending(stack, "r1", lease_seconds=5))
         await asyncio.wait_for(entered.wait(), timeout=1)
@@ -292,8 +297,11 @@ async def test_lease_modes(stack: MemoryStack, monkeypatch: pytest.MonkeyPatch, 
         release.set()
         with pytest.raises(StaleLease):
             await first
-        assert len(calls) == TWO and await _cleanup(stack, task.task_id) == "pending_reconciliation"
-        assert await _cleanup(stack, later.task_id) == "confirmed"
+        # fmt: off
+        assert len(calls) == TWO \
+            and await _cleanup(stack, task.task_id) == "pending_reconciliation" \
+            and await _cleanup(stack, later.task_id) == "confirmed"
+        # fmt: on
         return
     principal, task = await _forget(stack, run=True)
     tid = task.task_id
