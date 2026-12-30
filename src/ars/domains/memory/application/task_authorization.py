@@ -47,7 +47,7 @@ class TaskAuthorizationDependency(Protocol):
     def resolve_task_authorization(self) -> _Runtime: ...
     def resolve_context(self, task_id: UUID, binding: bind.TaskAuthorizationBinding) -> _C: ...
 def validate_task_binding(*, task: MemoryTask, binding: bind.TaskAuthorizationBinding,
-                          context: TaskAuthorizationContext, now: datetime) -> None:
+                          context: TaskAuthorizationContext, now: datetime | None = None) -> None:
     try:
         c, o, a, caller = context, context.owner_identity, context.actor_context, context.caller
         source, actor_map = ActorSource(a.source), a.to_mapping()
@@ -70,9 +70,9 @@ def validate_task_binding(*, task: MemoryTask, binding: bind.TaskAuthorizationBi
                  and binding.caller.key == task.caller.key == (caller.tenant_id, caller.caller_id)
                  and (binding.space_id, binding.task_id) == (task.space_id, task.task_id)
                  and binding.authz_context_hash == task.authz_context_hash
-                 and c.authz_context_hash == authz and caller.not_after > now
-                 and (a.actor_context_not_after is None or a.actor_context_not_after > now)
-                 and now < binding.credential_not_after)
+                 and c.authz_context_hash == authz and (now is None or (
+                     caller.not_after > now and now < binding.credential_not_after
+                     and (a.actor_context_not_after is None or a.actor_context_not_after > now))))
     except Exception:
         raise err.TaskAuthorizationDenied() from None
     if not valid:

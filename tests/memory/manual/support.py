@@ -76,7 +76,6 @@ ALL_SCOPES = frozenset({MEMORY_SCOPE, MEMORY_ADMIN_SCOPE})
 SCOPE_HEADER = "X-ARS-Caller-Scope"
 ENV_KEY = "ARS_CALLER_SCOPE_HMAC_KEY"
 EVENT_TABLE = "memory.memory_events"
-_AUTHZ = object()
 
 
 class StaticClock:
@@ -326,7 +325,6 @@ class FakeExternalCleanupPort:
 
     outcomes: list[ExternalCleanup | Exception] = field(default_factory=list)
     calls: list[tuple[str, tuple[UUID, ...]]] = field(default_factory=list)
-    authorizer: Any = None
     authorization_contexts: dict[UUID, TaskAuthorizationContext] = field(default_factory=dict)
 
     async def forget(
@@ -341,7 +339,7 @@ class FakeExternalCleanupPort:
 
     # fmt: off
     def resolve_task_authorization(self):
-        return self.authorizer, self.authorization_contexts
+        return ScriptedTaskAuthorizer(), self.authorization_contexts
     def resolve_context(self, task_id: UUID, binding: TaskAuthorizationBinding):
         return self.authorization_contexts.get(task_id) or next((c for c in
             self.authorization_contexts.values() if c.owner_digest == binding.owner_digest
@@ -357,7 +355,6 @@ class ScriptedTaskAuthorizer:
     trace: list[str] = field(default_factory=list)
     hook: Any = None
     async def authorize(self, *, task: Any, binding: Any, context: Any, now: Any) -> None:
-        del binding, now
         if not isinstance(context, TaskAuthorizationContext):
             raise TaskAuthorizationUnavailable()
         self.calls.append((task, context))
@@ -414,7 +411,7 @@ def build_stack(  # noqa: PLR0913 - harness exposes injectable test ports
     external: FakeExternalCleanupPort | None = None,
     actor_verifier: Any = None,
     schedule_background: bool = False,
-    authorizer: Any = _AUTHZ,
+    authorizer: Any = Ellipsis,
 ) -> MemoryStack:
     stack = build_stack_from_factory(
         postgres.app_factory,
@@ -434,14 +431,13 @@ def build_stack_from_factory(  # noqa: PLR0913 - harness exposes injectable test
     external: FakeExternalCleanupPort | None = None,
     actor_verifier: Any = None,
     schedule_background: bool = False,
-    authorizer: Any = _AUTHZ,
+    authorizer: Any = Ellipsis,
 ) -> MemoryStack:
     """独立进程用同一装配：只依赖 session factory，不依赖 pytest 夹具。"""
 
     selected_clock = clock or StaticClock()
     cleanup = external or FakeExternalCleanupPort()
     cache = SpyCache(InMemorySearchCache(max_entries=1024))
-    selected_authorizer = ScriptedTaskAuthorizer() if authorizer is _AUTHZ else authorizer
     services = build_services(
         MemoryServiceDependencies(
             factory=factory,
@@ -449,11 +445,10 @@ def build_stack_from_factory(  # noqa: PLR0913 - harness exposes injectable test
             cache=cache,
             external=cleanup,
             actor_verifier=actor_verifier,
-            authorizer=selected_authorizer,
+            authorizer=ScriptedTaskAuthorizer() if authorizer is Ellipsis else authorizer,
             schedule_background=schedule_background,
         )
     )
-    cleanup.authorizer = selected_authorizer
     return MemoryStack(services, selected_clock, cache, cleanup)
 
 
@@ -509,14 +504,13 @@ class ApiHarness:
     external: FakeExternalCleanupPort
 
 
-def build_api_harness(  # noqa: PLR0913 - harness exposes injectable test ports
+def build_api_harness(
     postgres: MemoryPostgres,
     *,
     identity: ActorIdentity | None = None,
     external: FakeExternalCleanupPort | None = None,
     with_verifier: bool = True,
     schedule_background: bool = False,
-    authorizer: Any = _AUTHZ,
 ) -> ApiHarness:
     """装配 router、服务与认证器；HMAC 密钥通过 app.state 注入，不依赖环境变量。"""
 
@@ -526,7 +520,6 @@ def build_api_harness(  # noqa: PLR0913 - harness exposes injectable test ports
     )
     cache = SpyCache(InMemorySearchCache(max_entries=1024))
     cleanup = external or FakeExternalCleanupPort()
-    selected_authorizer = ScriptedTaskAuthorizer() if authorizer is _AUTHZ else authorizer
     services = build_services(
         MemoryServiceDependencies(
             factory=postgres.app_factory,
@@ -534,11 +527,10 @@ def build_api_harness(  # noqa: PLR0913 - harness exposes injectable test ports
             cache=cache,
             external=cleanup,
             actor_verifier=verifier,
-            authorizer=selected_authorizer,
+            authorizer=ScriptedTaskAuthorizer(),
             schedule_background=schedule_background,
         )
     )
-    cleanup.authorizer = selected_authorizer
     app = FastAPI()
     app.include_router(router)
     app.state.memory_services = services

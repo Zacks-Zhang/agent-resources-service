@@ -44,7 +44,7 @@ from ars.domains.memory.domain.tasks import (
 from ars.kernel.events.models import EventDraft
 
 EXPORT_LIMIT_BYTES = 1_048_576
-_AUTHORIZER_OMITTED: Any = object()
+AUTHORIZATION_CONTEXT_LIMIT, _AUTHORIZER_OMITTED = 1024, object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,8 +131,14 @@ class TaskRunner:
     def register_authorization_context(self, task_id: UUID,
                                        principal: TaskAuthorizationPrincipal) -> None:
         if task_id not in self._authorization_contexts:
-            self._authorization_contexts[task_id] = TaskAuthorizationContext.from_principal(
-                principal)
+            self._remember_context(task_id, TaskAuthorizationContext.from_principal(principal))
+
+    def _remember_context(self, task_id: UUID, context: TaskAuthorizationContext) -> None:
+        contexts = self._authorization_contexts
+        contexts.pop(task_id, None)
+        while len(contexts) >= AUTHORIZATION_CONTEXT_LIMIT:
+            contexts.pop(next(iter(contexts)))
+        contexts[task_id] = context
 
     async def _authorize(self, *, task: MemoryTask, binding: TaskAuthorizationBinding,
         context: TaskAuthorizationContext | None, now: datetime | None = None) -> None:
@@ -164,7 +170,7 @@ class TaskRunner:
         if context is None and dependency is not None:
             context = dependency.resolve_context(task_id, binding)
             if context is not None:
-                self._authorization_contexts[task_id] = context
+                self._remember_context(task_id, context)
         return context
 
     async def _prepare_execution(self, scope: CallerScope, task_id: UUID) -> (
@@ -172,6 +178,7 @@ class TaskRunner:
         async with self._uow(scope) as tx:
             task = await tx.tasks.get(scope, task_id)
             if task is None:
+                self._authorization_contexts.pop(task_id, None)
                 return None
             if task.status in (TaskStatus.SUCCEEDED, TaskStatus.FAILED):
                 self._release_context_if_done(task)
@@ -182,11 +189,7 @@ class TaskRunner:
         if task.deadline_at > now:
             if self._authorizer is None or context is None:
                 raise TaskAuthorizationUnavailable()
-            try:
-                validate_task_binding(task=task, binding=binding, context=context, now=now)
-            except TaskAuthorizationDenied:
-                self._authorization_contexts.pop(task_id, None)
-                raise
+            validate_task_binding(task=task, binding=binding, context=context)
         return task, binding, context
 
     async def _check_before_work(self, scope: CallerScope, task: MemoryTask, owner: str,
@@ -312,7 +315,11 @@ class TaskRunner:
                     error_code="space_not_active",
                 )
                 finished = _finished(task, outcome, now)
-            failed = await tx.tasks.finish(scope, finished, owner=owner)
+            try:
+                failed = await tx.tasks.finish(scope, finished, owner=owner)
+            except StaleLease:
+                self._authorization_contexts.pop(task.task_id, None)
+                raise
             if failed is not None:
                 await tx.events.append(task_event(scope, failed, now))
             else:
@@ -320,6 +327,7 @@ class TaskRunner:
                     await tx.exports.insert(outcome.artifact)
                 await tx.events.append(task_event(scope, finished, now))
         if failed is not None:
+            self._authorization_contexts.pop(task.task_id, None)
             raise StaleLease("memory task lease no longer matches this worker")
         self._release_context_if_done(finished)
         return finished
