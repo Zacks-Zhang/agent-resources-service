@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 from ars.domains.memory.application.access import MEMORY_ADMIN_SCOPE, MEMORY_SCOPE, require_scopes
 from ars.domains.memory.application.item_history import ForgetContext, forget_item
+from ars.domains.memory.application.task_authorization import TaskAuthorizer
 from ars.domains.memory.application.task_execution import TaskRunner, task_event
 from ars.domains.memory.application.unit_of_work import (
     AcceptedTask,
@@ -100,7 +101,7 @@ def _task_binding(
 
 
 class ConsolidationService:
-    def __init__(
+    def __init__(  # noqa: PLR0913 - composition injects the task authorization port
         self,
         *,
         uow: MemoryUnitOfWork,
@@ -108,10 +109,11 @@ class ConsolidationService:
         cache: SearchCache,
         external: ExternalCleanupPort,
         scheduler: TaskScheduler | None = None,
+        authorizer: TaskAuthorizer | None = None,
     ) -> None:
         self._cache = cache
         self._scheduler = scheduler
-        self._runner = TaskRunner(uow=uow, clock=clock, external=external)
+        self._runner = TaskRunner(uow=uow, clock=clock, external=external, authorizer=authorizer)
         self._uow = uow
         self._clock = clock
 
@@ -122,6 +124,7 @@ class ConsolidationService:
 
         require_scopes(principal, MEMORY_SCOPE, MEMORY_ADMIN_SCOPE)
         accepted = await self._forget_transaction(principal, space_id, reason, idempotency_key)
+        self._runner.register_authorization_context(accepted.task.task_id, principal)
         self._cache.invalidate_space(principal.caller, space_id)
         self._schedule(principal.caller, accepted.task.task_id)
         return accepted
@@ -224,6 +227,7 @@ class ConsolidationService:
     ) -> AcceptedTask:
         require_scopes(principal, MEMORY_SCOPE, MEMORY_ADMIN_SCOPE)
         accepted = await self._export_transaction(principal, space_id, max_items, idempotency_key)
+        self._runner.register_authorization_context(accepted.task.task_id, principal)
         self._schedule(principal.caller, accepted.task.task_id)
         return accepted
 

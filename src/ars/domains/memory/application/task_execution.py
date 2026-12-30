@@ -4,10 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import cast
+from typing import Any, cast
 from uuid import UUID
 
 from ars.contracts.canonicalization import canonical_bytes
+from ars.domains.memory.application.task_authorization import (
+    TaskAuthorizationContext,
+    TaskAuthorizationDependency,
+    TaskAuthorizationPrincipal,
+    TaskAuthorizer,
+    validate_task_binding,
+)
 from ars.domains.memory.application.unit_of_work import MemorySession, MemoryUnitOfWork
 from ars.domains.memory.application.views import ExportEntry, export_document
 from ars.domains.memory.domain.enums import (
@@ -16,11 +23,16 @@ from ars.domains.memory.domain.enums import (
     TaskKind,
     TaskStatus,
 )
-from ars.domains.memory.domain.errors import StaleLease
+from ars.domains.memory.domain.errors import (
+    StaleLease,
+    TaskAuthorizationDenied,
+    TaskAuthorizationUnavailable,
+)
 from ars.domains.memory.domain.events import memory_event
 from ars.domains.memory.domain.models import MemorySpace
 from ars.domains.memory.domain.ports import Clock, ExternalCleanupPort
 from ars.domains.memory.domain.scope import CallerScope
+from ars.domains.memory.domain.task_authorization import TaskAuthorizationBinding
 from ars.domains.memory.domain.tasks import (
     ExportArtifact,
     MemoryTask,
@@ -29,6 +41,7 @@ from ars.domains.memory.domain.tasks import (
 from ars.kernel.events.models import EventDraft
 
 EXPORT_LIMIT_BYTES = 1_048_576
+_AUTHORIZER_OMITTED: Any = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,12 +104,106 @@ def _finished(task: MemoryTask, outcome: _Outcome, now: datetime) -> MemoryTask:
 
 
 class TaskRunner:
-    def __init__(
-        self, *, uow: MemoryUnitOfWork, clock: Clock, external: ExternalCleanupPort
-    ) -> None:
-        self._uow = uow
-        self._clock = clock
-        self._external = external
+    # fmt: off
+    def __init__(self, *, uow: MemoryUnitOfWork, clock: Clock, external: ExternalCleanupPort,
+                 authorizer: Any = _AUTHORIZER_OMITTED) -> None:
+        self._uow, self._clock, self._external = uow, clock, external
+        self._authorization_dependency: TaskAuthorizationDependency | None = None
+        if isinstance(external, TaskAuthorizationDependency):
+            self._authorization_dependency = external
+            external_authorizer, self._authorization_contexts = (
+                external.resolve_task_authorization())
+            if authorizer is _AUTHORIZER_OMITTED:
+                self._authorizer = external_authorizer
+            else:
+                self._authorizer = None if authorizer is None else cast(TaskAuthorizer, authorizer)
+        else:
+            self._authorizer = None if authorizer is _AUTHORIZER_OMITTED else cast(
+                TaskAuthorizer, authorizer)
+            self._authorization_contexts = {}
+    def register_authorization_context(self, task_id: UUID,
+                                       principal: TaskAuthorizationPrincipal) -> None:
+        if task_id not in self._authorization_contexts:
+            self._authorization_contexts[task_id] = TaskAuthorizationContext.from_principal(
+                principal)
+
+    async def _authorize(self, *, task: MemoryTask, binding: TaskAuthorizationBinding,
+                         context: TaskAuthorizationContext | None,
+                         now: datetime | None = None) -> None:
+        if self._authorizer is None or context is None:
+            raise TaskAuthorizationUnavailable()
+        current = self._clock.now() if now is None else now
+        try:
+            validate_task_binding(task=task, binding=binding, context=context, now=current)
+            await self._authorizer.authorize(task=task, binding=binding, context=context,
+                                             now=current)
+        except (TaskAuthorizationDenied, TaskAuthorizationUnavailable):
+            raise
+        except Exception:
+            raise TaskAuthorizationUnavailable() from None
+
+    async def _load_executable_task(self, scope: CallerScope, task_id: UUID
+                                    ) -> tuple[MemoryTask, TaskAuthorizationBinding] | None:
+        async with self._uow(scope) as tx:
+            task = await tx.tasks.get(scope, task_id)
+            if task is None:
+                return None
+            if task.status in (TaskStatus.SUCCEEDED, TaskStatus.FAILED):
+                self._release_context_if_done(task)
+                return None
+            binding = await tx.task_authorizations.require(scope, task_id)
+        return task, binding
+
+    def _release_context_if_done(self, task: MemoryTask) -> None:
+        reconcilable = task.kind is TaskKind.FORGET and task.external_cleanup in (
+            ExternalCleanup.PENDING_RECONCILIATION, ExternalCleanup.UNCONFIRMED)
+        if not reconcilable:
+            self._authorization_contexts.pop(task.task_id, None)
+
+    def _authorization_failure(self, cleanup: ExternalCleanup) -> _Outcome:
+        return _Outcome(TaskStatus.FAILED, cleanup, error_code=TaskAuthorizationDenied.code)
+
+    def _context_for(self, task_id: UUID, binding: TaskAuthorizationBinding
+                     ) -> TaskAuthorizationContext | None:
+        context = self._authorization_contexts.get(task_id)
+        dependency = self._authorization_dependency
+        if context is None and dependency is not None:
+            context = dependency.resolve_context(task_id, binding)
+            if context is not None:
+                self._authorization_contexts[task_id] = context
+        return context
+
+    async def _prepare_execution(self, scope: CallerScope, task_id: UUID) -> (
+            tuple[MemoryTask, TaskAuthorizationBinding, TaskAuthorizationContext | None] | None):
+        loaded = await self._load_executable_task(scope, task_id)
+        if loaded is None:
+            return None
+        task, binding = loaded
+        context = self._context_for(task_id, binding)
+        now = self._clock.now()
+        if task.deadline_at > now:
+            if self._authorizer is None or context is None:
+                raise TaskAuthorizationUnavailable()
+            try:
+                validate_task_binding(task=task, binding=binding, context=context, now=now)
+            except TaskAuthorizationDenied:
+                self._authorization_contexts.pop(task_id, None)
+                raise
+        return task, binding, context
+
+    async def _check_before_work(self, scope: CallerScope, task: MemoryTask, owner: str,
+                                 binding: TaskAuthorizationBinding,
+                                 context: TaskAuthorizationContext | None) -> MemoryTask | None:
+        authorization = (binding, context)
+        for _ in range(2):
+            try:
+                await self._authorize(task=task, binding=binding, context=context)
+            except TaskAuthorizationDenied:
+                return await self._finish(scope, task, owner,
+                                           self._authorization_failure(task.external_cleanup),
+                                           authorization=authorization)
+        return None
+    # fmt: on
 
     async def run_once(
         self, scope: CallerScope, task_id: UUID, *, owner: str, lease_seconds: int = 60
@@ -104,15 +211,26 @@ class TaskRunner:
         """事务 1 认领租约，认领失败返回 None；外部 provider 调用不持有行锁，最后按租约写回。"""
 
         lease_seconds = validate_lease_seconds(lease_seconds)
+        prepared = await self._prepare_execution(scope, task_id)
+        if prepared is None:
+            return None
+        _, binding, context = prepared
         async with self._uow(scope) as tx:
             claimed = await tx.tasks.claim(
                 scope, task_id, owner=owner, now=self._clock.now, lease_seconds=lease_seconds
             )
             if claimed is not None and claimed.status is TaskStatus.FAILED:
                 await tx.events.append(task_event(scope, claimed, claimed.updated_at))
+                self._release_context_if_done(claimed)
                 return None
         if claimed is None:
             return None
+        failed_authorization = await self._check_before_work(
+            scope, claimed, owner, binding, context
+        )
+        if failed_authorization is not None:
+            return failed_authorization
+        authorization = (binding, context)
         try:
             if claimed.kind is TaskKind.FORGET:
                 outcome = await self._forget_outcome(scope, claimed)
@@ -124,7 +242,7 @@ class TaskRunner:
                 external_cleanup=claimed.external_cleanup,
                 error_code=f"{claimed.kind.value}_failed",
             )
-        return await self._finish(scope, claimed, owner, outcome)
+        return await self._finish(scope, claimed, owner, outcome, authorization=authorization)
 
     async def _forget_outcome(self, scope: CallerScope, task: MemoryTask) -> _Outcome:
         outcome = await self._external.forget(scope, space_id=task.space_id, item_ids=())
@@ -172,13 +290,28 @@ class TaskRunner:
         )
 
     async def _finish(
-        self, scope: CallerScope, task: MemoryTask, owner: str, outcome: _Outcome
+        self,
+        scope: CallerScope,
+        task: MemoryTask,
+        owner: str,
+        outcome: _Outcome,
+        *,
+        authorization: tuple[TaskAuthorizationBinding, TaskAuthorizationContext | None]
+        | None = None,
     ) -> MemoryTask:
         """按 (owner, lease_epoch, fencing_epoch) 条件写回；租约失配抛 StaleLease。"""
 
         async with self._uow(scope) as tx:
             space = await _lock_task_space(tx, scope, task.space_id)
             now = self._clock.now()
+            if outcome.status is TaskStatus.SUCCEEDED:
+                if authorization is None:
+                    raise TaskAuthorizationUnavailable()
+                try:
+                    binding, context = authorization
+                    await self._authorize(task=task, binding=binding, context=context, now=now)
+                except TaskAuthorizationDenied:
+                    outcome = self._authorization_failure(outcome.external_cleanup)
             finished = _finished(task, outcome, now)
             if outcome.artifact is not None and space.status is not SpaceStatus.ACTIVE:
                 # 读取 items 与写入产物之间空间可能已被遗忘：持锁复核后不得落地含正文的产物。
@@ -197,6 +330,7 @@ class TaskRunner:
                 await tx.events.append(task_event(scope, finished, now))
         if failed is not None:
             raise StaleLease("memory task lease no longer matches this worker")
+        self._release_context_if_done(finished)
         return finished
 
     async def run_pending(
@@ -215,14 +349,19 @@ class TaskRunner:
                 lease = await tx.tasks.claim_reconciliation(
                     scope, task.task_id, owner=owner, now=clock, lease_seconds=lease_seconds
                 )
-            if lease is None:
-                continue
+                if lease is None:
+                    continue
+                binding = await tx.task_authorizations.require(scope, task.task_id)
+            context = self._context_for(task.task_id, binding)
             processed += 1
+            for _ in range(2):
+                await self._authorize(task=task, binding=binding, context=context)
             outcome = await self._external.forget(scope, space_id=task.space_id, item_ids=())
             try:
                 async with self._uow(scope) as tx:
                     await _lock_task_space(tx, scope, lease.space_id)
                     now = self._clock.now()
+                    await self._authorize(task=task, binding=binding, context=context, now=now)
                     reconciled = await tx.tasks.finish_reconciliation(
                         scope, lease, owner=owner, now=now, external_cleanup=outcome
                     )
@@ -230,6 +369,8 @@ class TaskRunner:
                     await tx.events.append(event)
             except StaleLease as error:
                 stale = error
+            else:
+                self._release_context_if_done(reconciled)
         if stale is not None:
             raise stale
         return processed

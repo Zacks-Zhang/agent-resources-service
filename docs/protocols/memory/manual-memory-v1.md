@@ -227,8 +227,11 @@ queued --claim--> running --finish--> succeeded | failed
 
 - forget 与 export 创建新任务时，在同一事务写入不可变 `memory_task_authorization_bindings`；绑定写入失败则 task、状态变化与事件全部回滚。既有任务不回填。
 - 绑定只保存 schema version、`(tenant_id, caller_id, space_id, task_id)`、稳定 `owner_digest`、`actor_context_digest`、`authz_context_hash`、`credential_generation_digest`、`credential_not_after`、`created_at` 与规范化 `binding_digest`。字段集合是严格白名单；不得保存原始 caller-scope token、bearer、actor assertion、JTI、签名或其它 secret。`binding_schema_version` 必须是 int 1；时间字段只接受 `_timestamp()` 输出的规范 UTC `Z` 秒或 6 位小数语法。
-- `binding_digest` 由固定 domain separator 与 RFC 8785 规范化字段计算；读取时重新计算并核对存储值。缺失或损坏绑定 fail closed：仓储 `require` 返回稳定缺失/损坏错误，任务 claim 与 reconciliation lease claim 均在取得写锁的同一事务内先校验绑定（因此预检后的交错插入也不能进入 provider）；数据库 trigger 拒绝无绑定任务进入 running，完整 worker 侧 actor 重验仍由后续切片接入。
+- `binding_digest` 由固定 domain separator 与 RFC 8785 规范化字段计算；读取时重新计算并核对存储值。缺失或损坏绑定 fail closed：仓储 `require` 返回稳定缺失/损坏错误，任务 claim 与 reconciliation lease claim 均在取得写锁的同一事务内先校验绑定（因此预检后的交错插入也不能进入 provider）；数据库 trigger 拒绝无绑定任务进入 running。
 - 绑定表启用并强制 caller RLS，`memory_app` 仅有 SELECT/INSERT；无 UPDATE/DELETE 授权，且 trigger 对所有角色拒绝直接 UPDATE/DELETE。PK/FK 绑定 task 的完整 caller/space/task 作用域；仅删除 owning task 时由 FK cascade 清理其绑定。
+- `MemoryPrincipal` 仅在进程内保留已验证 `actor.effective_scopes`；`KernelTaskAuthorizer` 从当前可信 actor/authenticated-caller 上下文重建 `FenceRequirement`，重算 owner、actor-context 与 effective-authz 摘要并核对绑定、credential generation/expiry、caller/space/task 与当前 identity fence。不得仅凭摘要放行或由摘要反推上下文，也不得在缓存中保留 allow 决策；authorizer、可信上下文或授权事实不可用时 fail closed，原始 bearer、assertion、JTI、签名与 secret 不进入绑定、日志、事件或错误。
+- `run_once` 在 claim 前对照绑定与可信上下文，claim 后立即 fresh 重验，在 provider 调用或 export 读取前再次重验，并在成功 finish/artifact 写入前 fresh 重验。拒权使任务稳定 `failed`（`task_authorization_denied`），不调用未授权 provider、不写 artifact 或 succeeded；授权源不可用则回滚最终写回并保留可回收 running lease。外部请求一旦发出不能撤回，之后拒权最多阻止成功状态与 artifact 落地，provider 仍须幂等。
+- `run_pending` 在 claim reconciliation lease 后、调用外部清理前与最终 CAS 前均经同一 authorizer 重验；任一失败均不确认清理、不把任务记为已对账，并保留可回收 reconciliation lease。`build_services` 可注入 authorizer，默认无真实 authorizer 时业务 worker fail closed；真实身份连接池与生产入口装配属于 APPWIRE，本切片不扩大 `memory_app` 的 identity schema 权限。
 
 ## 7. 事件
 
@@ -296,5 +299,5 @@ uv run pytest tests/memory/manual/test_multinode_tombstone.py --no-cov -q
 - 审计角色映射：设计 3.4 的 auditor 等角色与 `memory:admin` 的映射、ABAC 与 Foundation PEP 未实现。
 - 生产部署：持久 worker、周期对账调度、幂等记录清理、`retention_days` 自动过期、事件中继与 replay、MCP facade、多主机部署与人工 QA。
 - 导出内存峰值：export 在完整构建文档后才检查 1 MiB 上限，单个 item 的 revision 数无上限，导出占用的内存不受该上限约束。
-- worker 授权重验：S03 仅持久化并校验不可变绑定，任务执行前后按当前 identity facts/撤销状态重验 actor 与 owner 的完整 enforcement 尚未接入，属于后续授权切片。
+- 生产身份源装配：S04 提供可注入 authorizer 端口、进程内可信上下文与 kernel fence 适配，默认无 authorizer 时 fail closed；真实 identity 连接池与生产入口接线属于 APPWIRE，未在 S04 冒充完成。
 - 应用工厂装配：D05 写边界不含 `src/ars/main.py`，真实服务尚未把 `build_services(MemoryServiceDependencies(...))` 写入 `app.state.memory_services`；装配前所有记忆端点返回 503 `space_unavailable`。需要的最小改动是在 `create_app` 中按部署配置构造会话工厂、调用 `build_services` 并设置 `app.state.memory_services`（caller-scope authenticator 由依赖项按 `ARS_CALLER_SCOPE_HMAC_KEY` 自动构造）。

@@ -37,14 +37,21 @@ from ars.domains.memory.api.auth import (
     KernelActorVerifier,
     MemoryPrincipal,
 )
+from ars.domains.memory.application.task_authorization import (
+    TaskAuthorizationContext,
+    TaskAuthorizationDependency,
+)
 from ars.domains.memory.domain import (
     ExternalCleanup,
     MemorySpace,
     SearchPage,
     SpaceStatus,
 )
+from ars.domains.memory.domain.errors import TaskAuthorizationUnavailable
 from ars.domains.memory.domain.events import memory_event
 from ars.domains.memory.domain.scope import CallerScope
+from ars.domains.memory.domain.task_authorization import TaskAuthorizationBinding
+from ars.domains.memory.domain.tasks import MemoryTask
 from ars.domains.memory.infrastructure.cache import InMemorySearchCache
 from ars.kernel.events.models import EventDraft
 from ars.kernel.identity import (
@@ -72,6 +79,7 @@ ALL_SCOPES = frozenset({MEMORY_SCOPE, MEMORY_ADMIN_SCOPE})
 SCOPE_HEADER = "X-ARS-Caller-Scope"
 ENV_KEY = "ARS_CALLER_SCOPE_HMAC_KEY"
 EVENT_TABLE = "memory.memory_events"
+_AUTHZ = object()
 
 
 class StaticClock:
@@ -275,6 +283,7 @@ def principal_for(actor: VerifiedActor, *, scopes: frozenset[str] | None = None)
     return MemoryPrincipal(
         caller=CallerScope(caller.tenant_id, caller.caller_id),
         scopes=scopes if scopes is not None else frozenset(caller.scopes),
+        effective_scopes=actor.effective_scopes,
         actor=actor.actor_context,
         authenticated_caller=caller,
         owner_identity=owner_identity,
@@ -315,11 +324,13 @@ async def actor_principal(
 
 
 @dataclass
-class FakeExternalCleanupPort:
+class FakeExternalCleanupPort(TaskAuthorizationDependency):
     """可配置的外部 provider 清理端口：按顺序返回结果或抛出异常。"""
 
     outcomes: list[ExternalCleanup | Exception] = field(default_factory=list)
     calls: list[tuple[str, tuple[UUID, ...]]] = field(default_factory=list)
+    authorizer: Any = None
+    authorization_contexts: dict[UUID, TaskAuthorizationContext] = field(default_factory=dict)
 
     async def forget(
         self, scope: CallerScope, *, space_id: str, item_ids: Sequence[UUID]
@@ -330,6 +341,39 @@ class FakeExternalCleanupPort:
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
+
+    def resolve_task_authorization(self):
+        return self.authorizer, self.authorization_contexts
+
+    # fmt: off
+    def resolve_context(self, task_id: UUID, binding: TaskAuthorizationBinding):
+        direct = self.authorization_contexts.get(task_id)
+        if direct is not None:
+            return direct
+        return next((context for context in self.authorization_contexts.values()
+                     if context.owner_digest == binding.owner_digest
+                     and context.caller.tenant_id == binding.caller.tenant_id
+                     and context.caller.caller_id == binding.caller.caller_id), None)
+    # fmt: on
+
+
+@dataclass
+class ScriptedTaskAuthorizer:
+    """可脚本化禁止/不可用时点的任务授权测试替身。"""
+
+    outcomes: list[Exception | None] = field(default_factory=list)
+    calls: list[tuple[MemoryTask, TaskAuthorizationContext]] = field(default_factory=list)
+    trace: list[str] = field(default_factory=list)
+
+    async def authorize(self, *, task: Any, binding: Any, context: Any, now: Any) -> None:
+        del binding, now
+        if not isinstance(context, TaskAuthorizationContext):
+            raise TaskAuthorizationUnavailable()
+        self.calls.append((task, context))
+        self.trace.append("authorize")
+        outcome = self.outcomes.pop(0) if self.outcomes else None
+        if isinstance(outcome, Exception):
+            raise outcome
 
 
 @dataclass
@@ -369,13 +413,14 @@ class MemoryStack:
     postgres: MemoryPostgres | None = None
 
 
-def build_stack(
+def build_stack(  # noqa: PLR0913 - harness exposes injectable test ports
     postgres: MemoryPostgres,
     *,
     clock: StaticClock | None = None,
     external: FakeExternalCleanupPort | None = None,
     actor_verifier: Any = None,
     schedule_background: bool = False,
+    authorizer: Any = _AUTHZ,
 ) -> MemoryStack:
     stack = build_stack_from_factory(
         postgres.app_factory,
@@ -383,23 +428,26 @@ def build_stack(
         external=external,
         actor_verifier=actor_verifier,
         schedule_background=schedule_background,
+        authorizer=authorizer,
     )
     return replace(stack, postgres=postgres)
 
 
-def build_stack_from_factory(
+def build_stack_from_factory(  # noqa: PLR0913 - harness exposes injectable test ports
     factory: async_sessionmaker[AsyncSession],
     *,
     clock: StaticClock | None = None,
     external: FakeExternalCleanupPort | None = None,
     actor_verifier: Any = None,
     schedule_background: bool = False,
+    authorizer: Any = _AUTHZ,
 ) -> MemoryStack:
     """独立进程用同一装配：只依赖 session factory，不依赖 pytest 夹具。"""
 
     selected_clock = clock or StaticClock()
     cleanup = external or FakeExternalCleanupPort()
     cache = SpyCache(InMemorySearchCache(max_entries=1024))
+    selected_authorizer = ScriptedTaskAuthorizer() if authorizer is _AUTHZ else authorizer
     services = build_services(
         MemoryServiceDependencies(
             factory=factory,
@@ -407,9 +455,11 @@ def build_stack_from_factory(
             cache=cache,
             external=cleanup,
             actor_verifier=actor_verifier,
+            authorizer=selected_authorizer,
             schedule_background=schedule_background,
         )
     )
+    cleanup.authorizer = selected_authorizer
     return MemoryStack(services, selected_clock, cache, cleanup)
 
 
@@ -465,13 +515,14 @@ class ApiHarness:
     external: FakeExternalCleanupPort
 
 
-def build_api_harness(
+def build_api_harness(  # noqa: PLR0913 - harness exposes injectable test ports
     postgres: MemoryPostgres,
     *,
     identity: ActorIdentity | None = None,
     external: FakeExternalCleanupPort | None = None,
     with_verifier: bool = True,
     schedule_background: bool = False,
+    authorizer: Any = _AUTHZ,
 ) -> ApiHarness:
     """装配 router、服务与认证器；HMAC 密钥通过 app.state 注入，不依赖环境变量。"""
 
@@ -481,6 +532,7 @@ def build_api_harness(
     )
     cache = SpyCache(InMemorySearchCache(max_entries=1024))
     cleanup = external or FakeExternalCleanupPort()
+    selected_authorizer = ScriptedTaskAuthorizer() if authorizer is _AUTHZ else authorizer
     services = build_services(
         MemoryServiceDependencies(
             factory=postgres.app_factory,
@@ -488,9 +540,11 @@ def build_api_harness(
             cache=cache,
             external=cleanup,
             actor_verifier=verifier,
+            authorizer=selected_authorizer,
             schedule_background=schedule_background,
         )
     )
+    cleanup.authorizer = selected_authorizer
     app = FastAPI()
     app.include_router(router)
     app.state.memory_services = services

@@ -12,6 +12,7 @@ from ars.domains.memory.application.services import (
     MemoryServices,
     ServiceOptions,
 )
+from ars.domains.memory.application.task_authorization import TaskAuthorizer
 from ars.domains.memory.domain.ports import Clock, ExternalCleanupPort, SearchCache
 from ars.domains.memory.infrastructure import InMemorySearchCache, PostgresMemoryUnitOfWork
 from ars.domains.memory.providers.external import NoExternalMemoryProvider
@@ -31,6 +32,7 @@ class MemoryServiceDependencies:
     cache: SearchCache | None = None
     external: ExternalCleanupPort | None = None
     actor_verifier: ActorVerifier | None = None
+    authorizer: TaskAuthorizer | None = None
     audience: str = AUDIENCE
     schedule_background: bool = True
 
@@ -51,6 +53,8 @@ def build_services(deps: MemoryServiceDependencies) -> MemoryServices:
         cache=cache,
         external=external,
         options=ServiceOptions(
-            actor_verifier=verifier, schedule_background=deps.schedule_background
+            actor_verifier=verifier,
+            authorizer=deps.authorizer,
+            schedule_background=deps.schedule_background,
         ),
     )
