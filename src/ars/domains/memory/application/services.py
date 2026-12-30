@@ -68,14 +68,11 @@ class ApplicationMemoryServices:
         self.episodes = EpisodeService(uow=uow, clock=clock)
         self.items = ItemService(uow=uow, clock=clock)
         self.search = SearchService(uow=uow, clock=clock, cache=cache)
+        # fmt: off
         self.consolidation = ConsolidationService(
-            uow=uow,
-            clock=clock,
-            cache=cache,
-            external=external,
-            scheduler=self,
-            authorizer=options.authorizer,
-        )
+            uow=uow, clock=clock, cache=cache, external=external, scheduler=self,
+            authorizer=options.authorizer)
+        # fmt: on
         self.actor_verifier = options.actor_verifier
         self._schedule_background = options.schedule_background
         self._owner = f"memory-worker-{uuid4().hex}"

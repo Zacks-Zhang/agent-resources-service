@@ -135,8 +135,7 @@ class TaskRunner:
                 principal)
 
     async def _authorize(self, *, task: MemoryTask, binding: TaskAuthorizationBinding,
-                         context: TaskAuthorizationContext | None,
-                         now: datetime | None = None) -> None:
+        context: TaskAuthorizationContext | None, now: datetime | None = None) -> None:
         if self._authorizer is None or context is None:
             raise TaskAuthorizationUnavailable()
         current = self._clock.now() if now is None else now
@@ -202,7 +201,6 @@ class TaskRunner:
                                            self._authorization_failure(task.external_cleanup),
                                            authorization=authorization)
         return None
-    # fmt: on
 
     async def run_once(
         self, scope: CallerScope, task_id: UUID, *, owner: str, lease_seconds: int = 60
@@ -225,8 +223,7 @@ class TaskRunner:
         if claimed is None:
             return None
         failed_authorization = await self._check_before_work(
-            scope, claimed, owner, binding, context
-        )
+            scope, claimed, owner, binding, context)
         if failed_authorization is not None:
             return failed_authorization
         authorization = (binding, context)
@@ -288,7 +285,6 @@ class TaskRunner:
             ),
         )
 
-    # fmt: off
     async def _finish(self, scope: CallerScope, task: MemoryTask, owner: str, outcome: _Outcome,
                       *, authorization: tuple[TaskAuthorizationBinding,
                                               TaskAuthorizationContext | None] | None = None
@@ -327,7 +323,6 @@ class TaskRunner:
             raise StaleLease("memory task lease no longer matches this worker")
         self._release_context_if_done(finished)
         return finished
-    # fmt: on
 
     async def run_pending(
         self, scope: CallerScope, space_id: str, *, owner: str, lease_seconds: int = 60
@@ -354,9 +349,8 @@ class TaskRunner:
                 for _ in range(2):
                     await self._authorize(task=task, binding=binding, context=context)
                 outcome = await self._external.forget(scope, space_id=task.space_id, item_ids=())
-                await self._authorize(
-                    task=task, binding=binding, context=context, now=self._clock.now()
-                )
+                await self._authorize(task=task, binding=binding, context=context,
+                                      now=self._clock.now())
                 async with self._uow(scope) as tx:
                     await _lock_task_space(tx, scope, lease.space_id)
                     now = self._clock.now()
@@ -365,18 +359,14 @@ class TaskRunner:
                     )
                     event = task_event(scope, reconciled, now, {"reconciled_by": owner})
                     await tx.events.append(event)
-            except (
-                TaskAuthorizationBindingError,
-                TaskAuthorizationDenied,
-                TaskAuthorizationUnavailable,
-                StaleLease,
-            ) as error:
-                if failure is None or (
-                    isinstance(error, StaleLease) and not isinstance(failure, StaleLease)
-                ):
+            except (TaskAuthorizationBindingError, TaskAuthorizationDenied,
+                    TaskAuthorizationUnavailable, StaleLease) as error:
+                if failure is None or (isinstance(error, StaleLease)
+                                       and not isinstance(failure, StaleLease)):
                     failure = error
                 continue
             self._release_context_if_done(reconciled)
         if failure is not None:
             raise failure
         return processed
+    # fmt: on

@@ -37,9 +37,7 @@ from ars.domains.memory.api.auth import (
     KernelActorVerifier,
     MemoryPrincipal,
 )
-from ars.domains.memory.application.task_authorization import (
-    TaskAuthorizationContext,
-)
+from ars.domains.memory.application.task_authorization import TaskAuthorizationContext
 from ars.domains.memory.domain import (
     ExternalCleanup,
     MemorySpace,
@@ -341,28 +339,23 @@ class FakeExternalCleanupPort:
             raise outcome
         return outcome
 
+    # fmt: off
     def resolve_task_authorization(self):
         return self.authorizer, self.authorization_contexts
-
-    # fmt: off
     def resolve_context(self, task_id: UUID, binding: TaskAuthorizationBinding):
-        direct = self.authorization_contexts.get(task_id)
-        owner, caller = binding.owner_digest, binding.caller
-        return direct or next((c for c in self.authorization_contexts.values()
-            if c.owner_digest == owner and c.caller.tenant_id == caller.tenant_id
-            and c.caller.caller_id == caller.caller_id), None)
-    # fmt: on
+        return self.authorization_contexts.get(task_id) or next((c for c in
+            self.authorization_contexts.values() if c.owner_digest == binding.owner_digest
+            and (c.caller.tenant_id, c.caller.caller_id) == binding.caller.key), None)
 
 
+# fmt: off
 @dataclass
 class ScriptedTaskAuthorizer:
     """可脚本化禁止/不可用时点的任务授权测试替身。"""
-
     outcomes: list[Exception | None] = field(default_factory=list)
     calls: list[tuple[MemoryTask, TaskAuthorizationContext]] = field(default_factory=list)
     trace: list[str] = field(default_factory=list)
     hook: Any = None
-
     async def authorize(self, *, task: Any, binding: Any, context: Any, now: Any) -> None:
         del binding, now
         if not isinstance(context, TaskAuthorizationContext):
@@ -374,6 +367,7 @@ class ScriptedTaskAuthorizer:
         outcome = self.outcomes.pop(0) if self.outcomes else None
         if isinstance(outcome, Exception):
             raise outcome
+# fmt: on
 
 
 @dataclass
