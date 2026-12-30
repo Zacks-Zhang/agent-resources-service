@@ -42,9 +42,8 @@ async def _raises(exc: type[Exception], op: Any) -> Exception:
 def _scripted(stack): return stack.services.consolidation._runner._authorizer
 def _ext(view): return cast(dict[str, Any], cast(dict[str, Any], view["extensions"])[EXT])
 async def _assert_clean(stack, s, p, task, state=("queued", 0)):
-    view = await s.task(p, task.task_id)
-    assert view is not None and (view["status"], view["attempt"], stack.external.calls,
-        await count(db(stack), ART)) == (*state, [], 0)
+    assert (view := await s.task(p, task.task_id)) is not None and (view["status"],
+        view["attempt"], stack.external.calls, await count(db(stack), ART)) == (*state, [], 0)
     return view
 async def _task(stack: sp.MemoryStack, kind: str = "forget", *, actor: bool = False) -> Any:
     p = await (sp.actor_principal(sp.make_identity()) if actor else sp.caller_only_principal())
@@ -284,7 +283,8 @@ async def test_rotated_kernel_context_completes_forget_without_rewriting_binding
     binding = await _binding(kernel_stack, task.task_id)
     rotated = sp.principal_for(await sp.verified_actor(sp.make_identity(),
         credential=sp.credential_digest("rotated-token"), now=NOW + timedelta(seconds=30)))
-    s._runner._authorization_contexts[task.task_id] = Context.from_principal(rotated)
+    s._runner.register_authorization_context(task.task_id, replace(rotated, owner_digest=DEN))
+    s._runner.register_authorization_context(task.task_id, rotated)
     kernel_stack.clock.advance(timedelta(seconds=30))
     done = await s.run_once(A, task.task_id, owner="rotated-worker")
     assert done is not None and done.status is S

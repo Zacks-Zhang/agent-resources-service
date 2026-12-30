@@ -130,9 +130,9 @@ class TaskRunner:
             self._authorization_contexts = {}
     def register_authorization_context(self, task_id: UUID,
                                        principal: TaskAuthorizationPrincipal) -> None:
-        if task_id not in self._authorization_contexts:
-            self._remember_context(task_id, TaskAuthorizationContext.from_principal(principal))
-
+        c = TaskAuthorizationContext.from_principal(principal)
+        if self._authorization_contexts.get(task_id, c).owner_digest == c.owner_digest:
+            self._remember_context(task_id, c)
     def _remember_context(self, task_id: UUID, context: TaskAuthorizationContext) -> None:
         contexts = self._authorization_contexts
         contexts.pop(task_id, None)
