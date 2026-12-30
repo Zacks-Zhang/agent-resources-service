@@ -306,11 +306,6 @@ class ConsolidationService:
     async def run_once(
         self, scope: CallerScope, task_id: UUID, *, owner: str, lease_seconds: int = 60
     ) -> MemoryTask | None:
-        async with self._uow(scope) as tx:
-            existing = await tx.tasks.get(scope, task_id)
-            if existing is None:
-                return None
-            await tx.task_authorizations.require(scope, task_id)
         return await self._runner.run_once(scope, task_id, owner=owner, lease_seconds=lease_seconds)
 
     async def renew(
@@ -336,10 +331,6 @@ class ConsolidationService:
     async def run_pending(
         self, scope: CallerScope, space_id: str, *, owner: str, lease_seconds: int = 60
     ) -> int:
-        async with self._uow(scope) as tx:
-            tasks = await tx.tasks.list_reconcilable(scope, space_id)
-            for task in tasks:
-                await tx.task_authorizations.require(scope, task.task_id)
         return await self._runner.run_pending(
             scope, space_id, owner=owner, lease_seconds=lease_seconds
         )

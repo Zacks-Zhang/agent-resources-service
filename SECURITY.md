@@ -48,4 +48,4 @@ MCP 能力视图管理/诊断 API 使用 `X-ARS-Caller-Scope` 对称令牌认证
 
 forget/export 创建任务时必须在同一事务写入不可变任务授权绑定。绑定只保存稳定 owner 与 ActorContext 摘要、effective authorization context 摘要、credential generation 摘要、credential 失效时间、created_at 与规范化 binding digest；不保存 `X-ARS-Caller-Scope`/bearer 原文、actor assertion、JTI、签名或其它 secret。字段集合采用严格白名单，未知字段及 token/assertion/JTI 类别字段在写入前拒绝；摘要不匹配或行损坏时 fail closed。
 
-绑定表启用 caller RLS 与 FORCE RLS，`memory_app` 仅有 SELECT/INSERT；对绑定的直接 UPDATE/DELETE 既无授权，也被 trigger 对 owner/migrator/runtime 一律拒绝，仅删除 owning task 时由 FK cascade 清理绑定。无绑定任务不能通过任务 claim 进入 running，旧任务不回填，缺少可信历史 actor 时不伪造绑定。
+绑定表启用 caller RLS 与 FORCE RLS，`memory_app` 仅有 SELECT/INSERT；对绑定的直接 UPDATE/DELETE 既无授权，也被 trigger 对 owner/migrator/runtime 一律拒绝，仅删除 owning task 时由 FK cascade 清理绑定。任务 claim 与 reconciliation lease claim 在同一事务内校验绑定，缺失/损坏或预检后交错插入均在 provider/lease 前 fail closed；旧任务不回填，缺少可信历史 actor 时不伪造绑定。

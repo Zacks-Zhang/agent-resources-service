@@ -26,19 +26,13 @@ from ars.kernel.identity import ActorContext, AuthenticatedCaller, TaskOwnerIden
 
 BINDING_SCHEMA_VERSION = 1
 _BINDING_DOMAIN = b"memory-task-authorization-binding/v1"
+# fmt: off
 _BINDING_FIELDS = (
-    "binding_schema_version",
-    "tenant_id",
-    "caller_id",
-    "space_id",
-    "task_id",
-    "owner_digest",
-    "actor_context_digest",
-    "authz_context_hash",
-    "credential_generation_digest",
-    "credential_not_after",
-    "created_at",
+    "binding_schema_version", "tenant_id", "caller_id", "space_id", "task_id",
+    "owner_digest", "actor_context_digest", "authz_context_hash",
+    "credential_generation_digest", "credential_not_after", "created_at",
 )
+# fmt: on
 
 
 class TaskAuthorizationBindingError(ValueError):
@@ -169,12 +163,10 @@ class TaskAuthorizationBinding:
             )
         try:
             version = value["binding_schema_version"]
-            if isinstance(version, bool) or version != BINDING_SCHEMA_VERSION:
+            if type(version) is not int or version != BINDING_SCHEMA_VERSION:
                 raise ValueError("unsupported binding schema version")
-            serialized_time = cast(str, value["credential_not_after"])
-            credential_not_after = datetime.fromisoformat(serialized_time.replace("Z", "+00:00"))
-            created_text = cast(str, value["created_at"])
-            parsed_created = datetime.fromisoformat(created_text.replace("Z", "+00:00"))
+            credential_not_after = _parse_timestamp(value["credential_not_after"])
+            parsed_created = _parse_timestamp(value["created_at"])
             if created_at is not None and created_at != parsed_created:
                 raise ValueError("created_at does not match canonical binding")
             return cls(
@@ -188,10 +180,19 @@ class TaskAuthorizationBinding:
                 credential_not_after=credential_not_after,
                 created_at=parsed_created,
             )
-        except (AttributeError, TypeError, ValueError) as error:
+        except (AttributeError, OverflowError, TypeError, ValueError) as error:
             raise TaskAuthorizationBindingInvalid(
                 "task authorization binding is malformed"
             ) from error
+
+
+def _parse_timestamp(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("timestamp must be a canonical UTC Z string")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if _timestamp(parsed) != value:
+        raise ValueError("timestamp must be canonical UTC Z")
+    return parsed
 
 
 def _timestamp(value: datetime) -> str:

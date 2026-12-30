@@ -25,6 +25,7 @@ from ._session import (
     uuid_value,
 )
 from ._task_authorization_sql import INSERT_BINDING, SELECT_BINDING
+from .tasks import PostgresTaskRepository
 
 
 class PostgresTaskAuthorizationRepository:
@@ -35,16 +36,10 @@ class PostgresTaskAuthorizationRepository:
         await self._session.execute(text(INSERT_BINDING), _parameters(binding))
 
     async def get(self, scope: CallerScope, task_id: UUID) -> TaskAuthorizationBinding | None:
-        row = (
-            (
-                await self._session.execute(
-                    text(SELECT_BINDING),
-                    scope_parameters(scope) | {"task_id": task_id},
-                )
-            )
-            .mappings()
-            .one_or_none()
+        result = await self._session.execute(
+            text(SELECT_BINDING), scope_parameters(scope) | {"task_id": task_id}
         )
+        row = result.mappings().one_or_none()
         return None if row is None else _binding_from_row(row)
 
     async def require(self, scope: CallerScope, task_id: UUID) -> TaskAuthorizationBinding:
@@ -52,6 +47,22 @@ class PostgresTaskAuthorizationRepository:
         if binding is None:
             raise TaskAuthorizationBindingMissing("task authorization binding is missing")
         return binding
+
+
+class AuthorizedTaskRepository(PostgresTaskRepository):
+    def __init__(self, session: AsyncSession, authorizations: Any) -> None:
+        super().__init__(session)
+        self._authorizations = authorizations
+
+    async def claim(self, scope: CallerScope, task_id: UUID, **kwargs: Any) -> Any:
+        if await self.get(scope, task_id) is not None:
+            await self._authorizations.require(scope, task_id)
+        return await super().claim(scope, task_id, **kwargs)
+
+    async def claim_reconciliation(self, scope: CallerScope, task_id: UUID, **kwargs: Any) -> Any:
+        if await self.get(scope, task_id) is not None:
+            await self._authorizations.require(scope, task_id)
+        return await super().claim_reconciliation(scope, task_id, **kwargs)
 
 
 def _parameters(binding: TaskAuthorizationBinding) -> dict[str, object]:

@@ -226,8 +226,8 @@ queued --claim--> running --finish--> succeeded | failed
 ### 6.6 任务授权绑定
 
 - forget 与 export 创建新任务时，在同一事务写入不可变 `memory_task_authorization_bindings`；绑定写入失败则 task、状态变化与事件全部回滚。既有任务不回填。
-- 绑定只保存 schema version、`(tenant_id, caller_id, space_id, task_id)`、稳定 `owner_digest`、`actor_context_digest`、`authz_context_hash`、`credential_generation_digest`、`credential_not_after`、`created_at` 与规范化 `binding_digest`。字段集合是严格白名单；不得保存原始 caller-scope token、bearer、actor assertion、JTI、签名或其它 secret。
-- `binding_digest` 由固定 domain separator 与 RFC 8785 规范化字段计算；读取时重新计算并核对存储值。缺失或损坏绑定 fail closed：仓储 `require` 返回稳定缺失/损坏错误，任务 claim 的数据库 trigger 拒绝无绑定任务进入 running；完整 worker 侧 actor 重验仍由后续切片接入。
+- 绑定只保存 schema version、`(tenant_id, caller_id, space_id, task_id)`、稳定 `owner_digest`、`actor_context_digest`、`authz_context_hash`、`credential_generation_digest`、`credential_not_after`、`created_at` 与规范化 `binding_digest`。字段集合是严格白名单；不得保存原始 caller-scope token、bearer、actor assertion、JTI、签名或其它 secret。`binding_schema_version` 必须是 int 1；时间字段只接受 `_timestamp()` 输出的规范 UTC `Z` 秒或 6 位小数语法。
+- `binding_digest` 由固定 domain separator 与 RFC 8785 规范化字段计算；读取时重新计算并核对存储值。缺失或损坏绑定 fail closed：仓储 `require` 返回稳定缺失/损坏错误，任务 claim 与 reconciliation lease claim 均在取得写锁的同一事务内先校验绑定（因此预检后的交错插入也不能进入 provider）；数据库 trigger 拒绝无绑定任务进入 running，完整 worker 侧 actor 重验仍由后续切片接入。
 - 绑定表启用并强制 caller RLS，`memory_app` 仅有 SELECT/INSERT；无 UPDATE/DELETE 授权，且 trigger 对所有角色拒绝直接 UPDATE/DELETE。PK/FK 绑定 task 的完整 caller/space/task 作用域；仅删除 owning task 时由 FK cascade 清理其绑定。
 
 ## 7. 事件
