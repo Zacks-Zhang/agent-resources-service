@@ -223,6 +223,13 @@ queued --claim--> running --finish--> succeeded | failed
 - `request_hash`：forget 为 `digest({space_id, reason})`，export 为 `digest({space_id, max_items})`。
 - 读取任务元数据只需 `memory:caller`（TaskView 不含正文）；下载 export 需要 `memory:admin`。跨 caller 的任务在 RLS 下不可见，返回 404。
 
+### 6.6 任务授权绑定
+
+- forget 与 export 创建新任务时，在同一事务写入不可变 `memory_task_authorization_bindings`；绑定写入失败则 task、状态变化与事件全部回滚。既有任务不回填。
+- 绑定只保存 schema version、`(tenant_id, caller_id, space_id, task_id)`、稳定 `owner_digest`、`actor_context_digest`、`authz_context_hash`、`credential_generation_digest`、`credential_not_after`、`created_at` 与规范化 `binding_digest`。字段集合是严格白名单；不得保存原始 caller-scope token、bearer、actor assertion、JTI、签名或其它 secret。`binding_schema_version` 必须是 int 1；时间字段只接受 `_timestamp()` 输出的规范 UTC `Z` 秒或 6 位小数语法。
+- `binding_digest` 由固定 domain separator 与 RFC 8785 规范化字段计算；读取时重新计算并核对存储值。缺失或损坏绑定 fail closed：仓储 `require` 返回稳定缺失/损坏错误，任务 claim 与 reconciliation lease claim 均在取得写锁的同一事务内先校验绑定（因此预检后的交错插入也不能进入 provider）；数据库 trigger 拒绝无绑定任务进入 running，完整 worker 侧 actor 重验仍由后续切片接入。
+- 绑定表启用并强制 caller RLS，`memory_app` 仅有 SELECT/INSERT；无 UPDATE/DELETE 授权，且 trigger 对所有角色拒绝直接 UPDATE/DELETE。PK/FK 绑定 task 的完整 caller/space/task 作用域；仅删除 owning task 时由 FK cascade 清理其绑定。
+
 ## 7. 事件
 
 - 事件与状态变化在同一 PostgreSQL 事务写入 `memory.memory_events`，回滚即无事件。列与连续性遵循 kernel.events 的 domain_events 语义：`domain="memory"`，`aggregate_seq` 在 `(domain, tenant_id, caller_id, aggregate_id)` 内从 1 连续分配（`COALESCE(MAX)+1`）。除 `memory.space.created`（空间行尚不存在，由主键约束保证唯一）外，追加前调用方已持有聚合行锁（空间 `FOR UPDATE` 或 item `FOR UPDATE`；任务事件写入前持有 space 聚合行锁），并发追加按锁顺序连续编号。
@@ -243,7 +250,7 @@ queued --claim--> running --finish--> succeeded | failed
 
 ## 8. RLS 边界
 
-- `migrations/memory/0001_manual_memory.expand.sql` 在 schema `memory` 创建 9 张表，全部 `ENABLE` + `FORCE ROW LEVEL SECURITY`，策略 `caller_scope` 的 USING 与 WITH CHECK 均为 `memory.caller_scope_matches(tenant_id, caller_id)`，该函数读取事务级 `app.tenant_id` 与 `app.caller_id`。
+- `migrations/memory/0001_manual_memory.expand.sql` 在 schema `memory` 创建 9 张表，全部 `ENABLE` + `FORCE ROW LEVEL SECURITY`，策略 `caller_scope` 的 USING 与 WITH CHECK 均为 `memory.caller_scope_matches(tenant_id, caller_id)`，该函数读取事务级 `app.tenant_id` 与 `app.caller_id`；后续 0003/0004 的 lease 与授权绑定表遵循相同策略，其中绑定表仅 SELECT/INSERT 且行不可变。
 - 应用以 `memory_app` 连接（`NOSUPERUSER NOBYPASSRLS`），每个事务开始时用参数化 `set_config(..., true)` 设置两个身份；未设置时任何查询返回 0 行。仓储不 commit 或 rollback，事务边界由工作单元统一控制。
 - 所有主键、唯一键与外键都带 `(tenant_id, caller_id)`，UUID 不是授权依据；所有仓储方法都接收 CallerScope。
 - 跨 caller 不可区分：caller B 在自己的路径下访问 caller A 的 space、episode、item 或 task 时，RLS 使其与不存在的资源返回完全相同的 404 code。路径 caller 与令牌不一致则在任何查找之前以 404 `caller_scope_mismatch` 拒绝。
@@ -289,4 +296,5 @@ uv run pytest tests/memory/manual/test_multinode_tombstone.py --no-cov -q
 - 审计角色映射：设计 3.4 的 auditor 等角色与 `memory:admin` 的映射、ABAC 与 Foundation PEP 未实现。
 - 生产部署：持久 worker、周期对账调度、幂等记录清理、`retention_days` 自动过期、事件中继与 replay、MCP facade、多主机部署与人工 QA。
 - 导出内存峰值：export 在完整构建文档后才检查 1 MiB 上限，单个 item 的 revision 数无上限，导出占用的内存不受该上限约束。
+- worker 授权重验：S03 仅持久化并校验不可变绑定，任务执行前后按当前 identity facts/撤销状态重验 actor 与 owner 的完整 enforcement 尚未接入，属于后续授权切片。
 - 应用工厂装配：D05 写边界不含 `src/ars/main.py`，真实服务尚未把 `build_services(MemoryServiceDependencies(...))` 写入 `app.state.memory_services`；装配前所有记忆端点返回 503 `space_unavailable`。需要的最小改动是在 `create_app` 中按部署配置构造会话工厂、调用 `build_services` 并设置 `app.state.memory_services`（caller-scope authenticator 由依赖项按 `ARS_CALLER_SCOPE_HMAC_KEY` 自动构造）。

@@ -32,6 +32,7 @@ from ars.kernel.identity import (
     DelegationEntry,
     IdentityVerificationError,
     SessionIdentity,
+    TaskOwnerIdentity,
     VerifiedActor,
 )
 from ars.kernel.identity.errors import VerificationReason
@@ -69,11 +70,13 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class MemoryPrincipal:
-    """已认证的调用主体：caller 边界、令牌 scope、已验证 actor 与两个长期/请求级摘要。"""
+    """已认证调用主体：稳定 caller/owner 事实与不保存原文令牌的两个摘要。"""
 
     caller: CallerScope
     scopes: frozenset[str]
     actor: ActorContext
+    authenticated_caller: AuthenticatedCaller
+    owner_identity: TaskOwnerIdentity
     authz_context_hash: str
     owner_digest: str
 
@@ -200,14 +203,15 @@ class MemoryRequestAuthenticator:
             not_after=token.expires_at,
         )
         actor = await verifier.verify(assertion_header, caller, now=self.scopes.clock())
+        owner_identity = actor.owner_for(DOMAIN, PROVIDER_CONFIG_ID, PROVIDER_REVISION)
         return MemoryPrincipal(
             caller=CallerScope(tenant_id=token.tenant_id, caller_id=token.caller_id),
             scopes=token.scopes,
             actor=actor.actor_context,
+            authenticated_caller=caller,
+            owner_identity=owner_identity,
             authz_context_hash=actor.authorization_context_digest,
-            owner_digest=task_owner_identity_digest(
-                actor.owner_for(DOMAIN, PROVIDER_CONFIG_ID, PROVIDER_REVISION).to_mapping()
-            ),
+            owner_digest=task_owner_identity_digest(owner_identity.to_mapping()),
         )
 
     def _scope_token(self, header: str | None) -> AuthenticatedCallerScope:

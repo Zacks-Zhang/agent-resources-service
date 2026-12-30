@@ -270,14 +270,16 @@ async def verified_actor(
 
 
 def principal_for(actor: VerifiedActor, *, scopes: frozenset[str] | None = None) -> MemoryPrincipal:
-    owner = actor.owner_for("memory", "builtin-memory", "1.0.0").to_mapping()
+    owner_identity = actor.owner_for("memory", "builtin-memory", "1.0.0")
     caller = actor.authenticated_caller
     return MemoryPrincipal(
         caller=CallerScope(caller.tenant_id, caller.caller_id),
         scopes=scopes if scopes is not None else frozenset(caller.scopes),
         actor=actor.actor_context,
+        authenticated_caller=caller,
+        owner_identity=owner_identity,
         authz_context_hash=actor.authorization_context_digest,
-        owner_digest=task_owner_identity_digest(owner),
+        owner_digest=task_owner_identity_digest(owner_identity.to_mapping()),
     )
 
 

@@ -43,3 +43,9 @@ MCP 能力视图管理/诊断 API 使用 `X-ARS-Caller-Scope` 对称令牌认证
 记忆正文、导出产物与幂等响应副本都按敏感数据处理：它们不进入事件、日志与错误正文，forget 在同一事务删除该空间的幂等响应副本；revision 历史与导出产物只在 `memory:admin` 下可读。默认不提供 payload tracing。
 
 记忆域的生产入口尚未接线：服务容器没有装配记忆服务时，所有记忆端点返回 503 `space_unavailable`（fail closed），不会退化为无认证或无 RLS 的访问。生产认证挂载、持久 worker 与部署拓扑属于 UNCOVERED。
+
+## 手工记忆任务授权绑定
+
+forget/export 创建任务时必须在同一事务写入不可变任务授权绑定。绑定只保存稳定 owner 与 ActorContext 摘要、effective authorization context 摘要、credential generation 摘要、credential 失效时间、created_at 与规范化 binding digest；不保存 `X-ARS-Caller-Scope`/bearer 原文、actor assertion、JTI、签名或其它 secret。字段集合采用严格白名单，未知字段及 token/assertion/JTI 类别字段在写入前拒绝；摘要不匹配或行损坏时 fail closed。
+
+绑定表启用 caller RLS 与 FORCE RLS，`memory_app` 仅有 SELECT/INSERT；对绑定的直接 UPDATE/DELETE 既无授权，也被 trigger 对 owner/migrator/runtime 一律拒绝，仅删除 owning task 时由 FK cascade 清理绑定。任务 claim 与 reconciliation lease claim 在同一事务内校验绑定，缺失/损坏或预检后交错插入均在 provider/lease 前 fail closed；旧任务不回填，缺少可信历史 actor 时不伪造绑定。

@@ -24,6 +24,7 @@ from .models import (
     StoredResponse,
 )
 from .scope import CallerScope, MemoryScopeRef, NarrowedScope
+from .task_authorization import TaskAuthorizationBinding
 from .tasks import MemoryTask, ReconciliationLease
 
 TaskResult = MemoryTask | None
@@ -189,6 +190,15 @@ class TaskRepository(Protocol):
     async def list_reconcilable(
         self, scope: CallerScope, space_id: str
     ) -> tuple[MemoryTask, ...]: ...
+
+
+@runtime_checkable
+class TaskAuthorizationRepository(Protocol):
+    async def insert(self, binding: TaskAuthorizationBinding) -> None: ...
+
+    async def get(self, scope: CallerScope, task_id: UUID) -> TaskAuthorizationBinding | None: ...
+
+    async def require(self, scope: CallerScope, task_id: UUID) -> TaskAuthorizationBinding: ...
 
 
 @runtime_checkable

@@ -29,6 +29,7 @@ from ars.domains.memory.domain import TaskStatus
 from ars.domains.memory.domain.errors import StaleLease
 from ars.domains.memory.domain.tasks import MemoryTask
 from ars.domains.memory.infrastructure import PostgresMemoryUnitOfWork
+from ars.domains.memory.infrastructure.tasks import PostgresTaskRepository
 
 pytestmark = pytest.mark.asyncio
 pytest_plugins = ["memory.manual.support"]
@@ -506,7 +507,7 @@ async def test_expand_migration_uses_real_runner_and_migrator_under_force_rls(
         assert running_task.acquired_at is not None
         renew_at = running_task.lease_expires_at - timedelta(seconds=1)
         async with uow(CALLER_A) as tx:
-            renewed = await tx.tasks.renew(
+            renewed = await PostgresTaskRepository(tx.session).renew(
                 CALLER_A, running_task, owner="legacy-worker", now=renew_at, lease_seconds=60
             )
         assert renewed.lease_expires_at == running_task.acquired_at + timedelta(hours=1)

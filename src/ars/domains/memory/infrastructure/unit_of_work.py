@@ -19,6 +19,7 @@ from .items import PostgresItemRepository
 from .revisions import PostgresRevisionRepository
 from .search import PostgresSearchRepository
 from .spaces import PostgresSpaceRepository
+from .task_authorizations import AuthorizedTaskRepository, PostgresTaskAuthorizationRepository
 from .tasks import PostgresTaskRepository
 
 
@@ -31,6 +32,7 @@ class PostgresMemorySession:
     revisions: PostgresRevisionRepository = field(init=False)
     search: PostgresSearchRepository = field(init=False)
     tasks: PostgresTaskRepository = field(init=False)
+    task_authorizations: PostgresTaskAuthorizationRepository = field(init=False)
     exports: PostgresExportRepository = field(init=False)
     events: PostgresEventOutbox = field(init=False)
     idempotency: PostgresIdempotencyStore = field(init=False)
@@ -41,7 +43,9 @@ class PostgresMemorySession:
         self.items = PostgresItemRepository(self.session)
         self.revisions = PostgresRevisionRepository(self.session)
         self.search = PostgresSearchRepository(self.session)
-        self.tasks = PostgresTaskRepository(self.session)
+        authorizations = PostgresTaskAuthorizationRepository(self.session)
+        self.tasks = AuthorizedTaskRepository(self.session, authorizations)
+        self.task_authorizations = authorizations
         self.exports = PostgresExportRepository(self.session)
         self.events = PostgresEventOutbox(self.session)
         self.idempotency = PostgresIdempotencyStore(self.session)
