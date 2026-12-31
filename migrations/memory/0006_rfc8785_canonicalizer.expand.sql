@@ -1,6 +1,5 @@
--- S06: domain-local bounded RFC 8785 (JCS) parser/canonicalizer in the memory schema.
--- All functions are IMMUTABLE SECURITY INVOKER with a pinned empty search_path and are
--- revoked from PUBLIC and memory_app; S07's definer trigger is the only caller.
+-- S06: domain-local bounded RFC 8785 (JCS) parser/canonicalizer in memory schema; IMMUTABLE
+-- SECURITY INVOKER with pinned search_path, revoked from PUBLIC/memory_app; S07 trigger calls it.
 CREATE TYPE memory.jcs_string_result AS (decoded bytea, sort_key bytea, canonical text, next_position integer);
 CREATE TYPE memory.jcs_value_result AS (kind text, canonical text, next_position integer);
 REVOKE ALL ON TYPE memory.jcs_string_result, memory.jcs_value_result FROM PUBLIC, memory_app;
@@ -153,8 +152,7 @@ BEGIN
                 raw := pg_catalog.substr(source, chunk_start + 1, current - chunk_start);
                 raw_text := pg_catalog.convert_from(raw, 'UTF8');
                 IF part_count >= part_capacity THEN
-                    part_capacity := GREATEST(8, part_capacity * 2); decoded_parts := decoded_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
-                    canonical_parts := canonical_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
+                    part_capacity := GREATEST(8, part_capacity * 2); decoded_parts := decoded_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]); canonical_parts := canonical_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
                     IF for_key THEN sort_parts := sort_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]); END IF;
                 END IF;
                 part_count := part_count + 1; decoded_parts[part_count] := pg_catalog.encode(raw, 'hex');
@@ -181,8 +179,7 @@ BEGIN
                 codepoint := CASE escape_byte WHEN 34 THEN 34 WHEN 47 THEN 47 WHEN 92 THEN 92
                     WHEN 98 THEN 8 WHEN 102 THEN 12 WHEN 110 THEN 10 WHEN 114 THEN 13 WHEN 116 THEN 9 END;
                 IF part_count >= part_capacity THEN
-                    part_capacity := GREATEST(8, part_capacity * 2); decoded_parts := decoded_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
-                    canonical_parts := canonical_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
+                    part_capacity := GREATEST(8, part_capacity * 2); decoded_parts := decoded_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]); canonical_parts := canonical_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
                     IF for_key THEN sort_parts := sort_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]); END IF;
                 END IF;
                 part_count := part_count + 1; decoded_parts[part_count] := pg_catalog.lpad(pg_catalog.to_hex(codepoint), 2, '0');
@@ -200,6 +197,10 @@ BEGIN
             IF current + 5 >= pg_catalog.octet_length(source) THEN
                 RAISE EXCEPTION 'truncated Unicode escape' USING ERRCODE = '22023';
             END IF;
+            IF GREATEST(pg_catalog.get_byte(source, current + 2), pg_catalog.get_byte(source, current + 3),
+                pg_catalog.get_byte(source, current + 4), pg_catalog.get_byte(source, current + 5)) >= 128 THEN
+                RAISE EXCEPTION 'invalid Unicode escape' USING ERRCODE = '22023';
+            END IF;
             hex_token := pg_catalog.convert_from(pg_catalog.substr(source, current + 3, 4), 'UTF8');
             IF hex_token COLLATE "C" !~ '^[0-9A-Fa-f]{4}$' THEN
                 RAISE EXCEPTION 'invalid Unicode escape' USING ERRCODE = '22023';
@@ -210,6 +211,10 @@ BEGIN
                     OR pg_catalog.get_byte(source, current + 6) <> 92
                     OR pg_catalog.get_byte(source, current + 7) <> 117 THEN
                     RAISE EXCEPTION 'lone high surrogate' USING ERRCODE = '22023';
+                END IF;
+                IF GREATEST(pg_catalog.get_byte(source, current + 8), pg_catalog.get_byte(source, current + 9),
+                    pg_catalog.get_byte(source, current + 10), pg_catalog.get_byte(source, current + 11)) >= 128 THEN
+                    RAISE EXCEPTION 'invalid low surrogate' USING ERRCODE = '22023';
                 END IF;
                 hex_token := pg_catalog.convert_from(pg_catalog.substr(source, current + 9, 4), 'UTF8');
                 IF hex_token COLLATE "C" !~ '^[0-9A-Fa-f]{4}$' THEN
@@ -226,8 +231,7 @@ BEGIN
                 RAISE EXCEPTION 'lone low surrogate' USING ERRCODE = '22023';
             ELSE current := current + 6; END IF;
             IF part_count >= part_capacity THEN
-                part_capacity := GREATEST(8, part_capacity * 2); decoded_parts := decoded_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
-                canonical_parts := canonical_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
+                part_capacity := GREATEST(8, part_capacity * 2); decoded_parts := decoded_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]); canonical_parts := canonical_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
                 IF for_key THEN sort_parts := sort_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]); END IF;
             END IF;
             part_count := part_count + 1; decoded_parts[part_count] := pg_catalog.encode(memory.jcs_utf8_codepoint(codepoint), 'hex');
@@ -260,14 +264,11 @@ BEGIN
         key_result := memory.jcs_parse_json_string(source, current, false);
         result.kind := 'string'; result.canonical := key_result.canonical;
         result.next_position := key_result.next_position; RETURN result;
-    ELSIF current_byte = 116 AND pg_catalog.convert_from(
-        pg_catalog.substr(source, current + 1, 4), 'UTF8') COLLATE "C" = 'true' THEN
+    ELSIF current_byte = 116 AND pg_catalog.substr(source, current + 1, 4) = pg_catalog.decode('74727565', 'hex') THEN
         result.kind := 'boolean'; result.canonical := 'true'; result.next_position := current + 4; RETURN result;
-    ELSIF current_byte = 102 AND pg_catalog.convert_from(
-        pg_catalog.substr(source, current + 1, 5), 'UTF8') COLLATE "C" = 'false' THEN
+    ELSIF current_byte = 102 AND pg_catalog.substr(source, current + 1, 5) = pg_catalog.decode('66616c7365', 'hex') THEN
         result.kind := 'boolean'; result.canonical := 'false'; result.next_position := current + 5; RETURN result;
-    ELSIF current_byte = 110 AND pg_catalog.convert_from(
-        pg_catalog.substr(source, current + 1, 4), 'UTF8') COLLATE "C" = 'null' THEN
+    ELSIF current_byte = 110 AND pg_catalog.substr(source, current + 1, 4) = pg_catalog.decode('6e756c6c', 'hex') THEN
         result.kind := 'null'; result.canonical := 'null'; result.next_position := current + 4; RETURN result;
     ELSIF current_byte = 91 THEN
         current := memory.jcs_skip_json_whitespace(source, current + 1);
