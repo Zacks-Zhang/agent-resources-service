@@ -388,3 +388,38 @@ async def test_memory_app_cannot_directly_execute_internal_parser_functions(
         assert await app.fetchval("SELECT memory.is_digest('sha256:' || repeat('a', 64))") is True
     finally:
         await app.close()
+
+
+async def test_database_jcs_utf16be_matches_key_order_bytes_and_bounds_large_keys(
+    memory_postgres: MemoryPostgres,
+) -> None:
+    connection = await _connect(memory_postgres, "memory_migrator")
+    try:
+        vectors = {
+            "": b"",
+            "A": b"\x00A",
+            "\x80": b"\x00\x80",
+            "ö": b"\x00\xf6",
+            "€": b"\x20\xac",
+            "דּ": b"\xfb\x33",
+            "😀": b"\xd8\x3d\xde\x00",
+            "a😀é€\x7f": b"\x00a\xd8\x3d\xde\x00\x00\xe9\x20\xac\x00\x7f",
+        }
+        rows = await connection.fetch(
+            "SELECT memory.jcs_utf16be(t.source) AS key "
+            "FROM unnest($1::text[]) WITH ORDINALITY AS t(source, ord) ORDER BY t.ord",
+            list(vectors),
+        )
+        assert [row["key"] for row in rows] == [vectors[source] for source in vectors]
+        assert await connection.fetchval("SELECT memory.jcs_utf16be(NULL::text)") is None
+        for source in (
+            '{"' + "a" * 1_000_000 + '":0}',
+            '{"' + "é" * 500_000 + '":0}',
+            '{"' + "😀" * 250_000 + '":0}',
+        ):
+            bounded = await asyncio.wait_for(
+                connection.fetchval("SELECT memory.jcs_canonical($1::text)", source), timeout=10
+            )
+            assert bounded == source.encode("utf-8")
+    finally:
+        await connection.close()

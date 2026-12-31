@@ -2,16 +2,31 @@
 CREATE TYPE memory.jcs_string_result AS (decoded bytea, sort_key bytea, canonical text, next_position integer);
 CREATE TYPE memory.jcs_value_result AS (kind text, canonical text, next_position integer);
 REVOKE ALL ON TYPE memory.jcs_string_result, memory.jcs_value_result FROM PUBLIC, memory_app;
-CREATE FUNCTION memory.jcs_utf16be(value text) RETURNS bytea LANGUAGE sql IMMUTABLE SECURITY INVOKER SET search_path = '' AS $function$
-    SELECT CASE WHEN value IS NULL THEN NULL WHEN value = '' THEN ''::bytea ELSE (
-        SELECT pg_catalog.decode(pg_catalog.string_agg(encoded.hex, '' ORDER BY encoded.ordinality), 'hex') FROM (
-            SELECT ordinality, CASE WHEN codepoint <= 65535 THEN pg_catalog.lpad(pg_catalog.to_hex(codepoint), 4, '0')
-                ELSE pg_catalog.lpad(pg_catalog.to_hex(55296 + ((codepoint - 65536) >> 10)), 4, '0')
-                    || pg_catalog.lpad(pg_catalog.to_hex(56320 + ((codepoint - 65536) & 1023)), 4, '0') END AS hex
-            FROM (SELECT ordinality, pg_catalog.ascii(char_value) AS codepoint
-                FROM pg_catalog.regexp_split_to_table(value, '') WITH ORDINALITY AS chars(char_value)) AS chars
-        ) AS encoded) END
-$function$;
+CREATE FUNCTION memory.jcs_utf16be(value text) RETURNS bytea LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = '' AS $function$
+DECLARE src bytea; total integer; pos integer := 0; b1 integer; b2 integer; b3 integer; codepoint integer;
+    parts text[] := ARRAY[]::text[]; part_count integer := 0; part_capacity integer := 0;
+BEGIN
+    IF value IS NULL THEN RETURN NULL; END IF; IF value = '' THEN RETURN ''::bytea; END IF;
+    src := pg_catalog.convert_to(value, 'UTF8'); total := pg_catalog.octet_length(src);
+    IF total = pg_catalog.char_length(value) THEN RETURN pg_catalog.decode(pg_catalog.regexp_replace(
+        pg_catalog.encode(src, 'hex'), '(..)', E'00\\1', 'g'), 'hex'); END IF;
+    WHILE pos < total LOOP
+        b1 := pg_catalog.get_byte(src, pos);
+        IF b1 < 128 THEN codepoint := b1; pos := pos + 1;
+        ELSIF b1 < 224 THEN codepoint := ((b1 & 31) << 6) | (pg_catalog.get_byte(src, pos + 1) & 63); pos := pos + 2;
+        ELSIF b1 < 240 THEN b2 := pg_catalog.get_byte(src, pos + 1); b3 := pg_catalog.get_byte(src, pos + 2);
+            codepoint := ((b1 & 15) << 12) | ((b2 & 63) << 6) | (b3 & 63); pos := pos + 3;
+        ELSE codepoint := ((b1 & 7) << 18) | ((pg_catalog.get_byte(src, pos + 1) & 63) << 12)
+                | ((pg_catalog.get_byte(src, pos + 2) & 63) << 6) | (pg_catalog.get_byte(src, pos + 3) & 63);
+            pos := pos + 4; END IF;
+        IF part_count >= part_capacity THEN
+            part_capacity := GREATEST(16, part_capacity * 2); parts := parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
+        END IF; part_count := part_count + 1;
+        IF codepoint <= 65535 THEN parts[part_count] := pg_catalog.lpad(pg_catalog.to_hex(codepoint), 4, '0');
+        ELSE parts[part_count] := pg_catalog.lpad(pg_catalog.to_hex(55296 + ((codepoint - 65536) >> 10)), 4, '0') || pg_catalog.lpad(pg_catalog.to_hex(56320 + ((codepoint - 65536) & 1023)), 4, '0'); END IF;
+    END LOOP;
+    RETURN pg_catalog.decode(pg_catalog.array_to_string(parts[1:part_count], ''), 'hex');
+END $function$;
 CREATE FUNCTION memory.jcs_format_digits(digits text, n integer, sign text = '') RETURNS text LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = '' AS $function$
 DECLARE count integer; exponent integer;
 BEGIN
@@ -74,8 +89,9 @@ BEGIN
     n := pg_catalog.char_length(integer_part) + exponent
         - (pg_catalog.char_length(combined) - pg_catalog.char_length(digits));
     max_digits := LEAST(17, pg_catalog.char_length(digits));
-    -- PG 16.15 float8::text is not ECMA-262 shortest (1e23 -> 9.999999999999999e+22), so
-    -- search k from 1 and return the first round-trip; candidates avoid exception blocks.
+    -- PG 16.15 float8::text is not ECMA-262 shortest (1e23 -> 9.999999999999999e+22;
+    -- 0.12345678901234567 -> 0.12345678901234566), so the search starts at k=1 and
+    -- returns the first round-trip; there are no BEGIN/EXCEPTION subtransactions here.
     FOR k IN 1..max_digits LOOP
         prefix := pg_catalog.substr(digits, 1, k)::bigint;
         candidates := ARRAY[prefix - 1, prefix, prefix + 1];
