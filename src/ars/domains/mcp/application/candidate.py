@@ -250,6 +250,7 @@ class SnapshotCandidateBuilder:
         added = [item for item in mappings if item.mapping_id not in old_ids]
         migrations = []
         used_new: set[UUID] = set()
+        matched_old: set[UUID] = set()
         for old in removed:
             candidates = [
                 item
@@ -263,6 +264,7 @@ class SnapshotCandidateBuilder:
             same_alias = [item for item in candidates if item.public_name == old.public_name]
             chosen = same_alias[0] if same_alias else candidates[0]
             used_new.add(chosen.mapping_id)
+            matched_old.add(old.mapping_id)
             migrations.append(
                 MappingMigration(
                     from_mapping_id=old.mapping_id,
@@ -272,7 +274,51 @@ class SnapshotCandidateBuilder:
                     effective_snapshot_revision=next_revision,
                 )
             )
+        old_bindings = {item.binding_id for item in previous.mappings}
+        new_bindings = {item.binding_id for item in mappings}
+        for old in sorted(
+            (item for item in removed if item.mapping_id not in matched_old),
+            key=lambda item: str(item.mapping_id),
+        ):
+            chosen = self._binding_replaced_match(old, added, used_new, old_bindings, new_bindings)
+            if chosen is None:
+                continue
+            used_new.add(chosen.mapping_id)
+            migrations.append(
+                MappingMigration(
+                    from_mapping_id=old.mapping_id,
+                    to_mapping_id=chosen.mapping_id,
+                    reason="binding_replaced",
+                    approval_evidence=request.migration_approval_evidence,
+                    effective_snapshot_revision=next_revision,
+                )
+            )
         return tuple(migrations)
+
+    @staticmethod
+    def _binding_replaced_match(
+        old: CapabilityMapping,
+        added: Sequence[CapabilityMapping],
+        used_new: set[UUID],
+        old_bindings: set[str],
+        new_bindings: set[str],
+    ) -> CapabilityMapping | None:
+        if old.binding_id in new_bindings:
+            return None
+        candidates = [
+            item
+            for item in added
+            if item.mapping_id not in used_new
+            and item.binding_id != old.binding_id
+            and item.binding_id not in old_bindings
+            and item.capability_kind == old.capability_kind
+            and item.original_locator == old.original_locator
+        ]
+        if not candidates:
+            return None
+        same_alias = [item for item in candidates if item.public_name == old.public_name]
+        pool = same_alias or candidates
+        return min(pool, key=lambda item: str(item.mapping_id))
 
     async def _active_key(self) -> SigningKey:
         key = await self._signing.keys.active_key()
