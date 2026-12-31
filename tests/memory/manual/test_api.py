@@ -37,6 +37,8 @@ from ars.domains.memory.api import router
 from ars.domains.memory.api.auth import (
     MEMORY_SCOPE,
 )
+from ars.domains.memory.api.responses import CapabilitiesOut
+from ars.domains.memory.domain.capabilities import BUILTIN_CAPABILITIES
 from ars.domains.memory.providers.builtin import (
     CAPABILITIES as BUILTIN_PROVIDER_CAPABILITIES,
 )
@@ -281,9 +283,6 @@ def test_memory_capabilities_matches_builtin_spi_without_provider_drift(api: Api
     ]
     assert spi is api.services.capabilities
     assert spi is BUILTIN_PROVIDER_CAPABILITIES
-    from ars.domains.memory.api.responses import CapabilitiesOut
-    from ars.domains.memory.domain.capabilities import BUILTIN_CAPABILITIES
-
     assert set(CapabilitiesOut.model_fields) == {item.name for item in fields(ProviderCapabilities)}
     assert spi is BUILTIN_CAPABILITIES
 

@@ -15,6 +15,7 @@ from ars.domains.memory.application.search import SearchService
 from ars.domains.memory.application.spaces import MemorySpaceService
 from ars.domains.memory.application.task_authorization import TaskAuthorizer
 from ars.domains.memory.application.unit_of_work import AcceptedTask, MemoryUnitOfWork
+from ars.domains.memory.domain.capabilities import BUILTIN_CAPABILITIES, ProviderCapabilities
 from ars.domains.memory.domain.ports import Clock, ExternalCleanupPort, SearchCache
 from ars.domains.memory.domain.scope import CallerScope
 
@@ -49,6 +50,7 @@ class MemoryServices(Protocol):
     items: ItemService
     search: SearchService
     consolidation: ConsolidationService
+    capabilities: ProviderCapabilities
     actor_verifier: ActorVerifier | None
 
 
@@ -73,6 +75,7 @@ class ApplicationMemoryServices:
             uow=uow, clock=clock, cache=cache, external=external, scheduler=self,
             authorizer=options.authorizer)
         # fmt: on
+        self.capabilities = BUILTIN_CAPABILITIES
         self.actor_verifier = options.actor_verifier
         self._schedule_background = options.schedule_background
         self._owner = f"memory-worker-{uuid4().hex}"

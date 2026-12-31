@@ -29,7 +29,7 @@ item 的读取与检索受 actor 可见性约束；revision 历史与导出产�
 
 ## 入口与资产
 
-- [manual-memory-v1.md](manual-memory-v1.md)：认证与 scope 收窄、15 个端点、幂等、revision/provenance、任务状态机、事件、时间语义、RLS、脱敏、FTS、文档影响与 UNCOVERED。
+- [manual-memory-v1.md](manual-memory-v1.md)：认证与 scope 收窄、16 个端点（含 capabilities 自省）、幂等、revision/provenance、任务状态机、事件、时间语义、RLS、脱敏、FTS、文档影响与 UNCOVERED。
 - [contracts/openapi/memory.yaml](../../../contracts/openapi/memory.yaml)：请求/响应形状、路径参数与 Idempotency-Key 的机器可读定义。
 - [contracts/plugin-spi/memory/README.md](../../../contracts/plugin-spi/memory/README.md)：`MemoryProviderSPI v1` 端口语义与 `builtin-memory` 的 capabilities；Python 端口为 `ars.domains.memory.providers.spi.MemoryProviderSPI`。
 - [REST 公共契约 v1](../rest/v1.md)、[Task 公共契约 v1](../tasks/v1.md)：Problem Details、幂等、404 不可区分与任务元数据的公共规则。

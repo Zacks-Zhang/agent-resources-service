@@ -4,7 +4,7 @@
 
 ## capabilities 冻结结构
 
-`capabilities()` 返回且只返回下列六个字段，宿主不得推断未声明能力，provider 不得追加字段。该结构由 `tests/memory/manual/test_memory_provider_contract.py` 与默认 provider 逐字段比对；若后续需要机器可读的 JSON Schema 制品，必须同时登记到 `contracts/common/compatibility-v1.json` 的冻结清单，而不是绕过清单检查。
+`capabilities()` 返回且只返回下列六个字段，宿主不得推断未声明能力，provider 不得追加字段。该结构由 `tests/memory/manual/test_memory_provider_contract.py` 与默认 provider 逐字段比对；单一真值位于 `ars.domains.memory.domain.capabilities` 的 `ProviderCapabilities` 与 `BUILTIN_CAPABILITIES`，`providers.spi.ProviderCapabilities` 再导出同一类型，北向 `GET /api/v1/callers/{caller_id}/memory/capabilities` 投影同一值并由 `tests/memory/manual/test_api.py` 逐字段比对；若后续需要机器可读的 JSON Schema 制品，必须同时登记到 `contracts/common/compatibility-v1.json` 的冻结清单，而不是绕过清单检查。
 
 | 字段 | 类型 | D05 默认值 | 语义 |
 |---|---|---|---|
@@ -27,7 +27,7 @@
 | `consolidate` | 抽取/整理入口。D05 不支持，默认实现显式拒绝（`invalid_request`，`supports_extraction=false`）；forget/export 任务经 `forget`/`export` 端口发起。 |
 | `forget` | 遗忘整个空间：同步 tombstone + 缓存失效，任务记录外部清理状态（`not_required`/`confirmed`/`unconfirmed`/`pending_reconciliation`）。 |
 | `export` | 按 CallerScope 有界导出 item/revision/provenance 当前视图；超限失败且不产生部分产物。 |
-| `capabilities` | 返回冻结的能力声明；宿主不得推断未声明能力。 |
+| `capabilities` | 返回冻结的能力声明；宿主不得推断未声明能力；同一值由北向 REST capabilities 端点投影。 |
 
 ## 约束
 

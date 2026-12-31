@@ -11,6 +11,15 @@ from pydantic import BaseModel
 ScopeOut = dict[str, dict[str, str] | None]
 
 
+class CapabilitiesOut(BaseModel):
+    provider_id: str
+    protocol_version: str
+    supports_vector_search: bool
+    supports_extraction: bool
+    supports_external_forget: bool
+    max_top_k: int
+
+
 class SpaceOut(BaseModel):
     space_id: str
     status: str
