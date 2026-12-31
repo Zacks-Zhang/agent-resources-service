@@ -207,7 +207,7 @@ async def test_database_jcs_matches_independent_python_for_rfc8785_vectors(
         await connection.close()
 
 
-def _duplicate_key_sources() -> tuple[str, ...]:
+def _rejected_sources() -> tuple[str, ...]:
     return (
         '{"a":1,"a":2}',
         '{"a":1,"\\u0061":2}',
@@ -215,21 +215,11 @@ def _duplicate_key_sources() -> tuple[str, ...]:
         '{"outer":{"value":1,"value":2}}',
         '{"😀":1,"\\ud83d\\ude00":2}',
         '{"\\u0000":1,"\\u0000":2}',
-    )
-
-
-def _lone_surrogate_sources() -> tuple[str, ...]:
-    return (
         '{"value":"\\ud800"}',
         '{"value":"\\udc00"}',
         '{"value":"\\ud800\\u0041"}',
         '{"\\ud800":1}',
         '{"value":"\\ud800\\ud800"}',
-    )
-
-
-def _malformed_sources() -> tuple[str, ...]:
-    return (
         '{"value":"' + chr(1) + '"}',
         '{"value":',
         '{"v":"\\x"}',
@@ -245,8 +235,7 @@ async def test_database_jcs_rejects_duplicate_escaped_keys_lone_surrogates_inval
 ) -> None:
     connection = await _connect(memory_postgres, "memory_migrator")
     try:
-        rejected = _duplicate_key_sources() + _lone_surrogate_sources() + _malformed_sources()
-        for source in rejected:
+        for source in _rejected_sources():
             await _expect_sqlstate(
                 connection, "SELECT memory.jcs_canonical($1::text)", (source,), "22023"
             )
@@ -257,7 +246,7 @@ async def test_database_jcs_rejects_duplicate_escaped_keys_lone_surrogates_inval
                 (raw,),
                 "22021",
             )
-        lossy_integers = (
+        for source in (
             "NaN",
             "Infinity",
             "-Infinity",
@@ -266,8 +255,7 @@ async def test_database_jcs_rejects_duplicate_escaped_keys_lone_surrogates_inval
             "-295147905179352829999",
             "295147905179352825857",
             "1" + "0" * 400,
-        )
-        for source in lossy_integers:
+        ):
             await _expect_sqlstate(
                 connection, "SELECT memory.jcs_canonical($1::text)", (source,), "22023"
             )
@@ -317,6 +305,16 @@ async def test_database_jcs_is_bounded_at_1_mib_and_rejects_depth_65(
         deep_bad = '{"value":' + "[" * 64 + "0" + "]" * 64 + "}"
         deep_actual = await connection.fetchval("SELECT memory.jcs_canonical($1::text)", deep_ok)
         assert deep_actual == deep_ok.encode("utf-8")
+        tiny_members = "[" + ",".join(["0"] * 500_000) + "]"
+        array_bounded = await asyncio.wait_for(
+            connection.fetchval("SELECT memory.jcs_canonical($1::text)", tiny_members), timeout=10
+        )
+        assert array_bounded == tiny_members.encode("utf-8")
+        many_keys = "{" + ",".join(f'"k{index:06d}":0' for index in range(60_000)) + "}"
+        object_bounded = await asyncio.wait_for(
+            connection.fetchval("SELECT memory.jcs_canonical($1::text)", many_keys), timeout=10
+        )
+        assert object_bounded == many_keys.encode("utf-8")
         await _expect_sqlstate(
             connection, "SELECT memory.jcs_canonical($1::text)", (deep_bad,), "54000"
         )

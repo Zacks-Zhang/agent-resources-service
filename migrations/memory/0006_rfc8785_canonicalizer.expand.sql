@@ -137,6 +137,7 @@ END $function$;
 CREATE FUNCTION memory.jcs_parse_json_string(source bytea, start_position integer, for_key boolean) RETURNS memory.jcs_string_result LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = '' AS $function$
 DECLARE result memory.jcs_string_result; decoded_parts text[] := ARRAY[]::text[];
     sort_parts text[] := ARRAY[]::text[]; canonical_parts text[] := ARRAY[]::text[];
+    part_count integer := 0; part_capacity integer := 0;
     current integer := start_position + 1; chunk_start integer := start_position + 1;
     current_byte integer; escape_byte integer; codepoint integer; high_surrogate integer;
     low_surrogate integer; hex_token text; raw bytea; raw_text text;
@@ -151,19 +152,22 @@ BEGIN
             IF current > chunk_start THEN
                 raw := pg_catalog.substr(source, chunk_start + 1, current - chunk_start);
                 raw_text := pg_catalog.convert_from(raw, 'UTF8');
-                decoded_parts := decoded_parts || pg_catalog.encode(raw, 'hex');
-                canonical_parts := canonical_parts || raw_text;
-                IF for_key THEN
-                    sort_parts := sort_parts || pg_catalog.encode(memory.jcs_utf16be(raw_text), 'hex');
+                IF part_count >= part_capacity THEN
+                    part_capacity := GREATEST(8, part_capacity * 2); decoded_parts := decoded_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
+                    canonical_parts := canonical_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
+                    IF for_key THEN sort_parts := sort_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]); END IF;
                 END IF;
+                part_count := part_count + 1; decoded_parts[part_count] := pg_catalog.encode(raw, 'hex');
+                canonical_parts[part_count] := raw_text;
+                IF for_key THEN sort_parts[part_count] := pg_catalog.encode(memory.jcs_utf16be(raw_text), 'hex'); END IF;
             END IF;
         END IF;
         IF current_byte = 34 THEN
-            result.decoded := pg_catalog.decode(pg_catalog.array_to_string(decoded_parts, ''), 'hex');
+            result.decoded := pg_catalog.decode(pg_catalog.array_to_string(decoded_parts[1:part_count], ''), 'hex');
             IF for_key THEN
-                result.sort_key := pg_catalog.decode(pg_catalog.array_to_string(sort_parts, ''), 'hex');
+                result.sort_key := pg_catalog.decode(pg_catalog.array_to_string(sort_parts[1:part_count], ''), 'hex');
             END IF;
-            result.canonical := '"' || pg_catalog.array_to_string(canonical_parts, '') || '"';
+            result.canonical := '"' || pg_catalog.array_to_string(canonical_parts[1:part_count], '') || '"';
             result.next_position := current + 1;
             RETURN result;
         ELSIF current_byte < 32 THEN
@@ -176,11 +180,14 @@ BEGIN
             IF escape_byte IN (34, 47, 92, 98, 102, 110, 114, 116) THEN
                 codepoint := CASE escape_byte WHEN 34 THEN 34 WHEN 47 THEN 47 WHEN 92 THEN 92
                     WHEN 98 THEN 8 WHEN 102 THEN 12 WHEN 110 THEN 10 WHEN 114 THEN 13 WHEN 116 THEN 9 END;
-                decoded_parts := decoded_parts || pg_catalog.lpad(pg_catalog.to_hex(codepoint), 2, '0');
-                IF for_key THEN
-                    sort_parts := sort_parts || pg_catalog.lpad(pg_catalog.to_hex(codepoint), 4, '0');
+                IF part_count >= part_capacity THEN
+                    part_capacity := GREATEST(8, part_capacity * 2); decoded_parts := decoded_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
+                    canonical_parts := canonical_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
+                    IF for_key THEN sort_parts := sort_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]); END IF;
                 END IF;
-                canonical_parts := canonical_parts || CASE escape_byte
+                part_count := part_count + 1; decoded_parts[part_count] := pg_catalog.lpad(pg_catalog.to_hex(codepoint), 2, '0');
+                IF for_key THEN sort_parts[part_count] := pg_catalog.lpad(pg_catalog.to_hex(codepoint), 4, '0'); END IF;
+                canonical_parts[part_count] := CASE escape_byte
                     WHEN 34 THEN pg_catalog.chr(92) || pg_catalog.chr(34) WHEN 47 THEN pg_catalog.chr(47)
                     WHEN 92 THEN pg_catalog.chr(92) || pg_catalog.chr(92)
                     WHEN 98 THEN pg_catalog.chr(92) || 'b' WHEN 102 THEN pg_catalog.chr(92) || 'f'
@@ -218,16 +225,18 @@ BEGIN
             ELSIF codepoint BETWEEN 56320 AND 57343 THEN
                 RAISE EXCEPTION 'lone low surrogate' USING ERRCODE = '22023';
             ELSE current := current + 6; END IF;
-            decoded_parts := decoded_parts || pg_catalog.encode(memory.jcs_utf8_codepoint(codepoint), 'hex');
-            IF for_key THEN
-                IF high_surrogate IS NOT NULL THEN
-                    sort_parts := sort_parts || (pg_catalog.lpad(pg_catalog.to_hex(high_surrogate), 4, '0')
-                        || pg_catalog.lpad(pg_catalog.to_hex(low_surrogate), 4, '0'));
-                ELSE
-                    sort_parts := sort_parts || pg_catalog.lpad(pg_catalog.to_hex(codepoint), 4, '0');
-                END IF;
+            IF part_count >= part_capacity THEN
+                part_capacity := GREATEST(8, part_capacity * 2); decoded_parts := decoded_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
+                canonical_parts := canonical_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]);
+                IF for_key THEN sort_parts := sort_parts || pg_catalog.array_fill(''::text, ARRAY[part_capacity - part_count]); END IF;
             END IF;
-            canonical_parts := canonical_parts || memory.jcs_canonical_codepoint(codepoint);
+            part_count := part_count + 1; decoded_parts[part_count] := pg_catalog.encode(memory.jcs_utf8_codepoint(codepoint), 'hex');
+            canonical_parts[part_count] := memory.jcs_canonical_codepoint(codepoint);
+            IF for_key THEN
+                sort_parts[part_count] := CASE WHEN high_surrogate IS NOT NULL THEN
+                    pg_catalog.lpad(pg_catalog.to_hex(high_surrogate), 4, '0') || pg_catalog.lpad(pg_catalog.to_hex(low_surrogate), 4, '0')
+                    ELSE pg_catalog.lpad(pg_catalog.to_hex(codepoint), 4, '0') END;
+            END IF;
             chunk_start := current; CONTINUE;
         END IF;
         current := current + 1;
@@ -239,7 +248,7 @@ DECLARE result memory.jcs_value_result; member memory.jcs_value_result; key_resu
     current integer; token_end integer; current_byte integer; token text; float_value float8;
     parts text[] := ARRAY[]::text[]; sorted_parts text[] := ARRAY[]::text[];
     decoded_keys bytea[] := ARRAY[]::bytea[]; sort_keys bytea[] := ARRAY[]::bytea[];
-    previous_key bytea; key_index integer;
+    previous_key bytea; key_index integer; member_count integer := 0; member_capacity integer := 0; sorted_index integer;
 BEGIN
     IF depth > 64 THEN RAISE EXCEPTION 'JCS nesting depth exceeds 64' USING ERRCODE = '54000'; END IF;
     current := memory.jcs_skip_json_whitespace(source, start_position);
@@ -267,7 +276,10 @@ BEGIN
         END IF;
         LOOP
             member := memory.jcs_parse_json_value(source, current, depth + 1);
-            parts := parts || member.canonical;
+            IF member_count >= member_capacity THEN
+                member_capacity := GREATEST(8, member_capacity * 2); parts := parts || pg_catalog.array_fill(''::text, ARRAY[member_capacity - member_count]);
+            END IF;
+            member_count := member_count + 1; parts[member_count] := member.canonical;
             current := memory.jcs_skip_json_whitespace(source, member.next_position);
             IF current >= pg_catalog.octet_length(source) THEN
                 RAISE EXCEPTION 'unterminated JSON array' USING ERRCODE = '22023';
@@ -275,7 +287,7 @@ BEGIN
             current_byte := pg_catalog.get_byte(source, current);
             IF current_byte = 93 THEN
                 result.kind := 'array';
-                result.canonical := '[' || pg_catalog.array_to_string(parts, ',') || ']';
+                result.canonical := '[' || pg_catalog.array_to_string(parts[1:member_count], ',') || ']';
                 result.next_position := current + 1; RETURN result;
             ELSIF current_byte <> 44 THEN
                 RAISE EXCEPTION 'expected comma or array terminator' USING ERRCODE = '22023';
@@ -295,25 +307,30 @@ BEGIN
                 RAISE EXCEPTION 'expected object colon' USING ERRCODE = '22023';
             END IF;
             member := memory.jcs_parse_json_value(source, current + 1, depth + 1);
-            decoded_keys := decoded_keys || key_result.decoded;
-            sort_keys := sort_keys || key_result.sort_key;
-            parts := parts || (key_result.canonical || ':' || member.canonical);
+            IF member_count >= member_capacity THEN
+                member_capacity := GREATEST(8, member_capacity * 2); parts := parts || pg_catalog.array_fill(''::text, ARRAY[member_capacity - member_count]);
+                decoded_keys := decoded_keys || pg_catalog.array_fill(''::bytea, ARRAY[member_capacity - member_count]);
+                sort_keys := sort_keys || pg_catalog.array_fill(''::bytea, ARRAY[member_capacity - member_count]);
+            END IF;
+            member_count := member_count + 1; decoded_keys[member_count] := key_result.decoded; sort_keys[member_count] := key_result.sort_key;
+            parts[member_count] := key_result.canonical || ':' || member.canonical;
             current := memory.jcs_skip_json_whitespace(source, member.next_position);
             IF current >= pg_catalog.octet_length(source) THEN
                 RAISE EXCEPTION 'unterminated JSON object' USING ERRCODE = '22023';
             END IF;
             current_byte := pg_catalog.get_byte(source, current);
             IF current_byte = 125 THEN
+                sort_keys := sort_keys[1:member_count];
+                sorted_parts := pg_catalog.array_fill(''::text, ARRAY[member_count]);
+                sorted_index := 0;
                 FOR key_index IN SELECT keys.ordinality::integer FROM unnest(sort_keys)
                     WITH ORDINALITY AS keys(sort_key, ordinality) ORDER BY keys.sort_key LOOP
                     IF decoded_keys[key_index] = previous_key THEN
                         RAISE EXCEPTION 'duplicate object key' USING ERRCODE = '22023';
                     END IF;
                     previous_key := decoded_keys[key_index];
-                END LOOP;
-                FOR key_index IN SELECT keys.ordinality::integer FROM unnest(sort_keys)
-                    WITH ORDINALITY AS keys(sort_key, ordinality) ORDER BY keys.sort_key LOOP
-                    sorted_parts := sorted_parts || parts[key_index];
+                    sorted_index := sorted_index + 1;
+                    sorted_parts[sorted_index] := parts[key_index];
                 END LOOP;
                 result.kind := 'object';
                 result.canonical := '{' || pg_catalog.array_to_string(sorted_parts, ',') || '}';
