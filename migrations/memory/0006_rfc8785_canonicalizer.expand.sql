@@ -55,7 +55,7 @@ BEGIN
 END $function$;
 CREATE FUNCTION memory.jcs_number_from_float(value float8) RETURNS text LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = '' SET extra_float_digits = 1 AS $function$
 DECLARE sign text := ''; source_text text; coefficient text; exponent_marker text; exponent integer;
-    integer_part text; fraction text; combined text; digits text; n integer; k integer; prefix bigint;
+    integer_part text; fraction text; combined text; digits text; n integer; k integer; max_digits integer; prefix bigint;
     candidates bigint[]; s bigint; candidate_text text; candidate_float float8; candidate_decimal numeric;
     actual numeric; distance numeric; best_distance numeric; best_s bigint; best_n integer;
 BEGIN
@@ -73,8 +73,10 @@ BEGIN
     combined := integer_part || fraction; digits := pg_catalog.ltrim(combined, '0');
     n := pg_catalog.char_length(integer_part) + exponent
         - (pg_catalog.char_length(combined) - pg_catalog.char_length(digits));
-    FOR k IN 1..17 LOOP
-        IF pg_catalog.char_length(digits) < k THEN CONTINUE; END IF;
+    max_digits := LEAST(17, pg_catalog.char_length(digits));
+    -- PG 16.15 float8::text is not ECMA-262 shortest (1e23 -> 9.999999999999999e+22), so
+    -- search k from 1 and return the first round-trip; candidates avoid exception blocks.
+    FOR k IN 1..max_digits LOOP
         prefix := pg_catalog.substr(digits, 1, k)::bigint;
         candidates := ARRAY[prefix - 1, prefix, prefix + 1];
         best_s := NULL; best_distance := NULL;

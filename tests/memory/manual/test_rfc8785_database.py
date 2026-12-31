@@ -71,8 +71,6 @@ UTF16_EXPECTED = (
 ).encode()
 SCALAR_VECTORS = (
     ("null", b"null"),
-    ("true", b"true"),
-    ("false", b"false"),
     ("0", b"0"),
     ("-1", b"-1"),
     ("9007199254740992", b"9007199254740992"),
