@@ -17,6 +17,8 @@ from memory.manual.support import (
     LoopRunner,
     MemoryStack,
     actor_principal,
+    api_headers,
+    build_api_harness,
     build_stack,
     caller_only_principal,
     make_identity,
@@ -64,6 +66,7 @@ from ars.kernel.events.models import digest
 SPACE = "space-1"
 OTHER_SPACE = "space-2"
 TOP_K = 3
+CAPABILITIES_MAX_TOP_K = 100
 DISTRACTORS = 100
 REVISION_2 = 2
 REVISION_3 = 3
@@ -930,3 +933,48 @@ def rollback_leaves_nothing(memory_world: dict[str, Any]) -> None:
         _run(memory_world, read_events(memory_world["postgres"]))
         == memory_world["events_after_first"]
     )
+
+
+@when("caller A requests memory capabilities")
+def request_memory_capabilities(memory_world: dict[str, Any]) -> None:
+    harness = build_api_harness(memory_world["postgres"])
+    with harness.client as client:
+        response = client.get(
+            f"/api/v1/callers/{CALLER_A.caller_id}/memory/capabilities",
+            headers=api_headers(),
+        )
+        memory_world["capabilities_status"] = response.status_code
+        memory_world["capabilities_body"] = response.json()
+
+
+@then("the capabilities response declares provider builtin-memory protocol 1.0.0")
+def capabilities_declare_provider(memory_world: dict[str, Any]) -> None:
+    assert memory_world["capabilities_status"] == HTTPStatus.OK
+    body = memory_world["capabilities_body"]
+    assert body["provider_id"] == "builtin-memory"
+    assert body["protocol_version"] == "1.0.0"
+    assert set(body) == {
+        "provider_id",
+        "protocol_version",
+        "supports_vector_search",
+        "supports_extraction",
+        "supports_external_forget",
+        "max_top_k",
+    }
+
+
+@then(
+    "the capabilities response declares vector search, extraction and external forget unsupported"
+)
+def capabilities_declare_unsupported(memory_world: dict[str, Any]) -> None:
+    body = memory_world["capabilities_body"]
+    assert body["supports_vector_search"] is False
+    assert body["supports_extraction"] is False
+    assert body["supports_external_forget"] is False
+
+
+@then("the capabilities response declares max top k 100")
+def capabilities_declare_max_top_k(memory_world: dict[str, Any]) -> None:
+    body = memory_world["capabilities_body"]
+    assert body["max_top_k"] == CAPABILITIES_MAX_TOP_K
+    assert type(body["max_top_k"]) is int
