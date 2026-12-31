@@ -67,3 +67,10 @@ Feature: ARS manual memory v1
     Then the capabilities response declares provider builtin-memory protocol 1.0.0
     And the capabilities response declares vector search, extraction and external forget unsupported
     And the capabilities response declares max top k 100
+
+  Scenario: Revision audit pages by keyset up to 100 rows
+    Given a memory item with more than 200 revisions
+    When an administrator reads revisions following next_after_revision
+    Then the pages contain 205 revisions once in ascending order
+    And the first two pages have 100 revisions each
+    And the final page ends with a null next_after_revision

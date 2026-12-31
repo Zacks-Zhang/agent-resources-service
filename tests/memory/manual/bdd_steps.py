@@ -24,6 +24,7 @@ from memory.manual.support import (
     make_identity,
     read_events,
     seed_items,
+    seed_revisions,
     with_scope_ref,
 )
 from pytest_bdd import given, then, when
@@ -74,6 +75,7 @@ REVISION_4 = 4
 REVISION_5 = 5
 FORGOTTEN_REVISION = 2
 WARM_ITEMS = 2
+PAGED_REVISIONS = 205
 PUTS_AFTER_OTHER_CALLER = 2
 PUTS_AFTER_RELOGIN = 3
 PUTS_AFTER_FORGET = 1
@@ -978,3 +980,59 @@ def capabilities_declare_max_top_k(memory_world: dict[str, Any]) -> None:
     body = memory_world["capabilities_body"]
     assert body["max_top_k"] == CAPABILITIES_MAX_TOP_K
     assert type(body["max_top_k"]) is int
+
+
+@given("a memory item with more than 200 revisions")
+def item_with_more_than_200_revisions(memory_world: dict[str, Any]) -> None:
+    space_owned_by_caller_a(memory_world)
+    created = _run(
+        memory_world,
+        _create_item(memory_world, _admin(memory_world), key="item-1", content="分页记忆"),
+    ).body
+    item_id = _remember_item(memory_world, created)
+    _run(
+        memory_world,
+        seed_revisions(memory_world["postgres"], CALLER_A, SPACE, item_id, total=PAGED_REVISIONS),
+    )
+
+
+@when("an administrator reads revisions following next_after_revision")
+def read_revisions_following_keyset(memory_world: dict[str, Any]) -> None:
+    item_id = memory_world["item_id"]
+    harness = build_api_harness(memory_world["postgres"])
+    pages: list[dict[str, Any]] = []
+    with harness.client as client:
+        query = ""
+        for _ in range(4):
+            response = client.get(
+                f"/api/v1/callers/{CALLER_A.caller_id}/memory-items/{item_id}/revisions{query}",
+                headers=api_headers(),
+            )
+            assert response.status_code == HTTPStatus.OK, response.text
+            page = response.json()
+            pages.append(page)
+            cursor = page.get("next_after_revision")
+            if cursor is None:
+                break
+            query = f"?after_revision={cursor}"
+    memory_world["revision_pages"] = pages
+
+
+@then("the pages contain 205 revisions once in ascending order")
+def revision_pages_cover_history(memory_world: dict[str, Any]) -> None:
+    pages = memory_world["revision_pages"]
+    revisions = [revision["revision"] for page in pages for revision in page["revisions"]]
+    assert revisions == list(range(1, PAGED_REVISIONS + 1))
+
+
+@then("the first two pages have 100 revisions each")
+def revision_pages_are_bounded(memory_world: dict[str, Any]) -> None:
+    pages = memory_world["revision_pages"]
+    assert [len(page["revisions"]) for page in pages] == [100, 100, 5]
+    assert all(page["item_id"] == str(memory_world["item_id"]) for page in pages)
+
+
+@then("the final page ends with a null next_after_revision")
+def revision_pages_final_cursor(memory_world: dict[str, Any]) -> None:
+    pages = memory_world["revision_pages"]
+    assert [page["next_after_revision"] for page in pages] == [100, 200, None]

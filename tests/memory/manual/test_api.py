@@ -9,7 +9,7 @@ from datetime import timedelta
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 import yaml
@@ -17,18 +17,23 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from memory.manual.support import (
     CALLER_A,
+    CALLER_B,
     HMAC_KEY,
     IDP,
     NOW,
     ActorSpec,
     ApiHarness,
     FakeExternalCleanupPort,
+    ItemSeed,
     LoopRunner,
     MemoryPostgres,
     api_headers,
     api_token,
     build_api_harness,
+    caller_only_principal,
     make_identity,
+    seed_items,
+    seed_revisions,
 )
 
 from ars.contracts.schema import validate_contract
@@ -39,6 +44,7 @@ from ars.domains.memory.api.auth import (
 )
 from ars.domains.memory.api.responses import CapabilitiesOut
 from ars.domains.memory.domain.capabilities import BUILTIN_CAPABILITIES
+from ars.domains.memory.domain.errors import InvalidRequest, ItemNotFound
 from ars.domains.memory.providers.builtin import (
     CAPABILITIES as BUILTIN_PROVIDER_CAPABILITIES,
 )
@@ -64,6 +70,14 @@ EXPECTED_CAPABILITIES = {
     "max_top_k": 100,
 }
 MAX_TOP_K_BOUND = 1000
+BIGINT_MAX = 9223372036854775807
+BIGINT_MAX_PLUS_ONE = 9223372036854775808
+REVISION_KEYS = {"item_id", "revisions", "next_after_revision"}
+PAGED_HISTORY = 205
+FIRST_PAGE_END = 100
+SECOND_PAGE_END = 200
+SMALL_PAGE_SIZE = 2
+SMALL_NEXT_AFTER_REVISION = 4
 
 
 def _load(name: str) -> dict[str, Any]:
@@ -154,6 +168,25 @@ def _create_item(
             "provenance": provenance,
         },
     )
+
+
+def _create_http_item(
+    api: ApiHarness, *, key: str = "item-1", content: str = "偏好中文回复"
+) -> str:
+    assert _create_space(api.client).status_code == HTTPStatus.CREATED
+    created = _create_item(api.client, key=key, content=content)
+    assert created.status_code == HTTPStatus.CREATED, created.text
+    return str(created.json()["item_id"])
+
+
+def _revision_page(
+    api: ApiHarness, item_path: str, params: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    response = api.client.get(item_path, headers=api_headers(), params=params)
+    assert response.status_code == HTTPStatus.OK, response.text
+    page = response.json()
+    assert set(page) == REVISION_KEYS
+    return page
 
 
 def _search(client: TestClient, body: dict[str, Any], headers: dict[str, str] | None = None) -> Any:
@@ -488,6 +521,189 @@ def test_item_lifecycle_over_http(api: ApiHarness) -> None:
     assert _problem(gone)["code"] == "item_not_found"
 
 
+def test_revisions_page_uses_revision_keyset_and_returns_at_most_100(
+    api: ApiHarness, runner: LoopRunner, memory_postgres: MemoryPostgres
+) -> None:
+    item_id = _create_http_item(api)
+    item_path = f"{BASE}/memory-items/{item_id}/revisions"
+    runner.run(seed_revisions(memory_postgres, CALLER_A, SPACE, UUID(item_id), total=PAGED_HISTORY))
+    first_body = _revision_page(api, item_path)
+    assert first_body["item_id"] == item_id
+    assert [revision["revision"] for revision in first_body["revisions"]] == list(range(1, 101))
+    assert first_body["next_after_revision"] == FIRST_PAGE_END
+    second_body = _revision_page(api, item_path, {"after_revision": FIRST_PAGE_END})
+    assert second_body["item_id"] == item_id
+    assert [revision["revision"] for revision in second_body["revisions"]] == list(range(101, 201))
+    assert second_body["next_after_revision"] == SECOND_PAGE_END
+    third_body = _revision_page(api, item_path, {"after_revision": SECOND_PAGE_END})
+    assert third_body["item_id"] == item_id
+    assert [revision["revision"] for revision in third_body["revisions"]] == list(range(201, 206))
+    assert third_body["next_after_revision"] is None
+    pages = [first_body, second_body, third_body]
+    assert [len(page["revisions"]) for page in pages] == [100, 100, 5]
+    assert [revision["revision"] for page in pages for revision in page["revisions"]] == list(
+        range(1, PAGED_HISTORY + 1)
+    )
+    assert [page["next_after_revision"] for page in pages] == [100, 200, None]
+    exact = _create_item(api.client, key="item-2", content="恰好一百条")
+    assert exact.status_code == HTTPStatus.CREATED, exact.text
+    exact_id = str(exact.json()["item_id"])
+    runner.run(seed_revisions(memory_postgres, CALLER_A, SPACE, UUID(exact_id), total=100))
+    exact_body = _revision_page(api, f"{BASE}/memory-items/{exact_id}/revisions")
+    assert [revision["revision"] for revision in exact_body["revisions"]] == list(range(1, 101))
+    assert exact_body["next_after_revision"] is None
+    small_body = _revision_page(api, item_path, {"page_size": SMALL_PAGE_SIZE})
+    assert [revision["revision"] for revision in small_body["revisions"]] == [1, 2]
+    assert small_body["next_after_revision"] == SMALL_PAGE_SIZE
+    small_next_body = _revision_page(
+        api, item_path, {"after_revision": SMALL_PAGE_SIZE, "page_size": SMALL_PAGE_SIZE}
+    )
+    assert [revision["revision"] for revision in small_next_body["revisions"]] == [3, 4]
+    assert small_next_body["next_after_revision"] == SMALL_NEXT_AFTER_REVISION
+    principal = runner.run(caller_only_principal())
+    service_page = runner.run(
+        api.services.items.revisions(principal, UUID(item_id), page_size=SMALL_PAGE_SIZE)
+    )
+    assert [revision["revision"] for revision in service_page["revisions"]] == [1, 2]
+    assert service_page["next_after_revision"] == SMALL_PAGE_SIZE
+    service_exact = runner.run(api.services.items.revisions(principal, UUID(exact_id)))
+    service_revisions = [revision["revision"] for revision in service_exact["revisions"]]
+    assert service_revisions == list(range(1, 101))
+    assert service_exact["next_after_revision"] is None
+
+
+def test_revisions_page_rejects_page_size_0_101_non_integer_and_negative_after_revision(
+    api: ApiHarness, runner: LoopRunner
+) -> None:
+    item_id = _create_http_item(api, content="敏感正文-sentinel")
+    item_path = f"{BASE}/memory-items/{item_id}/revisions"
+    invalid = (
+        ({"page_size": 0}, "query.page_size"),
+        ({"page_size": 101}, "query.page_size"),
+        ({"page_size": "abc"}, "query.page_size"),
+        ({"after_revision": -1}, "query.after_revision"),
+        ({"after_revision": "abc"}, "query.after_revision"),
+        ({"after_revision": BIGINT_MAX_PLUS_ONE}, "query.after_revision"),
+    )
+    for query, field in invalid:
+        response = api.client.get(item_path, headers=api_headers(), params=query)
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY, (query, response.text)
+        body = _problem(response)
+        assert body["code"] == "invalid_request"
+        _assert_details_match_contracts(body)
+        assert [detail.get("field") for detail in body["details"]] == [field]
+        assert "敏感正文-sentinel" not in response.text
+    principal = runner.run(caller_only_principal())
+    provider = BuiltinMemoryProvider(api.services)
+    with pytest.raises(InvalidRequest):
+        runner.run(api.services.items.revisions(principal, UUID(item_id), page_size=101))
+    with pytest.raises(InvalidRequest):
+        runner.run(api.services.items.revisions(principal, UUID(item_id), after_revision=-1))
+    with pytest.raises(InvalidRequest):
+        runner.run(api.services.items.revisions(principal, UUID(item_id), page_size=True))
+    with pytest.raises(InvalidRequest):
+        runner.run(provider.listRevisions(principal, UUID(item_id), page_size=True))
+    with pytest.raises(InvalidRequest):
+        runner.run(
+            provider.listRevisions(principal, UUID(item_id), after_revision=BIGINT_MAX_PLUS_ONE)
+        )
+
+
+def test_revisions_after_end_returns_empty_page_for_existing_item_but_missing_item_is_404(
+    api: ApiHarness, runner: LoopRunner, memory_postgres: MemoryPostgres
+) -> None:
+    item_id = _create_http_item(api)
+    patched = api.client.patch(
+        f"{BASE}/memory-items/{item_id}",
+        headers=api_headers(idempotency_key="patch-1"),
+        json={"expected_revision": 1, "reason": "manual", "content": "偏好英文回复"},
+    )
+    assert patched.status_code == HTTPStatus.OK, patched.text
+    item_path = f"{BASE}/memory-items/{item_id}/revisions"
+    empty = {"item_id": item_id, "revisions": [], "next_after_revision": None}
+    assert _revision_page(api, item_path, {"after_revision": 2}) == empty
+    assert _revision_page(api, item_path, {"after_revision": BIGINT_MAX}) == empty
+    raw = api.client.get(f"{BASE}/memory-items/{uuid4()}/revisions", headers=api_headers())
+    assert raw.status_code == HTTPStatus.NOT_FOUND
+    assert _problem(raw)["code"] == "item_not_found"
+    cross = api.client.get(
+        f"{OTHER_BASE}/memory-items/{item_id}/revisions",
+        headers=api_headers(caller_id=CALLER_B.caller_id),
+    )
+    assert cross.status_code == HTTPStatus.NOT_FOUND
+    assert _problem(cross)["code"] == "item_not_found"
+    (seeded_id,) = runner.run(
+        seed_items(memory_postgres, CALLER_A, [ItemSeed(SPACE, "只有 item 行", 1)])
+    )
+    no_log = api.client.get(f"{BASE}/memory-items/{seeded_id}/revisions", headers=api_headers())
+    assert no_log.status_code == HTTPStatus.NOT_FOUND
+    assert _problem(no_log)["code"] == "item_not_found"
+    principal = runner.run(caller_only_principal())
+    assert (
+        runner.run(api.services.items.revisions(principal, UUID(item_id), after_revision=2))
+        == empty
+    )
+    assert (
+        runner.run(
+            api.services.items.revisions(principal, UUID(item_id), after_revision=BIGINT_MAX)
+        )
+        == empty
+    )
+    with pytest.raises(ItemNotFound):
+        runner.run(api.services.items.revisions(principal, UUID(str(seeded_id))))
+
+
+def test_admin_audit_still_reads_forgotten_item_revisions_within_caller(
+    api: ApiHarness,
+) -> None:
+    item_id = _create_http_item(api)
+    item_path = f"{BASE}/memory-items/{item_id}"
+    deleted = api.client.request(
+        "DELETE",
+        item_path,
+        headers=api_headers(idempotency_key="delete-1"),
+        json={"reason": "gone"},
+    )
+    assert deleted.status_code == HTTPStatus.OK, deleted.text
+    response = api.client.get(f"{item_path}/revisions", headers=api_headers())
+    assert response.status_code == HTTPStatus.OK, response.text
+    body = response.json()
+    assert set(body) == REVISION_KEYS
+    assert body["item_id"] == item_id
+    assert body["next_after_revision"] is None
+    assert [
+        (revision["revision"], revision["change_type"], revision["state"])
+        for revision in body["revisions"]
+    ] == [(1, "create", "superseded"), (2, "forget", "current")]
+    first_page = api.client.get(
+        f"{item_path}/revisions", headers=api_headers(), params={"page_size": 1}
+    )
+    assert first_page.status_code == HTTPStatus.OK, first_page.text
+    first_body = first_page.json()
+    assert [revision["revision"] for revision in first_body["revisions"]] == [1]
+    assert first_body["next_after_revision"] == 1
+    second_page = api.client.get(
+        f"{item_path}/revisions",
+        headers=api_headers(),
+        params={"after_revision": 1, "page_size": 1},
+    )
+    assert second_page.status_code == HTTPStatus.OK, second_page.text
+    second_body = second_page.json()
+    assert [revision["revision"] for revision in second_body["revisions"]] == [2]
+    assert second_body["next_after_revision"] is None
+    after_end = api.client.get(
+        f"{item_path}/revisions", headers=api_headers(), params={"after_revision": 2}
+    )
+    assert after_end.status_code == HTTPStatus.OK, after_end.text
+    assert after_end.json() == {"item_id": item_id, "revisions": [], "next_after_revision": None}
+    cross = api.client.get(
+        f"{OTHER_BASE}/memory-items/{item_id}/revisions",
+        headers=api_headers(caller_id=CALLER_B.caller_id),
+    )
+    assert cross.status_code == HTTPStatus.NOT_FOUND
+    assert _problem(cross)["code"] == "item_not_found"
+
+
 def test_validation_errors_are_422_without_input(api: ApiHarness) -> None:
     naive = api.client.post(
         f"{BASE}/memory-spaces/{SPACE}/episodes",
@@ -742,6 +958,64 @@ def test_missing_services_is_503(memory_postgres: MemoryPostgres) -> None:
     assert _problem(capabilities)["code"] == "space_unavailable"
 
 
+def _assert_revisions_openapi_contract(spec: dict[str, Any], generated: dict[str, Any]) -> None:
+    parameters = spec["components"]["parameters"]
+    assert {"CallerId", "SpaceId", "ItemId", "TaskId", "AfterRevision", "PageSize"} <= set(
+        parameters
+    )
+    revisions_path = "/api/v1/callers/{caller_id}/memory-items/{item_id}/revisions"
+    revisions_operation = spec["paths"][revisions_path]["get"]
+    assert revisions_operation["operationId"] == "read_revisions"
+    assert set(revisions_operation["responses"]) >= {"200", "401", "403", "404", "422", "503"}
+    assert revisions_operation["responses"]["422"] == {
+        "$ref": "#/components/responses/InvalidRequest"
+    }
+    parameter_refs = {parameter["$ref"] for parameter in revisions_operation["parameters"]}
+    assert "#/components/parameters/AfterRevision" in parameter_refs
+    assert "#/components/parameters/PageSize" in parameter_refs
+    after_revision = parameters["AfterRevision"]
+    assert after_revision["name"] == "after_revision"
+    assert after_revision["in"] == "query"
+    assert after_revision["required"] is False
+    assert after_revision["schema"] == {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": BIGINT_MAX,
+        "default": 0,
+    }
+    page_size = parameters["PageSize"]
+    assert page_size["name"] == "page_size"
+    assert page_size["in"] == "query"
+    assert page_size["required"] is False
+    assert page_size["schema"] == {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100,
+        "default": 100,
+    }
+    generated_revisions = generated["paths"][revisions_path]["get"]
+    generated_query = {
+        parameter["name"]: parameter["schema"]
+        for parameter in generated_revisions["parameters"]
+        if parameter["in"] == "query"
+    }
+    assert set(generated_query) == {"after_revision", "page_size"}
+    for name, documented in (("after_revision", after_revision), ("page_size", page_size)):
+        assert generated_query[name]["type"] == documented["schema"]["type"]
+        assert generated_query[name]["minimum"] == documented["schema"]["minimum"]
+        assert generated_query[name]["maximum"] == documented["schema"]["maximum"]
+        assert generated_query[name]["default"] == documented["schema"]["default"]
+    revision_list = spec["components"]["schemas"]["RevisionList"]
+    assert revision_list["required"] == ["item_id", "revisions", "next_after_revision"]
+    next_cursor = revision_list["properties"]["next_after_revision"]
+    assert next_cursor["type"] == ["integer", "null"]
+    assert next_cursor["minimum"] == 1
+    generated_list = generated["components"]["schemas"]["RevisionListOut"]
+    assert "next_after_revision" in generated_list["required"]
+    assert "分页" in spec["components"]["responses"]["RevisionList"]["description"]
+    assert "查询" in spec["components"]["responses"]["InvalidRequest"]["description"]
+
+
 def test_openapi_contract_matches_router() -> None:
     spec = yaml.safe_load((CONTRACTS / "openapi" / "memory.yaml").read_text(encoding="utf-8"))
     app = FastAPI()
@@ -765,6 +1039,7 @@ def test_openapi_contract_matches_router() -> None:
     assert set(problem["required"]) >= PROBLEM_KEYS
     for name in ("Space", "Episode", "Item", "Revision", "SearchPage", "Task", "ExportDocument"):
         assert name in spec["components"]["schemas"]
+    _assert_revisions_openapi_contract(spec, generated)
     capabilities_path = "/api/v1/callers/{caller_id}/memory/capabilities"
     operation = spec["paths"][capabilities_path]["get"]
     assert operation["operationId"] == "read_capabilities"
