@@ -321,6 +321,12 @@ async def test_database_jcs_is_bounded_at_1_mib_and_rejects_depth_65(
             connection.fetchval("SELECT memory.jcs_canonical($1::text)", many_keys), timeout=10
         )
         assert object_bounded == many_keys.encode("utf-8")
+        dense_element = canonical_bytes(0.12345678901234567).decode()
+        dense_numbers = "[" + ",".join(["0.12345678901234567"] * 40_000) + "]"
+        numbers_bounded = await asyncio.wait_for(
+            connection.fetchval("SELECT memory.jcs_canonical($1::text)", dense_numbers), timeout=10
+        )
+        assert numbers_bounded == ("[" + ",".join([dense_element] * 40_000) + "]").encode()
         await _expect_sqlstate(
             connection, "SELECT memory.jcs_canonical($1::text)", (deep_bad,), "54000"
         )
@@ -357,12 +363,10 @@ async def _assert_function_catalog(connection: Any) -> None:
         "SELECT has_type_privilege('memory_app', 'memory.jcs_string_result', 'USAGE')",
     ):
         assert await connection.fetchval(statement) is False, statement
-    assert (
-        await connection.fetchval(
-            "SELECT has_type_privilege('memory_migrator', 'memory.jcs_value_result', 'USAGE')"
-        )
-        is True
+    owner_usage = await connection.fetchval(
+        "SELECT has_type_privilege('memory_migrator', 'memory.jcs_value_result', 'USAGE')"
     )
+    assert owner_usage is True
 
 
 async def test_memory_app_cannot_directly_execute_internal_parser_functions(

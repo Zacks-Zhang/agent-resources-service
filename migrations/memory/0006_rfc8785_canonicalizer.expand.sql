@@ -1,5 +1,4 @@
--- S06: domain-local bounded RFC 8785 (JCS) parser/canonicalizer in memory schema; IMMUTABLE
--- SECURITY INVOKER with pinned search_path, revoked from PUBLIC/memory_app; S07 trigger calls it.
+-- S06: domain-local bounded RFC 8785 (JCS) parser/canonicalizer in memory schema; IMMUTABLE SECURITY INVOKER, pinned search_path, revoked from PUBLIC/memory_app; S07 definer trigger calls it.
 CREATE TYPE memory.jcs_string_result AS (decoded bytea, sort_key bytea, canonical text, next_position integer);
 CREATE TYPE memory.jcs_value_result AS (kind text, canonical text, next_position integer);
 REVOKE ALL ON TYPE memory.jcs_string_result, memory.jcs_value_result FROM PUBLIC, memory_app;
@@ -81,10 +80,10 @@ BEGIN
         best_s := NULL; best_distance := NULL;
         FOREACH s IN ARRAY candidates LOOP
             IF s <= 0 THEN CONTINUE; END IF;
-            BEGIN
-                candidate_text := s::text || 'e' || (n - k)::text; candidate_float := candidate_text::float8;
-            EXCEPTION WHEN numeric_value_out_of_range THEN CONTINUE;
-            END;
+            candidate_text := s::text || 'e' || (n - k)::text;
+            IF (n - k < -290 OR n - k > 290)
+                AND NOT pg_catalog.pg_input_is_valid(candidate_text, 'float8') THEN CONTINUE; END IF;
+            candidate_float := candidate_text::float8;
             IF candidate_float <> pg_catalog.abs(value) THEN CONTINUE; END IF;
             candidate_decimal := s::numeric * pg_catalog.power(10::numeric, n - k);
             distance := pg_catalog.abs(candidate_decimal - actual);
@@ -250,8 +249,7 @@ END $function$;
 CREATE FUNCTION memory.jcs_parse_json_value(source bytea, start_position integer, depth integer) RETURNS memory.jcs_value_result LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = '' AS $function$
 DECLARE result memory.jcs_value_result; member memory.jcs_value_result; key_result memory.jcs_string_result;
     current integer; token_end integer; current_byte integer; token text; float_value float8;
-    parts text[] := ARRAY[]::text[]; sorted_parts text[] := ARRAY[]::text[];
-    decoded_keys bytea[] := ARRAY[]::bytea[]; sort_keys bytea[] := ARRAY[]::bytea[];
+    parts text[] := ARRAY[]::text[]; sorted_parts text[] := ARRAY[]::text[]; decoded_keys bytea[] := ARRAY[]::bytea[]; sort_keys bytea[] := ARRAY[]::bytea[];
     previous_key bytea; key_index integer; member_count integer := 0; member_capacity integer := 0; sorted_index integer;
 BEGIN
     IF depth > 64 THEN RAISE EXCEPTION 'JCS nesting depth exceeds 64' USING ERRCODE = '54000'; END IF;
@@ -352,10 +350,10 @@ BEGIN
     IF token COLLATE "C" !~ '^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$' THEN
         RAISE EXCEPTION 'invalid JSON value or number' USING ERRCODE = '22023';
     END IF;
-    BEGIN float_value := token::float8;
-    EXCEPTION WHEN numeric_value_out_of_range THEN
+    IF NOT pg_catalog.pg_input_is_valid(token, 'float8') THEN
         RAISE EXCEPTION 'number is outside the IEEE 754 binary64 domain' USING ERRCODE = '22023';
-    END;
+    END IF;
+    float_value := token::float8;
     IF pg_catalog.strpos(token, '.') = 0 AND pg_catalog.strpos(token, 'e') = 0
         AND pg_catalog.strpos(token, 'E') = 0 THEN
         PERFORM memory.jcs_validate_integer(float_value, token);
