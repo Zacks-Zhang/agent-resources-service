@@ -7,6 +7,7 @@ import json
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ars.contracts.canonicalization import canonical_bytes
 from ars.domains.memory.domain.events import EventDraft
 
 from ._session import int_value
@@ -32,7 +33,13 @@ class PostgresEventOutbox:
                         "occurred_at": draft.occurred_at,
                         "schema_version": draft.schema_version,
                         "trace_id": draft.trace_id,
-                        "payload_json": json.dumps(draft.payload, sort_keys=True),
+                        "payload_source": json.dumps(
+                            draft.payload,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ),
+                        "payload_jcs": canonical_bytes(draft.payload),
                         "payload_hash": draft.payload_hash,
                     },
                 )
