@@ -319,6 +319,19 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/Unavailable' }
+  /api/v1/callers/{caller_id}/memory/capabilities:
+    get:
+      tags: [memory]
+      operationId: read_capabilities
+      summary: 读取冻结的六字段 provider 能力声明（与 MemoryProviderSPI 同源，仅需 memory:caller）
+      parameters:
+        - $ref: '#/components/parameters/CallerId'
+      responses:
+        '200': { $ref: '#/components/responses/Capabilities' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
 components:
   securitySchemes:
     callerScope:
@@ -438,6 +451,25 @@ components:
         source_kind: { $ref: '#/components/schemas/ProvenanceKind' }
         source_ref: { type: string }
         episode_id: { type: [string, 'null'], format: uuid }
+    Capabilities:
+      type: object
+      required:
+        [provider_id, protocol_version, supports_vector_search, supports_extraction,
+         supports_external_forget, max_top_k]
+      additionalProperties: false
+      properties:
+        provider_id: { $ref: '#/components/schemas/Identifier' }
+        protocol_version:
+          type: string
+          pattern: '^[1-9][0-9]*\.[0-9]+\.[0-9]+$'
+          description: SPI 协议语义版本；builtin-memory 为 1.0.0。
+        supports_vector_search: { type: boolean }
+        supports_extraction: { type: boolean }
+        supports_external_forget: { type: boolean }
+        max_top_k:
+          type: integer
+          minimum: 1
+          maximum: 1000
     Space:
       type: object
       required: [space_id, status, retention_days, revision, created_at, updated_at]
@@ -820,6 +852,11 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ExportDocument' }
+    Capabilities:
+      description: 冻结的六字段 provider 能力声明（与 MemoryProviderSPI 同源）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Capabilities' }
     BadRequest:
       description: 缺少 Idempotency-Key 等契约错误
       content:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from uuid import UUID
 
@@ -11,6 +10,7 @@ from ars.domains.memory.application.episodes import EpisodeAppend
 from ars.domains.memory.application.item_commands import ItemCreate, ItemPatch
 from ars.domains.memory.application.search import SearchRequest
 from ars.domains.memory.application.unit_of_work import AcceptedTask, CommandResult
+from ars.domains.memory.domain.capabilities import ProviderCapabilities
 from ars.domains.memory.domain.enums import ExternalCleanup
 from ars.domains.memory.domain.scope import CallerScope
 
@@ -18,16 +18,6 @@ if TYPE_CHECKING:
     from ars.domains.memory.api.auth import MemoryPrincipal
 
 __all__ = ["MemoryProviderSPI", "ProviderCapabilities"]
-
-
-@dataclass(frozen=True, slots=True)
-class ProviderCapabilities:
-    provider_id: str
-    protocol_version: str
-    supports_vector_search: bool
-    supports_extraction: bool
-    supports_external_forget: bool
-    max_top_k: int
 
 
 @runtime_checkable

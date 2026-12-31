@@ -61,3 +61,9 @@ Feature: ARS manual memory v1
     Then the original response is replayed without a second write
     And the same key with a different body is rejected as idempotency conflict
     And a rolled back command leaves no idempotency record or event behind
+
+  Scenario: Caller introspects frozen memory capabilities
+    When caller A requests memory capabilities
+    Then the capabilities response declares provider builtin-memory protocol 1.0.0
+    And the capabilities response declares vector search, extraction and external forget unsupported
+    And the capabilities response declares max top k 100

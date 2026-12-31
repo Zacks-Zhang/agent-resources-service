@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Coroutine
-from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Request
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
-from fastapi.routing import APIRoute
+from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 
+from ars.domains.memory.api.capabilities import router as capabilities_router
 from ars.domains.memory.api.dependencies import (
     Admin,
     EpisodeParam,
@@ -22,12 +19,6 @@ from ars.domains.memory.api.dependencies import (
     SpaceParam,
     TaskParam,
 )
-from ars.domains.memory.api.errors import (
-    REQUEST_ID_HEADER,
-    problem_response,
-    request_id,
-    validation_details,
-)
 from ars.domains.memory.api.responses import (
     EpisodeOut,
     ExportDocumentOut,
@@ -37,6 +28,7 @@ from ars.domains.memory.api.responses import (
     SpaceOut,
     TaskOut,
 )
+from ars.domains.memory.api.routing import MemoryApiRoute
 from ars.domains.memory.api.schemas import (
     EpisodeAppendIn,
     ExportIn,
@@ -62,35 +54,12 @@ from ars.domains.memory.application.unit_of_work import CommandResult
 from ars.domains.memory.domain.errors import (
     EpisodeNotFound,
     InvalidRequest,
-    MemoryError,
     TaskNotFound,
 )
 from ars.domains.memory.domain.scope import CallerScope
 
-
-class MemoryApiRoute(APIRoute):
-    """把 MemoryError 与请求校验错误转换为 problem 响应；其他异常不捕获。"""
-
-    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        original = super().get_route_handler()
-
-        async def handler(request: Request) -> Response:
-            request_id_value = request_id(request.headers.get(REQUEST_ID_HEADER))
-            try:
-                return await original(request)
-            except MemoryError as error:
-                return problem_response(error, request_id=request_id_value)
-            except RequestValidationError as error:
-                return problem_response(
-                    InvalidRequest(InvalidRequest.message),
-                    request_id=request_id_value,
-                    details=validation_details(error),
-                )
-
-        return handler
-
-
 router = APIRouter(prefix="/api/v1", tags=["memory"], route_class=MemoryApiRoute)
+router.include_router(capabilities_router)
 
 
 def _json(result: CommandResult) -> JSONResponse:

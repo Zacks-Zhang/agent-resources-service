@@ -66,6 +66,7 @@ caller-scope 令牌的认证主体建模为 caller 自身：`authenticated_clien
 | POST | `/callers/{caller_id}/memory-spaces/{space_id}:export` | `export_space` | admin | 必填 | 202 TaskView + Location | 空间非 active → 409 `space_not_active` |
 | GET | `/callers/{caller_id}/memory/tasks/{task_id}` | `read_task` | caller | – | 200 TaskView | 跨 caller → 404 `task_not_found` |
 | GET | `/callers/{caller_id}/memory/tasks/{task_id}/export` | `read_export` | admin | – | 200 ExportDocument | 仅 `memory:admin`；仅 `memory:caller` → 403 `permission_denied`；非 export、未 succeeded 或无 artifact → 409 `export_not_ready` |
+| GET | `/callers/{caller_id}/memory/capabilities` | `read_capabilities` | caller | – | 200 CapabilitiesView | 返回与 MemoryProviderSPI 同源的冻结六字段能力声明；不依赖 space 或 caller，只要求 `memory:caller` |
 
 ### 3.1 请求模型
 
@@ -96,6 +97,7 @@ caller-scope 令牌的认证主体建模为 caller 自身：`authenticated_clien
 - SearchItemView：ItemView 去掉 `provenance`、`tombstoned_at`、`created_at`；SearchPageView 为 `{space_id, space_revision, items}`。
 - TaskView：见第 6.5 节，必须通过 `contracts/common/task.schema.json`。
 - ExportDocument：`{schema_version: "1.0.0", space_id, generated_at, item_count, items: [{item: ItemView, revisions: [RevisionView]}]}`。
+- CapabilitiesView：`{provider_id, protocol_version, supports_vector_search, supports_extraction, supports_external_forget, max_top_k}`；与 `MemoryProviderSPI.capabilities()` 输出逐字段同源（单一真值 `ars.domains.memory.domain.capabilities`），冻结六字段、不随 caller 或 space 变化，`max_top_k` 为整数。
 
 ### 3.3 Idempotency-Key
 
@@ -288,7 +290,7 @@ uv run pytest tests/memory/manual/test_multinode_tombstone.py --no-cov -q
 - CONTRIBUTING：未改。现有分支、测试、文档同步与 PR 门禁已覆盖本切片。
 - SECURITY：已改。新增「Memory API 的信任边界」：记忆 API 复用与 MCP 控制面相同的 `X-ARS-Caller-Scope` 令牌与 `ARS_CALLER_SCOPE_HMAC_KEY`（持有该密钥即可签发 `memory:admin`），`memory:admin` 可读取全部 revision 历史、下载导出产物并执行 forget/export；正文、导出产物与幂等响应副本按敏感数据处理（不进入事件、日志或错误，forget 删除幂等副本）；生产入口未接线，缺少服务装配时记忆端点返回 503 `space_unavailable`（fail closed）。
 - 安装配置：未改。没有新依赖或启动参数；caller-scope 令牌验签复用 MCP 域的 `ARS_CALLER_SCOPE_HMAC_KEY`。`src/ars/api/__init__.py` 只挂载路由，容器通过 `build_services(MemoryServiceDependencies)` 注入 Postgres 会话工厂、时钟与可选端口，并默认装配 `KernelActorVerifier`。D05 的写边界不含应用工厂 `src/ars/main.py`，因此本切片没有在 `create_app` 中调用 `build_services` 并写入 `app.state.memory_services`；在宿主完成该装配之前，所有记忆端点在真实服务中返回 503 `space_unavailable`（fail closed），只有测试装配会注入服务。该装配需要经理批准对应用工厂的最小改动（见 PR #17 描述与 UNCOVERED）。
-- API：已改。新增 15 个 `/api/v1` 端点与 `contracts/openapi/memory.yaml`；REST、Task 与 Problem Details 公共契约未改。
+- API：已改。新增 16 个 `/api/v1` 端点与 `contracts/openapi/memory.yaml`；REST、Task 与 Problem Details 公共契约未改。
 - CLI：未改。没有新增 CLI，迁移仍通过通用 runner 执行。
 - examples：未改。本切片不新增示例目录、SDK 或 curl 样例。
 - migration：新增 `migrations/memory/0001_manual_memory.expand.sql`，只有 expand 阶段；`migrations/README.md` 的通用规则未改。

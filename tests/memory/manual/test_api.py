@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from dataclasses import asdict, fields
 from datetime import timedelta
 from http import HTTPStatus
 from pathlib import Path
@@ -36,6 +37,13 @@ from ars.domains.memory.api import router
 from ars.domains.memory.api.auth import (
     MEMORY_SCOPE,
 )
+from ars.domains.memory.api.responses import CapabilitiesOut
+from ars.domains.memory.domain.capabilities import BUILTIN_CAPABILITIES
+from ars.domains.memory.providers.builtin import (
+    CAPABILITIES as BUILTIN_PROVIDER_CAPABILITIES,
+)
+from ars.domains.memory.providers.builtin import BuiltinMemoryProvider
+from ars.domains.memory.providers.spi import ProviderCapabilities
 
 ROOT = Path(__file__).resolve().parents[3]
 CONTRACTS = ROOT / "contracts"
@@ -47,6 +55,15 @@ SPACE = "space-1"
 ABSENT = "00000000-0000-0000-0000-000000000000"
 PROBLEM_KEYS = {"type", "title", "status", "detail", "code", "request_id", "retryable"}
 UNRELATED_SCOPE = ("mcp:caller",)
+EXPECTED_CAPABILITIES = {
+    "provider_id": "builtin-memory",
+    "protocol_version": "1.0.0",
+    "supports_vector_search": False,
+    "supports_extraction": False,
+    "supports_external_forget": False,
+    "max_top_k": 100,
+}
+MAX_TOP_K_BOUND = 1000
 
 
 def _load(name: str) -> dict[str, Any]:
@@ -217,6 +234,57 @@ def test_caller_path_mismatch_is_404(api: ApiHarness) -> None:
     )
     assert response.status_code == HTTPStatus.NOT_FOUND
     assert _problem(response)["code"] == "caller_scope_mismatch"
+
+
+def test_memory_capabilities_returns_exact_frozen_six_field_contract(api: ApiHarness) -> None:
+    response = api.client.get(
+        f"{BASE}/memory/capabilities", headers=api_headers(scopes=(MEMORY_SCOPE,))
+    )
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    body = response.json()
+    assert body == EXPECTED_CAPABILITIES
+    assert set(body) == set(EXPECTED_CAPABILITIES)
+    assert type(body["max_top_k"]) is int
+    assert type(body["supports_vector_search"]) is bool
+    assert type(body["supports_extraction"]) is bool
+    assert type(body["supports_external_forget"]) is bool
+
+
+def test_memory_capabilities_requires_caller_scope_and_matching_caller_path(
+    api: ApiHarness,
+) -> None:
+    missing = api.client.get(f"{BASE}/memory/capabilities")
+    assert missing.status_code == HTTPStatus.UNAUTHORIZED
+    assert _problem(missing)["code"] == "authentication_required"
+    unrelated = api.client.get(
+        f"{BASE}/memory/capabilities", headers=api_headers(scopes=UNRELATED_SCOPE)
+    )
+    assert unrelated.status_code == HTTPStatus.FORBIDDEN
+    assert _problem(unrelated)["code"] == "permission_denied"
+    mismatch = api.client.get(f"{OTHER_BASE}/memory/capabilities", headers=api_headers())
+    assert mismatch.status_code == HTTPStatus.NOT_FOUND
+    assert _problem(mismatch)["code"] == "caller_scope_mismatch"
+
+
+def test_memory_capabilities_matches_builtin_spi_without_provider_drift(api: ApiHarness) -> None:
+    response = api.client.get(f"{BASE}/memory/capabilities", headers=api_headers())
+    assert response.status_code == HTTPStatus.OK, response.text
+    spi = BuiltinMemoryProvider(api.services).capabilities()
+    body = response.json()
+    assert body == asdict(spi)
+    assert [item.name for item in fields(ProviderCapabilities)] == [
+        "provider_id",
+        "protocol_version",
+        "supports_vector_search",
+        "supports_extraction",
+        "supports_external_forget",
+        "max_top_k",
+    ]
+    assert spi is api.services.capabilities
+    assert spi is BUILTIN_PROVIDER_CAPABILITIES
+    assert set(CapabilitiesOut.model_fields) == {item.name for item in fields(ProviderCapabilities)}
+    assert spi is BUILTIN_CAPABILITIES
 
 
 def test_cross_caller_reads_are_indistinguishable_from_absent(api: ApiHarness) -> None:
@@ -665,9 +733,13 @@ def test_missing_services_is_503(memory_postgres: MemoryPostgres) -> None:
     app.state.memory_caller_scope_authenticator = CallerScopeAuthenticator(
         key=HMAC_KEY, clock=lambda: NOW
     )
-    response = TestClient(app).get(f"{BASE}/memory-spaces/{SPACE}", headers=api_headers())
+    client = TestClient(app)
+    response = client.get(f"{BASE}/memory-spaces/{SPACE}", headers=api_headers())
     assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
     assert _problem(response)["code"] == "space_unavailable"
+    capabilities = client.get(f"{BASE}/memory/capabilities", headers=api_headers())
+    assert capabilities.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+    assert _problem(capabilities)["code"] == "space_unavailable"
 
 
 def test_openapi_contract_matches_router() -> None:
@@ -693,6 +765,26 @@ def test_openapi_contract_matches_router() -> None:
     assert set(problem["required"]) >= PROBLEM_KEYS
     for name in ("Space", "Episode", "Item", "Revision", "SearchPage", "Task", "ExportDocument"):
         assert name in spec["components"]["schemas"]
+    capabilities_path = "/api/v1/callers/{caller_id}/memory/capabilities"
+    operation = spec["paths"][capabilities_path]["get"]
+    assert operation["operationId"] == "read_capabilities"
+    assert set(operation["responses"]) >= {"200", "401", "403", "404", "503"}
+    assert operation["responses"]["200"] == {"$ref": "#/components/responses/Capabilities"}
+    schema = spec["components"]["schemas"]["Capabilities"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == set(EXPECTED_CAPABILITIES)
+    properties = schema["properties"]
+    assert properties["provider_id"] == {"$ref": "#/components/schemas/Identifier"}
+    assert properties["supports_vector_search"] == {"type": "boolean"}
+    assert properties["supports_extraction"] == {"type": "boolean"}
+    assert properties["supports_external_forget"] == {"type": "boolean"}
+    assert properties["max_top_k"]["minimum"] == 1
+    assert properties["max_top_k"]["maximum"] == MAX_TOP_K_BOUND
+    assert properties["protocol_version"]["pattern"] == r"^[1-9][0-9]*\.[0-9]+\.[0-9]+$"
+    response = spec["components"]["responses"]["Capabilities"]
+    assert response["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/Capabilities"
+    }
 
 
 def test_request_id_is_echoed_or_replaced(api: ApiHarness) -> None:

@@ -11,22 +11,15 @@ from ars.domains.memory.application.item_commands import ItemCreate, ItemPatch
 from ars.domains.memory.application.search import SearchRequest
 from ars.domains.memory.application.services import MemoryServices
 from ars.domains.memory.application.unit_of_work import AcceptedTask, CommandResult
+from ars.domains.memory.domain.capabilities import BUILTIN_CAPABILITIES, ProviderCapabilities
 from ars.domains.memory.domain.errors import InvalidRequest
-from ars.domains.memory.providers.spi import ProviderCapabilities
 
 if TYPE_CHECKING:
     from ars.domains.memory.api.auth import MemoryPrincipal
 
 __all__ = ["BuiltinMemoryProvider", "CAPABILITIES"]
 
-CAPABILITIES = ProviderCapabilities(
-    provider_id="builtin-memory",
-    protocol_version="1.0.0",
-    supports_vector_search=False,
-    supports_extraction=False,
-    supports_external_forget=False,
-    max_top_k=100,
-)
+CAPABILITIES = BUILTIN_CAPABILITIES
 
 
 class BuiltinMemoryProvider:
