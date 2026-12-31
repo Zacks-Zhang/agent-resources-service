@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
 from ars.domains.memory.api.capabilities import router as capabilities_router
@@ -47,6 +48,7 @@ from ars.domains.memory.application.item_commands import (
     ProvenanceSpec,
     Unset,
 )
+from ars.domains.memory.application.item_history import MAX_BIGINT
 from ars.domains.memory.application.search import SearchRequest
 from ars.domains.memory.application.services import AcceptedTask
 from ars.domains.memory.application.task_execution import task_location
@@ -246,8 +248,18 @@ async def delete_item(
     response_model=RevisionListOut,
     operation_id="read_revisions",
 )
-async def read_revisions(item_id: UUID, principal: Admin, services: Services) -> JSONResponse:
-    return _view(await services.items.revisions(principal, item_id))
+async def read_revisions(
+    item_id: UUID,
+    principal: Admin,
+    services: Services,
+    after_revision: Annotated[int, Query(ge=0, le=MAX_BIGINT)] = 0,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 100,
+) -> JSONResponse:
+    return _view(
+        await services.items.revisions(
+            principal, item_id, after_revision=after_revision, page_size=page_size
+        )
+    )
 
 
 @router.post(

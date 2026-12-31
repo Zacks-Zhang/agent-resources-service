@@ -57,9 +57,16 @@ class BuiltinMemoryProvider:
         return await self._services.items.get(principal, item_id)
 
     async def listRevisions(
-        self, principal: MemoryPrincipal, item_id: UUID
+        self,
+        principal: MemoryPrincipal,
+        item_id: UUID,
+        *,
+        after_revision: int = 0,
+        page_size: int = 100,
     ) -> Mapping[str, object]:
-        return await self._services.items.revisions(principal, item_id)
+        return await self._services.items.revisions(
+            principal, item_id, after_revision=after_revision, page_size=page_size
+        )
 
     async def search(
         self, principal: MemoryPrincipal, request: SearchRequest

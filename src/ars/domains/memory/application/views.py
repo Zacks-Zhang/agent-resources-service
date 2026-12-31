@@ -115,10 +115,13 @@ def revision_view(revision: MemoryRevision) -> dict[str, object]:
     }
 
 
-def revision_list_view(item_id: UUID, revisions: Sequence[MemoryRevision]) -> dict[str, object]:
+def revision_list_view(
+    item_id: UUID, revisions: Sequence[MemoryRevision], next_after_revision: int | None
+) -> dict[str, object]:
     return {
         "item_id": str(item_id),
         "revisions": [revision_view(revision) for revision in revisions],
+        "next_after_revision": next_after_revision,
     }
 
 

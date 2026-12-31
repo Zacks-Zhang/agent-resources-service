@@ -16,6 +16,7 @@ from memory.manual.support import (
     caller_only_principal,
     db,
     make_space,
+    seed_revisions,
 )
 
 from ars.domains.memory.application.item_commands import ItemCreate
@@ -194,6 +195,25 @@ async def test_revision_and_task_repositories_report_missing_rows(stack: MemoryS
         assert await tx.items.provenance_for_items(CALLER_A, []) == {}
         provenance = await tx.items.provenance_for_items(CALLER_A, [item_id])
         assert set(provenance) == {item_id}
+
+
+@pytest.mark.asyncio
+async def test_revision_repository_queries_page_size_plus_one_not_full_history(
+    stack: MemoryStack,
+) -> None:
+    _, item_id = await _seed_item(stack)
+    await seed_revisions(db(stack), CALLER_A, "space-1", item_id, total=5)
+    uow = PostgresMemoryUnitOfWork(db(stack).app_factory)
+    async with uow(CALLER_A) as tx:
+        first_page = await tx.revisions.list_page(CALLER_A, item_id, after_revision=0, page_size=2)
+        assert [revision.revision for revision in first_page] == [1, 2, 3]
+        next_page = await tx.revisions.list_page(CALLER_A, item_id, after_revision=3, page_size=2)
+        assert [revision.revision for revision in next_page] == [4, 5]
+        after_end = await tx.revisions.list_page(CALLER_A, item_id, after_revision=5, page_size=2)
+        assert after_end == ()
+        head = await tx.revisions.first(CALLER_A, item_id)
+        assert head is not None and head.revision == 1
+        assert await tx.revisions.first(CALLER_A, UUID(int=0)) is None
 
 
 @pytest.mark.asyncio

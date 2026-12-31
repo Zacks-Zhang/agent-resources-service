@@ -22,7 +22,7 @@
 | `appendEpisode` | 同步追加原始事件（occurred_at 为业务发生时间，observed_at 取服务端时钟），不触发抽取。 |
 | `upsertItem` | 创建记忆条目或基于 `expected_revision` 修订；scope 只来自已验证的 ActorContext，请求体不携带 scope。过期 revision 保留 competing revision 并返回冲突。 |
 | `getItem` | 读取当前条目与 provenance；forgotten/tombstoned 一律 not found。 |
-| `listRevisions` | 审计读取全部不可变 revision（含 competing），需要管理 scope。 |
+| `listRevisions` | 审计读取不可变 revision 分页（含 competing），需要管理 scope；`after_revision` 默认 0（下限 0、上界 9223372036854775807，越界 → `invalid_request`）、`page_size` 1..100 默认 100，单页最多 100 条；响应含 `next_after_revision`（非空当且仅当还有下一页，等于本页末条 revision；末页/越界空页为 null）；`after_revision` 是公开 keyset，不是授权凭据；不存在/跨 caller → `item_not_found`，越界空页返回空列表。 |
 | `search` | 按 space、user/agent/session 收窄、valid time、kind 与全文检索；FTS 与过滤在存储层同一查询下推，`top_k <= max_top_k`。 |
 | `consolidate` | 抽取/整理入口。D05 不支持，默认实现显式拒绝（`invalid_request`，`supports_extraction=false`）；forget/export 任务经 `forget`/`export` 端口发起。 |
 | `forget` | 遗忘整个空间：同步 tombstone + 缓存失效，任务记录外部清理状态（`not_required`/`confirmed`/`unconfirmed`/`pending_reconciliation`）。 |
@@ -32,6 +32,7 @@
 ## 约束
 
 - 所有读写都以 `MemoryPrincipal`（caller、scopes、已验证 actor、authz_context_hash、owner_digest）为首参；跨 caller 资源与不存在的资源不可区分。
+- `listRevisions` 每次调用仍以 `MemoryPrincipal` 校验管理 scope 与 caller 隔离；`after_revision` 不携带授权信息。
 - 缓存键必须包含 authz_context_hash、完整 memory scope（含收窄过滤）与 space_revision；forget 与 tombstone 立即阻止缓存命中。
 - 事件 payload 只含标识、revision、状态与计数，禁止正文、content_digest、令牌与自由文本 reason（使用 reason_code）。
 - provider 返回的错误必须映射为稳定的 `MemoryError` 子类（如 `scope_violation`、`item_not_found`、`revision_conflict`、`space_unavailable`），不得泄漏正文或凭证。

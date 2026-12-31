@@ -719,6 +719,103 @@ async def seed_items(
     return ids
 
 
+async def seed_revisions(
+    postgres: MemoryPostgres,
+    scope: CallerScope,
+    space_id: str,
+    item_id: UUID,
+    *,
+    total: int,
+) -> None:
+    """直接 SQL 把 item 的 revision 日志补齐到 total 条，并把 current 指向最后一条。
+
+    已有 revision（例如 HTTP 创建的 revision 1）保持不变；已有 current 先置 superseded，
+    再以一条 generate_series INSERT 补齐，供分页、越界与 100 行上界测试使用。
+    """
+
+    async with caller_transaction(postgres.app_factory, scope) as session:
+        current_max = int(
+            await session.scalar(
+                text(
+                    "SELECT COALESCE(MAX(revision), 0) FROM memory.memory_revisions "
+                    "WHERE tenant_id = :tenant_id AND caller_id = :caller_id "
+                    "AND item_id = :item_id"
+                ),
+                {
+                    "tenant_id": scope.tenant_id,
+                    "caller_id": scope.caller_id,
+                    "item_id": item_id,
+                },
+            )
+            or 0
+        )
+        if current_max >= total:
+            return
+        if current_max:
+            await session.execute(
+                text(
+                    "UPDATE memory.memory_revisions SET state = 'superseded' "
+                    "WHERE tenant_id = :tenant_id AND caller_id = :caller_id "
+                    "AND item_id = :item_id AND state = 'current'"
+                ),
+                {
+                    "tenant_id": scope.tenant_id,
+                    "caller_id": scope.caller_id,
+                    "item_id": item_id,
+                },
+            )
+        await session.execute(
+            text(
+                """
+                INSERT INTO memory.memory_revisions (
+                    tenant_id, caller_id, space_id, item_id, revision, parent_revision,
+                    change_type, state, resolution, content, valid_from, valid_until,
+                    importance, item_status, reason, actor_ref, created_at
+                )
+                SELECT
+                    CAST(:tenant_id AS text), CAST(:caller_id AS text),
+                    CAST(:space_id AS text), CAST(:item_id AS uuid), gs,
+                    CASE WHEN gs = 1 THEN NULL ELSE gs - 1 END,
+                    CASE WHEN gs = 1 THEN 'create' ELSE 'update' END,
+                    CASE WHEN gs = CAST(:total AS integer) THEN 'current' ELSE 'superseded' END,
+                    'accepted',
+                    '分页记忆修订 ' || CAST(gs AS text),
+                    CAST(:now AS timestamptz) - interval '1 day',
+                    NULL,
+                    1,
+                    'active',
+                    CASE WHEN gs = 1 THEN 'created' ELSE 'seed' END,
+                    'CALLER_ONLY:' || CAST(:caller_id AS text),
+                    CAST(:now AS timestamptz)
+                FROM generate_series(CAST(:start AS integer), CAST(:total AS integer)) AS gs
+                """
+            ),
+            {
+                "tenant_id": scope.tenant_id,
+                "caller_id": scope.caller_id,
+                "space_id": space_id,
+                "item_id": item_id,
+                "start": current_max + 1,
+                "total": total,
+                "now": NOW,
+            },
+        )
+        await session.execute(
+            text(
+                "UPDATE memory.memory_items SET current_revision = :total "
+                "WHERE tenant_id = :tenant_id AND caller_id = :caller_id "
+                "AND space_id = :space_id AND item_id = :item_id"
+            ),
+            {
+                "tenant_id": scope.tenant_id,
+                "caller_id": scope.caller_id,
+                "space_id": space_id,
+                "item_id": item_id,
+                "total": total,
+            },
+        )
+
+
 def with_scope_ref(identity: ActorIdentity | None) -> dict[str, str | None]:
     """把 actor 维度映射为 memory_items 的 scope 列（CALLER_ONLY 时全部为 NULL）。"""
 
