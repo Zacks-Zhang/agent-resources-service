@@ -573,10 +573,6 @@ def api_headers(
     return headers
 
 
-def json_value(value: Any) -> Any:
-    return json.loads(value) if isinstance(value, str) else value
-
-
 async def read_events(
     postgres: MemoryPostgres, caller_id: str = "caller-a"
 ) -> list[dict[str, Any]]:
@@ -585,25 +581,35 @@ async def read_events(
     async with postgres.admin_engine.connect() as connection:
         rows = await connection.execute(
             text(
-                "SELECT aggregate_id, aggregate_seq, event_type, payload_json, payload_hash, "
-                "occurred_at, event_id, trace_id FROM memory.memory_events "
+                "SELECT aggregate_id, aggregate_seq, event_type, payload_source, payload_jcs, "
+                "payload_hash, occurred_at, event_id, trace_id FROM memory.memory_events "
                 "WHERE caller_id = :caller_id ORDER BY aggregate_id, aggregate_seq"
             ),
             {"caller_id": caller_id},
         )
-        return [
-            {
-                "aggregate_id": row[0],
-                "aggregate_seq": row[1],
-                "event_type": row[2],
-                "payload": json_value(row[3]),
-                "payload_hash": row[4],
-                "occurred_at": row[5],
-                "event_id": row[6],
-                "trace_id": row[7],
-            }
-            for row in rows
-        ]
+        events: list[dict[str, Any]] = []
+        for row in rows:
+            payload_source = row[3]
+            payload_jcs = bytes(row[4])
+            payload_hash = row[5]
+            payload = json.loads(payload_source)
+            assert canonical_bytes(payload) == payload_jcs
+            assert payload_hash == "sha256:" + hashlib.sha256(payload_jcs).hexdigest()
+            events.append(
+                {
+                    "aggregate_id": row[0],
+                    "aggregate_seq": row[1],
+                    "event_type": row[2],
+                    "payload": payload,
+                    "payload_source": payload_source,
+                    "payload_jcs": payload_jcs,
+                    "payload_hash": payload_hash,
+                    "occurred_at": row[6],
+                    "event_id": row[7],
+                    "trace_id": row[8],
+                }
+            )
+        return events
 
 
 async def count_rows(postgres: MemoryPostgres, table: str) -> int:

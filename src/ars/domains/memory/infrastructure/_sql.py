@@ -303,14 +303,14 @@ WHERE {SCOPE} AND space_id = :space_id
 INSERT_EVENT = """
 INSERT INTO memory.memory_events (
     domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id, event_type, occurred_at,
-    schema_version, trace_id, payload_json, payload_hash, published_at
+    schema_version, trace_id, payload_source, payload_jcs, payload_hash, published_at
 ) VALUES (
     :domain, :tenant_id, :caller_id, :aggregate_id,
     (SELECT COALESCE(MAX(aggregate_seq), 0) + 1 FROM memory.memory_events
      WHERE domain = :domain AND tenant_id = :tenant_id AND caller_id = :caller_id
        AND aggregate_id = :aggregate_id),
     :event_id, :event_type, :occurred_at, :schema_version, :trace_id,
-    CAST(:payload_json AS jsonb), :payload_hash, NULL
+    :payload_source, :payload_jcs, :payload_hash, NULL
 )
 RETURNING aggregate_seq
 """

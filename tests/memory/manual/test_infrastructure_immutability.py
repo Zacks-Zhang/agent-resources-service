@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -12,6 +13,8 @@ from memory.manual.runtime import DATABASE, LOCAL_PASSWORD, MemoryPostgres, call
 from memory.manual.support import CALLER_A, NOW, ItemSeed, seed_items, seed_space
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
+
+from ars.contracts.canonicalization import canonical_bytes
 
 pytestmark = pytest.mark.asyncio
 
@@ -57,7 +60,9 @@ REVISION_IMMUTABLE_COLUMNS = (
 )
 EVENT_ID = "event-1"
 EVENT_TRACE_ID = "a" * 32
-EVENT_PAYLOAD_HASH = "sha256:" + "c" * 64
+EVENT_PAYLOAD_SOURCE = '{"space_id":"space-1"}'
+EVENT_PAYLOAD_JCS = canonical_bytes({"space_id": "space-1"})
+EVENT_PAYLOAD_HASH = "sha256:" + hashlib.sha256(EVENT_PAYLOAD_JCS).hexdigest()
 
 
 async def _rows(postgres: MemoryPostgres, statement: str, **params: Any) -> list[tuple[Any, ...]]:
@@ -127,12 +132,12 @@ async def _insert_event(postgres: MemoryPostgres, event_id: str = EVENT_ID) -> N
                 """
                 INSERT INTO memory.memory_events (
                     domain, tenant_id, caller_id, aggregate_id, aggregate_seq, event_id,
-                    event_type, occurred_at, schema_version, trace_id, payload_json,
-                    payload_hash, published_at
+                    event_type, occurred_at, schema_version, trace_id, payload_source,
+                    payload_jcs, payload_hash, published_at
                 ) VALUES (
                     'memory', :tenant_id, :caller_id, 'space-1', 1, :event_id,
                     'memory.space.created', :occurred_at, '1.0', :trace_id,
-                    jsonb_build_object('space_id', 'space-1'), :payload_hash, NULL
+                    :payload_source, :payload_jcs, :payload_hash, NULL
                 )
                 """
             ),
@@ -142,6 +147,8 @@ async def _insert_event(postgres: MemoryPostgres, event_id: str = EVENT_ID) -> N
                 "event_id": event_id,
                 "occurred_at": NOW,
                 "trace_id": EVENT_TRACE_ID,
+                "payload_source": EVENT_PAYLOAD_SOURCE,
+                "payload_jcs": EVENT_PAYLOAD_JCS,
                 "payload_hash": EVENT_PAYLOAD_HASH,
             },
         )
@@ -395,7 +402,8 @@ async def test_trigger_rejects_event_identity_payload_hash_change_and_delete_eve
         ("occurred_at", "occurred_at - interval '1 second'"),
         ("schema_version", "'v2'"),
         ("trace_id", "'" + "f" * 32 + "'"),
-        ("payload_json", "jsonb_build_object('tampered', true)"),
+        ("payload_source", "'{\"tampered\":true}'"),
+        ("payload_jcs", "pg_catalog.decode('7b7d', 'hex')"),
         ("payload_hash", "'sha256:" + "b" * 64 + "'"),
         ("published_at", "occurred_at"),
     )
@@ -427,7 +435,7 @@ async def test_trigger_rejects_event_identity_payload_hash_change_and_delete_eve
     assert await _rows(
         memory_postgres,
         "SELECT event_id, aggregate_id, aggregate_seq, event_type, schema_version, "
-        "trace_id, payload_hash, payload_json ->> 'space_id', published_at "
+        "trace_id, payload_hash, payload_source, payload_jcs, published_at "
         "FROM memory.memory_events WHERE tenant_id = :tenant_id AND caller_id = :caller_id",
         tenant_id=CALLER_A.tenant_id,
         caller_id=CALLER_A.caller_id,
@@ -440,7 +448,8 @@ async def test_trigger_rejects_event_identity_payload_hash_change_and_delete_eve
             "1.0",
             EVENT_TRACE_ID,
             EVENT_PAYLOAD_HASH,
-            "space-1",
+            EVENT_PAYLOAD_SOURCE,
+            EVENT_PAYLOAD_JCS,
             None,
         )
     ]
