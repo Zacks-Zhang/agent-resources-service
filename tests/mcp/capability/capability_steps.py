@@ -362,6 +362,35 @@ def locator_change_creates_migration(
     assert stored.migrations[0].to_mapping_id == new_mapping
 
 
+@when("the binding is replaced by a new binding exposing the same capability")
+def binding_replaced(runner: LoopRunner, capability_state: dict[str, Any]) -> None:
+    stack: CapabilityStack = capability_state["stack"]
+
+    async def refresh() -> None:
+        await stack.seed_workspace([binding("binding-2")])
+        stack.discovery = FakeDiscovery((discovered(binding_id="binding-2"),))
+        await stack.refresh()
+
+    runner.run(refresh())
+    stored = runner.run(stack.views.load_snapshot(_scope(), 2))
+    assert stored is not None
+    capability_state["replacement_snapshot"] = stored
+
+
+@then("a binding replacement migration from the old mapping id to the new mapping id is stored")
+def binding_replacement_migration_stored(capability_state: dict[str, Any]) -> None:
+    stored = capability_state["replacement_snapshot"]
+    new_mapping = stored.mappings[0].mapping_id
+    assert new_mapping != capability_state["first_mapping"]
+    assert len(stored.migrations) == 1
+    migration = stored.migrations[0]
+    assert migration.from_mapping_id == capability_state["first_mapping"]
+    assert migration.to_mapping_id == new_mapping
+    assert migration.reason == "binding_replaced"
+    assert migration.effective_snapshot_revision == SECOND_REVISION
+    assert migration.approval_evidence == "test:migration-approval"
+
+
 @given("a snapshot with three mappings")
 def three_mappings(capability_state: dict[str, Any]) -> None:
     mappings = [

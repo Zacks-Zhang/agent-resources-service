@@ -16,7 +16,7 @@ from ars.domains.mcp.application.candidate import (
 )
 from ars.domains.mcp.application.config import ViewConfig
 from ars.domains.mcp.application.errors import CandidateInvalid
-from ars.domains.mcp.application.ports import StoredSnapshot
+from ars.domains.mcp.application.ports import SnapshotCandidate, StoredSnapshot
 from ars.domains.mcp.domain.catalog import (
     CapabilityKind,
     DiscoveredCapability,
@@ -78,6 +78,14 @@ class FixedAliasPolicy:
 
     def public_name(self, *, binding_id: str, capability_kind, original_locator: str) -> str:
         return self._public_name
+
+
+class BindingAliasPolicy:
+    def __init__(self, public_names: Mapping[str, str]) -> None:
+        self._public_names = public_names
+
+    def public_name(self, *, binding_id: str, capability_kind, original_locator: str) -> str:
+        return self._public_names[binding_id]
 
 
 def _builder(
@@ -143,14 +151,41 @@ def _request(
     discovered: Sequence[DiscoveredCapability],
     bindings: Sequence[SourceBinding] | None = None,
     previous: StoredSnapshot | None = None,
+    approval_evidence: str | None = "ticket-42",
 ) -> CandidateRequest:
     return CandidateRequest(
         workspace_id="ws-1",
         bindings=bindings if bindings is not None else (_binding(),),
         discovered=discovered,
         config=ViewConfig(exposure_config_revision=2, alias_config_revision=3),
-        migration_approval_evidence="ticket-42",
+        migration_approval_evidence=approval_evidence,
         previous=previous,
+    )
+
+
+def _stored(candidate: SnapshotCandidate) -> StoredSnapshot:
+    return StoredSnapshot(
+        snapshot=make_snapshot(candidate.mappings),
+        mappings=candidate.mappings,
+        alias_entries=candidate.alias_entries,
+        migrations=(),
+    )
+
+
+async def _replace(
+    builder: SnapshotCandidateBuilder,
+    first: SnapshotCandidate,
+    discovered: Sequence[DiscoveredCapability],
+    bindings: Sequence[SourceBinding],
+    approval_evidence: str | None = "ticket-42",
+) -> SnapshotCandidate:
+    return await builder.build(
+        _request(
+            discovered=discovered,
+            bindings=bindings,
+            previous=_stored(first),
+            approval_evidence=approval_evidence,
+        )
     )
 
 
@@ -343,6 +378,210 @@ async def test_new_binding_without_history_records_no_migration() -> None:
     )
 
     assert added.migrations == ()
+
+
+@pytest.mark.asyncio
+async def test_binding_replacement_records_migration() -> None:
+    builder, _, _ = _builder()
+    first = await builder.build(_request(discovered=(_discovered(),)))
+    previous = _stored(first)
+    replaced = await _replace(
+        builder, first, (_discovered(binding_id="binding-2"),), (_binding("binding-2"),)
+    )
+
+    assert len(replaced.migrations) == 1
+    migration = replaced.migrations[0]
+    assert migration.from_mapping_id == first.mappings[0].mapping_id
+    assert migration.to_mapping_id == replaced.mappings[0].mapping_id
+    assert migration.reason == "binding_replaced"
+    assert migration.effective_snapshot_revision == previous.snapshot.snapshot_revision + 1
+    assert migration.approval_evidence == "ticket-42"
+
+
+@pytest.mark.asyncio
+async def test_binding_replacement_multi_capability_records_each_migration() -> None:
+    builder, _, _ = _builder()
+    old_discovered = (_discovered(locator="tool://alpha"), _discovered(locator="tool://beta"))
+    first = await builder.build(_request(discovered=old_discovered))
+    replaced = await _replace(
+        builder,
+        first,
+        (
+            _discovered(binding_id="binding-2", locator="tool://beta"),
+            _discovered(binding_id="binding-2", locator="tool://alpha"),
+        ),
+        (_binding("binding-2"),),
+    )
+
+    old_by_locator = {item.original_locator: item.mapping_id for item in first.mappings}
+    new_by_locator = {item.original_locator: item.mapping_id for item in replaced.mappings}
+    assert len(replaced.migrations) == len(old_by_locator)
+    assert {item.reason for item in replaced.migrations} == {"binding_replaced"}
+    assert {item.from_mapping_id: item.to_mapping_id for item in replaced.migrations} == {
+        old_by_locator[locator]: new_by_locator[locator] for locator in old_by_locator
+    }
+    from_order = [str(item.from_mapping_id) for item in replaced.migrations]
+    assert from_order == sorted(from_order)
+
+
+@pytest.mark.asyncio
+async def test_binding_replacement_with_new_capability_records_only_replaced() -> None:
+    builder, _, _ = _builder()
+    first = await builder.build(_request(discovered=(_discovered(),)))
+    replaced = await _replace(
+        builder,
+        first,
+        (
+            _discovered(binding_id="binding-2"),
+            _discovered(binding_id="binding-2", locator="tool://gamma"),
+        ),
+        (_binding("binding-2"),),
+    )
+
+    alpha = next(item for item in replaced.mappings if item.original_locator == "tool://alpha")
+    assert len(replaced.migrations) == 1
+    assert replaced.migrations[0].from_mapping_id == first.mappings[0].mapping_id
+    assert replaced.migrations[0].to_mapping_id == alpha.mapping_id
+
+
+@pytest.mark.asyncio
+async def test_binding_replacement_with_different_locator_records_no_migration() -> None:
+    builder, _, _ = _builder()
+    first = await builder.build(_request(discovered=(_discovered(),)))
+    replaced = await _replace(
+        builder,
+        first,
+        (_discovered(binding_id="binding-2", locator="tool://beta"),),
+        (_binding("binding-2"),),
+    )
+
+    assert replaced.migrations == ()
+
+
+@pytest.mark.asyncio
+async def test_partial_binding_retention_does_not_infer_replacement() -> None:
+    builder, _, _ = _builder()
+    first = await builder.build(
+        _request(
+            discovered=(_discovered(locator="tool://alpha"), _discovered(locator="tool://beta"))
+        )
+    )
+    retained = await _replace(
+        builder,
+        first,
+        (
+            _discovered(locator="tool://beta"),
+            _discovered(binding_id="binding-2", locator="tool://alpha"),
+        ),
+        (_binding(), _binding("binding-2")),
+    )
+
+    assert retained.migrations == ()
+
+
+@pytest.mark.asyncio
+async def test_existing_binding_reusing_locator_is_not_a_replacement() -> None:
+    builder, _, _ = _builder()
+    first = await builder.build(
+        _request(
+            discovered=(
+                _discovered(binding_id="binding-1", locator="tool://alpha"),
+                _discovered(binding_id="binding-2", locator="tool://gamma"),
+            ),
+            bindings=(_binding("binding-1"), _binding("binding-2")),
+        )
+    )
+    reused = await _replace(
+        builder,
+        first,
+        (
+            _discovered(binding_id="binding-2", locator="tool://gamma"),
+            _discovered(binding_id="binding-2", locator="tool://alpha"),
+        ),
+        (_binding("binding-2"),),
+    )
+
+    assert reused.migrations == ()
+
+
+@pytest.mark.asyncio
+async def test_binding_replacement_prefers_same_public_alias_and_deterministic_candidate() -> None:
+    aliases = BindingAliasPolicy({"binding-1": "a", "binding-2": "b", "binding-3": "a"})
+    builder, _, _ = _builder(aliases=aliases)
+    first = await builder.build(_request(discovered=(_discovered(),)))
+    preferred = await _replace(
+        builder,
+        first,
+        (_discovered(binding_id="binding-2"), _discovered(binding_id="binding-3")),
+        (_binding("binding-2"), _binding("binding-3")),
+    )
+
+    expected = next(item for item in preferred.mappings if item.binding_id == "binding-3")
+    assert len(preferred.migrations) == 1
+    assert preferred.migrations[0].to_mapping_id == expected.mapping_id
+
+    aliases = BindingAliasPolicy({"binding-1": "old", "binding-2": "b", "binding-3": "c"})
+    builder, _, _ = _builder(aliases=aliases)
+    first = await builder.build(_request(discovered=(_discovered(),)))
+    forward = await _replace(
+        builder,
+        first,
+        (_discovered(binding_id="binding-2"), _discovered(binding_id="binding-3")),
+        (_binding("binding-2"), _binding("binding-3")),
+    )
+    backward = await _replace(
+        builder,
+        first,
+        (_discovered(binding_id="binding-3"), _discovered(binding_id="binding-2")),
+        (_binding("binding-3"), _binding("binding-2")),
+    )
+
+    candidates = sorted((item.mapping_id for item in forward.mappings), key=str)
+    assert forward.migrations[0].to_mapping_id == candidates[0]
+    assert backward.migrations[0].to_mapping_id == candidates[0]
+
+
+@pytest.mark.asyncio
+async def test_binding_replacement_deduplicates_candidates_and_sorts_removed() -> None:
+    aliases = BindingAliasPolicy({"binding-1": "one", "binding-2": "two", "binding-3": "three"})
+    builder, _, _ = _builder(aliases=aliases)
+    first = await builder.build(
+        _request(
+            discovered=(
+                _discovered(binding_id="binding-1"),
+                _discovered(binding_id="binding-2"),
+            ),
+            bindings=(_binding("binding-1"), _binding("binding-2")),
+        )
+    )
+    replaced = await _replace(
+        builder,
+        first,
+        (_discovered(binding_id="binding-3"),),
+        (_binding("binding-3"),),
+    )
+
+    old_ids = sorted((item.mapping_id for item in first.mappings), key=str)
+    assert len(replaced.migrations) == 1
+    assert replaced.migrations[0].from_mapping_id == old_ids[0]
+    assert replaced.migrations[0].to_mapping_id == replaced.mappings[0].mapping_id
+
+
+@pytest.mark.asyncio
+async def test_binding_replacement_approval_evidence_is_not_autofilled() -> None:
+    builder, _, _ = _builder()
+    first = await builder.build(_request(discovered=(_discovered(),)))
+    replaced = await _replace(
+        builder,
+        first,
+        (_discovered(binding_id="binding-2"),),
+        (_binding("binding-2"),),
+        None,
+    )
+
+    assert len(replaced.migrations) == 1
+    assert replaced.migrations[0].reason == "binding_replaced"
+    assert replaced.migrations[0].approval_evidence is None
 
 
 @pytest.mark.asyncio

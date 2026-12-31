@@ -39,6 +39,11 @@ Feature: MCP capability view control plane
     Then the mapping id is unchanged
     And a changed upstream locator derives a new mapping id with a migration record
 
+  Scenario: Binding replacement records a migration record
+    Given a published mapping for one upstream capability
+    When the binding is replaced by a new binding exposing the same capability
+    Then a binding replacement migration from the old mapping id to the new mapping id is stored
+
   Scenario: Incomplete overlays are rejected
     Given a snapshot with three mappings
     When an overlay is published with a missing row, a duplicate row or a wrong count
