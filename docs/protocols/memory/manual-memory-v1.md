@@ -136,7 +136,7 @@ caller-scope 令牌的认证主体建模为 caller 自身：`authenticated_clien
 
 ## 4. Revision 与 provenance
 
-- revision 行只能插入；`state/resolution` 只在 supersede 与 resolve 时更新，内容字段不可变。数据库层同时以 `memory_app` 的列级 UPDATE 授权（仅 `state, resolution`）与 `memory_revisions_immutable` trigger 强制：其余 15 列的任何变更与 DELETE 对所有角色（含表 owner 与超级用户）均以 SQLSTATE `55000` 拒绝。revision 1 为 `create/current/accepted`，`reason="created"`。
+- revision 行只能插入；`state/resolution` 只在 supersede 与 resolve 时更新，内容字段不可变。数据库层分两层强制：`memory_app` 仅有 `UPDATE (state, resolution)` 列级授权，其余 15 列的任何 UPDATE 与 DELETE 在授权层以 SQLSTATE `42501`（insufficient_privilege）拒绝，不会到达 trigger；对仍持有 DML 权限的角色（表 owner `memory_migrator` 与超级用户），`memory_revisions_immutable` trigger 对除 `state, resolution` 外任一列的变更与 DELETE 以 SQLSTATE `55000` 拒绝。revision 1 为 `create/current/accepted`，`reason="created"`。
 - 编号规则：每次写入都取该 item 的 `MAX(revision)+1`。competing revision 会占用编号但不改变 item，所以合法 PATCH、forget、resolve 之后的编号可能跳号；`item.revision` 始终指向当前 current revision 的编号。
 - 锁序统一为 space → item：PATCH、DELETE、resolve、forget 与 export 都先以 `FOR UPDATE` 锁定 space 行，再锁定 item 行，避免与检索的 `FOR SHARE` 或其他写入形成交叉锁序；任务事件写入前同样持有 space 聚合行锁。同键并发与同名 space 的并发创建由 advisory lock 串行化。
 - PATCH 且 `expected_revision == item.revision`：旧 current → superseded；写新 current（`update`；若把 `valid_until` 设到当前时刻及之前则为 `invalidate`，item `status=invalidated`）；item 行按 `expected_revision` CAS 更新，并在同一事务提升 space revision。
@@ -236,7 +236,7 @@ queued --claim--> running --finish--> succeeded | failed
 ## 7. 事件
 
 - 事件与状态变化在同一 PostgreSQL 事务写入 `memory.memory_events`，回滚即无事件。列与连续性遵循 kernel.events 的 domain_events 语义：`domain="memory"`，`aggregate_seq` 在 `(domain, tenant_id, caller_id, aggregate_id)` 内从 1 连续分配（`COALESCE(MAX)+1`）。除 `memory.space.created`（空间行尚不存在，由主键约束保证唯一）外，追加前调用方已持有聚合行锁（空间 `FOR UPDATE` 或 item `FOR UPDATE`；任务事件写入前持有 space 聚合行锁），并发追加按锁顺序连续编号。
-- `published_at` 为 NULL：本切片不把 memory 事件中继到全局 domain_events 或消息系统，也没有订阅或 replay API。`memory_app` 对 `memory_events` 只有 SELECT/INSERT，无 UPDATE/DELETE；`memory_events_immutable` trigger 对所有角色（含表 owner 与超级用户）拒绝任何 UPDATE（含 `published_at`）与 DELETE。若未来启用事件中继，必须以前向迁移创建专用 relay 角色并只放行 `published_at` 的 `NULL -> 非 NULL` 单向推进，不得为 `memory_app` 增加事件 UPDATE。
+- `published_at` 为 NULL：本切片不把 memory 事件中继到全局 domain_events 或消息系统，也没有订阅或 replay API。`memory_app` 对 `memory_events` 只有 SELECT/INSERT，任何 UPDATE 与 DELETE 在授权层以 SQLSTATE `42501`（insufficient_privilege）拒绝；对仍持有 DML 权限的角色（表 owner `memory_migrator` 与超级用户），`memory_events_immutable` trigger 以 SQLSTATE `55000` 拒绝任何 UPDATE（含 `published_at`）与 DELETE。若未来启用事件中继，必须以前向迁移创建专用 relay 角色并只放行 `published_at` 的 `NULL -> 非 NULL` 单向推进，不得为 `memory_app` 增加事件 UPDATE。
 - payload 只含 id、revision、状态、计数与 sensitivity。构造器拒绝含 `content`、`content_digest`、`token`、`assertion`、`reason` 键的 payload；自由文本 reason 只保存在 revision 行。
 
 | 事件类型 | aggregate_id | payload 字段 |
