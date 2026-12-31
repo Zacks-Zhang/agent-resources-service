@@ -27,7 +27,7 @@ from memory.manual.support import (
 )
 
 from ars.domains.memory.api.auth import MemoryPrincipal
-from ars.domains.memory.application.item_commands import ItemCreate
+from ars.domains.memory.application.item_commands import ItemCreate, ItemPatch
 from ars.domains.memory.application.search import SearchRequest
 from ars.domains.memory.domain import ItemKind, SearchQuery
 from ars.domains.memory.domain.errors import ScopeViolation, SpaceNotFound
@@ -275,3 +275,70 @@ async def test_missing_space_is_not_found(stack: MemoryStack) -> None:
     principal = await caller_only_principal()
     with pytest.raises(SpaceNotFound):
         await _search(stack, principal)
+
+
+async def test_invalidated_item_never_reappears_in_normal_search_after_cache_warm(
+    stack: MemoryStack,
+) -> None:
+    principal = await caller_only_principal()
+    await _space(stack, principal)
+    ids = []
+    for content, importance, key in (
+        ("needle invalidated target", 9, "target"),
+        ("needle control stays visible", 5, "control"),
+    ):
+        created = await stack.services.items.create(
+            principal,
+            ItemCreate(
+                space_id=SPACE,
+                kind=ItemKind.SEMANTIC,
+                content=content,
+                valid_from=NOW - timedelta(minutes=5),
+                valid_until=None,
+                importance=importance,
+            ),
+            idempotency_key=key,
+        )
+        ids.append(UUID(str(created.body["item_id"])))
+    target_id, control_id = ids
+
+    warm = await _search(stack, principal, query="needle", top_k=10)
+    assert {UUID(item["item_id"]) for item in warm["items"]} == {target_id, control_id}
+    assert await _search(stack, principal, query="needle", top_k=10) == warm
+    revision_before = cast(int, (await stack.services.spaces.get(principal, SPACE))["revision"])
+    assert warm["space_revision"] == revision_before
+    assert (stack.cache.hits, stack.cache.puts) == (1, 1)
+
+    patched = await stack.services.items.patch(
+        principal,
+        target_id,
+        ItemPatch(expected_revision=1, reason="invalidate", valid_until=NOW),
+        idempotency_key="invalidate-target",
+    )
+    assert (patched.body["status"], patched.body["revision"]) == ("invalidated", 2)
+    fetched = await stack.services.items.get(principal, target_id)
+    assert (fetched["status"], fetched["revision"]) == ("invalidated", 2)
+    revision_after = cast(int, (await stack.services.spaces.get(principal, SPACE))["revision"])
+    assert revision_after == revision_before + 1
+    puts_before, hits_before = stack.cache.puts, stack.cache.hits
+    keys_before = tuple(stack.cache.keys)
+
+    with_query = await _search(stack, principal, query="needle", valid_only=False, top_k=10)
+    without_query = await _search(stack, principal, query=None, valid_only=False, top_k=10)
+    valid_only = await _search(
+        stack,
+        principal,
+        query="needle",
+        valid_only=True,
+        as_of=NOW - timedelta(minutes=1),
+        top_k=10,
+    )
+    for page in (with_query, without_query, valid_only):
+        assert [UUID(item["item_id"]) for item in page["items"]] == [control_id]
+        assert page["space_revision"] == revision_after
+    assert (stack.cache.puts, stack.cache.hits) == (puts_before + 3, hits_before)
+    assert all(key not in keys_before for key in stack.cache.keys[puts_before:])
+
+    replayed = await _search(stack, principal, query="needle", valid_only=False, top_k=10)
+    assert replayed == with_query
+    assert stack.cache.hits == hits_before + 1
