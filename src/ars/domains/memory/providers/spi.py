@@ -40,7 +40,12 @@ class MemoryProviderSPI(Protocol):
     async def getItem(self, principal: MemoryPrincipal, item_id: UUID) -> Mapping[str, object]: ...
 
     async def listRevisions(
-        self, principal: MemoryPrincipal, item_id: UUID
+        self,
+        principal: MemoryPrincipal,
+        item_id: UUID,
+        *,
+        after_revision: int = 0,
+        page_size: int = 100,
     ) -> Mapping[str, object]: ...
 
     async def search(

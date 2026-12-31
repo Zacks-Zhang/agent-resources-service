@@ -171,15 +171,26 @@ paths:
     get:
       tags: [memory]
       operationId: read_revisions
-      summary: 审计读取全部 revision（含 competing；需要 memory:admin）
+      summary: 审计读取 revision 分页（含 competing；需要 memory:admin；最多 100 条）
+      description: |
+        按 revision 升序的 keyset 分页：`after_revision` 返回 revision 大于该值的行（默认 0；
+        公开单调整数 keyset，不是授权凭据——每次请求仍完整认证、校验 memory:admin、绑定路径
+        caller 并由 RLS 限定 caller）；`page_size` 为 1..100（默认 100）。响应恒定含
+        `next_after_revision`：非空当且仅当还有下一页，值等于本页最后一条 revision；末页与
+        `after_revision` 越界的空页为 null。存在性以该 caller 的 revision 日志为准（forgotten
+        item 与 forgotten 空间内的 item 仍可审计）：item 不存在或跨 caller → 404
+        `item_not_found`；存在但越界 → 200 空页；非法参数 → 422 `invalid_request`。
       parameters:
         - $ref: '#/components/parameters/CallerId'
         - $ref: '#/components/parameters/ItemId'
+        - $ref: '#/components/parameters/AfterRevision'
+        - $ref: '#/components/parameters/PageSize'
       responses:
         '200': { $ref: '#/components/responses/RevisionList' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/InvalidRequest' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /api/v1/callers/{caller_id}/memory-items/{item_id}/revisions/{revision}:resolve:
     post:
@@ -380,6 +391,18 @@ components:
       in: header
       required: true
       schema: { type: string, pattern: '^[A-Za-z0-9._:-]{1,255}$' }
+    AfterRevision:
+      name: after_revision
+      in: query
+      required: false
+      description: 只返回 revision 大于该值的行；公开 keyset，不是授权凭据。
+      schema: { type: integer, minimum: 0, maximum: 9223372036854775807, default: 0 }
+    PageSize:
+      name: page_size
+      in: query
+      required: false
+      description: 单页最多 100 条；服务端上界。
+      schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
   schemas:
     Identifier:
       type: string
@@ -687,13 +710,17 @@ components:
           items: { $ref: '#/components/schemas/SearchItem' }
     RevisionList:
       type: object
-      required: [item_id, revisions]
+      required: [item_id, revisions, next_after_revision]
       additionalProperties: false
       properties:
         item_id: { type: string, format: uuid }
         revisions:
           type: array
           items: { $ref: '#/components/schemas/Revision' }
+        next_after_revision:
+          type: [integer, 'null']
+          minimum: 1
+          description: 下一页的 after_revision（等于本页最后一条 revision）；没有下一页时为 null。
     ForgetIn:
       type: object
       required: [reason]
@@ -833,7 +860,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Item' }
     RevisionList:
-      description: 全部 revision（按 revision 升序）
+      description: 按 revision 升序的有界分页（最多 100 条），含 next_after_revision
       content:
         application/json:
           schema: { $ref: '#/components/schemas/RevisionList' }
@@ -886,7 +913,7 @@ components:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
     InvalidRequest:
-      description: 请求体无效
+      description: 请求体或查询/路径参数无效
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }

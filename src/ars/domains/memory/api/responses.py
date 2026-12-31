@@ -90,6 +90,7 @@ class RevisionOut(BaseModel):
 class RevisionListOut(BaseModel):
     item_id: UUID
     revisions: list[RevisionOut]
+    next_after_revision: int | None
 
 
 class SearchItemOut(BaseModel):

@@ -254,12 +254,21 @@ class ItemService:
         provenance = await tx.items.provenance_for_items(scope, (item.item_id,))
         return ItemDetail(item, provenance.get(item.item_id, ()))
 
-    async def revisions(self, principal: MemoryPrincipal, item_id: UUID) -> dict[str, object]:
-        """管理员审计：caller 级读取全部 revision（含 competing），不受 actor 可见性收窄。"""
+    async def revisions(
+        self,
+        principal: MemoryPrincipal,
+        item_id: UUID,
+        *,
+        after_revision: int = 0,
+        page_size: int = 100,
+    ) -> dict[str, object]:
+        """管理员审计：caller 级 keyset 分页读取 revision（含 competing）。"""
 
         require_scopes(principal, MEMORY_SCOPE, MEMORY_ADMIN_SCOPE)
         async with self._uow(principal.caller) as tx:
-            return await list_revisions(tx, principal, item_id)
+            return await list_revisions(
+                tx, principal, item_id, after_revision=after_revision, page_size=page_size
+            )
 
     async def resolve(
         self,

@@ -15,6 +15,7 @@ from ars.domains.memory.application.item_commands import (
 )
 from ars.domains.memory.application.unit_of_work import CommandResult, MemorySession
 from ars.domains.memory.application.views import item_view, problem_body, revision_list_view
+from ars.domains.memory.domain._validation import ensure_bounded
 from ars.domains.memory.domain.enums import (
     ChangeType,
     ItemStatus,
@@ -23,6 +24,7 @@ from ars.domains.memory.domain.enums import (
     SpaceStatus,
 )
 from ars.domains.memory.domain.errors import (
+    InvalidRequest,
     ItemNotFound,
     RevisionConflict,
     RevisionNotFound,
@@ -35,6 +37,7 @@ if TYPE_CHECKING:
     from ars.domains.memory.api.auth import MemoryPrincipal
 
 ITEM_DELETE = "item_delete"
+MAX_BIGINT = 9_223_372_036_854_775_807
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,10 +132,10 @@ async def item_space_id(
     """
 
     if visibility is None:
-        revisions = await tx.revisions.list(scope, item_id)
-        if not revisions:
+        first = await tx.revisions.first(scope, item_id)
+        if first is None:
             raise ItemNotFound()
-        return revisions[0].space_id
+        return first.space_id
     hint = await tx.items.get(scope, item_id, visibility=visibility)
     if hint is None:
         raise ItemNotFound()
@@ -187,17 +190,36 @@ async def visible_item(
 
 
 async def list_revisions(
-    tx: MemorySession, principal: MemoryPrincipal, item_id: UUID
+    tx: MemorySession,
+    principal: MemoryPrincipal,
+    item_id: UUID,
+    *,
+    after_revision: int = 0,
+    page_size: int = 100,
 ) -> dict[str, object]:
-    """审计读取：forgotten item 的全部 revision（含 competing）仍可读，按 revision 排序。
+    """审计读取：forgotten item 的 revision（含 competing）按 revision keyset 分页仍有界可读。
 
-    空间遗忘后仓储层会隐藏 item 行，存在性因此以该 caller 的 revision 日志为准（RLS 隔离）。
+    空间遗忘后仓储层会隐藏 item 行，存在性因此以该 caller 的 revision 日志为准（RLS 隔离）：
+    空页经首行查询区分 404 与 after_revision 越界的空页。
     """
 
-    revisions = await tx.revisions.list(principal.caller, item_id)
-    if not revisions:
-        raise ItemNotFound()
-    return revision_list_view(item_id, revisions)
+    try:
+        ensure_bounded(after_revision, "after_revision", minimum=0, maximum=MAX_BIGINT)
+        ensure_bounded(page_size, "page_size", minimum=1, maximum=100)
+    except ValueError as error:
+        raise InvalidRequest(str(error)) from None
+    rows = await tx.revisions.list_page(
+        principal.caller, item_id, after_revision=after_revision, page_size=page_size
+    )
+    if not rows:
+        first = await tx.revisions.first(principal.caller, item_id)
+        if first is None:
+            raise ItemNotFound()
+        return revision_list_view(item_id, (), None)
+    has_more = len(rows) > page_size
+    page = rows[:page_size]
+    next_after_revision = page[-1].revision if has_more else None
+    return revision_list_view(item_id, page, next_after_revision)
 
 
 async def resolve_item(

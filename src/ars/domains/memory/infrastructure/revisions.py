@@ -19,8 +19,9 @@ from ._sql import (
     INSERT_REVISION,
     NEXT_REVISION,
     REVISION_BY_NUMBER,
-    REVISIONS_BY_ITEM,
+    REVISIONS_FIRST_BY_ITEM,
     REVISIONS_FOR_ITEMS,
+    REVISIONS_PAGE_BY_ITEM,
     UPDATE_REVISION_STATE,
 )
 
@@ -32,17 +33,40 @@ class PostgresRevisionRepository:
     async def insert(self, revision: MemoryRevision) -> None:
         await self._session.execute(text(INSERT_REVISION), _parameters(revision))
 
-    async def list(self, scope: CallerScope, item_id: UUID) -> tuple[MemoryRevision, ...]:
+    async def list_page(
+        self, scope: CallerScope, item_id: UUID, *, after_revision: int, page_size: int
+    ) -> tuple[MemoryRevision, ...]:
+        """读取 revision > after_revision 的至多 page_size + 1 行，供 keyset 探测下一页。"""
+
         rows = (
             (
                 await self._session.execute(
-                    text(REVISIONS_BY_ITEM), scope_parameters(scope) | {"item_id": item_id}
+                    text(REVISIONS_PAGE_BY_ITEM),
+                    scope_parameters(scope)
+                    | {
+                        "item_id": item_id,
+                        "after_revision": after_revision,
+                        "limit": page_size + 1,
+                    },
                 )
             )
             .mappings()
             .all()
         )
         return tuple(revision_from_row(row) for row in rows)
+
+    async def first(self, scope: CallerScope, item_id: UUID) -> MemoryRevision | None:
+        row = (
+            (
+                await self._session.execute(
+                    text(REVISIONS_FIRST_BY_ITEM),
+                    scope_parameters(scope) | {"item_id": item_id},
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else revision_from_row(row)
 
     async def get(self, scope: CallerScope, item_id: UUID, revision: int) -> MemoryRevision | None:
         row = (

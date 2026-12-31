@@ -216,10 +216,18 @@ INSERT INTO memory.memory_revisions ({columns(REVISION_FIELDS)})
 VALUES ({placeholders(REVISION_FIELDS)})
 """
 
-REVISIONS_BY_ITEM = f"""
+REVISIONS_PAGE_BY_ITEM = f"""
+SELECT {columns(REVISION_FIELDS)} FROM memory.memory_revisions
+WHERE {SCOPE} AND item_id = :item_id AND revision > :after_revision
+ORDER BY revision
+LIMIT :limit
+"""
+
+REVISIONS_FIRST_BY_ITEM = f"""
 SELECT {columns(REVISION_FIELDS)} FROM memory.memory_revisions
 WHERE {SCOPE} AND item_id = :item_id
 ORDER BY revision
+LIMIT 1
 """
 
 REVISION_BY_NUMBER = f"""
