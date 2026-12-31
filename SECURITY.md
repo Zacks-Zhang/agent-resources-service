@@ -44,6 +44,8 @@ MCP 能力视图管理/诊断 API 使用 `X-ARS-Caller-Scope` 对称令牌认证
 
 记忆域的生产入口尚未接线：服务容器没有装配记忆服务时，所有记忆端点返回 503 `space_unavailable`（fail closed），不会退化为无认证或无 RLS 的访问。生产认证挂载、持久 worker 与部署拓扑属于 UNCOVERED。
 
+记忆域数据库运行时账号遵循最小授权：迁移 0005 撤销了 0001 的 `ALL TABLES` 宽泛授予，`memory_app` 仅保留各业务表应用 SQL 必需的表级/列级权限；`memory._ars_migration_history` 对运行时账号无任何读取或写入权限。`memory_revisions` 仅允许 `memory_app` 更新 `state` 与 `resolution` 两列；其余 15 列的 UPDATE 与 DELETE 在授权层以 SQLSTATE `42501`（insufficient_privilege）拒绝。`memory_events` 对 `memory_app` 只有 SELECT/INSERT，任何 UPDATE（含 `published_at`）与 DELETE 同在授权层以 `42501` 拒绝。对仍持有 DML 权限的角色（表 owner `memory_migrator` 与超级用户），`memory_revisions_immutable` 与 `memory_events_immutable` trigger 分别对非法 revision 内容变更/删除与任何 event UPDATE/DELETE 以 SQLSTATE `55000` 拒绝；应用代码无需改动。该防线只约束常规 runtime 与 owner SQL：超级用户直接 SQL 虽被 trigger 拒绝，仍可用 `session_replication_role = replica`、`ALTER TABLE ... DISABLE TRIGGER` 或 `TRUNCATE` 绕过，属于受信任迁移/运维身份边界。
+
 ## 手工记忆任务授权绑定
 
 forget/export 创建任务时必须在同一事务写入不可变任务授权绑定。绑定只保存稳定 owner 与 ActorContext 摘要、effective authorization context 摘要、credential generation 摘要、credential 失效时间、created_at 与规范化 binding digest；不保存 `X-ARS-Caller-Scope`/bearer 原文、actor assertion、JTI、签名或其它 secret。字段集合采用严格白名单，未知字段及 token/assertion/JTI 类别字段在写入前拒绝；摘要不匹配或行损坏时 fail closed。
