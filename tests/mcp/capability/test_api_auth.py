@@ -109,6 +109,65 @@ def test_expired_token_is_rejected(client: TestClient) -> None:
     assert response.json()["error"]["code"] == "authentication_required"
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"tenant_id": "Tenant 1"},
+        {"caller_id": "caller b"},
+    ],
+)
+def test_signed_token_with_invalid_identity_is_unauthenticated(
+    client: TestClient, overrides: dict[str, str]
+) -> None:
+    payload: dict[str, object] = {
+        "tenant_id": "tenant-1",
+        "caller_id": "caller-a",
+        "scopes": [CALLER_SCOPE],
+        "exp": int((NOW + timedelta(hours=1)).timestamp()),
+    }
+    payload.update(overrides)
+    value = _signed(payload)
+    response = client.get(HEAD_PATH, headers={SCOPE_HEADER: value})
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert response.json()["error"]["code"] == "authentication_required"
+    with pytest.raises(AuthenticationRequired):
+        decode_scope_token(value, key=KEY, now=NOW)
+
+
+@pytest.mark.parametrize("expiry", [10**30, -(10**30), 253402300800])
+def test_signed_token_with_out_of_range_expiry_is_unauthenticated(
+    client: TestClient, expiry: int
+) -> None:
+    value = _signed(
+        {
+            "tenant_id": "tenant-1",
+            "caller_id": "caller-a",
+            "scopes": [CALLER_SCOPE],
+            "exp": expiry,
+        }
+    )
+    response = client.get(HEAD_PATH, headers={SCOPE_HEADER: value})
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert response.json()["error"]["code"] == "authentication_required"
+    with pytest.raises(AuthenticationRequired):
+        decode_scope_token(value, key=KEY, now=NOW)
+
+
+def test_authenticated_scope_expired_token_message_unchanged(client: TestClient) -> None:
+    value = token(expires_at=NOW - timedelta(seconds=1))
+    response = client.get(HEAD_PATH, headers={SCOPE_HEADER: value})
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert response.json() == {
+        "error": {
+            "code": "authentication_required",
+            "message": "caller scope token has expired",
+        }
+    }
+    with pytest.raises(AuthenticationRequired) as error:
+        decode_scope_token(value, key=KEY, now=NOW)
+    assert str(error.value) == "caller scope token has expired"
+
+
 def test_extra_payload_member_is_rejected(client: TestClient) -> None:
     payload = json.dumps(
         {

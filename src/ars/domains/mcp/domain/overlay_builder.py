@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 from ._validation import ensure_aware, ensure_positive
 from .catalog import CapabilityMapping
@@ -111,8 +111,12 @@ def overlay_digest(
                     "binding_control_revision": entry.binding_control_revision,
                     "trust_view_revision": entry.trust_view_revision,
                     "health_revision": entry.health_revision,
-                    "observed_at": entry.observed_at.isoformat(),
-                    "retry_after": entry.retry_after.isoformat() if entry.retry_after else None,
+                    "observed_at": entry.observed_at.astimezone(UTC).isoformat(),
+                    "retry_after": (
+                        entry.retry_after.astimezone(UTC).isoformat()
+                        if entry.retry_after is not None
+                        else None
+                    ),
                 }
                 for entry in entries
             ],

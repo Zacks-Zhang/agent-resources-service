@@ -60,9 +60,6 @@ from ars.domains.mcp.domain.scope import CallerScope
 
 IDENTIFIER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
 _IF_MATCH_SEGMENTS = 3
-_FORBIDDEN_REFRESH_KEYS = frozenset(
-    {"availability", "available", "overlay", "route_states", "route_state", "mappings", "entries"}
-)
 
 
 class McpApiRoute(APIRoute):
@@ -190,7 +187,7 @@ def parse_refresh(
     scope = _authenticate(request, caller_id)
     if not scope.allows(CALLER_SCOPE):
         raise PermissionDenied()
-    if body is not None and set(body.model_extra or {}) & _FORBIDDEN_REFRESH_KEYS:
+    if body is not None and body.model_extra:
         raise AvailabilityNotAccepted()
     if body is not None and body.expected_base is not None:
         base = body.expected_base

@@ -21,7 +21,7 @@
 
 | 方法与路径 | 语义 |
 | --- | --- |
-| `POST /api/v1/callers/{caller_id}/mcp/workspaces/{workspace_id}/capability-snapshots:refresh` | 触发刷新。请求可用 `If-Match: <snapshot>:<overlay>:<epoch>` 或 body 的 `expected_base` 提供 CAS 基线；不接受任何客户端可用性结论。长刷新返回 202 + `task_id` + `Location`。 |
+| `POST /api/v1/callers/{caller_id}/mcp/workspaces/{workspace_id}/capability-snapshots:refresh` | 触发刷新。请求可用 `If-Match: <snapshot>:<overlay>:<epoch>` 或 body 的 `expected_base` 提供 CAS 基线；只接受 `expected_base`，任何额外字段（包括可用性字段）以 400 `availability_not_accepted` 拒绝，不接受任何客户端可用性结论。同一 `Idempotency-Key` 重放返回已有任务及其当前状态（queued/running/succeeded/failed）。长刷新返回 202 + `task_id` + `Location`。 |
 | `GET .../capability-view/head` | 返回唯一 head、snapshot/overlay digest、`basis_digest`、各控制事实 revision、签名 key id/revision/state 与验签结果；key 已撤销时 `usable=false`。 |
 | `GET .../capability-view/{snapshot_revision}/{overlay_revision}` | 返回该固定组合视图的 mapping、路由状态、原因与输入 revision；`upstream_locator` 仅对 `mcp:admin` 返回。 |
 | `POST /api/v1/mcp/capability-view-signing-keys/{key_id}:revoke` | 撤销签名 key，返回撤销后的 revision 与事件 ID；重复撤销返回 409。 |

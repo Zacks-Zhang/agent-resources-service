@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+from datetime import timedelta, timezone
 from uuid import UUID
 
 import pytest
@@ -14,6 +16,7 @@ from mcp.capability.infrastructure_support import (
     accept_candidate,
     bindings,
     candidate,
+    control_facts,
     facts_factory,
     mappings,
     source_digest,
@@ -47,6 +50,8 @@ from ars.domains.mcp.infrastructure._view_rows import validate_overlay
 MAPPING_COUNT = 2
 SECOND_EPOCH = 2
 SECOND_OVERLAY = 2
+OFFSET_FACTS_REVISION = 5
+TZ_PLUS_8 = timezone(timedelta(hours=8))
 
 
 @pytest.fixture
@@ -74,6 +79,19 @@ async def publish(repository, *, candidate_value=None, expected=None, facts=None
 
 async def seed_bindings(binding_repository, binding_set=None) -> None:
     await binding_repository.replace_bindings(SCOPE, binding_set or bindings())
+
+
+def offset_facts_factory():
+    facts = {
+        key: replace(value, observed_at=value.observed_at.astimezone(TZ_PLUS_8))
+        for key, value in control_facts(mappings(), revision=OFFSET_FACTS_REVISION).items()
+    }
+
+    async def factory(snapshot_revision: int):
+        del snapshot_revision
+        return facts
+
+    return factory
 
 
 @pytest.mark.asyncio
@@ -231,6 +249,28 @@ async def test_overlay_same_digest_is_unchanged(clean_mcp, repository, binding_r
             expected=ExpectedBase(1, 1, 1),
             actor="tester",
             facts_factory=facts_factory(revision=5),
+        ),
+    )
+    assert outcome.status == "unchanged"
+    assert outcome.head == head
+    assert await repository.load_head(SCOPE) == head
+
+
+@pytest.mark.asyncio
+async def test_publish_overlay_matches_identical_instant_across_offsets(
+    clean_mcp, repository, binding_repository
+) -> None:
+    await seed_bindings(binding_repository)
+    await publish(repository, facts=facts_factory(revision=OFFSET_FACTS_REVISION))
+    head = await repository.load_head(SCOPE)
+    assert head is not None
+    outcome = await repository.publish_overlay(
+        SCOPE,
+        publication=OverlayPublication(
+            snapshot_revision=1,
+            expected=ExpectedBase(1, 1, 1),
+            actor="tester",
+            facts_factory=offset_facts_factory(),
         ),
     )
     assert outcome.status == "unchanged"

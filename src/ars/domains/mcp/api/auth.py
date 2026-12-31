@@ -142,15 +142,21 @@ def decode_scope_token(token: str, *, key: bytes, now: datetime) -> Authenticate
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise AuthenticationRequired("caller scope payload is invalid") from error
     tenant_id, caller_id, scopes, expiry = _strict_payload(parsed)
-    expires_at = datetime.fromtimestamp(expiry, UTC)
+    try:
+        expires_at = datetime.fromtimestamp(expiry, UTC)
+    except (OverflowError, OSError, ValueError):
+        raise AuthenticationRequired("caller scope expiry is invalid") from None
     if expires_at <= now:
         raise AuthenticationRequired("caller scope token has expired")
-    return AuthenticatedCallerScope(
-        tenant_id=tenant_id,
-        caller_id=caller_id,
-        scopes=frozenset(scopes),
-        expires_at=expires_at,
-    )
+    try:
+        return AuthenticatedCallerScope(
+            tenant_id=tenant_id,
+            caller_id=caller_id,
+            scopes=frozenset(scopes),
+            expires_at=expires_at,
+        )
+    except (TypeError, ValueError):
+        raise AuthenticationRequired("caller scope identity is invalid") from None
 
 
 @dataclass(frozen=True, slots=True)
