@@ -276,15 +276,19 @@ components:
         overlay_revision: { type: integer, minimum: 0 }
     RefreshRequest:
       type: object
-      description: 只接受 expected_base；可用性字段会被 400 拒绝。
+      description: 只接受 expected_base；任何额外字段（包括可用性字段）会被 400 availability_not_accepted 拒绝。
+      additionalProperties: false
       properties:
         expected_base: { $ref: '#/components/schemas/ExpectedBase' }
     RefreshAccepted:
       type: object
+      description: 已受理的刷新任务；同一 Idempotency-Key 重放返回已有任务及其当前状态。
       required: [task_id, status]
       properties:
         task_id: { type: string }
-        status: { type: string, enum: [queued] }
+        status:
+          type: string
+          enum: [queued, running, succeeded, failed]
     Problem:
       type: object
       required: [error]
@@ -442,7 +446,7 @@ components:
         binding_count: { type: integer, minimum: 0 }
   responses:
     BadRequest:
-      description: 请求不满足契约（如可用性字段、无效 If-Match）
+      description: 请求不满足契约（如额外/可用性字段、无效 If-Match）
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }

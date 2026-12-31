@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import timedelta
 from http import HTTPStatus
+from typing import Literal
 
 import pytest
 from fastapi import FastAPI
@@ -308,6 +309,31 @@ def test_refresh_accepts_expected_base_body() -> None:
     assert services.expected.head_epoch == HEAD_EPOCH
 
 
+@pytest.mark.parametrize(
+    ("status", "snapshot_revision", "error_code"),
+    [("succeeded", 2, None), ("failed", None, "refresh_failed")],
+)
+def test_refresh_endpoint_replays_existing_terminal_task_status(
+    status: Literal["succeeded", "failed"],
+    snapshot_revision: int | None,
+    error_code: str | None,
+) -> None:
+    services = _services()
+    services.task = RefreshTask(
+        task_id="task-1",
+        status=status,
+        snapshot_revision=snapshot_revision,
+        error_code=error_code,
+    )
+    response = _client(services).post(
+        f"{BASE}/capability-snapshots:refresh",
+        headers={"If-Match": "2:4:3", "Idempotency-Key": "k"},
+    )
+    assert response.status_code == HTTPStatus.ACCEPTED
+    assert response.json() == {"task_id": "task-1", "status": status}
+    assert services.idempotency_keys == ["k"]
+
+
 def test_refresh_requires_expected_base() -> None:
     response = _client(_services()).post(f"{BASE}/capability-snapshots:refresh")
     assert response.status_code == HTTPStatus.BAD_REQUEST
@@ -324,6 +350,30 @@ def test_refresh_rejects_client_availability() -> None:
     )
     assert response.status_code == HTTPStatus.BAD_REQUEST
     assert response.json()["error"]["code"] == "availability_not_accepted"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"enabled": False},
+        {"disabled": True},
+        {"retry_after": "PT1S"},
+        {"reason": "x"},
+        {"unknown": 1},
+    ],
+)
+def test_refresh_rejects_any_extra_field(extra: dict[str, object]) -> None:
+    services = _services()
+    response = _client(services).post(
+        f"{BASE}/capability-snapshots:refresh",
+        json={
+            "expected_base": {"head_epoch": 3, "snapshot_revision": 2, "overlay_revision": 4},
+            **extra,
+        },
+    )
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.json()["error"]["code"] == "availability_not_accepted"
+    assert services.expected is None
 
 
 def test_refresh_rejects_invalid_if_match() -> None:

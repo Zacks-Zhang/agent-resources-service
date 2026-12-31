@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,8 +23,10 @@ class ExpectedBaseIn(BaseModel):
 
 
 class RefreshRequestIn(BaseModel):
-    """只接受 expected_base；客户端可用性结论由端点显式拒绝。"""
+    """只接受 expected_base；额外成员由端点以 availability_not_accepted 拒绝。"""
 
+    # 保留 extra="allow" 以便端点把任意额外成员统一映射为 availability_not_accepted；
+    # 若改为 forbid 会落入 RequestValidationError，改变既有 422 invalid_request 契约。
     model_config = ConfigDict(extra="allow")
 
     expected_base: ExpectedBaseIn | None = None
@@ -84,7 +87,7 @@ class ViewOut(BaseModel):
 
 class RefreshAcceptedOut(BaseModel):
     task_id: str
-    status: str
+    status: Literal["queued", "running", "succeeded", "failed"]
 
 
 class TaskOut(BaseModel):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, cast
 
 import pytest
@@ -14,9 +14,14 @@ from ars.domains.mcp.domain.overlay_builder import (
     MappingControlFacts,
     OverlayRequest,
     build_overlay,
+    overlay_digest,
 )
 
 HEALTH_REVISION = 4
+INSTANT = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+INSTANT_PLUS_8 = INSTANT.astimezone(timezone(timedelta(hours=8)))
+RETRY_AFTER = datetime(2026, 12, 5, 13, 0, tzinfo=UTC)
+RETRY_AFTER_PLUS_8 = RETRY_AFTER.astimezone(timezone(timedelta(hours=8)))
 
 
 def _basis() -> OverlayBasis:
@@ -86,6 +91,58 @@ def test_supplied_facts_produce_available_rows() -> None:
     assert entry.reason is None
     assert (entry.binding_control_revision, entry.trust_view_revision) == (2, 3)
     assert entry.health_revision == HEALTH_REVISION
+
+
+def _facts(*, observed_at: datetime, retry_after: datetime | None = None) -> MappingControlFacts:
+    return MappingControlFacts(
+        available=False,
+        reason=AvailabilityReason.UPSTREAM_UNAVAILABLE,
+        binding_control_revision=2,
+        trust_view_revision=3,
+        health_revision=4,
+        observed_at=observed_at,
+        retry_after=retry_after,
+    )
+
+
+def _overlay_for(mapping, facts: MappingControlFacts):
+    return build_overlay(
+        OverlayRequest(
+            workspace_id="ws-1",
+            snapshot_revision=1,
+            mappings=(mapping,),
+            facts={str(mapping.mapping_id): facts},
+            basis=_basis(),
+            now=INSTANT,
+        )
+    )
+
+
+def test_overlay_digest_normalizes_offsets_to_utc() -> None:
+    mapping = make_mapping(MappingSpec())
+    utc_overlay = _overlay_for(mapping, _facts(observed_at=INSTANT, retry_after=RETRY_AFTER))
+    offset_overlay = _overlay_for(
+        mapping, _facts(observed_at=INSTANT_PLUS_8, retry_after=RETRY_AFTER_PLUS_8)
+    )
+    assert offset_overlay.overlay_digest == utc_overlay.overlay_digest
+    assert overlay_digest("ws-1", 1, utc_overlay.entries) == overlay_digest(
+        "ws-1", 1, offset_overlay.entries
+    )
+
+
+def test_overlay_digest_changes_when_instant_changes() -> None:
+    mapping = make_mapping(MappingSpec())
+    base = _overlay_for(mapping, _facts(observed_at=INSTANT, retry_after=RETRY_AFTER))
+    observed_later = _overlay_for(
+        mapping,
+        _facts(observed_at=INSTANT + timedelta(microseconds=1), retry_after=RETRY_AFTER),
+    )
+    retry_later = _overlay_for(
+        mapping,
+        _facts(observed_at=INSTANT, retry_after=RETRY_AFTER + timedelta(microseconds=1)),
+    )
+    assert observed_later.overlay_digest != base.overlay_digest
+    assert retry_later.overlay_digest != base.overlay_digest
 
 
 @pytest.mark.parametrize(
