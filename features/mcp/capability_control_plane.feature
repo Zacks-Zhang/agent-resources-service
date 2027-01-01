@@ -66,3 +66,8 @@ Feature: MCP capability view control plane
     When an overlay-only change advances the head
     And the caller refreshes with the current snapshot revision and a stale overlay revision
     Then the refresh publishes a new snapshot on the latest overlay
+
+  Scenario: Publication events are relayed with a fenced lease and replayed in order
+    Given a published capability view head
+    When the event relay claims and marks the first publication event
+    Then the publication event is published and replayed in order
