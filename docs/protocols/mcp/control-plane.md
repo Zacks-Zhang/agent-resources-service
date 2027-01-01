@@ -26,7 +26,7 @@
 | `GET .../capability-view/{snapshot_revision}/{overlay_revision}` | 返回该固定组合视图的 mapping、路由状态、原因与输入 revision；`upstream_locator` 仅对 `mcp:admin` 返回。 |
 | `POST /api/v1/mcp/capability-view-signing-keys/{key_id}:revoke` | 撤销签名 key，返回撤销后的 revision 与事件 ID；重复撤销返回 409。 |
 | `GET /api/v1/mcp/capability-view-signing-keys/{key_id}/events:replay` | 按 `after_revision` 与 `limit` 重放连续事件；缺口返回 409 `key_event_gap`。 |
-| `GET /api/v1/mcp/capability-view-refresh-tasks/{task_id}?workspace_id=...` | 返回刷新任务状态、结果 snapshot revision 与错误码。 |
+| `GET /api/v1/mcp/capability-view-refresh-tasks/{task_id}?workspace_id=...` | 返回刷新任务状态、结果 snapshot revision 与错误码。非终态任务持有有界 lease；worker 失联后租约过期，由读取路径（本端点或同 `Idempotency-Key` 重放）收敛为 `failed`（`error_code=refresh_task_lost`），并丢弃迟到 worker 的写回。任务状态失败不代表 snapshot 未发布，以 head 为准。 |
 | `PUT /api/v1/callers/{caller_id}/mcp/workspaces/{workspace_id}/bindings` | 替换绑定与视图配置 revision，为锁内 `source_set_digest` 复核提供持久事实。 |
 
 错误统一为 `{"error":{"code":"...","message":"..."}}`。稳定错误码包括：`expected_base_mismatch`、`capability_view_changed`、`alias_conflict`、`source_locator_duplicate`、`overlay_incomplete`、`signing_key_unusable`、`signing_key_transition_invalid`、`key_event_gap`、`availability_not_accepted`、`caller_scope_mismatch`、`authentication_required`、`permission_denied`、`caller_scope_unavailable` 与 `control_plane_unavailable`。

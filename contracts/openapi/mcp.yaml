@@ -421,7 +421,9 @@ components:
         task_id: { type: string }
         status: { type: string, enum: [queued, running, succeeded, failed] }
         snapshot_revision: { type: [integer, 'null'], minimum: 1 }
-        error_code: { type: [string, 'null'] }
+        error_code:
+          type: [string, 'null']
+          description: 失败时的稳定错误码（成功或未失败时为 null）；已知取值包括 expected_base_mismatch、refresh_failed、refresh_task_lost 等，不设 enum 以保持既有 error.code 直通。
     Binding:
       type: object
       required: [binding_id, binding_revision, source_type]

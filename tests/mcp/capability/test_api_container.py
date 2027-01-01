@@ -73,6 +73,8 @@ SCOPE = CallerScope(tenant_id="tenant-1", caller_id="caller-a", workspace_id="ws
 EXPECTED = ExpectedBase(head_epoch=1, snapshot_revision=2, overlay_revision=4)
 SNAPSHOT_REVISION = 2
 OVERLAY_REVISION = 4
+HEARTBEAT_LEASE_SECONDS = 10
+MIN_HEARTBEATS = 2
 
 
 @dataclass
@@ -132,19 +134,35 @@ class FakeKeys:
 class FakeTasks:
     tasks: dict[str, RefreshTask] = field(default_factory=dict)
     by_key: dict[str, str] = field(default_factory=dict)
+    leases: dict[str, tuple[str, int]] = field(default_factory=dict)
+    finished: list[tuple[str, str, str | None, str, int]] = field(default_factory=list)
+    renew_result: bool = True
+    renewed: int = 0
+    renew_signal: asyncio.Event = field(default_factory=asyncio.Event)
+    finished_owner: str | None = None
+    finished_epoch: int | None = None
     lose_create: bool = False
     hide_first_lookup: bool = False
     looked_up: bool = False
 
-    async def create(self, scope: CallerScope, *, task_id: str, idempotency_key: str) -> bool:
-        del scope
+    async def create(
+        self,
+        scope: CallerScope,
+        *,
+        task_id: str,
+        idempotency_key: str,
+        lease_owner: str = "worker-1",
+        lease_seconds: int = 30,
+    ) -> bool:
+        del scope, lease_seconds
         if self.lose_create:
             return False
         self.tasks[task_id] = RefreshTask(task_id, "queued", None, None)
         self.by_key[idempotency_key] = task_id
+        self.leases[task_id] = (lease_owner, 1)
         return True
 
-    async def finish(
+    async def finish(  # noqa: PLR0913 - mirrors RefreshTaskRepository fencing contract
         self,
         scope: CallerScope,
         *,
@@ -152,9 +170,36 @@ class FakeTasks:
         status: Literal["succeeded", "failed"],
         snapshot_revision: int | None,
         error_code: str | None = None,
-    ) -> None:
+        lease_owner: str,
+        lease_epoch: int,
+    ) -> bool:
         del scope
+        current = self.tasks.get(task_id)
+        if current is None or current.status not in ("queued", "running"):
+            return False
+        if self.leases.get(task_id) != (lease_owner, lease_epoch):
+            return False
         self.tasks[task_id] = RefreshTask(task_id, status, snapshot_revision, error_code)
+        self.finished.append((task_id, status, error_code, lease_owner, lease_epoch))
+        self.finished_owner = lease_owner
+        self.finished_epoch = lease_epoch
+        return True
+
+    async def renew(
+        self,
+        scope: CallerScope,
+        *,
+        task_id: str,
+        lease_owner: str,
+        lease_epoch: int,
+        lease_seconds: int,
+    ) -> bool:
+        del scope, lease_seconds
+        self.renewed += 1
+        self.renew_signal.set()
+        if not self.renew_result:
+            return False
+        return self.leases.get(task_id) == (lease_owner, lease_epoch) and task_id in self.tasks
 
     async def load(self, scope: CallerScope, task_id: str) -> RefreshTask | None:
         del scope
@@ -365,6 +410,8 @@ def _services(**overrides: object) -> ApplicationControlPlaneServices:
         "views": FakeViews(head=_head(), stored=_stored(), overlay=_overlay()),
         "signer": JwsSnapshotSigner(),
         "clock": _Clock(),
+        "lease_seconds": 60,
+        "heartbeat_interval": 20.0,
     }
     values.update(overrides)
     return ApplicationControlPlaneServices(
@@ -379,6 +426,8 @@ def _services(**overrides: object) -> ApplicationControlPlaneServices:
         views=cast("CapabilityViewRepository", values["views"]),
         signer=cast("SnapshotSigner", values["signer"]),
         clock=cast("Clock", values["clock"]),
+        lease_seconds=cast("int", values["lease_seconds"]),
+        heartbeat_interval=cast("float", values["heartbeat_interval"]),
     )
 
 
@@ -593,24 +642,34 @@ async def test_view_falls_back_when_head_advances_during_open() -> None:
 @pytest.mark.asyncio
 async def test_start_refresh_records_domain_failure() -> None:
     publisher = FakePublisher(error=ExpectedBaseMismatch())
-    services = _services(publisher=publisher)
+    tasks = FakeTasks()
+    services = _services(publisher=publisher, tasks=tasks)
     task = await services.start_refresh(SCOPE, expected=EXPECTED, idempotency_key=None)
     await asyncio.gather(*services._background)
     stored = await services.refresh_task(SCOPE, task.task_id)
     assert stored is not None
     assert stored.status == "failed"
     assert stored.error_code == "expected_base_mismatch"
+    assert tasks.finished_owner == services.worker_id
+    assert tasks.finished_epoch == 1
+    assert tasks.finished == [
+        (task.task_id, "failed", "expected_base_mismatch", services.worker_id, 1)
+    ]
 
 
 @pytest.mark.asyncio
 async def test_start_refresh_records_unexpected_failure() -> None:
     publisher = FakePublisher(error=RuntimeError("boom"))
-    services = _services(publisher=publisher)
+    tasks = FakeTasks()
+    services = _services(publisher=publisher, tasks=tasks)
     task = await services.start_refresh(SCOPE, expected=EXPECTED, idempotency_key=None)
     await asyncio.gather(*services._background)
     stored = await services.refresh_task(SCOPE, task.task_id)
     assert stored is not None
     assert stored.error_code == "refresh_failed"
+    assert tasks.finished_owner == services.worker_id
+    assert tasks.finished_epoch == 1
+    assert tasks.finished == [(task.task_id, "failed", "refresh_failed", services.worker_id, 1)]
 
 
 @pytest.mark.asyncio
@@ -782,3 +841,73 @@ async def test_view_pinned_reports_invalid_signature() -> None:
 async def test_start_refresh_creates_task_when_idempotency_key_is_unknown() -> None:
     task = await _services().start_refresh(SCOPE, expected=EXPECTED, idempotency_key="unknown-key")
     assert task.status == "queued"
+
+
+@dataclass
+class _BlockingPublisher:
+    outcome: PublishOutcome
+    entered: asyncio.Event = field(default_factory=asyncio.Event)
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def refresh(self, scope: CallerScope, *, request: RefreshRequest) -> PublishOutcome:
+        del scope, request
+        self.entered.set()
+        await self.release.wait()
+        return self.outcome
+
+
+@pytest.mark.asyncio
+async def test_start_refresh_heartbeats_and_completes() -> None:
+    publisher = _BlockingPublisher(outcome=PublishOutcome(head=_head(epoch=2), status="published"))
+    tasks = FakeTasks()
+    services = _services(
+        publisher=publisher,
+        tasks=tasks,
+        lease_seconds=HEARTBEAT_LEASE_SECONDS,
+        heartbeat_interval=0.01,
+    )
+
+    task = await services.start_refresh(SCOPE, expected=EXPECTED, idempotency_key=None)
+    assert task.status == "queued"
+    await asyncio.wait_for(publisher.entered.wait(), timeout=5)
+    await asyncio.wait_for(tasks.renew_signal.wait(), timeout=5)
+    async with asyncio.timeout(5):
+        while tasks.renewed < MIN_HEARTBEATS:
+            await asyncio.sleep(0.01)
+    assert tasks.renewed >= MIN_HEARTBEATS
+    publisher.release.set()
+    await asyncio.gather(*services._background)
+
+    stored = await services.refresh_task(SCOPE, task.task_id)
+    assert stored is not None
+    assert stored.status == "succeeded"
+    assert stored.snapshot_revision == SNAPSHOT_REVISION
+    assert tasks.leases[task.task_id] == (services.worker_id, 1)
+    assert tasks.finished_owner == services.worker_id
+    assert tasks.finished_epoch == 1
+    assert tasks.finished == [(task.task_id, "succeeded", None, services.worker_id, 1)]
+
+
+@pytest.mark.asyncio
+async def test_start_refresh_stops_heartbeat_when_lease_is_lost() -> None:
+    publisher = _BlockingPublisher(outcome=PublishOutcome(head=_head(epoch=2), status="published"))
+    tasks = FakeTasks(renew_result=False)
+    services = _services(
+        publisher=publisher,
+        tasks=tasks,
+        lease_seconds=HEARTBEAT_LEASE_SECONDS,
+        heartbeat_interval=0.01,
+    )
+
+    task = await services.start_refresh(SCOPE, expected=EXPECTED, idempotency_key=None)
+    await asyncio.wait_for(publisher.entered.wait(), timeout=5)
+    await asyncio.wait_for(tasks.renew_signal.wait(), timeout=5)
+    publisher.release.set()
+    await asyncio.gather(*services._background)
+
+    await asyncio.sleep(0.05)
+    stored = await services.refresh_task(SCOPE, task.task_id)
+    assert stored is not None and stored.status == "succeeded"
+    assert tasks.renewed == 1
+    assert tasks.finished == [(task.task_id, "succeeded", None, services.worker_id, 1)]
+    assert services._background == set()
