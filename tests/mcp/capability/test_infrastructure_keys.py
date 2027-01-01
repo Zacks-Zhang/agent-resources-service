@@ -177,8 +177,8 @@ async def test_replay_gap_fails_closed(clean_mcp, repository, mcp_postgres) -> N
 @pytest.mark.asyncio
 async def test_replay_rejects_tampered_event_hash(clean_mcp, repository, mcp_postgres) -> None:
     await repository.append_key(make_key(), event(1), previous=None)
-    async with mcp_postgres.app_factory() as session, session.begin():
-        await session.execute(
+    async with mcp_postgres.admin_engine.begin() as connection:
+        await connection.execute(
             text("UPDATE mcp.signing_key_events SET payload_hash = :value"),
             {"value": "sha256:" + "1" * 64},
         )

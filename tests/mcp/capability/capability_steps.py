@@ -8,9 +8,10 @@ from typing import Any
 import pytest
 from bdd_support import CapabilityStack, FakeDiscovery, LoopRunner, binding, discovered
 from capability_support import MappingSpec, make_mapping, make_snapshot
-from mcp.capability.runtime import McpPostgres
+from mcp.capability.runtime import McpPostgres, caller_transaction
 from pytest_bdd import given, then, when
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from ars.domains.mcp.application.ports import ExpectedBase
 from ars.domains.mcp.application.trust_epoch import CursorValidator, TrustEpochRegistry
@@ -42,6 +43,7 @@ SECOND_REVISION = 2
 THIRD_REVISION = 3
 CONSUMER_NAME = "capability-view-projection"
 CURSOR_SEQ = 2
+SECOND_WORKSPACE = CallerScope("tenant-1", "caller-a", "ws-2")
 
 OVERLAY_EPOCH = 2
 INVALID_OVERLAY_CASES = 3
@@ -664,3 +666,87 @@ def duplicate_delivery_does_not_reapply(
     assert duplicate.last_applied_seq == CURSOR_SEQ
     assert applied == []
     assert runner.run(consumer.cursor_seq(_scope())) == CURSOR_SEQ
+
+
+@given("the same caller has views in two workspaces")
+def same_caller_two_workspaces(
+    runner: LoopRunner, mcp_postgres: McpPostgres, capability_state: dict[str, Any]
+) -> None:
+    first = runner.stack(mcp_postgres, _scope())
+    second = runner.stack(mcp_postgres, SECOND_WORKSPACE)
+
+    async def seed() -> None:
+        await first.seed_workspace([binding()])
+        await second.seed_workspace([binding()])
+        await first.seed_key("key-1")
+
+    runner.run(seed())
+    second.private_keys.entries.update(first.private_keys.entries)
+    first.discovery = FakeDiscovery((discovered(),))
+    second.discovery = FakeDiscovery((discovered(),))
+    runner.run(first.refresh())
+    runner.run(second.refresh())
+    capability_state["workspace_one"] = first
+    capability_state["workspace_two"] = second
+
+
+@when("the caller reads the other workspace's head and snapshot")
+def cross_workspace_read(
+    runner: LoopRunner, mcp_postgres: McpPostgres, capability_state: dict[str, Any]
+) -> None:
+    scope_one = capability_state["workspace_one"].scope
+    scope_two = capability_state["workspace_two"].scope
+
+    async def read() -> tuple[int, int, int, int]:
+        counts: list[int] = []
+        async with caller_transaction(mcp_postgres.app_factory, scope_two) as session:
+            for table in ("capability_view_heads", "capability_snapshots"):
+                for workspace_id in (scope_one.workspace_id, scope_two.workspace_id):
+                    value = await session.scalar(
+                        text(
+                            f"SELECT count(*) FROM mcp.{table} WHERE tenant_id = :tenant_id "
+                            "AND caller_id = :caller_id AND workspace_id = :workspace_id"
+                        ),
+                        {
+                            "tenant_id": scope_two.tenant_id,
+                            "caller_id": scope_two.caller_id,
+                            "workspace_id": workspace_id,
+                        },
+                    )
+                    counts.append(int(value))
+        return counts[0], counts[1], counts[2], counts[3]
+
+    capability_state["cross_workspace_counts"] = runner.run(read())
+
+
+@then("the cross-workspace read is indistinguishable from an absent view")
+def cross_workspace_indistinguishable(capability_state: dict[str, Any]) -> None:
+    cross_head, own_head, cross_snapshot, own_snapshot = capability_state["cross_workspace_counts"]
+    assert (cross_head, cross_snapshot) == (0, 0)
+    assert (own_head, own_snapshot) == (1, 1)
+
+
+@then("a cross-workspace write is rejected")
+def cross_workspace_write_rejected(
+    runner: LoopRunner, mcp_postgres: McpPostgres, capability_state: dict[str, Any]
+) -> None:
+    scope_one = capability_state["workspace_one"].scope
+    scope_two = capability_state["workspace_two"].scope
+
+    async def write() -> None:
+        async with caller_transaction(mcp_postgres.app_factory, scope_one) as session:
+            await session.execute(
+                text(
+                    "INSERT INTO mcp.workspace_view_configs (tenant_id, caller_id, workspace_id, "
+                    "exposure_config_revision, alias_config_revision) VALUES "
+                    "(:tenant_id, :caller_id, :workspace_id, 1, 1)"
+                ),
+                {
+                    "tenant_id": scope_two.tenant_id,
+                    "caller_id": scope_two.caller_id,
+                    "workspace_id": scope_two.workspace_id,
+                },
+            )
+
+    with pytest.raises(DBAPIError):
+        runner.run(write())

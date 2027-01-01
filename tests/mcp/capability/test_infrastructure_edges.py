@@ -213,8 +213,8 @@ async def test_replay_missing_key_returns_nothing(clean_mcp, mcp_postgres) -> No
 async def test_replay_raises_when_events_are_missing(clean_mcp, mcp_postgres) -> None:
     repository = PostgresSigningKeyRepository(mcp_postgres.app_factory)
     await repository.append_key(make_key(), _event(1), previous=None)
-    async with plain_transaction(mcp_postgres.app_factory) as session:
-        await session.execute(text("DELETE FROM mcp.signing_key_events"))
+    async with mcp_postgres.admin_engine.begin() as connection:
+        await connection.execute(text("DELETE FROM mcp.signing_key_events"))
     with pytest.raises(KeyEventGap):
         await repository.replay("key-1", after_revision=0, limit=10)
 

@@ -77,3 +77,9 @@ Feature: MCP capability view control plane
     When a second publication is refreshed and the consumer applies the events in order
     Then the consumer applies both events once and persists cursor 2
     And a duplicate delivery does not reapply the event
+
+  Scenario: Caller scope isolates control plane reads across workspaces
+    Given the same caller has views in two workspaces
+    When the caller reads the other workspace's head and snapshot
+    Then the cross-workspace read is indistinguishable from an absent view
+    And a cross-workspace write is rejected

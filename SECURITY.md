@@ -34,6 +34,14 @@ MCP 能力视图管理/诊断 API 使用 `X-ARS-Caller-Scope` 对称令牌认证
 
 该令牌只做 caller 级认证与 RLS 作用域设置，不替代请求级 ACL/ABAC、actor 授权或 Foundation 身份；`mcp:platform-admin` 仅用于全局签名 key 的撤销与事件重放，租户管理员不能撤销全局 key。生产签发、轮换、撤销与密钥管理（KMS/HSM、每环境独立密钥、轮换与泄露处置）属于 Foundation/G02，当前为 UNCOVERED；在接入生产身份前不得把该密钥交给外部客户端或跨服务共享。
 
+## MCP 控制面数据库 RLS 与最小授权
+
+迁移 `0005_rls_workspace_and_grants.expand.sql` 将 MCP 控制面全部 16 张表的 RLS 策略升级为跨数据库强制的 `(tenant_id, caller_id, workspace_id)` 三元组策略函数 `mcp.caller_workspace_scope_matches`（`capability_view_events` 与 4 张消费表以 `aggregate_id` 作为 workspace）：只有事务级 `app.tenant_id`、`app.caller_id` 与 `app.workspace_id` 均已设置（非空）且与行匹配时读写才被允许；任一 GUC 缺失时读取返回 0 行、写入被 RLS 拒绝（fail closed）。应用 `caller_transaction` 每次事务设置三个 GUC，`plain_transaction` 仅用于无 RLS 的全局签名 key 表。
+
+运行时账号 `mcp_app` 按单一最小授权矩阵授予表/列权限：6 张不可变事实表（`capability_snapshots`、`capability_mappings`、`alias_map_entries`、`mapping_migrations`、`route_availability_overlays`、`route_availability_entries`）仅 SELECT/INSERT；`capability_view_heads` 与 `workspace_view_configs` 为 SELECT/INSERT/UPDATE（无 DELETE）；`workspace_binding_configs` 为 SELECT/INSERT/DELETE（无 UPDATE）；`refresh_tasks` 为 SELECT/INSERT/UPDATE/DELETE；`refresh_requests` 仅 SELECT/INSERT；`capability_view_events` 为 SELECT/INSERT 且仅 `published_at`/`lease_owner`/`lease_epoch`/`lease_expires_at` 可 UPDATE；消费表 `capability_view_event_cursors`（仅 `last_applied_seq` 可 UPDATE）、`capability_view_event_inbox`（仅 SELECT/INSERT）、`capability_view_event_gaps`（SELECT/INSERT/DELETE，仅 `expected_seq`/`observed_seq`/`event_id`/`payload_hash`/`updated_at` 可 UPDATE）、`capability_view_event_conflicts`（仅 SELECT/INSERT）；`signing_keys`/`signing_key_events` 仅 SELECT/INSERT，`signing_key_event_cursors` 为 SELECT/INSERT 且仅 `last_revision`/`last_event_id`/`updated_at` 可 UPDATE；`mcp._ars_migration_history` 对 `mcp_app` 无任何权限。因此以 `mcp_app` 对不可变表执行 UPDATE/DELETE、更新 `capability_view_events` 的 payload/哈希列或 DELETE 事件、修改/删除 `signing_keys`/`signing_key_events`、访问迁移历史，均在授权层以 SQLSTATE `42501`（insufficient_privilege）拒绝；schema 函数从 `PUBLIC` 与 `mcp_app` 撤销 EXECUTE 后仅向 `mcp_app` 授予 `is_digest`、`configured_setting` 与 `caller_workspace_scope_matches` 的 EXECUTE，触发器函数不授予。
+
+与手工记忆迁移 0005 不同，MCP 控制面不新增表 owner/superuser 级 immutability trigger：运行时角色 `mcp_app` 的边界由授权层（`42501`）强制，表 owner `mcp_migrator` 与超级用户属于受信任迁移/运维身份，可直接 DML 或绕过授权，不作为运行时防线。
+
 ## Memory API 的信任边界
 
 记忆域 API（`/api/v1/callers/{caller_id}/memory-*` 与 `/memory/*`）复用与 MCP 控制面相同的 `X-ARS-Caller-Scope` 令牌、验签密钥 `ARS_CALLER_SCOPE_HMAC_KEY` 与 CallerScope/RLS 作用域设置，因此上一节的密钥保管与令牌局限同样适用：持有该密钥即可签发带 `memory:admin` 的令牌，`memory:admin` 的读取范围以密钥保管为前提。可选的 `X-ARS-Actor-Assertion` 经 identity 内核验签后提供 user/agent/session 维度；没有 assertion 的请求按 `CALLER_ONLY` 处理，只能读写 caller 级条目。
