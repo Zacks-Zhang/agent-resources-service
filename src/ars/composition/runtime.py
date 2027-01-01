@@ -1,13 +1,18 @@
-"""应用启动编排：expand 迁移 → 三域连接池 → readiness；失败显式报错，关闭幂等。"""
+"""应用启动编排：迁移 → 连接池 → readiness 与 memory/identity 接线；失败显式报错，关闭幂等。"""
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
 
+from ars.composition.clock import SystemClock
 from ars.composition.database import DatabasePools, create_pools
+from ars.composition.identity import PostgresIdentityFence
+from ars.composition.memory import MemoryWiring, build_memory_services
 from ars.composition.migrations import MigrationBootstrapError, run_expand_migrations
 from ars.composition.readiness import ReadinessChecker
+from ars.domains.mcp.api.auth import CallerScopeAuthenticator
+from ars.domains.memory.application.services import MemoryServices
 from ars.settings import AppSettings
 
 
@@ -21,6 +26,8 @@ class AppRuntime:
     pools: DatabasePools
     migrations: tuple[str, ...]
     readiness: ReadinessChecker
+    memory_services: MemoryServices
+    memory_caller_scope_authenticator: CallerScopeAuthenticator
     closed: bool = False
 
     async def aclose(self) -> None:
@@ -41,6 +48,9 @@ async def startup(settings: AppSettings) -> AppRuntime:
         raise _startup_error("composition", exc) from None
     try:
         readiness = ReadinessChecker(pools, settings.readiness_timeout_seconds)
+        clock = SystemClock()
+        identity_fence = PostgresIdentityFence(pools.identity.factory)
+        memory: MemoryWiring = build_memory_services(settings, pools, identity_fence, clock)
     except Exception as exc:
         await pools.aclose()
         raise _startup_error("composition", exc) from None
@@ -49,6 +59,8 @@ async def startup(settings: AppSettings) -> AppRuntime:
         pools=pools,
         migrations=migrations,
         readiness=readiness,
+        memory_services=memory.services,
+        memory_caller_scope_authenticator=memory.caller_scope_authenticator,
     )
 
 

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ars.contracts.canonicalization import canonical_bytes
@@ -114,34 +116,43 @@ class _NoFacts:
 
 
 class SessionIdentityFacts:
-    """IdentityRepository 绑定单个 AsyncSession；本适配器让每次事实查询各自开启 session。"""
+    """每次事实查询在设置 GUC 的事务内各自开启 session 并委托 IdentityRepository。"""
 
     def __init__(self, factory: async_sessionmaker[AsyncSession]) -> None:
         self._factory = factory
 
+    async def _read[T](
+        self, caller: AuthenticatedCaller, lookup: Callable[[IdentityRepository], Awaitable[T]]
+    ) -> T:
+        async with self._factory() as session, session.begin():
+            await session.execute(
+                text(
+                    "SELECT set_config('app.tenant_id', :tenant_id, true), "
+                    "set_config('app.caller_id', :caller_id, true)"
+                ),
+                {"tenant_id": caller.tenant_id, "caller_id": caller.caller_id},
+            )
+            return await lookup(IdentityRepository(session))
+
     async def get_signing_key(
         self, caller: AuthenticatedCaller, issuer: str, kid: str
     ) -> SigningKeyFact | None:
-        async with self._factory() as session:
-            return await IdentityRepository(session).get_signing_key(caller, issuer, kid)
+        return await self._read(caller, lambda repo: repo.get_signing_key(caller, issuer, kid))
 
     async def get_session(
         self, caller: AuthenticatedCaller, session: SessionIdentity
     ) -> SessionFact | None:
-        async with self._factory() as db_session:
-            return await IdentityRepository(db_session).get_session(caller, session)
+        return await self._read(caller, lambda repo: repo.get_session(caller, session))
 
     async def get_delegation(
         self, caller: AuthenticatedCaller, entry: DelegationEntry
     ) -> DelegationFact | None:
-        async with self._factory() as session:
-            return await IdentityRepository(session).get_delegation(caller, entry)
+        return await self._read(caller, lambda repo: repo.get_delegation(caller, entry))
 
     async def get_issuer_scopes(
         self, caller: AuthenticatedCaller, issuer: str
     ) -> IssuerScopeFact | None:
-        async with self._factory() as session:
-            return await IdentityRepository(session).get_issuer_scopes(caller, issuer)
+        return await self._read(caller, lambda repo: repo.get_issuer_scopes(caller, issuer))
 
 
 class KernelActorVerifier:

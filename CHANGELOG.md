@@ -6,6 +6,8 @@
 
 > 说明：本节按时间顺序保留未发布条目。AI PR Review 的当前有效配置以最上方「最大输出预算 384000」条目为准；此前相关条目记录的旧 `AI_REVIEW_*` Secrets/Variables、超时、重试、fallback、force-streaming 与 token 预算均已被后续条目取代。
 
+- 记忆域生产接线（APPWIRE-S4）：`create_app` 启动时装配真实 `MemoryServices`、基于 identity 连接池的 `KernelActorVerifier` 与 `KernelTaskAuthorizer`（`PostgresIdentityFence`）及共享 HMAC caller-scope 认证器并写入 `app.state`，记忆端点在生产入口不再返回 503；根因修复 `SessionIdentityFacts` 每次事实查询在设置事务级 `app.tenant_id`/`app.caller_id` GUC 的事务内执行（原裸会话触发 identity T1001 导致 assertion 全部失败）；memory 仍只使用 `memory_app` 权限。后台 forget/export 仍为进程内 asyncio，进程重启后的周期对账（`run_pending`）、持久 worker 与部署拓扑仍为 UNCOVERED；同步 README、manual-memory-v1、SECURITY、app-bootstrap。无迁移、无 schema/RLS/权限变更、无新依赖；回滚 revert 本片并恢复记忆端点 503 `space_unavailable`。
+
 - 应用工厂改为配置驱动：`ars.main:create_app` 在 lifespan 内校验配置、仅执行三域 expand 迁移、建立 identity/memory/mcp 运行时连接池并注入 `/ready`（三域 `SELECT 1`，不可用 503 稳定结构）；`/health` 保持 liveness。移除模块级 `ars.main:app`，改用 `uv run uvicorn ars.main:create_app --factory`；缺/非法配置启动 fail-fast 抛 `ConfigurationError`，启动失败显式抛 `StartupError` 且不泄露 DSN/密钥，退出时幂等释放连接池。需设置 7 个必需环境变量并挂载 `migrations/`、提供 `psql`；无新依赖、无新增迁移；回滚 revert 本变更并恢复旧启动命令。
 
 - MCP 控制面签名 key 选择现对多个 ACTIVE key 确定性且 fail closed：`active_key(*, now)` 仅考虑每个 `key_id` 的最新 revision，其中 `state=ACTIVE` 构成候选；0 个返回无可用（`signing_key_unusable`），恰好 1 个仍返回该 key（窗口外由 `_active_key()` 以原消息拒绝，单 key 行为不变）；≥2 个时以注入 `Clock.now()` 按领域 `can_sign` 过滤可签窗口，恰好 1 个在窗口内才选用，0 个或多个在窗口内均以 `signing_key_unusable` 确定性 fail closed、不任意挑选；同步签名 key 仓储端口 `now` 参数与控制面协议。无迁移、无 API/OpenAPI/字段变化、无新依赖。

@@ -236,7 +236,7 @@ queued --claim--> running --finish--> succeeded | failed
 - 绑定表启用并强制 caller RLS，`memory_app` 仅有 SELECT/INSERT；无 UPDATE/DELETE 授权，且 trigger 对所有角色拒绝直接 UPDATE/DELETE。PK/FK 绑定 task 的完整 caller/space/task 作用域；仅删除 owning task 时由 FK cascade 清理其绑定。
 - `MemoryPrincipal` 仅在进程内保留已验证 `actor.effective_scopes`；`KernelTaskAuthorizer` 从当前可信上下文重建 `FenceRequirement`，逐项核对 caller、authenticated client、owner 的 actor source/issuer/subject、end_user、agent、session（含 epoch）、有序 delegation chain、effective scope、caller/space/task 与当前 identity fence；重算当前 owner digest 必须等于原 binding/task，当前 authz hash 由当前 `actor_context_digest` 与当前 credential generation 重算且只要求当前 context 一致，binding/task 的旧 authz hash 只彼此核对不可变配对。保留 caller/actor 到期与 `now < binding.credential_not_after` 硬边界；合法 token/key rotation 可改变 credential generation、caller expiry 与 assertion key，但不改变稳定 owner、不改写旧 binding，只按当前上下文/当前有效期/fresh fence 放行；旧 `actor_context_digest` 与 credential 字段仅是不可变审计事实，不是放行条件。不得仅凭摘要放行或由摘要反推上下文，也不得在缓存中保留 allow 决策；authorizer、可信上下文或授权事实不可用时 fail closed，原始 bearer、assertion、JTI、签名与 secret 不进入绑定、日志、事件或错误。
 - `run_once` 在 claim 前对照绑定与可信上下文，claim 后立即 fresh 重验，在 provider 调用或 export 读取前再次重验，并在成功 finish/artifact 写入前 fresh 重验；最终重验发生在最终写事务与 space 锁之前，锁内只做本地 CAS/状态/事件写入，不执行 identity I/O；结构不匹配保留进程内 context 以稳定拒绝，caller/actor/旧 binding 到期则在 claim 后稳定 failed；context 缓存按 1024 项 FIFO 上限淘汰，淘汰后 fail closed，缺失任务与 StaleLease 清理对应 context；同 stable owner 的重新注册刷新并移至最新，不同 owner digest 不覆盖原缓存。拒权使任务稳定 `failed`（`task_authorization_denied`），不调用未授权 provider、不写 artifact 或 succeeded；授权源不可用则回滚最终写回并保留可回收 running lease。外部请求一旦发出不能撤回，之后拒权最多阻止成功状态与 artifact 落地，provider 仍须幂等。
-- `run_pending` 在 claim reconciliation lease 后、调用外部清理前与最终 CAS 前均经同一 authorizer 重验；同批单任务绑定、授权或 `StaleLease` 失败会记录首个异常（`StaleLease` 优先保留）并隔离，继续处理后续候选，且最终重验在最终写事务取得 space 锁前完成、锁内不执行 identity I/O。任一失败均不确认清理、不把任务记为已对账，并保留可回收 reconciliation lease。`build_services` 可注入 authorizer，默认无真实 authorizer 时业务 worker fail closed；真实身份连接池与生产入口装配属于 APPWIRE，本切片不扩大 `memory_app` 的 identity schema 权限。
+- `run_pending` 在 claim reconciliation lease 后、调用外部清理前与最终 CAS 前均经同一 authorizer 重验；同批单任务绑定、授权或 `StaleLease` 失败会记录首个异常（`StaleLease` 优先保留）并隔离，继续处理后续候选，且最终重验在最终写事务取得 space 锁前完成、锁内不执行 identity I/O。任一失败均不确认清理、不把任务记为已对账，并保留可回收 reconciliation lease。`build_services` 可注入 authorizer，默认无真实 authorizer 时业务 worker fail closed；生产 `create_app` 已由 APPWIRE-S4 装配真实 identity 连接池、`PostgresIdentityFence`/`KernelTaskAuthorizer` 与共享 HMAC 认证器，`memory_app` 仍不获得 identity schema 权限。
 
 ## 7. 事件
 
@@ -291,8 +291,8 @@ uv run pytest tests/memory/manual/test_multinode_tombstone.py --no-cov -q
 - README：已改。"当前能力"新增记忆域条目；本地开发节说明记忆域测试自动创建角色并应用迁移。
 - CHANGELOG：已改。Unreleased 的"新增"增加手工记忆纵切条目。
 - CONTRIBUTING：未改。现有分支、测试、文档同步与 PR 门禁已覆盖本切片。
-- SECURITY：已改。新增「Memory API 的信任边界」：记忆 API 复用与 MCP 控制面相同的 `X-ARS-Caller-Scope` 令牌与 `ARS_CALLER_SCOPE_HMAC_KEY`（持有该密钥即可签发 `memory:admin`），`memory:admin` 可读取全部 revision 历史、下载导出产物并执行 forget/export；正文、导出产物与幂等响应副本按敏感数据处理（不进入事件、日志或错误，forget 删除幂等副本）；生产入口未接线，缺少服务装配时记忆端点返回 503 `space_unavailable`（fail closed）。
-- 安装配置：未改。没有新依赖或启动参数；caller-scope 令牌验签复用 MCP 域的 `ARS_CALLER_SCOPE_HMAC_KEY`。`src/ars/api/__init__.py` 只挂载路由，容器通过 `build_services(MemoryServiceDependencies)` 注入 Postgres 会话工厂、时钟与可选端口，并默认装配 `KernelActorVerifier`。D05 的写边界不含应用工厂 `src/ars/main.py`，因此本切片没有在 `create_app` 中调用 `build_services` 并写入 `app.state.memory_services`；在宿主完成该装配之前，所有记忆端点在真实服务中返回 503 `space_unavailable`（fail closed），只有测试装配会注入服务。该装配需要经理批准对应用工厂的最小改动（见 PR #17 描述与 UNCOVERED）。
+- SECURITY：已改。新增「Memory API 的信任边界」：记忆 API 复用与 MCP 控制面相同的 `X-ARS-Caller-Scope` 令牌与 `ARS_CALLER_SCOPE_HMAC_KEY`（持有该密钥即可签发 `memory:admin`），`memory:admin` 可读取全部 revision 历史、下载导出产物并执行 forget/export；正文、导出产物与幂等响应副本按敏感数据处理（不进入事件、日志或错误，forget 删除幂等副本）；生产入口由 APPWIRE-S4 按配置接线（identity 连接池 + `memory_app`），未装配服务时仍返回 503 `space_unavailable`（fail closed）。
+- 安装配置：已改（APPWIRE-S4）。没有新依赖或启动参数；caller-scope 令牌验签复用 `ARS_CALLER_SCOPE_HMAC_KEY`。`create_app` 启动时由 `src/ars/composition/{memory,identity,clock}.py` 装配：memory 连接池（`memory_app`）承载 `build_services`，identity 连接池（`identity_app`）经 `SessionIdentityFacts`（每次事实查询在设置事务级 `app.tenant_id`/`app.caller_id` GUC 的事务内执行）与 `PostgresIdentityFence` 提供 actor 验证和 `KernelTaskAuthorizer` 授权，共享 `CallerScopeAuthenticator` 写入 `app.state`；缺配置启动仍 fail-closed。D05 时记忆端点因未装配返回 503 `space_unavailable` 的状态已由 APPWIRE-S4 消除。
 - API：已改。新增 16 个 `/api/v1` 端点与 `contracts/openapi/memory.yaml`；REST、Task 与 Problem Details 公共契约未改。
 - CLI：未改。没有新增 CLI，迁移仍通过通用 runner 执行。
 - examples：未改。本切片不新增示例目录、SDK 或 curl 样例。
@@ -310,7 +310,6 @@ uv run pytest tests/memory/manual/test_multinode_tombstone.py --no-cov -q
 - 审计角色映射：设计 3.4 的 auditor 等角色与 `memory:admin` 的映射、ABAC 与 Foundation PEP 未实现。
 - 生产部署：持久 worker、周期对账调度、幂等记录清理、`retention_days` 自动过期、事件中继与 replay、MCP facade、多主机部署与人工 QA。
 - 导出内存峰值：export 在完整构建文档后才检查 1 MiB 上限，单个 item 的 revision 数无上限，导出占用的内存不受该上限约束。
-- 生产身份源装配：S04 提供可注入 authorizer 端口、进程内可信上下文与 kernel fence 适配，默认无 authorizer 时 fail closed；真实 identity 连接池与生产入口接线属于 APPWIRE，未在 S04 冒充完成。
-- 应用工厂装配：D05 写边界不含 `src/ars/main.py`，真实服务尚未把 `build_services(MemoryServiceDependencies(...))` 写入 `app.state.memory_services`；装配前所有记忆端点返回 503 `space_unavailable`。需要的最小改动是在 `create_app` 中按部署配置构造会话工厂、调用 `build_services` 并设置 `app.state.memory_services`（caller-scope authenticator 由依赖项按 `ARS_CALLER_SCOPE_HMAC_KEY` 自动构造）。
+- 生产身份源与后台调度边界（APPWIRE-S4 后）：应用工厂已装配真实 identity 连接池（actor 事实 + `PostgresIdentityFence`/`KernelTaskAuthorizer`）与共享 HMAC 认证器；后台 forget/export 仍为进程内 asyncio（`ApplicationMemoryServices.schedule`），进程重启后的周期对账（`run_pending`）未启动 scheduler，持久 worker、多进程接管与部署拓扑仍为 UNCOVERED。
 - 迁移 0007 的 legacy 行显式对账操作流程、生产/多实例 drain、contract 锁时长与备份恢复演练尚未执行；测试只覆盖隔离临时库中的 expand/contract 与显式对账路径。
 - 事件写入路径的 500k/40k/NUL-dense 性能中位数不在 S07 验收范围（S06 已覆盖 canonicalizer 的有界性；新增 trigger 使每次 INSERT 额外执行一次 JCS 解析与哈希）。
