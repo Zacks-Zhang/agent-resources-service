@@ -162,9 +162,17 @@ class RefreshTask:
 
 @runtime_checkable
 class RefreshTaskRepository(Protocol):
-    async def create(self, scope: CallerScope, *, task_id: str, idempotency_key: str) -> bool: ...
+    async def create(
+        self,
+        scope: CallerScope,
+        *,
+        task_id: str,
+        idempotency_key: str,
+        lease_owner: str,
+        lease_seconds: int,
+    ) -> bool: ...
 
-    async def finish(
+    async def finish(  # noqa: PLR0913 - refresh lease fencing contract fixed by planning §4.5.4
         self,
         scope: CallerScope,
         *,
@@ -172,7 +180,19 @@ class RefreshTaskRepository(Protocol):
         status: Literal["succeeded", "failed"],
         snapshot_revision: int | None,
         error_code: str | None = None,
-    ) -> None: ...
+        lease_owner: str,
+        lease_epoch: int,
+    ) -> bool: ...
+
+    async def renew(
+        self,
+        scope: CallerScope,
+        *,
+        task_id: str,
+        lease_owner: str,
+        lease_epoch: int,
+        lease_seconds: int,
+    ) -> bool: ...
 
     async def load(self, scope: CallerScope, task_id: str) -> RefreshTask | None: ...
 

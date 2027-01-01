@@ -106,6 +106,9 @@ class ApplicationControlPlaneServices:
     views: CapabilityViewRepository
     signer: SnapshotSigner
     clock: Clock
+    worker_id: str = field(default_factory=lambda: uuid4().hex)
+    lease_seconds: int = 60
+    heartbeat_interval: float = 20.0
     _background: set[asyncio.Task[None]] = field(default_factory=set)
 
     async def head(self, scope: CallerScope) -> HeadDiagnostics:
@@ -205,20 +208,32 @@ class ApplicationControlPlaneServices:
             raise ExpectedBaseMismatch("head advanced since the requested expected base")
         task_id = str(uuid4())
         created = await self.tasks.create(
-            scope, task_id=task_id, idempotency_key=idempotency_key or task_id
+            scope,
+            task_id=task_id,
+            idempotency_key=idempotency_key or task_id,
+            lease_owner=self.worker_id,
+            lease_seconds=self.lease_seconds,
         )
         if not created:
             existing = await self.tasks.load_by_key(scope, idempotency_key or task_id)
             if existing is not None:
                 return existing
-        task = asyncio.create_task(self._run_refresh(scope, expected, task_id))
+        task = asyncio.create_task(self._run_refresh(scope, expected, task_id, self.worker_id, 1))
         self._background.add(task)
         task.add_done_callback(self._background.discard)
         return RefreshTask(
             task_id=task_id, status="queued", snapshot_revision=None, error_code=None
         )
 
-    async def _run_refresh(self, scope: CallerScope, expected: ExpectedBase, task_id: str) -> None:
+    async def _run_refresh(
+        self,
+        scope: CallerScope,
+        expected: ExpectedBase,
+        task_id: str,
+        lease_owner: str,
+        lease_epoch: int,
+    ) -> None:
+        heartbeat = asyncio.create_task(self._heartbeat(scope, task_id, lease_owner, lease_epoch))
         try:
             bindings = await self.bindings.current_bindings(scope)
             discovered = await self.discovery.discover(scope, bindings)
@@ -236,15 +251,51 @@ class ApplicationControlPlaneServices:
                 task_id=task_id,
                 status="succeeded",
                 snapshot_revision=outcome.head.snapshot_revision,
+                lease_owner=lease_owner,
+                lease_epoch=lease_epoch,
             )
         except McpControlPlaneError as error:
-            await self._finish_failed(scope, task_id, error.code)
+            await self._finish_failed(scope, task_id, error.code, lease_owner, lease_epoch)
         except Exception:
-            await self._finish_failed(scope, task_id, "refresh_failed")
+            await self._finish_failed(scope, task_id, "refresh_failed", lease_owner, lease_epoch)
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
 
-    async def _finish_failed(self, scope: CallerScope, task_id: str, code: str) -> None:
+    async def _heartbeat(
+        self,
+        scope: CallerScope,
+        task_id: str,
+        lease_owner: str,
+        lease_epoch: int,
+    ) -> None:
+        while True:
+            await asyncio.sleep(self.heartbeat_interval)
+            if not await self.tasks.renew(
+                scope,
+                task_id=task_id,
+                lease_owner=lease_owner,
+                lease_epoch=lease_epoch,
+                lease_seconds=self.lease_seconds,
+            ):
+                return
+
+    async def _finish_failed(
+        self,
+        scope: CallerScope,
+        task_id: str,
+        code: str,
+        lease_owner: str,
+        lease_epoch: int,
+    ) -> None:
         await self.tasks.finish(
-            scope, task_id=task_id, status="failed", snapshot_revision=None, error_code=code
+            scope,
+            task_id=task_id,
+            status="failed",
+            snapshot_revision=None,
+            error_code=code,
+            lease_owner=lease_owner,
+            lease_epoch=lease_epoch,
         )
 
     async def refresh_task(self, scope: CallerScope, task_id: str) -> RefreshTask | None:
