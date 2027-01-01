@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from mcp.capability.capability_support import (
@@ -61,7 +61,8 @@ class FakeKeys:
     async def current_key(self, key_id: str):
         return self.key
 
-    async def active_key(self):
+    async def active_key(self, *, now: datetime):
+        del now
         return self.key
 
     async def append_key(self, key, event, *, previous):

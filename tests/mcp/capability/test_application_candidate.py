@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import cast
 
 import pytest
@@ -38,13 +38,15 @@ class FakeKeys:
     def __init__(self, key: SigningKey | None) -> None:
         self._key = key
         self.appended: list[tuple[SigningKey, object, SigningKey | None]] = []
+        self.last_now: datetime | None = None
 
     async def current_key(self, key_id: str) -> SigningKey | None:
         if self._key is not None and self._key.key_id == key_id:
             return self._key
         return None
 
-    async def active_key(self) -> SigningKey | None:
+    async def active_key(self, *, now: datetime) -> SigningKey | None:
+        self.last_now = now
         return self._key
 
     async def append_key(self, key, event, *, previous):  # noqa: ANN001
@@ -611,6 +613,27 @@ async def test_retiring_key_cannot_sign_a_new_candidate() -> None:
 
     with pytest.raises(SigningKeyUnusable):
         await builder.build(_request(discovered=(_discovered(),)))
+
+
+@pytest.mark.asyncio
+async def test_single_active_key_outside_window_passes_clock_now_and_keeps_message() -> None:
+    key = make_key()
+    outside = SigningKey(
+        key_id=key.key_id,
+        key_revision=1,
+        public_key_jwk=dict(key.public_key_jwk),
+        state=KeyState.ACTIVE,
+        not_before=NOW + timedelta(hours=1),
+        not_after=NOW + timedelta(days=1),
+    )
+    builder, keys, _ = _builder(key=outside)
+
+    with pytest.raises(
+        SigningKeyUnusable, match="active signing key is outside its signing window"
+    ):
+        await builder.build(_request(discovered=(_discovered(),)))
+
+    assert keys.last_now == NOW
 
 
 @pytest.mark.asyncio

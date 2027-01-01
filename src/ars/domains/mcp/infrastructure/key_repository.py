@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from datetime import datetime
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ars.domains.mcp.domain.errors import SigningKeyTransitionInvalid
-from ars.domains.mcp.domain.keys import KeyEvent, KeyState, SigningKey, assert_transition
+from ars.domains.mcp.domain.errors import SigningKeyTransitionInvalid, SigningKeyUnusable
+from ars.domains.mcp.domain.keys import (
+    KeyEvent,
+    KeyState,
+    SigningKey,
+    assert_transition,
+    can_sign,
+)
 
 from ._session import (
     datetime_value,
@@ -35,9 +42,9 @@ class PostgresSigningKeyRepository:
         async with plain_transaction(self._factory) as session:
             return await self._latest(session, key_id)
 
-    async def active_key(self) -> SigningKey | None:
+    async def active_key(self, *, now: datetime) -> SigningKey | None:
         async with plain_transaction(self._factory) as session:
-            row = (
+            rows = (
                 (
                     await session.execute(
                         text(
@@ -50,15 +57,33 @@ class PostgresSigningKeyRepository:
                           ON latest.key_id = k.key_id
                          AND latest.current_revision = k.key_revision
                         WHERE k.state = 'ACTIVE'
-                        ORDER BY k.key_revision DESC, k.key_id LIMIT 1
+                        ORDER BY k.key_id
                         """
                         )
                     )
                 )
                 .mappings()
-                .one_or_none()
+                .all()
             )
-            return None if row is None else key_from_row(row)
+        keys = [key_from_row(row) for row in rows]
+        if len(keys) <= 1:
+            return keys[0] if keys else None
+        usable = [
+            key
+            for key in keys
+            if can_sign(
+                state=key.state,
+                now=now,
+                not_before=key.not_before,
+                not_after=key.not_after,
+                retire_at=key.retire_at,
+            )
+        ]
+        if len(usable) == 1:
+            return usable[0]
+        if not usable:
+            raise SigningKeyUnusable("no ACTIVE signing key is within its signing window")
+        raise SigningKeyUnusable("multiple ACTIVE signing keys are within the signing window")
 
     async def append_key(
         self, key: SigningKey, event: KeyEvent, *, previous: SigningKey | None

@@ -20,7 +20,8 @@ class FakeKeyRepository:
             return self.current
         return None
 
-    async def active_key(self) -> SigningKey | None:
+    async def active_key(self, *, now: datetime) -> SigningKey | None:
+        del now
         if self.current is not None and self.current.state is KeyState.ACTIVE:
             return self.current
         return None

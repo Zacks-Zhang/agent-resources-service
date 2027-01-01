@@ -321,10 +321,10 @@ class SnapshotCandidateBuilder:
         return min(pool, key=lambda item: str(item.mapping_id))
 
     async def _active_key(self) -> SigningKey:
-        key = await self._signing.keys.active_key()
+        now = self._signing.clock.now()
+        key = await self._signing.keys.active_key(now=now)
         if key is None:
             raise SigningKeyUnusable("no ACTIVE capability view signing key")
-        now = self._signing.clock.now()
         if not can_sign(
             state=key.state,
             now=now,

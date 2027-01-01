@@ -117,7 +117,8 @@ class FakeKeys:
         del key_id
         return self.key
 
-    async def active_key(self) -> SigningKey | None:
+    async def active_key(self, *, now: datetime) -> SigningKey | None:
+        del now
         return self.key
 
     async def append_key(

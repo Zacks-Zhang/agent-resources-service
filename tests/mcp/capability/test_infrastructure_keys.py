@@ -51,6 +51,51 @@ def event(revision: int, state: KeyState = KeyState.ACTIVE) -> KeyEvent:
     )
 
 
+def _key(
+    key_id: str = "key-1",
+    *,
+    revision: int = 1,
+    state: KeyState = KeyState.ACTIVE,
+    supersedes_revision: int | None = None,
+) -> SigningKey:
+    return SigningKey(
+        key_id=key_id,
+        key_revision=revision,
+        public_key_jwk=dict(make_key().public_key_jwk),
+        state=state,
+        not_before=NOW - timedelta(days=1),
+        not_after=NOW + timedelta(days=1),
+        revocation_id="rev-1" if state is KeyState.REVOKED else None,
+        revocation_reason="compromised" if state is KeyState.REVOKED else None,
+        supersedes_revision=supersedes_revision,
+    )
+
+
+def _key_event(key: SigningKey) -> KeyEvent:
+    return KeyEvent(
+        event_id=f"event-{key.key_id}-{key.key_revision}",
+        key_id=key.key_id,
+        key_revision=key.key_revision,
+        state=key.state,
+        effective_at=NOW,
+        revocation_id=key.revocation_id,
+        reason={
+            KeyState.ACTIVE: "registered",
+            KeyState.RETIRING: "retiring",
+            KeyState.REVOKED: "compromised",
+        }[key.state],
+        evidence_ref="evidence-1",
+    )
+
+
+async def _append(
+    repository: PostgresSigningKeyRepository,
+    key: SigningKey,
+    previous: SigningKey | None = None,
+) -> None:
+    await repository.append_key(key, _key_event(key), previous=previous)
+
+
 @pytest.mark.asyncio
 async def test_append_key_writes_key_and_event_in_one_transaction(
     clean_mcp, repository, mcp_postgres
@@ -58,7 +103,7 @@ async def test_append_key_writes_key_and_event_in_one_transaction(
     key = make_key()
     await repository.append_key(key, event(1), previous=None)
     assert await repository.current_key("key-1") == key
-    assert await repository.active_key() == key
+    assert await repository.active_key(now=NOW) == key
     async with mcp_postgres.app_factory() as session:
         count = await session.scalar(text("SELECT count(*) FROM mcp.signing_key_events"))
     assert count == 1
@@ -81,10 +126,84 @@ async def test_second_revision_retires_key_and_replay_is_contiguous(clean_mcp, r
     await repository.append_key(second, event(2, KeyState.RETIRING), previous=first)
     current = await repository.current_key("key-1")
     assert current is not None and current.key_revision == SECOND_REVISION
-    assert await repository.active_key() is None
+    assert await repository.active_key(now=NOW) is None
     events = await repository.replay("key-1", after_revision=0, limit=10)
     assert [item.key_revision for item in events] == [1, 2]
     assert await repository.replay("key-1", after_revision=2, limit=10) == ()
+
+
+@pytest.mark.asyncio
+async def test_multiple_active_keys_select_the_unique_key_in_signing_window(
+    clean_mcp, repository
+) -> None:
+    expired = replace(
+        _key("key-a"), not_before=NOW - timedelta(days=10), not_after=NOW - timedelta(days=5)
+    )
+    usable = _key("key-b")
+    future = replace(
+        _key("key-c"), not_before=NOW + timedelta(days=5), not_after=NOW + timedelta(days=10)
+    )
+    for key in (expired, usable, future):
+        await _append(repository, key)
+    assert await repository.active_key(now=NOW) == usable
+
+
+@pytest.mark.asyncio
+async def test_multiple_active_keys_in_signing_window_fail_closed(clean_mcp, repository) -> None:
+    for key_id in ("key-a", "key-b"):
+        await _append(repository, _key(key_id))
+    with pytest.raises(
+        SigningKeyUnusable, match="multiple ACTIVE signing keys are within the signing window"
+    ):
+        await repository.active_key(now=NOW)
+
+
+@pytest.mark.asyncio
+async def test_multiple_active_keys_outside_signing_window_fail_closed(
+    clean_mcp, repository
+) -> None:
+    retired = replace(_key("key-a"), retire_at=NOW - timedelta(seconds=1))
+    future = replace(
+        _key("key-b"), not_before=NOW + timedelta(hours=1), not_after=NOW + timedelta(days=1)
+    )
+    for key in (retired, future):
+        await _append(repository, key)
+    with pytest.raises(
+        SigningKeyUnusable, match="no ACTIVE signing key is within its signing window"
+    ):
+        await repository.active_key(now=NOW)
+
+
+@pytest.mark.asyncio
+async def test_single_active_key_outside_signing_window_is_still_returned(
+    clean_mcp, repository
+) -> None:
+    key = replace(_key(), not_before=NOW + timedelta(hours=1), not_after=NOW + timedelta(days=1))
+    await _append(repository, key)
+    assert await repository.active_key(now=NOW) == key
+
+
+@pytest.mark.asyncio
+async def test_no_latest_active_key_returns_none(clean_mcp, repository) -> None:
+    assert await repository.active_key(now=NOW) is None
+    first = _key()
+    await _append(repository, first)
+    retired = _key(revision=2, state=KeyState.RETIRING, supersedes_revision=1)
+    await _append(repository, retired, previous=first)
+    assert await repository.active_key(now=NOW) is None
+
+
+@pytest.mark.asyncio
+async def test_older_active_revision_of_same_key_is_not_a_candidate(clean_mcp, repository) -> None:
+    first = _key()
+    second = replace(
+        _key(revision=2, supersedes_revision=1),
+        not_before=NOW + timedelta(hours=1),
+        not_after=NOW + timedelta(days=1),
+    )
+    await _append(repository, first)
+    await _append(repository, second, previous=first)
+    assert await repository.active_key(now=NOW) == second
 
 
 @pytest.mark.asyncio
