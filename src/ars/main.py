@@ -16,6 +16,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         runtime = await startup(resolved)
         app.state.runtime = runtime
         app.state.readiness_checker = runtime.readiness
+        app.state.memory_services = runtime.memory_services
+        app.state.memory_caller_scope_authenticator = runtime.memory_caller_scope_authenticator
         try:
             yield
         finally:
