@@ -491,6 +491,73 @@ async def test_start_refresh_runs_and_succeeds() -> None:
 
 
 @pytest.mark.asyncio
+async def test_start_refresh_allows_overlay_and_epoch_advance_for_same_snapshot() -> None:
+    publisher = FakePublisher(outcome=PublishOutcome(head=_head(epoch=2), status="published"))
+    views = FakeViews(head=replace(_head(), overlay_revision=5))
+    services = _services(views=views, publisher=publisher)
+    expected = ExpectedBase(head_epoch=9, snapshot_revision=2, overlay_revision=4)
+
+    task = await services.start_refresh(SCOPE, expected=expected, idempotency_key=None)
+
+    assert task.status == "queued"
+    await asyncio.gather(*services._background)
+    stored = await services.refresh_task(SCOPE, task.task_id)
+    assert stored is not None
+    assert stored.status == "succeeded"
+    assert stored.snapshot_revision == SNAPSHOT_REVISION
+    assert publisher.requests[0].expected == expected
+
+
+@pytest.mark.asyncio
+async def test_start_refresh_rejects_snapshot_advance_without_creating_task() -> None:
+    tasks = FakeTasks()
+    publisher = FakePublisher()
+    views = FakeViews(head=replace(_head(), snapshot_revision=3, overlay_revision=5))
+    services = _services(views=views, tasks=tasks, publisher=publisher)
+
+    with pytest.raises(ExpectedBaseMismatch):
+        await services.start_refresh(SCOPE, expected=EXPECTED, idempotency_key=None)
+
+    assert tasks.tasks == {}
+    assert publisher.requests == []
+
+
+@pytest.mark.asyncio
+async def test_start_refresh_without_head_accepts_zero_snapshot_base() -> None:
+    publisher = FakePublisher(outcome=PublishOutcome(head=_head(epoch=2), status="published"))
+    services = _services(views=FakeViews(head=None, stored=None, overlay=None), publisher=publisher)
+    expected = ExpectedBase(head_epoch=0, snapshot_revision=0, overlay_revision=0)
+
+    task = await services.start_refresh(SCOPE, expected=expected, idempotency_key=None)
+
+    assert task.status == "queued"
+    await asyncio.gather(*services._background)
+    stored = await services.refresh_task(SCOPE, task.task_id)
+    assert stored is not None
+    assert stored.status == "succeeded"
+    assert stored.snapshot_revision == SNAPSHOT_REVISION
+    assert publisher.requests[0].expected == expected
+
+
+@pytest.mark.asyncio
+async def test_start_refresh_without_head_rejects_nonzero_snapshot_base() -> None:
+    tasks = FakeTasks()
+    publisher = FakePublisher()
+    services = _services(
+        views=FakeViews(head=None, stored=None, overlay=None),
+        tasks=tasks,
+        publisher=publisher,
+    )
+    expected = ExpectedBase(head_epoch=0, snapshot_revision=1, overlay_revision=0)
+
+    with pytest.raises(ExpectedBaseMismatch):
+        await services.start_refresh(SCOPE, expected=expected, idempotency_key=None)
+
+    assert tasks.tasks == {}
+    assert publisher.requests == []
+
+
+@pytest.mark.asyncio
 async def test_view_falls_back_when_head_advances_during_open() -> None:
     opened = _opened()
     advanced_snapshot = replace(opened.snapshot, snapshot_revision=SNAPSHOT_REVISION + 1)
