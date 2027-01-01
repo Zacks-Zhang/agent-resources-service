@@ -78,7 +78,7 @@ def fetch_migration_history(port: int, domain: str) -> list[tuple[str, str, str]
 
 
 def start_appwire_postgres() -> AppwirePostgres:
-    project = f"ars-appwire-s2-{uuid.uuid4().hex}"
+    project = f"ars-appwire-s3-{uuid.uuid4().hex}"
     try:
         started = _compose(project, "up", "--detach", "postgres", timeout=600)
         if started.returncode != 0:
@@ -107,7 +107,7 @@ async def _admin_connection(port: int, *, timeout: float = 60) -> Any:
 
 
 def _write_psql_wrapper(project: str) -> Path:
-    script = Path(tempfile.mkdtemp(prefix="ars-appwire-s2-psql-")) / "psql"
+    script = Path(tempfile.mkdtemp(prefix="ars-appwire-s3-psql-")) / "psql"
     script.write_text(
         "#!/bin/sh\n"
         f"exec docker compose --project-name {shlex.quote(project)} "

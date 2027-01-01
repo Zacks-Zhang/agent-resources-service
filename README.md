@@ -6,7 +6,7 @@
 
 ## 当前能力
 
-- `GET /health`：返回服务健康状态。
+- `GET /health`：liveness 探测，恒返回 200 `{"status":"ok"}`；`GET /ready`：readiness 探测，对 identity/memory/mcp 三个运行时连接池执行受超时限制的 `SELECT 1`，全部可用返回 200 `ready`，否则 503 `not_ready` 稳定结构。
 - 提供有界 L1 单请求执行面：F10 renderer 构建不可变 revision，宿主执行 endpoint allowlist、DNS/IP 固定、逐跳 redirect 重验、secret 位置约束、有界响应读取和按 domain/provider/caller/host 分区连接池；旧 revision 按 lease drain，撤销后的副作用调用进入对账。协议见 [L1 executor v1](docs/protocols/plugin-runtime/l1-executor-v1.md)，样例见 [generic-rest-tool](plugins/l1/generic-rest-tool/README.md)。
 - 记忆域提供 caller 内手工记忆的同步写入、不可变 revision、按已验证 actor 收窄的全文检索、同步 tombstone 与异步 forget/export 任务，数据落在启用 FORCED RLS 的 PostgreSQL；协议见 [docs/protocols/memory/README.md](docs/protocols/memory/README.md)。记忆域提供能力自省 `GET /api/v1/callers/{caller_id}/memory/capabilities`（与 SPI 同源的冻结六字段）。记忆域生产入口尚未接线（由集成任务承接），缺少服务装配时记忆端点返回 503 `space_unavailable`。
 - 同一 React 应用可作为独立 WebUI 或 Portal remote 构建，并展示权限、RFC 9457 错误、完整冻结任务状态（含 `cancel_requested`）、任务对账和只写 secret 的公共组件；BFF session 的 caller scope 必须唯一，Portal 可分发样式全部限制在 `.app-shell` 前缀内，不修改宿主文档。
@@ -15,6 +15,7 @@
 
 - Python 3.12（`.python-version` 固定为 `3.12.12`）
 - uv
+- PostgreSQL client（`psql`）与仓库 `migrations/` 目录（应用启动执行 expand 迁移所需；生产部署需挂载）
 - Node.js 22.12+ 与 npm 11（Web 端）
 
 ## 安装
@@ -27,23 +28,21 @@ uv sync --locked
 
 ## 快速开始
 
-启动开发服务：
+启动前设置必需环境变量（HMAC 密钥、三个运行时 DSN 与三个迁移 DSN，缺一即 fail-fast 抛 `ConfigurationError` 且不回显值），并确保 `psql` 可执行、`ARS_MIGRATIONS_ROOT`（默认 `./migrations`）已挂载；完整变量表与本地角色/schema 供给见 [应用启动与配置](docs/operations/app-bootstrap.md)。应用工厂会在启动时仅执行 expand 迁移：
 
 ```bash
-uv run uvicorn ars.main:app --reload
+export ARS_CALLER_SCOPE_HMAC_KEY=... ARS_IDENTITY_DATABASE_URL=... # 其余必需项见 docs/operations/app-bootstrap.md
+uv run uvicorn ars.main:create_app --factory --reload
 ```
 
-请求健康检查：
+请求 liveness 与 readiness：
 
 ```bash
 curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8000/ready
 ```
 
-预期响应：
-
-```json
-{"status":"ok"}
-```
+预期响应：`/health` 为 200 `{"status":"ok"}`；`/ready` 全部可用时为 200 `{"status":"ready","checks":{"identity":"ok","memory":"ok","mcp":"ok"},"errors":[]}`，任一域不可用或未初始化时为 503 `not_ready` 稳定结构（不含 DSN/异常文本）。
 
 安装并启动 Web 开发服务器：
 
@@ -70,7 +69,7 @@ uv build
 
 测试包含分支覆盖率、健康检查 Gherkin 场景和依赖方向负向验证。覆盖率下限按本次实测基线设为 100%，不得在后续变更中通过下调门槛掩盖未覆盖代码。
 
-记忆域测试会自行启动 PostgreSQL、创建 `memory_migrator` 与 `memory_app` 角色，并通过 `uv run python -m migrations._runner --domain memory` 应用 `migrations/memory`，无需手工迁移。
+记忆域与 APPWIRE 启动测试会通过 Docker Compose 自行启动 PostgreSQL、创建各域 migrator/app 角色与 schema，并应用迁移（APPWIRE 启动 E2E 使用临时 `psql` wrapper，要求本机 Docker 可用），无需手工迁移。
 
 Web 端质量门禁与双构建：
 
