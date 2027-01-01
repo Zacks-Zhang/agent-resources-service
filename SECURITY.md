@@ -46,6 +46,10 @@ MCP 能力视图管理/诊断 API 使用 `X-ARS-Caller-Scope` 对称令牌认证
 
 与手工记忆迁移 0005 不同，MCP 控制面不新增表 owner/superuser 级 immutability trigger：运行时角色 `mcp_app` 的边界由授权层（`42501`）强制，表 owner `mcp_migrator` 与超级用户属于受信任迁移/运维身份，可直接 DML 或绕过授权，不作为运行时防线。
 
+## MCP 控制面生产入口与 refresh 依赖边界
+
+MCP 控制面管理端点由 `create_app` 按配置装配：mcp 连接池（`mcp_app`）构造真实 Postgres 仓储（views/keys/tasks/bindings/config）、`JwsSnapshotSigner` 与共享 HMAC caller-scope 认证器（密钥来自 `ARS_CALLER_SCOPE_HMAC_KEY`），缺配置仍启动 fail-fast；请求仍按 RLS 与最小授权访问。refresh 的外部依赖（`DiscoveryPort`/`ControlFactsPort`/`PrivateKeyProvider`）没有生产实现，默认组合根注入 fail-closed 适配器，任务以 `refresh_dependency_unavailable` 显式失败，不伪造发现结果、控制事实或私钥；`McpPortOverrides` 注入缝仅由受信组合根或测试使用，仓库与配置不得存放签名私钥或 KMS 凭据。真实上游发现与 KMS/HSM 私钥提供者仍为 UNCOVERED（见 `docs/protocols/mcp/control-plane.md`）。
+
 ## Memory API 的信任边界
 
 记忆域 API（`/api/v1/callers/{caller_id}/memory-*` 与 `/memory/*`）复用与 MCP 控制面相同的 `X-ARS-Caller-Scope` 令牌、验签密钥 `ARS_CALLER_SCOPE_HMAC_KEY` 与 CallerScope/RLS 作用域设置，因此上一节的密钥保管与令牌局限同样适用：持有该密钥即可签发带 `memory:admin` 的令牌，`memory:admin` 的读取范围以密钥保管为前提。可选的 `X-ARS-Actor-Assertion` 经 identity 内核验签后提供 user/agent/session 维度；没有 assertion 的请求按 `CALLER_ONLY` 处理，只能读写 caller 级条目。

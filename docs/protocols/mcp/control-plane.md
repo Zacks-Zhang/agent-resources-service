@@ -2,7 +2,7 @@
 
 本文说明 G01 切片交付的控制面协议：不可变能力目录、AliasMap、路由就绪 overlay、唯一 head 的原子发布与 CAS、签名 key 的版本化信任与撤销闭环，以及管理/诊断 API。权威设计见 [agent-resources-service-design.md](../../agent-resources-service-design.md) 第 5.2 节；机器可读接口见 [contracts/openapi/mcp.yaml](../../../contracts/openapi/mcp.yaml)。
 
-本切片不交付北向原生 MCP endpoint、请求级授权过滤、McpCall/McpTask 与真实上游发现协议。发现能力通过可注入端口提供，测试使用 fake；请求级 ACL/ABAC 与 authorize_mapping 属于后续切片。
+本切片不交付北向原生 MCP endpoint、请求级授权过滤、McpCall/McpTask 与真实上游发现协议。发现能力通过可注入端口提供，测试使用 fake，生产默认 fail-closed；生产应用 `create_app` 已按配置接线真实 Postgres 仓储、`JwsSnapshotSigner` 与共享 HMAC 认证器并提供管理/诊断端点（见 [应用启动与配置](../../operations/app-bootstrap.md)）。请求级 ACL/ABAC 与 authorize_mapping 属于后续切片。
 
 ## 公开模型与不变量
 
@@ -26,10 +26,10 @@
 | `GET .../capability-view/{snapshot_revision}/{overlay_revision}` | 返回该固定组合视图的 mapping、路由状态、原因与输入 revision；`upstream_locator` 仅对 `mcp:admin` 返回。 |
 | `POST /api/v1/mcp/capability-view-signing-keys/{key_id}:revoke` | 撤销签名 key，返回撤销后的 revision 与事件 ID；重复撤销返回 409。 |
 | `GET /api/v1/mcp/capability-view-signing-keys/{key_id}/events:replay` | 按 `after_revision` 与 `limit` 重放连续事件；缺口返回 409 `key_event_gap`。 |
-| `GET /api/v1/mcp/capability-view-refresh-tasks/{task_id}?workspace_id=...` | 返回刷新任务状态、结果 snapshot revision 与错误码。非终态任务持有有界 lease；worker 失联后租约过期，由读取路径（本端点或同 `Idempotency-Key` 重放）收敛为 `failed`（`error_code=refresh_task_lost`），并丢弃迟到 worker 的写回。任务状态失败不代表 snapshot 未发布，以 head 为准。 |
+| `GET /api/v1/mcp/capability-view-refresh-tasks/{task_id}?workspace_id=...` | 返回刷新任务状态、结果 snapshot revision 与错误码。非终态任务持有有界 lease；worker 失联后租约过期，由读取路径（本端点或同 `Idempotency-Key` 重放）收敛为 `failed`（`error_code=refresh_task_lost`），并丢弃迟到 worker 的写回。任务状态失败不代表 snapshot 未发布，以 head 为准。refresh 依赖外部 discovery、控制事实与私钥提供者端口；生产默认装配不提供任何实现，任务以 `error_code=refresh_dependency_unavailable` 失败且不伪造发现结果、控制事实或私钥，其余管理端点不受影响。 |
 | `PUT /api/v1/callers/{caller_id}/mcp/workspaces/{workspace_id}/bindings` | 替换绑定与视图配置 revision，为锁内 `source_set_digest` 复核提供持久事实。 |
 
-错误统一为 `{"error":{"code":"...","message":"..."}}`。稳定错误码包括：`expected_base_mismatch`、`capability_view_changed`、`alias_conflict`、`source_locator_duplicate`、`overlay_incomplete`、`signing_key_unusable`、`signing_key_transition_invalid`、`key_event_gap`、`availability_not_accepted`、`caller_scope_mismatch`、`authentication_required`、`permission_denied`、`caller_scope_unavailable` 与 `control_plane_unavailable`。
+错误统一为 `{"error":{"code":"...","message":"..."}}`。稳定错误码包括：`expected_base_mismatch`、`capability_view_changed`、`alias_conflict`、`source_locator_duplicate`、`overlay_incomplete`、`signing_key_unusable`、`signing_key_transition_invalid`、`key_event_gap`、`availability_not_accepted`、`caller_scope_mismatch`、`authentication_required`、`permission_denied`、`caller_scope_unavailable`、`control_plane_unavailable` 与 `refresh_dependency_unavailable`（域名错误 503，同时作为 refresh 依赖缺失的任务 `error_code`）。
 
 ## 发布事务与 CAS
 
@@ -70,7 +70,8 @@ snapshot、mapping、AliasMap、overlay、head、缓存与 cursor 都按 `(tenan
 ## UNCOVERED
 
 - 生产 caller scope 令牌的签发、轮换与撤销由 Foundation/G02 负责；本切片只验证网关签发的 HMAC 令牌。
-- 签名私钥由 KMS/HSM 或等效私钥提供者持有；本地测试使用进程内 Ed25519 私钥，生产挂载与轮换不在本切片范围。
-- 真实上游发现协议与 provider 适配器未实现；本切片只提供可注入的发现端口与测试 fake。
-- 能力视图发布事件的中继/重放与消费适配器（`CapabilityViewEventConsumer`）是库级能力：不提供 HTTP replay 端点，不接入 NATS/外部 broker publisher、后台 worker 或生产应用装配（APPWIRE/WP416）；`payload_json` 仍为 jsonb 且无数据库内 JCS 触发器，overlay-only 发布不写事件。
+- 生产应用 `create_app` 已构造真实 Postgres 仓储（views/keys/tasks/bindings/config）、`JwsSnapshotSigner` 与共享 HMAC caller-scope 认证器并写入 `app.state`，bindings/head/pinned view/refresh task/revoke/events replay 在配置完整时不再 503；后台 refresh 仍为进程内 asyncio 任务，进程重启后由任务 lease 过期在读路径收敛为 `refresh_task_lost`，不启动跨进程 worker。
+- 签名私钥由 KMS/HSM 或等效私钥提供者持有；本地测试使用进程内 Ed25519 私钥，生产默认 `PrivateKeyProvider` 适配器 fail-closed，生产挂载与轮换仍 UNCOVERED。
+- 真实上游发现协议、provider 适配器与控制事实来源未实现；`DiscoveryPort`/`ControlFactsPort`/`PrivateKeyProvider` 默认 fail-closed，仅可由受信组合根经 `McpPortOverrides` 注入适配器（测试使用进程内替身），不伪造生产发现结果、控制事实或私钥。
+- 能力视图发布事件的中继/重放与消费适配器（`CapabilityViewEventConsumer`）是库级能力：不提供 HTTP replay 端点，不接入 NATS/外部 broker publisher 或后台 worker；生产 `create_app` 不启动 relay/consumer 后台循环；`payload_json` 仍为 jsonb 且无数据库内 JCS 触发器，overlay-only 发布不写事件。
 - 两个 runtime 进程对同一 PostgreSQL 的原子可见性已由 `tests/mcp/capability/test_multinode_publish.py` 用两个独立进程验证（单赢家、head 仅前进一次、失败方不写字节）；跨主机多实例、网络分区与生产部署拓扑仍未覆盖。

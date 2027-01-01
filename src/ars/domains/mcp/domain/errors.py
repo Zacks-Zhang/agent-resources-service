@@ -91,3 +91,9 @@ class MappingNotFound(McpControlPlaneError):
     code = "mapping_not_found"
     status_code = 404
     message = "capability mapping is not part of the snapshot"
+
+
+class RefreshDependencyUnavailable(McpControlPlaneError):
+    code = "refresh_dependency_unavailable"
+    status_code = 503
+    message = "refresh requires configured discovery, control facts and signing key providers"
