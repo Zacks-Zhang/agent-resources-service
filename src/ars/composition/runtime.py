@@ -1,4 +1,4 @@
-"""应用启动编排：迁移 → 连接池 → readiness 与 memory/identity 接线；失败显式报错，关闭幂等。"""
+"""应用启动编排：迁移 → 连接池 → readiness 与 memory/identity/mcp 接线；失败显式报错，关闭幂等。"""
 
 from __future__ import annotations
 
@@ -8,10 +8,12 @@ from dataclasses import dataclass
 from ars.composition.clock import SystemClock
 from ars.composition.database import DatabasePools, create_pools
 from ars.composition.identity import PostgresIdentityFence
+from ars.composition.mcp import McpPortOverrides, build_mcp_services
 from ars.composition.memory import MemoryWiring, build_memory_services
 from ars.composition.migrations import MigrationBootstrapError, run_expand_migrations
 from ars.composition.readiness import ReadinessChecker
 from ars.domains.mcp.api.auth import CallerScopeAuthenticator
+from ars.domains.mcp.api.container import McpControlPlaneServices
 from ars.domains.memory.application.services import MemoryServices
 from ars.settings import AppSettings
 
@@ -28,6 +30,8 @@ class AppRuntime:
     readiness: ReadinessChecker
     memory_services: MemoryServices
     memory_caller_scope_authenticator: CallerScopeAuthenticator
+    mcp_services: McpControlPlaneServices
+    mcp_caller_scope_authenticator: CallerScopeAuthenticator
     closed: bool = False
 
     async def aclose(self) -> None:
@@ -37,7 +41,9 @@ class AppRuntime:
         self.closed = True
 
 
-async def startup(settings: AppSettings) -> AppRuntime:
+async def startup(
+    settings: AppSettings, *, mcp_ports: McpPortOverrides | None = None
+) -> AppRuntime:
     try:
         migrations = await asyncio.to_thread(run_expand_migrations, settings)
     except Exception as exc:
@@ -51,6 +57,7 @@ async def startup(settings: AppSettings) -> AppRuntime:
         clock = SystemClock()
         identity_fence = PostgresIdentityFence(pools.identity.factory)
         memory: MemoryWiring = build_memory_services(settings, pools, identity_fence, clock)
+        mcp = build_mcp_services(settings, pools, clock, mcp_ports)
     except Exception as exc:
         await pools.aclose()
         raise _startup_error("composition", exc) from None
@@ -61,6 +68,8 @@ async def startup(settings: AppSettings) -> AppRuntime:
         readiness=readiness,
         memory_services=memory.services,
         memory_caller_scope_authenticator=memory.caller_scope_authenticator,
+        mcp_services=mcp.services,
+        mcp_caller_scope_authenticator=mcp.caller_scope_authenticator,
     )
 
 

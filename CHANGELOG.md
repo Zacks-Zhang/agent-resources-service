@@ -6,6 +6,8 @@
 
 > 说明：本节按时间顺序保留未发布条目。AI PR Review 的当前有效配置以最上方「最大输出预算 384000」条目为准；此前相关条目记录的旧 `AI_REVIEW_*` Secrets/Variables、超时、重试、fallback、force-streaming 与 token 预算均已被后续条目取代。
 
+- MCP 控制面生产接线（APPWIRE-S5）：`create_app` 启动时用 mcp 连接池（`mcp_app`）装配真实 Postgres 仓储（views/keys/tasks/bindings/config）、`JwsSnapshotSigner` 与共享 HMAC caller-scope 认证器并写入 `app.state`，bindings、head、固定视图、refresh task、revoke 与 events replay 管理端点在生产入口不再 503；refresh 依赖的 discovery、控制事实与私钥提供者没有生产实现，默认注入 fail-closed 适配器并以稳定 `error_code=refresh_dependency_unavailable` 显式失败（不伪造生产适配器；`McpPortOverrides` 仅由受信组合根/测试注入）；后台 refresh 仍为进程内 asyncio、事件中继/worker/NATS 与 KMS 私钥为 UNCOVERED；同步 control-plane、README、SECURITY、app-bootstrap。无迁移、无 schema/RLS/权限变更、无新依赖；回滚 revert 本片并恢复 MCP 管理端点 503 `control_plane_unavailable`。
+
 - 记忆域生产接线（APPWIRE-S4）：`create_app` 启动时装配真实 `MemoryServices`、基于 identity 连接池的 `KernelActorVerifier` 与 `KernelTaskAuthorizer`（`PostgresIdentityFence`）及共享 HMAC caller-scope 认证器并写入 `app.state`，记忆端点在生产入口不再返回 503；根因修复 `SessionIdentityFacts` 每次事实查询在设置事务级 `app.tenant_id`/`app.caller_id` GUC 的事务内执行（原裸会话触发 identity T1001 导致 assertion 全部失败）；memory 仍只使用 `memory_app` 权限。后台 forget/export 仍为进程内 asyncio，进程重启后的周期对账（`run_pending`）、持久 worker 与部署拓扑仍为 UNCOVERED；同步 README、manual-memory-v1、SECURITY、app-bootstrap。无迁移、无 schema/RLS/权限变更、无新依赖；回滚 revert 本片并恢复记忆端点 503 `space_unavailable`。
 
 - 应用工厂改为配置驱动：`ars.main:create_app` 在 lifespan 内校验配置、仅执行三域 expand 迁移、建立 identity/memory/mcp 运行时连接池并注入 `/ready`（三域 `SELECT 1`，不可用 503 稳定结构）；`/health` 保持 liveness。移除模块级 `ars.main:app`，改用 `uv run uvicorn ars.main:create_app --factory`；缺/非法配置启动 fail-fast 抛 `ConfigurationError`，启动失败显式抛 `StartupError` 且不泄露 DSN/密钥，退出时幂等释放连接池。需设置 7 个必需环境变量并挂载 `migrations/`、提供 `psql`；无新依赖、无新增迁移；回滚 revert 本变更并恢复旧启动命令。
