@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, cast
 
 from sqlalchemy import text
@@ -10,6 +10,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ars.domains.mcp.domain.scope import CallerScope
+from ars.kernel.events.consumer import ConsumerRepository, ConsumerTables, Projection
 from ars.kernel.events.errors import StalePublisherError
 from ars.kernel.events.log import (
     MAX_REPLAY_LIMIT,
@@ -17,7 +18,13 @@ from ars.kernel.events.log import (
     check_replay_contiguity,
     stream_parameters,
 )
-from ars.kernel.events.models import Aggregate, Publication, StoredEvent, identifier
+from ars.kernel.events.models import (
+    Aggregate,
+    DeliveryResult,
+    Publication,
+    StoredEvent,
+    identifier,
+)
 from ars.kernel.events.outbox import MAX_LEASE_SECONDS
 
 from ._session import bool_value, caller_transaction, datetime_value, int_value, text_value
@@ -216,3 +223,53 @@ class CapabilityViewEventLog:
             head = rows[0]["_head_last_event_seq"] if rows else None
             check_empty_replay(head, after_seq)
         return tuple(events)
+
+
+CAPABILITY_VIEW_CONSUMER_TABLES = ConsumerTables(
+    "mcp.capability_view_event_cursors",
+    "mcp.capability_view_event_inbox",
+    "mcp.capability_view_event_gaps",
+    "mcp.capability_view_event_conflicts",
+)
+
+
+class CapabilityViewEventConsumer:
+    """发布事件消费者：单调应用、持久游标、缺口与冲突复用 kernel 语义。"""
+
+    def __init__(self, factory: async_sessionmaker[AsyncSession], consumer_name: str) -> None:
+        self._factory = factory
+        self.consumer_name = consumer_name
+
+    async def deliver(
+        self, scope: CallerScope, event: StoredEvent, apply: Projection
+    ) -> DeliveryResult:
+        self._check_scope(scope, event)
+        async with caller_transaction(self._factory, scope) as session:
+            return await self._repository(session).deliver(event, apply)
+
+    async def recover(
+        self, scope: CallerScope, events: Iterable[StoredEvent], apply: Projection
+    ) -> list[DeliveryResult]:
+        items = tuple(events)
+        for event in items:
+            self._check_scope(scope, event)
+        async with caller_transaction(self._factory, scope) as session:
+            return await self._repository(session).recover(items, apply)
+
+    async def cursor_seq(self, scope: CallerScope) -> int | None:
+        async with caller_transaction(self._factory, scope) as session:
+            return await self._repository(session).cursor_seq(_aggregate(scope))
+
+    async def pending_gap(self, scope: CallerScope) -> int | None:
+        async with caller_transaction(self._factory, scope) as session:
+            return await self._repository(session).pending_gap(_aggregate(scope))
+
+    def _repository(self, session: AsyncSession) -> ConsumerRepository:
+        return ConsumerRepository(
+            session, self.consumer_name, tables=CAPABILITY_VIEW_CONSUMER_TABLES
+        )
+
+    @staticmethod
+    def _check_scope(scope: CallerScope, event: StoredEvent) -> None:
+        if event.aggregate != _aggregate(scope):
+            raise ValueError("event aggregate does not match the caller scope")
