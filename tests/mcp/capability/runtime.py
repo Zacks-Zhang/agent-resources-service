@@ -63,6 +63,10 @@ async def caller_transaction(
             text("SELECT set_config('app.caller_id', :caller_id, true)"),
             {"caller_id": scope.caller_id},
         )
+        await session.execute(
+            text("SELECT set_config('app.workspace_id', :workspace_id, true)"),
+            {"workspace_id": scope.workspace_id},
+        )
         yield session
 
 
