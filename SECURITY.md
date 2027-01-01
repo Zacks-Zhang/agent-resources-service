@@ -16,6 +16,10 @@
 
 维护者收到私密报告后，应确认并评估问题，协调修复、发布和必要披露。具体响应与修复时间根据实际情况协调，本文不承诺固定时限。
 
+## 应用启动配置与数据库凭据边界
+
+应用工厂 `ars.main:create_app` 只从环境变量读取启动配置；缺失或非法的必需变量（`ARS_CALLER_SCOPE_HMAC_KEY`、三个运行时 DSN、三个迁移 DSN）在启动时 fail-fast 抛出 `ConfigurationError`，只列出变量名与原因，不回显任何值。运行时连接池使用 `*_app` 角色 DSN，迁移使用独立的 `*_migrator` DSN；migrator DSN 仅传入 `migrations._runner` 子进程（含其 psql 调用），不用于构造任何运行时连接池。`/ready` 与启动错误只保留脱敏后的稳定码或已脱敏迁移细节（domain/revision/exit code），不输出 DSN、密码、异常原文或 traceback cause 链；启动失败显式抛出 `StartupError` 并抑制原始 cause。runner 子进程 argv 可见性与超时孤儿进程属既有 P3；生产环境凭据挂载、角色/schema 供给、独立 migration job 与 KMS/HSM 管理仍为 UNCOVERED。
+
 ## L1 executor 安全边界
 
 L1 只加载管理员审核的声明式 YAML，并在 F10 可杀死 renderer 中解析、编译和渲染。宿主负责 endpoint allowlist、DNS 全地址检查、危险 IP 拒绝、固定 IP 连接、原 hostname Host/SNI、逐跳 redirect 重验、secret 位置约束、有界响应读取和非阻塞脱敏审计。模板不能创建 socket、读取文件、执行插件代码或覆盖 endpoint。

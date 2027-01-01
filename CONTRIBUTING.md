@@ -8,12 +8,15 @@
 
 ## 本地开发
 
-服务端环境要求为 Python 3.12 和 uv，`.python-version` 固定补丁版本；Web 端要求 Node.js 22.12+ 和 npm 11。在项目根目录执行：
+服务端环境要求为 Python 3.12 和 uv，`.python-version` 固定补丁版本；本地启动还需要可执行 `psql` 与 `migrations/` 目录；Web 端要求 Node.js 22.12+ 和 npm 11。在项目根目录执行：
 
 ```bash
 uv sync --locked
-uv run uvicorn ars.main:app --reload
+# 设置必需配置（见 docs/operations/app-bootstrap.md）后：
+uv run uvicorn ars.main:create_app --factory --reload
 ```
+
+应用启动时会校验配置并仅执行 expand 迁移；缺配置、缺 `psql` 或迁移失败均在启动阶段 fail-closed，不新增 Python 依赖。
 
 Web 端依赖和开发服务器从 `web/` 目录启动：
 
