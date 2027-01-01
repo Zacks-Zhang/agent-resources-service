@@ -9,11 +9,17 @@ from ars.domains.mcp.infrastructure.task_repository import PostgresRefreshTaskRe
 from ars.domains.mcp.infrastructure.view_config_repository import (
     PostgresViewConfigRepository,
 )
+from ars.domains.mcp.infrastructure.view_events import (
+    CapabilityViewEventLog,
+    CapabilityViewEventRelay,
+)
 from ars.domains.mcp.infrastructure.view_repository import (
     PostgresCapabilityViewRepository,
 )
 
 __all__ = [
+    "CapabilityViewEventLog",
+    "CapabilityViewEventRelay",
     "PostgresBindingConfigRepository",
     "PostgresCapabilityViewRepository",
     "PostgresRefreshTaskRepository",

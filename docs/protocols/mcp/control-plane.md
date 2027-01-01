@@ -39,6 +39,12 @@
 4. 插入不可变 snapshot、mapping、AliasMap 与完整 overlay，更新唯一 head 并递增 `head_epoch`，在同一事务提交前写入 `mcp.capability_view_events` outbox 事件（domain=`mcp`、aggregate=workspace、`aggregate_seq` 连续、payload hash 与 kernel.events 语义一致）。提交是组合视图发布的线性化点；事务回滚时事件与所有行一起回滚，失败时丢弃候选并保留旧 head 与旧字节。
 5. 非 snapshot 的路由状态变化同样在 head 锁内基于当前 snapshot 的全部 mapping 插入新的完整 overlay revision 并 CAS 切换；等锁期间 snapshot 已变则按新 snapshot 重算；任一 mapping 的输入 revision 低于已应用 basis 则丢弃；重算后的 `overlay_digest` 与当前相同则不递增 head。
 
+## 事件中继与重放
+
+snapshot 发布写入的 `mcp.capability_view_events` 事件可通过库级适配器中继与重放（不新增 HTTP 端点）：`CapabilityViewEventRelay.claim(scope, owner=..., lease_seconds=30)` 在 `caller_transaction` 内以 `FOR UPDATE` 取最早未发布事件，仅在 `lease_expires_at IS NULL OR lease_expires_at <= now()` 时可抢占；`owner` 必须为安全标识符且 `lease_seconds` 为 1..3600 的非布尔整数（否则 `ValueError`），抢占写入 `lease_owner`、`lease_epoch` 递增 1 与有界 `lease_expires_at`，无可抢占事件返回 `None`。`mark_published(publication)` 以 `domain`、`tenant_id`、`caller_id`、`event_id`、`lease_owner` 与 `lease_epoch` 条件写 `published_at = COALESCE(published_at, now())`；owner/epoch 不匹配（租约过期后被他人回收或伪造）以 `StalePublisherError` 拒绝且不标记。
+
+`CapabilityViewEventLog.replay(scope, after_seq=0, limit=100)` 校验 `after_seq >= 0`（非 bool）与 `1 <= limit <= 1000`，以单条 SQL 同快照读取 `replay_batch`（`aggregate_seq > after_seq` 有序前 `limit` 行）与 `head_snapshot`（`MAX(aggregate_seq)`）；每行构造 `StoredEvent` 并重算 `payload_hash = sha256(JCS(payload))`，篡改行以 `ValueError` 拒绝。连续性/空重放校验复用 kernel 提取的公共函数 `check_replay_contiguity`/`check_empty_replay`：页首缺口以 `ResyncRequiredError`、页内缺口与不可解释的 `after_seq` 以 `ReplayIntegrityError` 拒绝。迁移 `0003_capability_view_event_relay.expand.sql` 仅新增 lease 三列与未发布部分索引（`WHERE published_at IS NULL`），无行改写；运行时沿用既有表级授权，S7 统一收紧。
+
 ## 签名 key 生命周期与恢复
 
 `McpCapabilityViewSigningKey` 是追加写、`key_revision` 单调的版本化信任事实，状态为 ACTIVE、RETIRING 或 REVOKED。只有 ACTIVE 可签新 snapshot；RETIRING 只可在有效期内验签既有 snapshot；REVOKED 立即作废该 key 的全部验签结论且不可回退、复活或复用。读取签名 snapshot 时同时验证 envelope、key id/revision、当前 revision、状态与有效期：ACTIVE 要求 snapshot 的 `signing_key_revision` 等于当前 revision，RETIRING 只接受由更早 revision 签署的既有 snapshot；轮换只切换新签名，不改写旧 snapshot 字节。进入 RETIRING 不改写 `retire_at`：未显式设置时以 `not_after` 为 drain 上限，已设置的未来 `retire_at` 继续生效。
@@ -60,4 +66,5 @@ snapshot、mapping、AliasMap、overlay、head、缓存与 cursor 都按 `(tenan
 - 生产 caller scope 令牌的签发、轮换与撤销由 Foundation/G02 负责；本切片只验证网关签发的 HMAC 令牌。
 - 签名私钥由 KMS/HSM 或等效私钥提供者持有；本地测试使用进程内 Ed25519 私钥，生产挂载与轮换不在本切片范围。
 - 真实上游发现协议与 provider 适配器未实现；本切片只提供可注入的发现端口与测试 fake。
+- 能力视图发布事件的中继/重放适配器是库级能力：不提供 HTTP replay 端点，不接入 NATS/外部 broker publisher、后台 worker 或生产应用装配（APPWIRE/WP416），也不包含消费游标/inbox/缺口/冲突适配（G01H-S6）；`payload_json` 仍为 jsonb 且无数据库内 JCS 触发器，overlay-only 发布不写事件。
 - 两个 runtime 进程对同一 PostgreSQL 的原子可见性已由 `tests/mcp/capability/test_multinode_publish.py` 用两个独立进程验证（单赢家、head 仅前进一次、失败方不写字节）；跨主机多实例、网络分区与生产部署拓扑仍未覆盖。

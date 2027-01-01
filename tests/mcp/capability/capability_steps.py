@@ -29,6 +29,7 @@ from ars.domains.mcp.domain.overlay import (
     validate_overlay_completeness,
 )
 from ars.domains.mcp.domain.scope import CallerScope
+from ars.domains.mcp.infrastructure import CapabilityViewEventLog, CapabilityViewEventRelay
 
 OVERLAY_EPOCH = 2
 INVALID_OVERLAY_CASES = 3
@@ -547,3 +548,54 @@ def refresh_uses_latest_overlay(capability_state: dict[str, Any]) -> None:
     assert outcome.status == "published"
     assert outcome.head.snapshot_revision == SECOND_REVISION
     assert outcome.head.overlay_revision == THIRD_REVISION
+
+
+@when("the event relay claims and marks the first publication event")
+def relay_claims_and_marks(
+    runner: LoopRunner, mcp_postgres: McpPostgres, capability_state: dict[str, Any]
+) -> None:
+    relay = CapabilityViewEventRelay(mcp_postgres.app_factory)
+    publication = runner.run(relay.claim(_scope(), owner="relay-a", lease_seconds=30))
+    assert publication is not None
+    capability_state["publication"] = publication
+    runner.run(relay.mark_published(publication))
+
+
+@then("the publication event is published and replayed in order")
+def publication_event_published_and_replayed(
+    runner: LoopRunner, mcp_postgres: McpPostgres, capability_state: dict[str, Any]
+) -> None:
+    scope = _scope()
+    publication = capability_state["publication"]
+    head = runner.run(capability_state["stack"].head())
+    assert head is not None
+    assert (publication.owner, publication.epoch) == ("relay-a", 1)
+    assert publication.event.aggregate_seq == 1
+    assert publication.event.payload["head_epoch"] == head.head_epoch
+    engine = runner.engine(mcp_postgres)
+
+    async def published() -> Any:
+        async with engine.connect() as connection:
+            result = await connection.execute(
+                text(
+                    """
+                    SELECT published_at FROM mcp.capability_view_events
+                    WHERE tenant_id = :tenant_id AND caller_id = :caller_id
+                      AND aggregate_id = :aggregate_id AND aggregate_seq = 1
+                    """
+                ),
+                {
+                    "tenant_id": scope.tenant_id,
+                    "caller_id": scope.caller_id,
+                    "aggregate_id": scope.workspace_id,
+                },
+            )
+            return result.scalar_one()
+
+    assert runner.run(published()) is not None
+    log = CapabilityViewEventLog(mcp_postgres.app_factory)
+    events = runner.run(log.replay(scope, after_seq=0, limit=10))
+    assert [event.aggregate_seq for event in events] == [1]
+    assert events[0].event_id == publication.event.event_id
+    assert events[0].payload["workspace_id"] == head.workspace_id
+    assert events[0].payload["head_epoch"] == head.head_epoch

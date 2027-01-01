@@ -24,6 +24,23 @@ def stream_parameters(aggregate: Aggregate) -> dict[str, Any]:
     }
 
 
+def check_replay_contiguity(events: list[StoredEvent], after_seq: int) -> None:
+    expected = after_seq + 1
+    for index, event in enumerate(events):
+        if event.aggregate_seq != expected:
+            error = ResyncRequiredError if index == 0 else ReplayIntegrityError
+            raise error(f"expected aggregate_seq={expected}, got {event.aggregate_seq}")
+        expected += 1
+
+
+def check_empty_replay(head: int | None, after_seq: int) -> None:
+    if head is None and after_seq > 0:
+        raise ReplayIntegrityError("cannot replay a nonempty suffix of an unknown aggregate")
+    if head is not None and head != after_seq:
+        error = ResyncRequiredError if head > after_seq else ReplayIntegrityError
+        raise error(f"requested after_seq={after_seq}, retained head={head}")
+
+
 class EventLogRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
@@ -145,28 +162,19 @@ class EventLogRepository:
         )
         rows = list(result.mappings())
         events = [event_from_row(row) for row in rows if row["aggregate_seq"] is not None]
-        self._check_replay(events, after_seq)
+        check_replay_contiguity(events, after_seq)
         if not events:
             head = rows[0]["_head_last_event_seq"] if rows else None
-            self._check_empty_replay(head, after_seq)
+            check_empty_replay(head, after_seq)
         return events
 
     @staticmethod
     def _check_replay(events: list[StoredEvent], after_seq: int) -> None:
-        expected = after_seq + 1
-        for index, event in enumerate(events):
-            if event.aggregate_seq != expected:
-                error = ResyncRequiredError if index == 0 else ReplayIntegrityError
-                raise error(f"expected aggregate_seq={expected}, got {event.aggregate_seq}")
-            expected += 1
+        check_replay_contiguity(events, after_seq)
 
     @staticmethod
     def _check_empty_replay(head: int | None, after_seq: int) -> None:
-        if head is None and after_seq > 0:
-            raise ReplayIntegrityError("cannot replay a nonempty suffix of an unknown aggregate")
-        if head is not None and head != after_seq:
-            error = ResyncRequiredError if head > after_seq else ReplayIntegrityError
-            raise error(f"requested after_seq={after_seq}, retained head={head}")
+        check_empty_replay(head, after_seq)
 
     async def head(self, aggregate: Aggregate) -> tuple[int, dict[str, Any]] | None:
         result = await self.session.execute(
