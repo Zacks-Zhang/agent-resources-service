@@ -10,6 +10,7 @@ from ars.domains.mcp.infrastructure.view_config_repository import (
     PostgresViewConfigRepository,
 )
 from ars.domains.mcp.infrastructure.view_events import (
+    CapabilityViewEventConsumer,
     CapabilityViewEventLog,
     CapabilityViewEventRelay,
 )
@@ -18,6 +19,7 @@ from ars.domains.mcp.infrastructure.view_repository import (
 )
 
 __all__ = [
+    "CapabilityViewEventConsumer",
     "CapabilityViewEventLog",
     "CapabilityViewEventRelay",
     "PostgresBindingConfigRepository",

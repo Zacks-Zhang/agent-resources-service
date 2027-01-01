@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
 from typing import Any, cast
 
 from sqlalchemy import text
@@ -13,6 +15,30 @@ from .models import Aggregate, DeliveryResult, DeliveryStatus, StoredEvent, iden
 
 Projection = Callable[[AsyncSession, StoredEvent], Awaitable[None]]
 
+_TABLE_IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*")
+
+
+@dataclass(frozen=True, slots=True)
+class ConsumerTables:
+    cursors: str
+    inbox: str
+    gaps: str
+    conflicts: str
+
+    def __post_init__(self) -> None:
+        for name in ("cursors", "inbox", "gaps", "conflicts"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or _TABLE_IDENTIFIER.fullmatch(value) is None:
+                raise ValueError(f"{name} must be a schema-qualified lowercase identifier")
+
+
+KERNEL_CONSUMER_TABLES = ConsumerTables(
+    "kernel_events.consumer_cursors",
+    "kernel_events.consumer_inbox",
+    "kernel_events.consumer_gaps",
+    "kernel_events.consumer_conflicts",
+)
+
 
 def consumer_parameters(consumer: str, aggregate: Aggregate) -> dict[str, Any]:
     identifier(consumer, "consumer")
@@ -20,10 +46,17 @@ def consumer_parameters(consumer: str, aggregate: Aggregate) -> dict[str, Any]:
 
 
 class ConsumerRepository:
-    def __init__(self, session: AsyncSession, consumer: str) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        consumer: str,
+        *,
+        tables: ConsumerTables = KERNEL_CONSUMER_TABLES,
+    ) -> None:
         self.session = session
         identifier(consumer, "consumer")
         self.consumer = consumer
+        self.tables = tables
 
     async def deliver(self, event: StoredEvent, apply: Projection) -> DeliveryResult:
         """Apply one event; ``apply`` may only write the database in this transaction."""
@@ -59,8 +92,8 @@ class ConsumerRepository:
     async def cursor_seq(self, aggregate: Aggregate) -> int | None:
         result = await self.session.execute(
             text(
-                """
-                SELECT last_applied_seq FROM kernel_events.consumer_cursors
+                f"""
+                SELECT last_applied_seq FROM {self.tables.cursors}
                 WHERE consumer_name = :consumer_name AND domain = :domain
                   AND tenant_id = :tenant_id AND caller_id = :caller_id
                   AND aggregate_id = :aggregate_id
@@ -73,8 +106,8 @@ class ConsumerRepository:
     async def pending_gap(self, aggregate: Aggregate) -> int | None:
         result = await self.session.execute(
             text(
-                """
-                SELECT observed_seq FROM kernel_events.consumer_gaps
+                f"""
+                SELECT observed_seq FROM {self.tables.gaps}
                 WHERE consumer_name = :consumer_name AND domain = :domain
                   AND tenant_id = :tenant_id AND caller_id = :caller_id
                   AND aggregate_id = :aggregate_id
@@ -88,8 +121,8 @@ class ConsumerRepository:
     async def _lock_cursor(self, parameters: dict[str, Any]) -> int:
         await self.session.execute(
             text(
-                """
-                INSERT INTO kernel_events.consumer_cursors (
+                f"""
+                INSERT INTO {self.tables.cursors} (
                     consumer_name, domain, tenant_id, caller_id, aggregate_id
                 ) VALUES (
                     :consumer_name, :domain, :tenant_id, :caller_id, :aggregate_id
@@ -100,8 +133,8 @@ class ConsumerRepository:
         )
         result = await self.session.execute(
             text(
-                """
-                SELECT last_applied_seq FROM kernel_events.consumer_cursors
+                f"""
+                SELECT last_applied_seq FROM {self.tables.cursors}
                 WHERE consumer_name = :consumer_name AND domain = :domain
                   AND tenant_id = :tenant_id AND caller_id = :caller_id
                   AND aggregate_id = :aggregate_id FOR UPDATE
@@ -114,9 +147,9 @@ class ConsumerRepository:
     async def _has_conflict(self, parameters: dict[str, Any]) -> bool:
         result = await self.session.execute(
             text(
-                """
+                f"""
                 SELECT EXISTS (
-                    SELECT 1 FROM kernel_events.consumer_conflicts
+                    SELECT 1 FROM {self.tables.conflicts}
                     WHERE consumer_name = :consumer_name AND domain = :domain
                       AND tenant_id = :tenant_id AND caller_id = :caller_id
                       AND aggregate_id = :aggregate_id
@@ -132,10 +165,10 @@ class ConsumerRepository:
     ) -> str | None:
         result = await self.session.execute(
             text(
-                """
+                f"""
                 SELECT event_id, domain, aggregate_id, aggregate_seq, event_type,
                        occurred_at, schema_version, trace_id, payload_hash
-                FROM kernel_events.consumer_inbox
+                FROM {self.tables.inbox}
                 WHERE consumer_name = :consumer_name AND tenant_id = :tenant_id
                   AND caller_id = :caller_id
                   AND (event_id = :event_id OR (
@@ -155,8 +188,8 @@ class ConsumerRepository:
             return "inbox_evidence_missing"
         gap = await self.session.execute(
             text(
-                """
-                SELECT event_id, payload_hash FROM kernel_events.consumer_gaps
+                f"""
+                SELECT event_id, payload_hash FROM {self.tables.gaps}
                 WHERE consumer_name = :consumer_name AND domain = :domain
                   AND tenant_id = :tenant_id AND caller_id = :caller_id
                   AND aggregate_id = :aggregate_id AND observed_seq = :aggregate_seq
@@ -176,8 +209,8 @@ class ConsumerRepository:
     ) -> None:
         await self.session.execute(
             text(
-                """
-                INSERT INTO kernel_events.consumer_gaps (
+                f"""
+                INSERT INTO {self.tables.gaps} (
                     consumer_name, domain, tenant_id, caller_id, aggregate_id,
                     expected_seq, observed_seq, event_id, payload_hash
                 ) VALUES (
@@ -209,8 +242,8 @@ class ConsumerRepository:
     ) -> None:
         await self.session.execute(
             text(
-                """
-                INSERT INTO kernel_events.consumer_conflicts (
+                f"""
+                INSERT INTO {self.tables.conflicts} (
                     consumer_name, domain, tenant_id, caller_id, aggregate_id,
                     expected_seq, observed_seq, event_id, payload_hash, reason_code
                 ) VALUES (
@@ -243,8 +276,8 @@ class ConsumerRepository:
         }
         await self.session.execute(
             text(
-                """
-                INSERT INTO kernel_events.consumer_inbox (
+                f"""
+                INSERT INTO {self.tables.inbox} (
                     consumer_name, domain, tenant_id, caller_id, aggregate_id,
                     aggregate_seq, event_id, event_type, occurred_at, schema_version,
                     trace_id, payload_hash
@@ -259,8 +292,8 @@ class ConsumerRepository:
         )
         result = await self.session.execute(
             text(
-                """
-                UPDATE kernel_events.consumer_cursors SET last_applied_seq = :expected
+                f"""
+                UPDATE {self.tables.cursors} SET last_applied_seq = :expected
                 WHERE consumer_name = :consumer_name AND domain = :domain
                   AND tenant_id = :tenant_id AND caller_id = :caller_id
                   AND aggregate_id = :aggregate_id AND last_applied_seq = :expected - 1
@@ -272,8 +305,8 @@ class ConsumerRepository:
             raise RuntimeError("locked consumer cursor changed unexpectedly")
         await self.session.execute(
             text(
-                """
-                DELETE FROM kernel_events.consumer_gaps
+                f"""
+                DELETE FROM {self.tables.gaps}
                 WHERE consumer_name = :consumer_name AND domain = :domain
                   AND tenant_id = :tenant_id AND caller_id = :caller_id
                   AND aggregate_id = :aggregate_id

@@ -71,3 +71,9 @@ Feature: MCP capability view control plane
     Given a published capability view head
     When the event relay claims and marks the first publication event
     Then the publication event is published and replayed in order
+
+  Scenario: Consumers apply publication events monotonically with a durable cursor
+    Given a published capability view head
+    When a second publication is refreshed and the consumer applies the events in order
+    Then the consumer applies both events once and persists cursor 2
+    And a duplicate delivery does not reapply the event

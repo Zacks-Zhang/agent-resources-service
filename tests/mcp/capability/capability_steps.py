@@ -29,7 +29,19 @@ from ars.domains.mcp.domain.overlay import (
     validate_overlay_completeness,
 )
 from ars.domains.mcp.domain.scope import CallerScope
-from ars.domains.mcp.infrastructure import CapabilityViewEventLog, CapabilityViewEventRelay
+from ars.domains.mcp.infrastructure import (
+    CapabilityViewEventConsumer,
+    CapabilityViewEventLog,
+    CapabilityViewEventRelay,
+)
+from ars.kernel.events import DeliveryStatus, StoredEvent
+
+OVERLAY_EPOCH = 2
+INVALID_OVERLAY_CASES = 3
+SECOND_REVISION = 2
+THIRD_REVISION = 3
+CONSUMER_NAME = "capability-view-projection"
+CURSOR_SEQ = 2
 
 OVERLAY_EPOCH = 2
 INVALID_OVERLAY_CASES = 3
@@ -599,3 +611,56 @@ def publication_event_published_and_replayed(
     assert events[0].event_id == publication.event.event_id
     assert events[0].payload["workspace_id"] == head.workspace_id
     assert events[0].payload["head_epoch"] == head.head_epoch
+
+
+def _collect(applied: list[int]) -> Any:
+    async def apply(_session: Any, event: StoredEvent) -> None:
+        applied.append(event.aggregate_seq)
+
+    return apply
+
+
+@when("a second publication is refreshed and the consumer applies the events in order")
+def consume_publication_events(
+    runner: LoopRunner, mcp_postgres: McpPostgres, capability_state: dict[str, Any]
+) -> None:
+    stack: CapabilityStack = capability_state["stack"]
+    runner.run(stack.refresh())
+    log = CapabilityViewEventLog(mcp_postgres.app_factory)
+    applied: list[int] = []
+
+    async def consume() -> tuple[list[Any], tuple[StoredEvent, ...]]:
+        events = await log.replay(_scope(), after_seq=0, limit=10)
+        consumer = CapabilityViewEventConsumer(mcp_postgres.app_factory, CONSUMER_NAME)
+        return list(await consumer.recover(_scope(), events, _collect(applied))), events
+
+    results, events = runner.run(consume())
+    capability_state["consumer_results"] = results
+    capability_state["consumer_applied"] = applied
+    capability_state["consumer_events"] = events
+
+
+@then("the consumer applies both events once and persists cursor 2")
+def consumer_applies_once_and_persists_cursor(
+    runner: LoopRunner, mcp_postgres: McpPostgres, capability_state: dict[str, Any]
+) -> None:
+    results = capability_state["consumer_results"]
+    assert [result.status for result in results] == [DeliveryStatus.APPLIED, DeliveryStatus.APPLIED]
+    assert capability_state["consumer_applied"] == [1, CURSOR_SEQ]
+    fresh = CapabilityViewEventConsumer(mcp_postgres.app_factory, CONSUMER_NAME)
+    assert runner.run(fresh.cursor_seq(_scope())) == CURSOR_SEQ
+
+
+@then("a duplicate delivery does not reapply the event")
+def duplicate_delivery_does_not_reapply(
+    runner: LoopRunner, mcp_postgres: McpPostgres, capability_state: dict[str, Any]
+) -> None:
+    consumer = CapabilityViewEventConsumer(mcp_postgres.app_factory, CONSUMER_NAME)
+    applied: list[int] = []
+    duplicate = runner.run(
+        consumer.deliver(_scope(), capability_state["consumer_events"][1], _collect(applied))
+    )
+    assert duplicate.status == DeliveryStatus.DUPLICATE
+    assert duplicate.last_applied_seq == CURSOR_SEQ
+    assert applied == []
+    assert runner.run(consumer.cursor_seq(_scope())) == CURSOR_SEQ
